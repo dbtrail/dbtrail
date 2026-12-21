@@ -46,6 +46,8 @@ export interface StatusResponse {
   // The History view's setting: the plugin has a history token, or why the
   // one it was given is not used.
   history?: HistoryState;
+  // What the Turn on DBTrail button needs.
+  turn_on?: TurnOnState;
   dbtrail: {
     configured: boolean;
     family?: string;
@@ -66,6 +68,8 @@ export interface StatusResponse {
     ambiguous?: boolean;
     candidates?: string[];
     port_line?: string;
+    // Why DBTrail's PostgreSQL port does not serve this server.
+    port_refused?: string;
   };
 }
 
@@ -496,3 +500,116 @@ export const newerChanges = (listed: HistoryEvent[], selected: HistoryEvent[]): 
 export const keyOnlyText =
   'Only the key of the earlier row was recorded: the table does not keep its other columns for replication ' +
   '(REPLICA IDENTITY is not FULL).';
+
+// Turn on DBTrail: one click adds the database to DBTrail and starts
+// recording it, through the plugin's registration token.
+
+export interface TurnOnState {
+  configured: boolean;
+  problem?: string;
+  // Why this database cannot be added from the tab.
+  refusal?: string;
+  // What DBTrail would connect with and to. The password is never sent here.
+  account?: string;
+  address?: string;
+  // PostgreSQL: the slot DBTrail creates there, and the publication it needs.
+  slot?: string;
+  publication?: string;
+}
+
+export interface FailedCheck {
+  name: string;
+  detail?: string;
+  remediation?: string;
+}
+
+export interface TurnOnResponse {
+  started: boolean;
+  already_on?: boolean;
+  added: boolean;
+  server: string;
+  state?: string;
+  checks?: FailedCheck[];
+  fix_block?: string;
+  fix_notes?: string[];
+}
+
+export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<TurnOnResponse> => {
+  const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
+  const response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
+  if (!response.ok) throw await failure(response);
+  return response.json();
+};
+
+// turnOnOffer is what the DBTrail card shows about the button: 'add' for a
+// database DBTrail does not have, 'start' for one it has and does not record
+// (stopped, or failed with no retry of its own), 'refused' and 'off' for a
+// line that says why there is no button, and 'none' when the card already
+// says what is wrong, or nothing is.
+export const turnOnOffer = (status: StatusResponse): 'add' | 'start' | 'refused' | 'off' | 'none' => {
+  const d = status.dbtrail;
+  const t = status.turn_on;
+  if (!t || !status.supported || !d.configured || d.other_family || d.other_cluster || d.ambiguous || d.error) return 'none';
+  let offer: 'add' | 'start' = 'add';
+  if (d.registered) {
+    const s = d.server;
+    if (!s || !(s.state === 'stopped' || (s.state === 'failed' && !s.retrying))) return 'none';
+    offer = 'start';
+  }
+  if (!t.configured) return 'off';
+  if (offer === 'start') return 'start';
+  if (t.refusal) return 'refused';
+  return t.account ? 'add' : 'none';
+};
+
+export const turnOnOffText = (problem?: string): string =>
+  problem
+    ? `Turn on DBTrail is off: ${problem}.`
+    : 'To add this database from here, set dbtrail.registrationTokenSecret in the plugin (see its README).';
+
+export const turnOnRefusedText = (refusal: string): string => `This database cannot be added from here: ${refusal}.`;
+
+// turnOnConfirmText is what the user reads before the click that does it:
+// which account DBTrail connects with, and that it keeps the password. Each
+// line is one paragraph.
+export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'): string[] => {
+  const t = status.turn_on;
+  if (offer === 'start') {
+    return [
+      `DBTrail already has this database as ${status.dbtrail.server?.name ?? ''}. It checks the database and starts recording it, ` +
+        'with the account and password already saved in DBTrail.',
+    ];
+  }
+  const lines = [
+    `DBTrail will connect to ${t?.address} with the account ${t?.account}, the one OpenEverest publishes for this database, ` +
+      'and will keep its password. The plugin does not store it.',
+  ];
+  if (status.family === 'postgres') {
+    lines.push(
+      'It connects over TLS when the server offers it, without checking its certificate, and without encryption when it does not.',
+      `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it.`
+    );
+  } else {
+    lines.push("It connects over TLS only, without checking the server's certificate.");
+  }
+  lines.push('It then checks the database and records its changes from that moment on.');
+  return lines;
+};
+
+// turnOnResultText says how a click ended, for the three ways it can.
+export const turnOnResultText = (r: TurnOnResponse): string => {
+  if (r.started) {
+    return (
+      `DBTrail's checks passed and it is starting to record this database as ${r.server}; the state above says how that goes. ` +
+      'The copy that reports read needs a first full read, which this does not take: ' +
+      `run dbtrail snapshot run ${r.server} in the DBTrail pod.`
+    );
+  }
+  if (r.already_on) {
+    return `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`;
+  }
+  return (
+    (r.added ? `The database was added to DBTrail as ${r.server}, but it is not being recorded: ` : `DBTrail has this database as ${r.server}, and it is not being recorded: `) +
+    'the checks below failed. Fix them on the database and press Turn on DBTrail again.'
+  );
+};

@@ -10,8 +10,8 @@ metadata:
   description: |
     Adds a DBTrail tab to the page of a MySQL, MariaDB or PostgreSQL instance.
     It shows whether DBTrail records the database, the state of that capture,
-    and which database settings capture needs. It only reads: it changes
-    nothing in the database or in DBTrail. Prototype for OpenEverest
+    and which database settings capture needs. It changes nothing in the
+    database, and with its default values it only reads. Prototype for OpenEverest
     2.0.0-alpha.1.
   categories:
     - database

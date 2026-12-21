@@ -8,7 +8,7 @@ service:
 
 plugin:
   displayName: "DBTrail"
-  description: "Whether DBTrail can record a database, whether it does, and, with a history token, its recent changes and the SQL that undoes them."
+  description: "Whether DBTrail can record a database and whether it does. With a history token, its recent changes and the SQL that undoes them; with a registration token, a button that starts recording it."
   vendor: "DBTrail"
   enabled: true
   bundlePath: "/main.js"
@@ -64,6 +64,16 @@ dbtrail:
   historyTokenSecret:
     name: ""
     key: history-token
+  # Optional: a Secret in this release's namespace with DBTrail's registration
+  # token, a copy of the key registration-token of the Secret of DBTrail's
+  # chart. With it the tab has a "Turn on DBTrail" button: it adds the database
+  # to DBTrail with the account OpenEverest publishes for it, whose password
+  # DBTrail then stores, and starts recording it. Empty name: no button. Anyone
+  # who may read a database's connection details can press it; see the README
+  # before setting it.
+  registrationTokenSecret:
+    name: ""
+    key: registration-token
 
 everestAPIURL: ""
 

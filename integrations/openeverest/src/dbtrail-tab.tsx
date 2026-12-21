@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { ReactNode, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Alert,
@@ -32,6 +32,7 @@ import {
   unsupportedText,
 } from './api';
 import { HistoryView } from './history-view';
+import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
 
@@ -111,7 +112,7 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
               Read from the database just now
               {capture.database ? ` (database ${capture.database})` : ''}. Change what is not OK in
-              this database's configuration. This tab only reads: it changes nothing.
+              this database's configuration: this tab does not change it.
             </Typography>
             {capture.database_assumed ? (
               <Alert severity="info" sx={{ mb: 1 }}>
@@ -185,7 +186,7 @@ export const PortLine = ({ line }: { line: string }) => {
   );
 };
 
-export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
+export const DBTrailCard = ({ status, action }: { status: StatusResponse; action?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
   if (!d.configured) {
@@ -250,6 +251,11 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
           </Alert>
         ) : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
+        {d.port_refused ? (
+          <Alert severity="info" sx={{ mt: 1 }}>
+            Reports cannot read the copy through DBTrail's port yet: {d.port_refused}
+          </Alert>
+        ) : null}
       </>
     );
   }
@@ -265,6 +271,7 @@ export const DBTrailCard = ({ status }: { status: StatusResponse }) => {
           </Alert>
         ) : null}
         {body}
+        {action}
       </CardContent>
     </Card>
   );
@@ -309,7 +316,17 @@ export const DBTrailTab = ({ pluginFetch, k8sCluster, namespace, instanceName }:
       {view === 'status' ? (
         <Stack spacing={2}>
           <CaptureCard status={status} />
-          <DBTrailCard status={status} />
+          <DBTrailCard
+            status={status}
+            action={
+              <TurnOn
+                pluginFetch={pluginFetch}
+                instance={{ k8sCluster, namespace, instance: instanceName }}
+                status={status}
+                refresh={query.refetch}
+              />
+            }
+          />
         </Stack>
       ) : (
         <HistoryView

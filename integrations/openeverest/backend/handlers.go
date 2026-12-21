@@ -67,6 +67,14 @@ type server struct {
 	// the plugin has none, or one it cannot use (historyProblem says why).
 	history        *historyClient
 	historyProblem string
+
+	// registration adds a database and starts its capture with DBTrail's
+	// registration token; nil when the plugin has none, or one it cannot use
+	// (registrationProblem says why).
+	registration        *registrationClient
+	registrationProblem string
+	// turnOns lets one click at a time run for an instance.
+	turnOns turnOns
 }
 
 type captureView struct {
@@ -139,6 +147,9 @@ type dbtrailView struct {
 	Ambiguous  bool     `json:"ambiguous,omitempty"`
 	Candidates []string `json:"candidates,omitempty"`
 	PortLine   string   `json:"port_line,omitempty"`
+	// PortRefused is DBTrail's reason for not serving this server on its
+	// PostgreSQL port, in place of a line that would be refused.
+	PortRefused string `json:"port_refused,omitempty"`
 }
 
 type statusResponse struct {
@@ -153,6 +164,8 @@ type statusResponse struct {
 	// History says whether the history view is set up, apart from the
 	// instance: it is the plugin's own setting.
 	History historyView `json:"history"`
+	// TurnOn is what the tab needs to offer turning DBTrail on.
+	TurnOn turnOnView `json:"turn_on"`
 }
 
 // userToken is the caller's OpenEverest token, which everest-server passes
@@ -225,6 +238,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	resp := statusResponse{Provider: strings.TrimSpace(in.Spec.ProviderRef.Name)}
 	resp.History = s.historyState()
+	resp.TurnOn = s.turnOnState(instanceRef{}, "", "", nil, nil)
 	resp.Family = providerFamily(resp.Provider)
 	resp.Supported = resp.Family != ""
 	resp.Capture.Checks = []check{}
@@ -257,6 +271,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
 	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
+	resp.TurnOn = s.turnOnState(ref, resp.Provider, resp.Family, in, conn)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -522,6 +537,10 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	} else {
 		v.Server.State, v.Server.LastError, v.Server.Since = st.State, st.LastError, st.Since
 		v.Server.Retrying, v.Server.Phase, v.Server.PhaseDetail = st.Retrying, st.Phase, st.PhaseDetail
+	}
+	if only.PGPortRefused != "" {
+		v.PortRefused = only.PGPortRefused
+		return v
 	}
 	v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
 	return v
