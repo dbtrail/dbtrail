@@ -610,6 +610,9 @@ func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.close()
+	if err := admin.(*pgAdmin).pg.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path != pgSearchPath {
+		t.Errorf("the admin session's search_path: %q, %v", path, err)
+	}
 	f, err := admin.inspect(ctx, "dbtrail_planted", nil, "planted_pub")
 	if err != nil || len(f.published) != 1 {
 		t.Errorf("inspect: %+v %v", f, err)

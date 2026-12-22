@@ -14,8 +14,11 @@ it shows:
 - optionally, a **Turn on DBTrail** button that adds the database to DBTrail
   and starts recording it (see [Turn on DBTrail](#turn-on-dbtrail)).
 
-The plugin changes nothing in the database. With the default values it only
-reads; the button is the one thing that changes something in DBTrail. Its pod
+With the default values the plugin only reads. Turn on DBTrail is what
+changes something in DBTrail, and creating DBTrail's own login (see
+[DBTrail's login on a database](#dbtrails-login-on-a-database)) is the one
+thing that changes something in the database; both need the registration
+token and a user's request. Its pod
 holds no Kubernetes credentials. The undo SQL is generated text; nothing in
 the plugin can run it.
 
@@ -28,14 +31,16 @@ still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/34
 OpenEverest UI (DBTrail tab) -> everest-server (plugin proxy, user's token) -> plugin backend
 plugin backend -> Everest API, as the user: the Instance, and its connection details,
                   and, for Turn on DBTrail, the user's own permissions
-plugin backend -> the database: its settings (read only)
+plugin backend -> the database: its settings (read only), and, to create
+                  DBTrail's own login, that account and its grants
 plugin backend -> DBTrail's web interface, with its read-only monitoring token:
                   GET /api/servers, GET /api/servers/{id}/monitor
 plugin backend -> DBTrail's web interface, with its history token (only when set):
                   GET /api/events, POST /api/recover, for one server
 plugin backend -> DBTrail's web interface, with its registration token (only when
                   set, and only on a click): POST /api/servers,
-                  POST /api/servers/{id}/monitor/start
+                  POST /api/servers/{id}/monitor/start,
+                  POST /api/servers/{id}/source-login
 ```
 
 - With the monitoring token the plugin sends those two GET requests only.
@@ -46,8 +51,8 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
 - With the history token, set only for the History view, the plugin sends
   `GET /api/events` and `POST /api/recover` and nothing else. `POST
   /api/recover` generates SQL and never runs it.
-- With the registration token, set only for Turn on DBTrail, the plugin sends
-  the two POST requests above and nothing else.
+- With the registration token, set only for Turn on DBTrail and DBTrail's own
+  login, the plugin sends the three POST requests above and nothing else.
 - The Instance and its connection details are read with the caller's own
   token, so a user sees the tab only for databases OpenEverest lets them read,
   and the settings only for databases whose connection details they may read
@@ -323,12 +328,60 @@ press again. If it never fits, add it with `dbtrail server add`.
 
 ## DBTrail's login on a database
 
-The plugin creates no login on the database. Turn on DBTrail uses the account
-OpenEverest publishes. To record with a login of its own and fewer
-privileges, create it by hand,
-as DBTrail's Kubernetes docs show: [MySQL](../../docs/kubernetes.md#a-user-in-your-mysql),
-[PostgreSQL](../../deploy/helm/dbtrail-postgres/README.md#your-postgresql),
-and add the server with `dbtrail server add`.
+Turn on DBTrail uses the account OpenEverest publishes, which can usually do
+much more than DBTrail needs. Once DBTrail records the database, the plugin
+can create a login of DBTrail's own with only what DBTrail reads, and hand it
+to DBTrail (`GET` and `POST /api/own-login` on the plugin, and
+`POST /api/servers/{id}/source-login` on DBTrail). It needs the registration
+token, the same permissions as Turn on DBTrail, and a DBTrail that has that
+route; an older one answers that it does not, and nothing changes.
+
+It works in two steps. The first reads the database and DBTrail and shows the
+plan: the account, the SQL, and why. The second runs it, and only if nothing
+in the plan changed since it was read.
+
+- **The account DBTrail uses now is never changed.** The new one is named
+  after the instance (`dbtrail_<instance>`, cut to 32 characters on MySQL and
+  63 on PostgreSQL) and is marked as the plugin's: on MySQL 8.0.21 and later
+  with an account attribute, on PostgreSQL with a comment on the role. An
+  account of that name without the plugin's mark, or with another
+  instance's, is left alone and the plan says so.
+- **MySQL:** `'dbtrail_<instance>'@'%'`, so it may log in from any address.
+  It gets `REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, BACKUP_ADMIN,
+  PROCESS` on `*.*` and `SELECT, SHOW VIEW` on each database the DBTrail
+  server records, the same lines DBTrail's web interface writes. A `_` or `%`
+  in a database name is escaped (`shop\_1`), so the grant covers that
+  database only; with `partial_revokes` on, MySQL reads the name as written
+  and it is not escaped. The plugin refuses when the DBTrail server records
+  every database (it has no list: name them with `dbtrail server edit
+  <name> --schemas`), and when DBTrail does not require TLS to the database
+  (`ssl_mode` other than `required`, `verify-ca` or `verify-identity`).
+- **PostgreSQL:** a role with `LOGIN REPLICATION`, `CONNECT` on the database,
+  `USAGE` on the schemas of the publication and `SELECT` on its tables. The
+  plugin creates no publication and no slot. The password reaches the
+  database as a SCRAM-SHA-256 verifier, and the plugin's sessions run with
+  `search_path` set to `pg_catalog, pg_temp`.
+- **When the plugin cannot do it**, the plan shows the SQL to run by hand
+  instead: on MariaDB and MySQL before 8.0.21 (no place for the mark), and
+  when the account OpenEverest publishes lacks what it takes (on MySQL,
+  `CREATE USER` and each privilege `WITH GRANT OPTION`; on PostgreSQL, a
+  superuser, or from 16 on `CREATEROLE` and `REPLICATION` with each grant
+  `WITH GRANT OPTION`).
+- **The password** is 28 characters from a random source, made per click. It
+  goes to the database and to DBTrail and nowhere else: not to the browser,
+  not to the plugin's log, not to an error.
+- **Before DBTrail is told**, the plugin logs in as the new account and checks
+  its grants. DBTrail then runs its own checks with it and keeps the old login
+  if one fails. The new account stays in the database either way, and pressing
+  again gives it a new password.
+- One click at a time per database, shared with Turn on DBTrail, and a lock in
+  the database for plugin pods side by side. When DBTrail's answer is lost, the
+  database stays busy for a little over a minute, since the change may still be
+  running in DBTrail.
+
+To do it by hand instead, as DBTrail's Kubernetes docs show:
+[MySQL](../../docs/kubernetes.md#a-user-in-your-mysql),
+[PostgreSQL](../../deploy/helm/dbtrail-postgres/README.md#your-postgresql).
 
 ## Matching a database to a DBTrail server
 

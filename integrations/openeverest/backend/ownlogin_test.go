@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -1026,11 +1027,14 @@ func TestOwnPlanGrantsOneDatabaseEach(t *testing.T) {
 // covered too.
 func TestPostgresQueriesQualifyTheCatalog(t *testing.T) {
 	bare := regexp.MustCompile(`(^|[^._a-z])(format|has_\w+_privilege|pg_has_role|shobj_description|current_setting|current_database|set_config|aclexplode|hashtext|pg_try_advisory_lock|count)\(|(FROM|JOIN)\s+pg_\w+($|[^.\w])`)
+	connects := 0
 	for _, file := range []string{"checks.go", "ownlogin_db.go"} {
 		src, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
+		// One connect, in pgConnect: every other session opens through it.
+		connects += strings.Count(string(src), "pgx.Connect")
 		for i, line := range strings.Split(string(src), "\n") {
 			if strings.HasPrefix(strings.TrimSpace(line), "//") || strings.Contains(line, "information_schema") {
 				continue // comments, and MySQL's catalog
@@ -1039,5 +1043,19 @@ func TestPostgresQueriesQualifyTheCatalog(t *testing.T) {
 				t.Errorf("%s:%d: %q is not qualified with pg_catalog.: %s", file, i+1, m, strings.TrimSpace(line))
 			}
 		}
+	}
+	others, _ := filepath.Glob("*.go")
+	for _, file := range others {
+		if strings.HasSuffix(file, "_test.go") || file == "checks.go" || file == "ownlogin_db.go" {
+			continue
+		}
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		connects += strings.Count(string(src), "pgx.Connect")
+	}
+	if connects != 1 {
+		t.Errorf("%d PostgreSQL connects, want 1, the one in pgConnect, which pins search_path", connects)
 	}
 }
