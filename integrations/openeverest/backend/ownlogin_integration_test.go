@@ -294,7 +294,6 @@ func itPG(t *testing.T, conn *connection, stmts ...string) {
 	}
 }
 
-
 // itPGTry is itPG that goes on past an error, for cleaning up what an
 // earlier run left.
 func itPGTry(conn *connection, stmts ...string) {
@@ -317,7 +316,7 @@ func TestIntegrationOwnLoginPostgres(t *testing.T) {
 	// What admin2 granted, only admin2 revokes: an owner's REVOKE leaves it.
 	a2conn := *root
 	a2conn.Username, a2conn.Password = "admin2", "Admin2-pass-12345"
-	itPGTry(&a2conn, `DROP OWNED BY dbtrail_db`)
+	itPGTry(&a2conn, admin2Revokes...)
 	itPG(t, root,
 		`DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dbtrail_db') THEN EXECUTE 'DROP OWNED BY dbtrail_db'; EXECUTE 'DROP ROLE dbtrail_db'; END IF;
@@ -445,7 +444,7 @@ END $$`,
 	}
 
 	// Somebody's role of that name.
-	itPGTry(&a2conn, `DROP OWNED BY dbtrail_db`)
+	itPGTry(&a2conn, admin2Revokes...)
 	itPG(t, root, `DROP OWNED BY dbtrail_db`, `DROP ROLE dbtrail_db`, `CREATE ROLE dbtrail_db LOGIN`)
 	pf, _ := itPlan(t, ctx, admin, in, nil)
 	itLogPlan(t, "PostgreSQL plan, a role of that name the plugin did not create", pf)
@@ -594,4 +593,14 @@ func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
 			t.Errorf("verify: %v", err)
 		}
 	}
+}
+
+// admin2Revokes undo, run as admin2, the grants it gave dbtrail_db. DROP
+// OWNED does not: admin2 administers that role without being a member.
+var admin2Revokes = []string{
+	`REVOKE ALL ON DATABASE shop FROM dbtrail_db`,
+	`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM dbtrail_db`,
+	`REVOKE ALL ON SCHEMA public FROM dbtrail_db`,
+	`REVOKE ALL ON ALL TABLES IN SCHEMA "Odd" FROM dbtrail_db`,
+	`REVOKE ALL ON SCHEMA "Odd" FROM dbtrail_db`,
 }
