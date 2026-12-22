@@ -28,11 +28,14 @@ import (
 // The order: the checks a start runs, with the new login; the login saved,
 // only over the source the checks started from; the capture restarted, when
 // it is wanted (MonitorController.RestartCapture, which acknowledges
-// nothing). A capture that does not come up with the new login goes back to
-// the previous one.
+// nothing). Only a capture the source refuses for its user or permissions
+// (MonitorErrSourceLogin) goes back to the previous login, and only while the
+// answer waits for it: the usual reason for the change is a password that was
+// rotated, and the previous one may no longer work. Any other failure keeps
+// the new login, which passed the checks.
 //
 // Any status other than 200 means nothing was changed. A 200 says which login
-// is saved and whether the capture runs.
+// is saved and whether the capture runs, and error_code what went wrong.
 
 // sourceLoginResponse is the answer. Doctor is the report of the checks, as
 // POST /api/servers/{id}/monitor/start gives it.
@@ -46,7 +49,10 @@ type sourceLoginResponse struct {
 	// stopped capture stays "stopped".
 	Capturing bool          `json:"capturing"`
 	Monitor   MonitorStatus `json:"monitor"`
-	// Error is what went wrong after the checks passed, "" when nothing did.
+	// ErrorCode says what went wrong, one of the sourceLoginErr* words; ""
+	// when nothing did. A program decides on it, never on Error.
+	ErrorCode string `json:"error_code,omitempty"`
+	// Error is what went wrong, "" when nothing did.
 	Error string `json:"error,omitempty"`
 	// ForwardingOff: the PostgreSQL port was sending this server's queries to
 	// the source as the capture account, on a yes given about the previous
@@ -60,17 +66,49 @@ const (
 	sourceLoginOther = "other"
 )
 
+// The error_code of a 200. After a way back it is rolled_back or
+// rollback_failed whatever the restart that followed did: the code says what
+// happened to the login, and login, capturing and monitor say the rest.
+const (
+	// A required check failed; nothing was changed.
+	sourceLoginErrChecksFailed = "checks_failed"
+	// The source refused the new login, and the previous one is saved and
+	// restarted.
+	sourceLoginErrRolledBack = "rolled_back"
+	// The source refused the new login, and the previous one could not be
+	// saved back, or capture failed with it too.
+	sourceLoginErrRollbackFailed = "rollback_failed"
+	// The capture failed for another reason; the new login stays.
+	sourceLoginErrRestartFailed = "restart_failed"
+	// The stream did not end in time; it starts again by itself.
+	sourceLoginErrStillStopping = "still_stopping"
+	// The capture waits for its lock on the index; the run that holds it is
+	// the one capturing.
+	sourceLoginErrLockWaiting = "lock_waiting"
+	// The capture had not reached the source when the wait ended.
+	sourceLoginErrNotReachedYet = "not_reached_yet"
+	// The change ran out of its time while it waited for the capture.
+	sourceLoginErrWaitCut = "wait_cut"
+)
+
 // The "code" of the refusals a program treats each in its own way: try again,
 // read the server again, or ask a person.
 const (
-	sourceLoginBusy           = "source_login_busy"
-	sourceLoginEdited         = "source_login_edited"
-	sourceLoginForwardingUser = "source_login_forwarding_user"
+	sourceLoginBusy                = "source_login_busy"
+	sourceLoginEdited              = "source_login_edited"
+	sourceLoginForwardingIsCapture = "source_login_forwarding_is_capture"
+	sourceLoginForwardingUser      = "source_login_forwarding_user"
+	sourceLoginNotEditable         = "source_login_not_editable"
+	sourceLoginUnstorable          = "source_login_unstorable"
+	sourceLoginBootServer          = "source_login_boot_server"
+	sourceLoginLockWaiting         = "source_login_lock_waiting"
+	sourceLoginChecksDidNotRun     = "source_login_checks_did_not_run"
 )
 
-// sourceLoginApplyTimeout bounds the change once the checks passed. It has a
-// context of its own: a closed browser must not leave the capture stopped.
-const sourceLoginApplyTimeout = 60 * time.Second
+// sourceLoginApplyTimeout bounds the change once the checks passed, and the
+// way back on its own. Each has a context of its own: a closed browser must
+// not leave the capture stopped.
+var sourceLoginApplyTimeout = 60 * time.Second // a variable so a test can shorten it
 
 // How long the answer waits for the restarted capture to reach the source,
 // and how long it must then hold. A bad login fails inside it; a longer
@@ -85,16 +123,43 @@ var errSourceEdited = errors.New("the server's source was edited while the new l
 
 // handleSourceLogin serves POST /api/servers/{id}/source-login.
 func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
-	e, ok := s.requireMonitorEntry(w, r.PathValue("id"))
+	id := r.PathValue("id")
+	registration := authKindFrom(r.Context()) == authKindRegistration
+	if registration {
+		// One line for every end of a call with this token, refused or not.
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		w = rec
+		defer func() {
+			status := rec.status
+			if !rec.wroteHeader {
+				status = 0 // the caller left before an answer
+			}
+			slog.Info("console: source login change sent with the registration token",
+				"actor", registrationTokenActor, "id", id, "status", status)
+		}()
+	}
+	if id == bootServerID {
+		writeJSONErrorCode(w, http.StatusConflict,
+			"the command-line server is already streamed by this process; its login is the one given on the command line", sourceLoginBootServer)
+		return
+	}
+	if s.monitorCtrl == nil && registration {
+		registrationRefused(w, http.StatusForbidden, readOnlyConsoleRefusal, reasonRegistrationNeedsWatch, "", id)
+		return
+	}
+	e, ok := s.requireMonitorEntry(w, id)
 	if !ok {
 		return
 	}
 	if e.SourceDSN == "" {
-		writeJSONError(w, http.StatusBadRequest,
-			"this server has no source configured; set the source connection first")
+		const msg = "this server has no source configured; set the source connection first"
+		if registration {
+			registrationRefused(w, http.StatusBadRequest, msg, reasonRegistrationNoSource, e.Name, e.ID)
+		} else {
+			writeJSONError(w, http.StatusBadRequest, msg)
+		}
 		return
 	}
-	registration := authKindFrom(r.Context()) == authKindRegistration
 	if registration && !(registrationMayUseSource(w, r, e) && registrationMaySendLogin(w, r, e)) {
 		return
 	}
@@ -114,11 +179,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		err = loginRouteRefusal(e, next.SourceDSN)
 	}
 	if err != nil {
-		if errors.Is(err, errRouteWasCapture) {
-			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingUser)
-			return
-		}
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		writeLoginRefusal(w, err)
 		return
 	}
 	hide := hideLogins(e, next)
@@ -132,16 +193,23 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		msg := hide(err.Error())
 		slog.Error("monitor: the checks of the new source login could not run", "server", e.Name, "id", e.ID, "error", msg)
-		writeJSONError(w, http.StatusInternalServerError, "doctor: "+msg)
+		writeJSONErrorCode(w, http.StatusInternalServerError, "doctor: "+msg, sourceLoginChecksDidNotRun)
 		return
 	}
-	for i := range report.Checks {
-		report.Checks[i].Detail = hide(report.Checks[i].Detail)
-	}
+	hideReport(report, hide)
 	if report.Failed > 0 {
 		slog.Warn("monitor: the new source login failed the checks; nothing was changed",
 			"server", e.Name, "id", e.ID, "failed", report.Failed, "failures", failedCheckSummary(report))
-		s.answerSourceLogin(w, e, next, sourceLoginResponse{Doctor: report}, hide)
+		s.answerSourceLogin(w, e, next, sourceLoginResponse{Doctor: report,
+			ErrorCode: sourceLoginErrChecksFailed, Error: failedCheckSummary(report)}, hide)
+		return
+	}
+	// A capture that waits for its lock is not this run's to restart: the run
+	// that holds the lock keeps capturing with the login it started with.
+	if s.monitorCtrl.Status(e.ID).Phase == monitorPhaseLockWaiting {
+		writeJSONErrorCode(w, http.StatusConflict,
+			"this server's capture is waiting for its lock on the index, which another run holds; nothing was changed. Try again once it captures",
+			sourceLoginLockWaiting)
 		return
 	}
 
@@ -161,7 +229,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errRouteWasCapture):
-			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingUser)
+			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingIsCapture)
 		case changed || errors.Is(err, errSourceEdited):
 			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginEdited)
 		default:
@@ -174,34 +242,48 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 	// A stopped server stays stopped. The login already in use changes
 	// nothing under a capture that runs with it (a repeated click).
 	if saved.MonitorDesired && !(same && captureUp(s.monitorCtrl.Status(e.ID))) {
-		err := s.restartCapture(ctx, e.ID)
+		res := s.restartCapture(ctx, e.ID)
 		switch {
-		case err == nil:
-		case errors.Is(err, ErrCaptureStillStopping), same:
-			out.Error = err.Error()
+		case res.code == "":
+		case res.loginRefused && !same:
+			s.goBack(&out, e, next, res, hide)
 		default:
-			out.Error = "capture did not start with the new login: " + err.Error()
-			slog.Error("monitor: capture did not start with the new source login; going back to the previous one",
-				"server", e.Name, "id", e.ID, "error", hide(err.Error()))
-			// An answer yes about forwarding with the capture account went with
-			// the login and is not given back: somebody may have taken it back
-			// meanwhile. ForwardingOff says so.
-			if _, _, err := s.swapSourceDSN(e.ID, next.SourceDSN, e.SourceDSN, nil); err != nil {
-				why := err.Error()
-				if errors.Is(err, errSourceEdited) {
-					why = "somebody edited the source meanwhile, and that edit stays"
-				}
-				out.Error += ". The previous login could not be saved back: " + why
-			}
-			// Whatever is saved now, the capture has to come back.
-			if err := s.restartCapture(ctx, e.ID); err != nil {
-				out.Error += ". Capture did not start again: " + err.Error()
-			}
+			out.ErrorCode, out.Error = res.code, res.msg
+			slog.Error("monitor: capture did not come back after the change of the source login; the new login stays",
+				"server", e.Name, "id", e.ID, "error_code", res.code, "error", hide(res.msg))
 		}
 	}
 	s.answerSourceLogin(w, was, next, out, hide)
-	if registration {
-		slog.Info("console: source login change sent with the registration token", "actor", registrationTokenActor, "server", e.Name, "id", e.ID)
+}
+
+// goBack saves e's previous login back after the source refused next's, and
+// restarts the capture with what is saved then, with a time of its own.
+func (s *Server) goBack(out *sourceLoginResponse, e, next ServerEntry, res restartResult, hide func(string) string) {
+	slog.Error("monitor: the source refused the new login; going back to the previous one",
+		"server", e.Name, "id", e.ID, "error", hide(res.msg))
+	ctx, cancel := context.WithTimeout(context.Background(), sourceLoginApplyTimeout)
+	defer cancel()
+	out.ErrorCode = sourceLoginErrRolledBack
+	out.Error = "the source refused the new login: " + res.msg
+	// An answer yes about forwarding with the capture account went with the
+	// login and is not given back: somebody may have taken it back meanwhile.
+	// ForwardingOff says so.
+	if _, _, err := s.swapSourceDSN(e.ID, next.SourceDSN, e.SourceDSN, nil); err != nil {
+		why := err.Error()
+		if errors.Is(err, errSourceEdited) {
+			why = "somebody edited the source meanwhile, and that edit stays"
+		}
+		out.ErrorCode = sourceLoginErrRollbackFailed
+		out.Error += ". The previous login could not be saved back: " + why
+	} else {
+		out.Error += ". The previous login was saved back"
+	}
+	// Whatever is saved now, the capture has to come back.
+	if again := s.restartCapture(ctx, e.ID); again.code != "" {
+		if again.code == sourceLoginErrRestartFailed {
+			out.ErrorCode = sourceLoginErrRollbackFailed
+		}
+		out.Error += ". Then: " + again.msg
 	}
 }
 
@@ -217,7 +299,8 @@ func (s *Server) answerSourceLogin(w http.ResponseWriter, was, next ServerEntry,
 	default:
 		out.Login = sourceLoginOther
 	}
-	if out.Doctor.Failed == 0 {
+	// Of another login, saved by somebody else, this change says nothing.
+	if out.Doctor.Failed == 0 && out.Login != sourceLoginOther {
 		out.ForwardingOff = ok && pgForwardTargetOf(was).DSN != "" && pgForwardTargetOf(now).DSN == ""
 	}
 	if out.ForwardingOff && out.Error != "" {
@@ -226,14 +309,33 @@ func (s *Server) answerSourceLogin(w http.ResponseWriter, was, next ServerEntry,
 	out.Monitor = s.monitorCtrl.Status(was.ID)
 	out.Monitor.LastError = hide(out.Monitor.LastError)
 	out.Capturing = captureUp(out.Monitor)
+	if out.Error == "" && out.Monitor.State == "failed" {
+		// It failed after the wait ended.
+		out.ErrorCode, out.Error = sourceLoginErrRestartFailed, out.Monitor.LastError
+	}
 	out.Error = hide(out.Error)
 	level := slog.LevelInfo
 	if out.Error != "" {
 		level = slog.LevelError
 	}
 	slog.Log(context.Background(), level, "monitor: change of the source login ended", "server", was.Name, "id", was.ID,
-		"login", out.Login, "capturing", out.Capturing, "state", out.Monitor.State, "error", out.Error)
+		"login", out.Login, "capturing", out.Capturing, "state", out.Monitor.State, "error_code", out.ErrorCode, "error", out.Error)
 	writeJSON(w, http.StatusOK, out)
+}
+
+// hideReport takes the passwords out of every text of a report.
+func hideReport(report *DoctorReport, hide func(string) string) {
+	for i := range report.Checks {
+		c := &report.Checks[i]
+		c.Detail, c.Remediation = hide(c.Detail), hide(c.Remediation)
+		for j := range c.Statements {
+			c.Statements[j] = hide(c.Statements[j])
+		}
+	}
+	report.FixBlock = hide(report.FixBlock)
+	for j := range report.FixNotes {
+		report.FixNotes[j] = hide(report.FixNotes[j])
+	}
 }
 
 // swapSourceDSN saves to as entry id's source, only over from and when check
@@ -269,12 +371,35 @@ func (s *Server) swapSourceDSN(id, from, to string, check func(ServerEntry) erro
 	return old, saved, nil
 }
 
+// monitorPhaseLockWaiting is MonitorStatus.Phase of a capture waiting for its
+// lock on the index, which another run holds.
+const monitorPhaseLockWaiting = "lock_waiting"
+
+// restartResult is how a restart ended: code "" when the capture reached the
+// source and held, or was stopped meanwhile; otherwise a sourceLoginErr* word
+// and its text. loginRefused: the source refused the login it was started
+// with (MonitorErrSourceLogin).
+type restartResult struct {
+	code, msg    string
+	loginRefused bool
+}
+
 // restartCapture restarts entry id's capture with what is saved and waits for
-// it to reach the source. A nil error is a capture that did, one still
-// starting when the wait ended, or one somebody stopped meanwhile.
-func (s *Server) restartCapture(ctx context.Context, id string) error {
+// it to reach the source.
+func (s *Server) restartCapture(ctx context.Context, id string) restartResult {
+	follow := "; follow it with GET /api/servers/" + id + "/monitor"
+	cut := restartResult{code: sourceLoginErrWaitCut,
+		msg: "the change ran out of time before the capture reached the source" + follow}
 	if err := s.monitorCtrl.RestartCapture(ctx, id); err != nil {
-		return err
+		switch {
+		case errors.Is(err, ErrCaptureStillStopping):
+			return restartResult{code: sourceLoginErrStillStopping, msg: err.Error()}
+		case errors.Is(err, ErrCaptureLockWaiting):
+			return restartResult{code: sourceLoginErrLockWaiting, msg: err.Error()}
+		case ctx.Err() != nil:
+			return cut
+		}
+		return restartResult{code: sourceLoginErrRestartFailed, msg: err.Error()}
 	}
 	deadline := time.Now().Add(sourceLoginSettle)
 	var up time.Time
@@ -283,20 +408,31 @@ func (s *Server) restartCapture(ctx context.Context, id string) error {
 		now := time.Now()
 		switch {
 		case st.State == "failed":
-			return errors.New(strings.TrimSuffix(st.LastError, " (retrying)"))
+			return restartResult{code: sourceLoginErrRestartFailed,
+				msg:          strings.TrimSuffix(st.LastError, " (retrying)"),
+				loginRefused: st.ErrorCode == MonitorErrSourceLogin}
 		case st.State == "stopped":
-			return nil
+			return restartResult{}
+		case st.Phase == monitorPhaseLockWaiting:
+			return restartResult{code: sourceLoginErrLockWaiting, msg: ErrCaptureLockWaiting.Error()}
 		case !captureUp(st):
 			up = time.Time{}
 		case up.IsZero():
 			up = now
 		}
-		if !up.IsZero() && now.Sub(up) >= sourceLoginHold || now.After(deadline) {
-			return nil
+		if !up.IsZero() && now.Sub(up) >= sourceLoginHold {
+			return restartResult{}
+		}
+		if now.After(deadline) {
+			if !up.IsZero() {
+				return restartResult{} // reached it, and the wait is over
+			}
+			return restartResult{code: sourceLoginErrNotReachedYet,
+				msg: "the capture has not reached the source yet" + follow}
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return cut
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -354,11 +490,36 @@ func readSourceLogin(w http.ResponseWriter, r *http.Request, e ServerEntry, regi
 // of and nothing else. It never repeats the source.
 var errLoginNotEditable = errors.New("the login of this server's saved source cannot be changed by itself; edit the server and give its whole source_dsn")
 
+// The refusals of a login that cannot be saved as it was sent.
+var (
+	errLoginUnstorable = errors.New("that user or password cannot be saved as written (the source would read back as another account)")
+	errLoginColon      = errors.New("the user cannot contain a colon")
+)
+
+// errForwardingUser is a refusal of the forwarding account for the new login
+// (buildRouteDSN), as an edit of the source gets it.
+type errForwardingUser struct{ error }
+
+// writeLoginRefusal answers a login refused before the checks, with its code.
+func writeLoginRefusal(w http.ResponseWriter, err error) {
+	var fwd errForwardingUser
+	switch {
+	case errors.Is(err, errRouteWasCapture):
+		writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingIsCapture)
+	case errors.As(err, &fwd):
+		writeJSONErrorCode(w, http.StatusBadRequest, err.Error(), sourceLoginForwardingUser)
+	case errors.Is(err, errLoginNotEditable):
+		writeJSONErrorCode(w, http.StatusBadRequest, err.Error(), sourceLoginNotEditable)
+	default: // errLoginUnstorable, errLoginColon
+		writeJSONErrorCode(w, http.StatusBadRequest, err.Error(), sourceLoginUnstorable)
+	}
+}
+
 // sourceDSNWithLogin is dsn with its user and password replaced. The rest is
 // kept byte for byte. The result is read back, and refused unless it is that
 // login on the same source.
 func sourceDSNWithLogin(dsn, flavor, user, password string) (string, error) {
-	errLogin := errors.New("that user or password cannot be saved as written (the source would read back as another account)")
+	errLogin := errLoginUnstorable
 	if strings.ContainsRune(user+password, 0) {
 		return "", errLogin // both protocols end the text there
 	}
@@ -389,7 +550,7 @@ func sourceDSNWithLogin(dsn, flavor, user, password string) (string, error) {
 		return "", errLoginNotEditable
 	}
 	if strings.Contains(user, ":") {
-		return "", errors.New("the user cannot contain a colon")
+		return "", errLoginColon
 	}
 	// As mysql.ParseDSN reads it: the login ends at the last '@' before the
 	// last '/'.
@@ -408,9 +569,12 @@ func sourceDSNWithLogin(dsn, flavor, user, password string) (string, error) {
 
 // hideLogins returns a function that takes the passwords of the entries'
 // sources out of a text, as typed and as a URL writes them.
-// config.ScrubDSNText alone does not read a PostgreSQL URL.
+// config.ScrubDSNText alone does not read a PostgreSQL URL. A PostgreSQL
+// password shorter than minHiddenPassword could match ordinary words, so a
+// text that holds it is withheld whole instead (as the OpenEverest plugin
+// does).
 func hideLogins(entries ...ServerEntry) func(string) string {
-	var dsns, pairs []string
+	var dsns, pairs, short []string
 	for _, e := range entries {
 		dsns = append(dsns, e.SourceDSN)
 		if !e.IsPostgres() {
@@ -418,12 +582,32 @@ func hideLogins(entries ...ServerEntry) func(string) string {
 		}
 		if p, err := parsePGRouteURL(e.SourceDSN); err == nil && p.password != "" {
 			escaped := strings.TrimPrefix(url.UserPassword("", p.password).String(), ":")
+			if len(p.password) < minHiddenPassword {
+				short = append(short, p.password, escaped)
+				continue
+			}
 			pairs = append(pairs, escaped, "***", p.password, "***")
 		}
 	}
 	plain := strings.NewReplacer(pairs...)
-	return func(text string) string { return plain.Replace(config.ScrubDSNText(text, dsns...)) }
+	return func(text string) string {
+		text = config.ScrubDSNText(text, dsns...)
+		for _, p := range short {
+			if strings.Contains(text, p) {
+				return withheldLoginText
+			}
+		}
+		return plain.Replace(text)
+	}
 }
+
+// minHiddenPassword is the shortest PostgreSQL password replaced inside a
+// text.
+const minHiddenPassword = 8
+
+// withheldLoginText replaces a text that holds a password too short to
+// replace safely.
+const withheldLoginText = "(this message is withheld because it could contain the database's password)"
 
 // errRouteWasCapture refuses a change that would turn a forwarding account
 // the port does not use into one it does.
@@ -447,8 +631,10 @@ func loginRouteRefusal(e ServerEntry, to string) error {
 	if state(e.SourceDSN) == routeIsCapture && state(to) != routeIsCapture {
 		return errRouteWasCapture
 	}
-	_, err := buildRouteDSN(serverRequest{}, e.RouteDSN, e.SourceDSN, to, e.SourceFlavor())
-	return err
+	if _, err := buildRouteDSN(serverRequest{}, e.RouteDSN, e.SourceDSN, to, e.SourceFlavor()); err != nil {
+		return errForwardingUser{err}
+	}
+	return nil
 }
 
 // registrationMaySendLogin holds the registration token to saved sources that

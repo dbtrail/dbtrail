@@ -549,6 +549,8 @@ type stubMonitorCtrl struct {
 	restart   func(id string) error // RestartCapture; nil starts it
 	restarted []string
 	onDoctor  func(ctx context.Context) // runs inside Doctor
+	onStatus  func(n int)               // runs inside Status, with the count of its calls
+	statusN   int
 }
 
 func (c *stubMonitorCtrl) DeriveIndexDSN(entryID string) (string, error) {
@@ -603,6 +605,10 @@ func (c *stubMonitorCtrl) RestartCapture(ctx context.Context, id string) error {
 	return nil
 }
 func (c *stubMonitorCtrl) Status(string) MonitorStatus {
+	c.statusN++
+	if c.onStatus != nil {
+		c.onStatus(c.statusN)
+	}
 	if c.status.State == "" {
 		return MonitorStatus{State: "stopped"}
 	}

@@ -16,6 +16,7 @@ import (
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/dbtrail/dbtrail/ext"
 	"github.com/dbtrail/dbtrail/internal/config"
@@ -298,8 +299,33 @@ func monitorErrorCode(err error) string {
 	// readers apart by the UUID go-mysql generates per connection, so two
 	// with one server id are not disconnected.
 	var my *gomysql.MyError
-	if errors.As(err, &my) && my != nil && my.Code == mariadbErrSlaveSameID {
-		return console.MonitorErrSameReplicationID
+	if errors.As(err, &my) && my != nil {
+		switch my.Code {
+		case mariadbErrSlaveSameID:
+			return console.MonitorErrSameReplicationID
+		case gomysql.ER_DBACCESS_DENIED_ERROR, gomysql.ER_ACCESS_DENIED_ERROR, gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR:
+			// The replication connection goes to the source alone.
+			return console.MonitorErrSourceLogin
+		}
+	}
+	// The SQL driver's errors can come from the index too, so they count only
+	// when the source's helper connection could not be opened, which is where
+	// a refused login fails first.
+	var sc *streamrun.SourceConnectError
+	var de *mysql.MySQLError
+	if errors.As(err, &sc) && sc != nil && errors.As(sc.Err, &de) && de != nil {
+		switch de.Number {
+		case gomysql.ER_DBACCESS_DENIED_ERROR, gomysql.ER_ACCESS_DENIED_ERROR, gomysql.ER_SPECIFIC_ACCESS_DENIED_ERROR:
+			return console.MonitorErrSourceLogin
+		}
+	}
+	// A PostgreSQL error is always the source's: the index is a MySQL.
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe != nil {
+		switch pe.Code {
+		case "28P01", "28000", "42501":
+			return console.MonitorErrSourceLogin
+		}
 	}
 	return ""
 }
@@ -1438,11 +1464,14 @@ func (m *monitorSupervisor) ReloadSchema(ctx context.Context, e console.ServerEn
 		return false, fmt.Errorf("capture for this server was stopped and could not be restarted: %w", ctx.Err())
 	}
 	// As it is saved now: a login changed since the caller read e (RestartCapture)
-	// must not come back with this start.
+	// must not come back with this start, nor a server stopped or removed
+	// meanwhile.
 	if m.registry != nil {
-		if cur, ok := m.registry.Get(e.ID); ok {
-			e = cur
+		cur, ok := m.registry.Get(e.ID)
+		if !ok || !cur.MonitorDesired {
+			return false, nil
 		}
+		e = cur
 	}
 	if err := m.Start(ctx, e); err != nil {
 		return false, err
@@ -1471,6 +1500,13 @@ func (m *monitorSupervisor) RestartCapture(ctx context.Context, id string) error
 		}
 		m.mu.Lock()
 		job := m.jobs[id]
+		// As in ReloadSchema: a job waiting for the capture lock streams
+		// nothing; the run that holds the lock does, and restarting the
+		// waiter would not reach it.
+		if job != nil && job.waitingLock.Load() {
+			m.mu.Unlock()
+			return console.ErrCaptureLockWaiting
+		}
 		m.mu.Unlock()
 		if job != nil {
 			job.cancel()
@@ -1480,8 +1516,14 @@ func (m *monitorSupervisor) RestartCapture(ctx context.Context, id string) error
 				t.Stop()
 			case <-t.C:
 				// It holds the capture lock until it ends. The wait goes on in
-				// the background, and the start with it.
-				m.restartAfterLoss(job, console.ServerEntry{ID: id}, console.ErrCaptureStillStopping.Error()+" (retrying)", 0)
+				// the background, and the start with it. The entry as saved,
+				// for the name in its log lines; restartAfterLoss reads it
+				// again before it starts.
+				e, ok := m.registry.Get(id)
+				if !ok {
+					e = console.ServerEntry{ID: id}
+				}
+				m.restartAfterLoss(job, e, console.ErrCaptureStillStopping.Error()+" (retrying)", 0)
 				return console.ErrCaptureStillStopping
 			}
 		}

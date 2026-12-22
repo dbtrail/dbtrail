@@ -5,7 +5,9 @@ package consoleapp
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -142,6 +144,9 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitRestart(t, "the refused login to show", func() bool { return sup.Status(id).State == "failed" })
+	if got := sup.Status(id).ErrorCode; got != console.MonitorErrSourceLogin {
+		t.Errorf("a password the source refuses: error code %q, want %q", got, console.MonitorErrSourceLogin)
+	}
 	if st := sup.Status(id); !strings.Contains(st.LastError, "Access denied") || strings.Contains(st.LastError, "wr0ng") || st.SourceConnected {
 		t.Errorf("status = %+v", st)
 	}
@@ -268,6 +273,38 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 		t.Errorf("the slot is read as %q, %v; want relogin_min", user, err)
 	}
 
+	// Through POST /api/servers/{id}/source-login: a role that may not
+	// replicate passes the checks, the source refuses it when capture starts,
+	// and the change goes back to the role before, inside the answer's wait.
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:18094", Token: "t", Registry: reg, MonitorCtrl: sup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "http://127.0.0.1:18094/api/servers/"+id+"/source-login", strings.NewReader(`{"user":"relogin_norepl","password":"x"}`))
+	req.Host = "127.0.0.1:18094"
+	req.Header.Set("Authorization", "Bearer t")
+	rec := httptest.NewRecorder()
+	began := time.Now()
+	srv.Handler().ServeHTTP(rec, req)
+	took := time.Since(began)
+	var out struct {
+		Login, Error string
+		ErrorCode    string `json:"error_code"`
+		Capturing    bool
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
+		t.Fatalf("source-login = %d %s", rec.Code, rec.Body)
+	}
+	t.Logf("source-login without REPLICATION, in %s: %s", took.Round(time.Millisecond), rec.Body)
+	if now, _ := reg.Get(id); out.Login != "old" || out.ErrorCode != "rolled_back" || !out.Capturing || now.SourceDSN != minDSN {
+		t.Errorf("answer %+v, saved %q; want the previous login back and capturing", out, now.SourceDSN)
+	}
+	insert()
+	waitRestart(t, "a change after the way back", func() bool { return count(next) > 0 })
+	if err := pg.QueryRow(ctx, "SELECT a.usename FROM pg_replication_slots s JOIN pg_stat_activity a ON a.pid = s.active_pid WHERE s.slot_name = $1", slot).Scan(&user); err != nil || user != "relogin_min" {
+		t.Errorf("after the way back the slot is read as %q, %v; want relogin_min", user, err)
+	}
+
 	setSource(t, reg, id, as("relogin_norepl", "x"))
 	if err := sup.RestartCapture(ctx, id); err != nil {
 		t.Fatal(err)
@@ -275,6 +312,9 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 	insert()
 	waitRestart(t, "the role that may not replicate to show", func() bool { return sup.Status(id).State == "failed" })
 	t.Logf("without REPLICATION: %s", sup.Status(id).LastError)
+	if st := sup.Status(id); st.ErrorCode != console.MonitorErrSourceLogin {
+		t.Errorf("error code = %q, want %q", st.ErrorCode, console.MonitorErrSourceLogin)
+	}
 	setSource(t, reg, id, minDSN)
 	if err := sup.RestartCapture(ctx, id); err != nil {
 		t.Fatal(err)

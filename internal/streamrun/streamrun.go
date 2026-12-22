@@ -933,6 +933,17 @@ func connectHelper(dsn, label, mode, ca, cert, key string) (*sql.DB, error) {
 	return db, nil
 }
 
+// SourceConnectError is a failure to open the helper connection to the
+// source, which is the first thing a run opens with the source's login: a
+// login the source refuses fails here, before the replication connection is
+// tried. It reads exactly as the error it holds. It exists because that error
+// is the SQL driver's, the same type the index connection fails with, so its
+// number alone cannot say which server refused.
+type SourceConnectError struct{ Err error }
+
+func (e *SourceConnectError) Error() string { return e.Err.Error() }
+func (e *SourceConnectError) Unwrap() error { return e.Err }
+
 // tlsHint returns a parenthetical remediation appended to a helper-connection
 // error when --ssl-mode mandates TLS, so a server that lacks TLS fails with an
 // actionable message instead of a bare handshake error (#946).
@@ -2683,7 +2694,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// source credentials) as for the binlog syncer built below.
 	sourceDB, err := connectHelper(cfg.SourceDSN, "source MySQL", cfg.SSLMode, cfg.SSLCA, cfg.SSLCert, cfg.SSLKey)
 	if err != nil {
-		return err
+		return &SourceConnectError{Err: err}
 	}
 	defer sourceDB.Close()
 

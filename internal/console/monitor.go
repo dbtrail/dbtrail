@@ -131,9 +131,22 @@ const MonitorErrSameReplicationID = "same_replication_id"
 // state stays running: Start does nothing for it, and Stop is what ends it.
 const MonitorErrSourceLost = "source_lost"
 
+// MonitorErrSourceLogin is the ErrorCode of a stream the source refused for
+// its user or its permissions: a wrong password, a user that does not exist,
+// or a missing privilege (MySQL and MariaDB 1044, 1045 and 1227 when the
+// capture opens its connections to the source, never the index's;
+// PostgreSQL 28P01, 28000 and 42501, which is also a role without
+// REPLICATION).
+const MonitorErrSourceLogin = "source_login_refused"
+
 // ErrCaptureStillStopping is RestartCapture's answer when the stream did not end
 // in time: capture starts again by itself, with what is saved, once it has.
 var ErrCaptureStillStopping = errors.New("the capture is still stopping; it starts again by itself, with the login saved now, once it has")
+
+// ErrCaptureLockWaiting is RestartCapture's answer for a capture that waits for
+// its capture lock on the index: the run that holds it is the one capturing,
+// so nothing is restarted.
+var ErrCaptureLockWaiting = errors.New("this server's capture is waiting for its lock on the index, which another run holds, so it was not restarted; it starts by itself, with the login saved now, once it holds the lock")
 
 // MonitorController is the control-plane supervisor as the console sees it.
 // All methods must be safe for concurrent use. Errors returned to handlers

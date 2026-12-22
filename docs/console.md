@@ -2790,8 +2790,7 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
 ```
 
 - It reaches these routes and no others: `GET /api/servers`,
-  `POST /api/servers`, `POST /api/servers/{id}/monitor/start` and
-  `POST /api/servers/{id}/source-login`. Every other
+  `GET /api/events`, `GET /api/events/head`, `GET /api/schema-changes`,
   `GET /api/schemas`, `GET /api/coverage` and `POST /api/recover`, which
   returns SQL and never runs it. Every other request gets `403`, including
   `POST /api/recover-cascade`, `/api/sql`, any other method on these paths,
@@ -3229,50 +3228,77 @@ $ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: applicatio
 It first runs the checks a start runs, with the new user. When a required one
 fails, nothing changes. Otherwise it saves the new login, ends the stream and
 starts it again from its saved position (for PostgreSQL, on the same slot),
-and waits up to about 8 seconds for it to reach the source. When capture does
-not start with the new login, the previous one is saved back and capture
-starts again with it. A server whose capture is stopped stays stopped, with
-the new login saved. Unlike stopping a server, this does not acknowledge a
-recorded loss of changes.
+and waits up to about 8 seconds for it to reach the source. A server whose
+capture is stopped stays stopped, with the new login saved. Unlike stopping a
+server, this does not acknowledge a recorded loss of changes.
+
+The previous login comes back in one case only: the source refuses the new one
+for its user or its permissions (for MySQL and MariaDB the errors 1044, 1045
+and 1227 when the capture opens its connections to the source; for PostgreSQL
+28P01, 28000 and 42501, which is also what a user without `REPLICATION` gets),
+and it does so inside that wait. Every other failure keeps the new login, which
+passed the checks, and says what happened: the usual reason for the change is a
+password that was rotated, and the previous one may no longer work. A failure
+that comes after the wait is in `GET /api/servers/{id}/monitor`, and the new
+login stays.
 
 Any status other than `200` means nothing changed. A `200` says how it ended:
 
 | Field | Meaning |
 |---|---|
-| `doctor` | The checks, as `monitor/start` returns them. `doctor.failed` above 0: refused, nothing changed. |
+| `doctor` | The checks, as `monitor/start` returns them. |
 | `login` | The login saved now: `new`, `old`, or `other` when somebody edited or removed the server meanwhile. |
-| `capturing` | Capture runs and has reached the source. `false` with `monitor.state` `pending`: it is still starting. |
+| `capturing` | Capture runs and has reached the source. |
 | `monitor` | The capture's state, as `GET /api/servers/{id}/monitor` returns it. |
-| `error` | What went wrong after the checks passed. Absent when nothing did. |
-| `forwarding_off` | `true` when the PostgreSQL port stopped sending this server's queries to the source as the capture user (see below). |
+| `error_code` | What went wrong, one of the words below. Absent when nothing did. |
+| `error` | The same in words. A program decides on `error_code`, never on this text. |
+| `forwarding_off` | `true` when this change stopped the PostgreSQL port from sending this server's queries to the source as the capture user (see below). |
+
+| `error_code` | What happened | Login saved |
+|---|---|---|
+| `checks_failed` | A required check failed; `error` lists the failed checks. | old |
+| `rolled_back` | The source refused the new login; the previous one is saved and capture started again with it. | old |
+| `rollback_failed` | The source refused the new login, and the previous one could not be saved back (somebody edited or removed the server meanwhile) or capture failed with it too. | old or other |
+| `restart_failed` | Capture failed for another reason, for example the index. | new |
+| `still_stopping` | The stream did not end in time; capture starts again by itself, with the new login, once it has. | new |
+| `lock_waiting` | The capture waits for its lock on the index, which another run holds; it starts with the new login once it has the lock. | new |
+| `not_reached_yet` | Capture had not reached the source when the wait ended. Follow it in `GET /api/servers/{id}/monitor`. | new |
+| `wait_cut` | The change ran out of its time (60 seconds) while it waited. Follow it in `GET /api/servers/{id}/monitor`. | new |
+
+After `rolled_back` or `rollback_failed` the code stays that one whatever the
+restart with the previous login did; `error`, `capturing` and `monitor` say the
+rest.
 
 The checks and the restart can take longer than a client waits. The change goes
 on when the client leaves after the checks passed; sending the same login again
 is safe, and `monitor_state` in `GET /api/servers` shows the capture.
 
-Refusals that change nothing:
+Refusals that change nothing carry a `code` beside the `error` text:
 
-- `400`: any field other than `user` and `password`, one of them empty, a
-  MySQL user with a colon, a server with no source, a source this call cannot
-  edit safely (edit the server instead), or the user the port forwards with.
-- `409`: another change of the same server is running, the source was edited
-  while the checks ran, the server given on the command line, or a saved
-  forwarding user that is the current capture user. The port does not use such
-  a forwarding user, and with another capture user it would start to: remove or
-  change it first.
+| Status | `code` | Why |
+|---|---|---|
+| `400` | none | A field other than `user` and `password`, one of them empty, or a server with no source. |
+| `400` | `source_login_unstorable` | The user or password cannot be saved as written, or a MySQL user with a colon. |
+| `400` | `source_login_not_editable` | A saved source this call cannot edit safely: edit the server instead. |
+| `400` | `source_login_forwarding_user` | The new user is the one the port forwards with. |
+| `409` | `source_login_busy` | Another change of the same server is running: try again. |
+| `409` | `source_login_edited` | The source was edited while the checks ran: read the server again. |
+| `409` | `source_login_forwarding_is_capture` | The saved forwarding user is the current capture user. The port does not use such a forwarding user, and with another capture user it would start to: remove or change it first. |
+| `409` | `source_login_lock_waiting` | The capture waits for its lock on the index, which another run holds: try again once it captures. |
+| `409` | `source_login_boot_server` | The server given on the command line. |
+| `500` | `source_login_checks_did_not_run` | The checks could not run. |
 
-Refusals a program has to tell apart carry a `code` beside the `error` text:
-`source_login_busy` (try again), `source_login_edited` (read the server again),
-`source_login_forwarding_user` (a person has to change the forwarding user),
-and with the registration token `registration_source_refused`,
-`registration_source_tls` and `registration_fields`.
+With the registration token, the refusals of that token carry its own codes:
+`registration_fields`, `registration_no_source`, `registration_needs_watch`,
+`registration_source_refused` and `registration_source_tls`.
 
 **What the checks do not ask.** For MySQL and MariaDB they pass when the user
 sees a table in any of the databases recorded, not in each one. They do not
 ask for `SHOW VIEW` or `BACKUP_ADMIN`, and a missing `RELOAD` or `PROCESS` is
 at most a warning: a snapshot is what fails later. For PostgreSQL a user that
 cannot read the tables is a warning, and one without `REPLICATION` passes the
-checks, fails to start and is taken back. Give the new user the grants of the
+checks, fails to start and is taken back (`rolled_back`) when that happens inside
+the wait. Give the new user the grants of the
 [Quickstart](quickstart.md) or of
 [PostgreSQL sources](postgres.md#2-create-a-replication-user) first.
 
@@ -3280,7 +3306,8 @@ checks, fails to start and is taken back. Give the new user the grants of the
 answer that lets the port forward as the capture user is given about one user,
 so a change to another user takes it back, as editing the source does. It stays
 off when the change fails and the previous login comes back: `forwarding_off`
-is `true` in both cases, and you turn it on again if you still want it.
+is `true` in both cases, and you turn it on again if you still want it. With
+`login` `other` it is `false`: that login is somebody else's.
 
 ## MCP endpoint
 
