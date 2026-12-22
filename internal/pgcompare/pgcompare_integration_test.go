@@ -115,7 +115,10 @@ func TestIntegrationPGCompare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}})
+	// Workers kept between statements, as the PostgreSQL port keeps them: a
+	// process per statement is most of what a statement takes under -race.
+	runner := sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}, Standby: true, WorkerStatements: sqlsandbox.DefaultWorkerStatements})
+	t.Cleanup(runner.Close)
 	cp, err := OpenSnapshotCopy(ctx, runner, snapshot, "public")
 	if err != nil {
 		t.Fatalf("open the copy: %v", err)

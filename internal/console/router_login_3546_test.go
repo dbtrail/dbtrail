@@ -218,6 +218,15 @@ func setBucket(srv *Server, rate, burst float64, maxWait time.Duration) {
 	srv.loginLimiter.routerBucket = tokenBucket{rate: rate, burst: burst, tokens: burst, maxWait: maxWait}
 }
 
+// drainBucket leaves srv's routers' bucket empty, with the next token far
+// past the wait it allows: every check that needs one is refused.
+func drainBucket(srv *Server) {
+	setBucket(srv, 0.001, 1, 10*time.Millisecond)
+	srv.loginLimiter.mu.Lock()
+	defer srv.loginLimiter.mu.Unlock()
+	srv.loginLimiter.routerBucket.tokens = 0
+}
+
 // Guesses through routers, sent in parallel from many clients, get no faster
 // than the routers' bucket; browsers are not slowed by them, and their own
 // global gate is not filled.
@@ -243,9 +252,14 @@ func TestRouterBucket_paceInParallel(t *testing.T) {
 		c := fmt.Sprintf("198.51.100.%d", i+1)
 		routerLogin(t, srv, "127.0.0.1", c, RouterProofFor(srv.localToken, c), "Wr0ng")
 	}
-	start = time.Now()
-	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 || time.Since(start) > 50*time.Millisecond {
-		t.Errorf("a remote browser after the router's guesses: %d after %v, want 200 at once", code, time.Since(start))
+	// With the bucket empty and no token in sight, a login that went through
+	// it would get 429: no clock is needed to tell.
+	drainBucket(srv)
+	if code := routerLogin(t, srv, "127.0.0.1", "203.0.113.200", RouterProofFor(srv.localToken, "203.0.113.200"), "right-Pass-1"); code != 429 {
+		t.Fatalf("a new client through the router with the bucket empty: %d, want 429; the next check proves nothing", code)
+	}
+	if code := routerLogin(t, srv, "192.0.2.50", "", "", "right-Pass-1"); code != 200 {
+		t.Errorf("a remote browser after the router's guesses: %d, want 200", code)
 	}
 }
 
@@ -280,11 +294,12 @@ func TestRouterBucket_knownAdminGetsIn(t *testing.T) {
 	}
 	setBucket(srv, 0.001, 1, 100*time.Millisecond)
 	routerPost(t, srv, "203.0.113.1", `{"username":"admin","password":"Wr0ng"}`) // takes the one token
-	start := time.Now()
-	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 200 || time.Since(start) > 100*time.Millisecond {
-		t.Errorf("a known admin during the attack: %d after %v, want 200 at once", rec.Code, time.Since(start))
+	// The next token is some 1,000 s away, past the bucket's 100 ms: a known
+	// admin held by the bucket would get 429, not a late 200.
+	if rec := routerPost(t, srv, "192.0.2.77", `{"username":"admin","password":"right-Pass-1"}`); rec.Code != 200 {
+		t.Errorf("a known admin during the attack: %d, want 200", rec.Code)
 	}
-	start = time.Now()
+	start := time.Now()
 	rec := routerPost(t, srv, "192.0.2.88", `{"username":"admin","password":"right-Pass-1"}`)
 	if rec.Code != 429 || rec.Header().Get("Retry-After") == "" || time.Since(start) > 2*time.Second {
 		t.Errorf("a new admin during the attack: %d (Retry-After %q) after %v, want 429 soon", rec.Code, rec.Header().Get("Retry-After"), time.Since(start))
