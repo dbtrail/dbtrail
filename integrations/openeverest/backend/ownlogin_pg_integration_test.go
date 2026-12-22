@@ -197,7 +197,7 @@ func TestIntegrationPostgresThroughPgBouncer(t *testing.T) {
 	if _, err := probePostgres(ctx, bouncer, itRoundTwoPub, false); err != nil {
 		t.Errorf("Turn on's checks through pgBouncer: %v", err)
 	}
-	admin, err = openAdmin(ctx, bouncer, false, familyPostgres)
+	admin, err := openAdmin(ctx, bouncer, false, familyPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
