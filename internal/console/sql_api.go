@@ -1459,22 +1459,16 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
 			}
-			// A table capture leaves out and the source has changed since its
-			// full read (copy_uncaptured.go): MySQL answers under routing, and
-			// elsewhere on the port the copy does, saying so.
+			// A table an update published as its last full read left it
+			// (copy_uncaptured.go): MySQL answers under routing, and
+			// elsewhere the copy does, saying so.
 			var uncapturedNote string
-			if _, port := tailsFor(ctx); port {
-				if why := s.copyMissesUncaptured(ctx, b, readTables); why != "" {
-					if ctx.Err() != nil {
-						viewsRefusal = ctx.Err()
-						return "", viewsRefusal
-					}
-					if sess.StrictStar {
-						viewsRefusal = &sqlChangedRefusal{why}
-						return "", viewsRefusal
-					}
-					uncapturedNote = "This answer reads old rows: " + why + "."
+			if why := s.copyMissesUncaptured(readTables); why != "" {
+				if sess.StrictStar {
+					viewsRefusal = &sqlChangedRefusal{why}
+					return "", viewsRefusal
 				}
+				uncapturedNote = "This answer may hold old rows: " + why + "."
 			}
 			// The char(n) columns the PostgreSQL port took as read without
 			// their padding are so in the snapshot this statement reads

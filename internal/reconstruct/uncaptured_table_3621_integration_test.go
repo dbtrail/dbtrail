@@ -22,6 +22,7 @@ const (
 	keyed3621   = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `c` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;\n"
 	noKey3621   = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `c` int DEFAULT NULL\n) ENGINE=InnoDB;\n"
 	myISAM3621  = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `c` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=MyISAM;\n"
+	unique3621  = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `c` int DEFAULT NULL,\n  UNIQUE KEY `id` (`id`)\n) ENGINE=InnoDB;\n"
 	exclude3621 = "INSERT INTO snapshot_exclusions (snapshot_id, schema_name, table_name, reason) VALUES (1, 'shop', 'v', ?)"
 	ddl3621     = "INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query) VALUES (?, 'binlog.000001', ?, 'shop', ?, ?, ?)"
 )
@@ -87,6 +88,9 @@ func TestRefreshKeepsUncapturedTable_3621(t *testing.T) {
 		{"a key now, none when it was read", noKey3621, func(t *testing.T, db *sql.DB, stamp func(time.Duration) string) {
 			snap(t, db, 1, stamp(-time.Hour), "v", "id", "int", "c", "int")
 		}, refusedDDL, "by the definition its snapshot was read with, it has no primary key"},
+		{"a unique index that stands for the key", unique3621, func(t *testing.T, db *sql.DB, stamp func(time.Duration) string) {
+			snap(t, db, 1, stamp(-time.Hour), "v", "id", "int", "c", "int")
+		}, refreshed, ""},
 		{"InnoDB now, not when it was read", myISAM3621, func(t *testing.T, db *sql.DB, stamp func(time.Duration) string) {
 			snap(t, db, 1, stamp(-time.Hour), "v", "id", "int", "c", "int")
 		}, refusedDDL, "it is not on InnoDB"},
@@ -125,6 +129,12 @@ func TestRefreshKeepsUncapturedTable_3621(t *testing.T) {
 				t.Logf("update %d: %s %s", i+1, out[1].Verdict, out[1].Detail)
 				if out[1].Verdict != tc.want || !strings.Contains(out[1].Detail, tc.detail) {
 					t.Fatalf("shop.v = %+v, want %s with %q", out[1], tc.want, tc.detail)
+				}
+				if tc.want == refreshed {
+					if err != nil {
+						t.Fatal(err)
+					}
+					continue
 				}
 				if tc.want != notCovered {
 					if err == nil {

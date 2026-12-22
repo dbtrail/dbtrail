@@ -11,58 +11,59 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
-	"github.com/dbtrail/dbtrail/internal/testutil"
-	"github.com/dbtrail/dbtrail/internal/views"
 )
 
-// #3621: the copy holds a table capture leaves out as its full read left it.
-// Once the source has changed it, a statement that reads it goes to MySQL on
-// a routed connection, and is answered with a warning on one that is not, in
-// fast and in fresh mode.
+// #3621: once an update has published a table capture leaves out as its full
+// read left it, a statement that reads it goes to MySQL on a routed
+// connection, and is answered with a warning on one that is not and on the
+// SQL page, in fast and in fresh mode.
 func TestIntegrationPortUncapturedTable_3621(t *testing.T) {
+	const noKeyDDL = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `status` varchar(32) DEFAULT NULL\n) ENGINE=InnoDB;\n"
+	const myISAM = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `status` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=MyISAM;\n"
+	const unique = "CREATE TABLE `T` (\n  `id` int NOT NULL,\n  `status` varchar(32) DEFAULT NULL,\n  UNIQUE KEY `id` (`id`)\n) ENGINE=InnoDB;\n"
 	for _, mode := range []string{"off", "on"} {
 		t.Run("fresh mode "+mode, func(t *testing.T) {
 			r := newUnsaidRig(t)
 			t.Setenv("BINTRAIL_SQL_TAILS", mode)
-			keyed := r.table(nil)
-			noKey := func() views.BaselineTable {
+			table := func(ddl string, before time.Duration) string {
 				var md map[string]string
 				tbl := r.table(func(m map[string]string) { md = m })
-				ddl := "CREATE TABLE `" + tbl.Table + "` (\n  `id` int NOT NULL,\n  `status` varchar(32) DEFAULT NULL\n) ENGINE=InnoDB;\n"
+				snapshot, ok := reconstruct.SnapshotDirTime(tbl.Path)
+				if !ok {
+					t.Fatalf("no time in %s", tbl.Path)
+				}
+				ddl = strings.Replace(ddl, "`T`", "`"+tbl.Table+"`", 1)
 				md[baseline.MetaKeyCreateTableSQL] = ddl
+				md[baseline.MetaKeySnapshotTimestamp] = snapshot.Add(-before).Format(time.RFC3339)
+				if before < 0 {
+					delete(md, baseline.MetaKeySnapshotTimestamp)
+				}
 				r.write(tbl.Path, ddl, md)
-				return tbl
+				return "shop." + tbl.Table
 			}
-			nk, quiet := noKey(), noKey()
-			ledger := func(at time.Time, extra string, tables ...string) string {
-				return fmt.Sprintf(`{"table_excluded_from_snapshot":{"count":3,"last_at":%q,"tables":["%s"]%s}}`,
-					at.UTC().Format(time.RFC3339), strings.Join(tables, `","`), extra)
-			}
-			after, before := r.stamp.Add(time.Hour), r.stamp.Add(-time.Hour)
-			name := "shop." + nk.Table
+			keyed := "shop." + r.table(nil).Table
+			carried := table(noKeyDDL, time.Hour)
 			for _, tc := range []struct {
-				name, ledger, from string
-				old                bool
+				name, from string
+				old        bool
 			}{
-				{"written since the read", ledger(after, "", name), name, true},
-				{"named in capitals", ledger(after, "", strings.ToUpper(name)), name, true},
-				{"a list cut short", ledger(after, `,"tables_truncated":true`, "shop.other"), name, true},
-				{"joined to a table with a key", ledger(after, "", name), "shop." + keyed.Table + " k JOIN " + name + " n ON n.id = k.id", true},
-				{"a record that cannot be read", `[]`, name, true},
-				{"written before the read only", ledger(before, "", name), name, false},
-				{"nothing left out", `{}`, name, false},
-				{"another one nobody writes to", ledger(after, "", name), "shop." + quiet.Table, false},
-				{"a table with a key", ledger(after, "", name), "shop." + keyed.Table, false},
+				{"kept by an update", carried, true},
+				{"not on InnoDB", table(myISAM, time.Hour), true},
+				{"joined to a table with a key", keyed + " k JOIN " + carried + " n ON n.id = k.id", true},
+				{"no time of its read", table(noKeyDDL, -1), true},
+				{"read with this snapshot", table(noKeyDDL, 0), false},
+				{"a unique index that stands for the key", table(unique, time.Hour), false},
+				{"a table with a key", keyed, false},
 			} {
-				testutil.MustExec(t, r.db, "UPDATE stream_state SET capture_skips = ? WHERE id = 1", tc.ledger)
+				stmt := "SELECT COUNT(*) FROM " + tc.from
 				for _, sc := range sessions3215 {
 					t.Run(tc.name+", "+sc.name, func(t *testing.T) {
 						q := &SQLOnCopy{s: r.s, b: r.b, user: "u", id: bootServerID}
-						res, err := q.Run(context.Background(), "SELECT COUNT(*) FROM "+tc.from, "", sc.sess)
+						res, err := q.Run(context.Background(), stmt, "", sc.sess)
 						var changed *sqlsandbox.MayHaveChangedError
 						sent := errors.As(err, &changed)
-						told := strings.Contains(res.Note, "not captured")
 						if sent {
 							t.Logf("to MySQL: %s", changed.Reason)
 						} else {
@@ -71,11 +72,10 @@ func TestIntegrationPortUncapturedTable_3621(t *testing.T) {
 						if err != nil && !sent {
 							t.Fatal(err)
 						}
-						wantSent := tc.old && sc.sess.StrictStar
-						if mine := sent && strings.Contains(changed.Reason, "not captured"); mine != wantSent {
-							t.Errorf("sent to MySQL for it: %v, want %v", mine, wantSent)
+						if mine, want := sent && strings.Contains(changed.Reason, "not captured"), tc.old && sc.sess.StrictStar; mine != want {
+							t.Errorf("sent to MySQL for it: %v, want %v", mine, want)
 						}
-						if want := tc.old && !sc.sess.StrictStar; told != want {
+						if told, want := strings.Contains(res.Note, "may hold old rows"), tc.old && !sc.sess.StrictStar; told != want {
 							t.Errorf("told: %v, want %v (%q)", told, want, res.Note)
 						}
 						if !sent && fmt.Sprint(res.Rows) != "[[1]]" {
@@ -83,6 +83,15 @@ func TestIntegrationPortUncapturedTable_3621(t *testing.T) {
 						}
 					})
 				}
+				t.Run(tc.name+", SQL page", func(t *testing.T) {
+					out, err := r.s.runSQL(context.Background(), r.b, "u", stmt, "", 0, r.s.sqlCopySession(r.b))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if told := strings.Contains(out.OlderCopyNote, "may hold old rows"); told != tc.old {
+						t.Errorf("told: %v, want %v (%q)", told, tc.old, out.OlderCopyNote)
+					}
+				})
 			}
 		})
 	}

@@ -23,29 +23,93 @@ import (
 // (TableReport.NotCovered); a new full read brings it up to date.
 
 // quotedInDDL is the quoted text of a CREATE TABLE: strings (a comment, a
-// default) and backquoted names, neither of which says what the table is.
+// default) and backquoted names.
 var quotedInDDL = regexp.MustCompile("(?s)'(?:[^'\\\\]|\\\\.|'')*'|`(?:[^`]|``)*`")
 
 var (
 	primaryKeyInDDL = regexp.MustCompile(`(?i)\bPRIMARY\s+KEY\b`)
+	uniqueInDDL     = regexp.MustCompile(`(?i)\bUNIQUE\b`)
+	notNullInDDL    = regexp.MustCompile(`(?i)\bNOT\s+NULL\b`)
 	engineInDDL     = regexp.MustCompile(`(?i)\bENGINE\s*=?\s*(\w+)`)
+	// A unique index as SHOW CREATE TABLE writes it, on a line of its own:
+	// what follows the opening parenthesis is its columns.
+	uniqueIndexLine = regexp.MustCompile("(?i)^\\s*UNIQUE\\s+(?:KEY|INDEX)\\s+`(?:[^`]|``)*`\\s*\\((.*)$")
+	// One column of an index, with what follows its name: a length when the
+	// index holds only a prefix.
+	indexColumn = regexp.MustCompile("^\\s*(`(?:[^`]|``)*`)(\\(\\d+\\))?(?:\\s+(?:ASC|DESC))?\\s*([,)])")
 )
 
 // UncapturedDefinition says why capture leaves out a table created by
 // createSQL (a snapshot file's own CREATE TABLE), "" when nothing in it says
 // so. No definition (a PostgreSQL file) says nothing.
+//
+// The key is the one capture goes by, information_schema's COLUMN_KEY 'PRI':
+// a table with no PRIMARY KEY has one when a unique index is on whole columns
+// that are all NOT NULL. A unique index that cannot be read as either kind
+// counts as a key, so the table is treated as any other.
 func UncapturedDefinition(createSQL string) string {
-	text := quotedInDDL.ReplaceAllString(createSQL, "''")
-	if strings.TrimSpace(text) == "" {
+	// Strings go first, so that the text of a comment is never read.
+	withNames := quotedInDDL.ReplaceAllStringFunc(createSQL, func(q string) string {
+		if q[0] == '`' {
+			return q
+		}
+		return "''"
+	})
+	bare := quotedInDDL.ReplaceAllString(createSQL, "''")
+	if strings.TrimSpace(bare) == "" {
 		return ""
 	}
-	if !primaryKeyInDDL.MatchString(text) {
+	if !primaryKeyInDDL.MatchString(bare) && !uniqueStandsForKey(withNames) {
 		return "it has no primary key"
 	}
-	if m := engineInDDL.FindStringSubmatch(text); m != nil && !strings.EqualFold(m[1], "InnoDB") {
+	if m := engineInDDL.FindStringSubmatch(bare); m != nil && !strings.EqualFold(m[1], "InnoDB") {
 		return "it is not on InnoDB"
 	}
 	return ""
+}
+
+// uniqueStandsForKey says whether a unique index of the table may be what
+// MySQL takes for its key.
+func uniqueStandsForKey(ddl string) bool {
+	lines := strings.Split(ddl, "\n")
+	nullable := make(map[string]bool)
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if name := quotedInDDL.FindString(l); name != "" && strings.HasPrefix(l, name) {
+			nullable[strings.ToLower(name)] = !notNullInDDL.MatchString(quotedInDDL.ReplaceAllString(l, "''"))
+		}
+	}
+	for _, l := range lines {
+		if !uniqueInDDL.MatchString(quotedInDDL.ReplaceAllString(l, "''")) {
+			continue
+		}
+		m := uniqueIndexLine.FindStringSubmatch(l)
+		if m == nil {
+			return true // not as SHOW CREATE TABLE writes it
+		}
+		if !hasNullablePart(m[1], nullable) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNullablePart says whether one of an index's columns rules it out as the
+// table's key: it accepts NULL, or the index holds a prefix or an expression.
+func hasNullablePart(cols string, nullable map[string]bool) bool {
+	for {
+		m := indexColumn.FindStringSubmatch(cols)
+		if m == nil {
+			return strings.HasPrefix(strings.TrimSpace(cols), "(")
+		}
+		if m[2] != "" || nullable[strings.ToLower(m[1])] {
+			return true
+		}
+		if m[3] == ")" {
+			return false
+		}
+		cols = cols[len(m[0]):]
+	}
 }
 
 // carryUncaptured publishes schema.table as its full read left it when the
