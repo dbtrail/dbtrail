@@ -23,7 +23,8 @@ const (
 	// (the same file, its footer and all) and not brought up to date
 	// (pgskips.go); or one with no primary key, whose changes name no row
 	// (pgnokey.go, #3420); or a MySQL table whose first update after a full
-	// read waits for capture to pass the read (postponeAfterFullRead, #3577).
+	// read waits for capture to pass the read (postponeAfterFullRead, #3577);
+	// or a MySQL table capture leaves out (carryUncaptured, #3621).
 	// It did not stop the run.
 	RefreshVerdictNotCovered = "not-covered"
 	// RefreshVerdictLeftOut: a table with a column of a type a server extension

@@ -1459,6 +1459,23 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
 			}
+			// A table capture leaves out and the source has changed since its
+			// full read (copy_uncaptured.go): MySQL answers under routing, and
+			// elsewhere on the port the copy does, saying so.
+			var uncapturedNote string
+			if _, port := tailsFor(ctx); port {
+				if why := s.copyMissesUncaptured(ctx, b, readTables); why != "" {
+					if ctx.Err() != nil {
+						viewsRefusal = ctx.Err()
+						return "", viewsRefusal
+					}
+					if sess.StrictStar {
+						viewsRefusal = &sqlChangedRefusal{why}
+						return "", viewsRefusal
+					}
+					uncapturedNote = "This answer reads old rows: " + why + "."
+				}
+			}
 			// The char(n) columns the PostgreSQL port took as read without
 			// their padding are so in the snapshot this statement reads
 			// (pg_trimmed.go). Before anything heavier: the source answers.
@@ -1580,6 +1597,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				freshNote = freshSnapshotNote(unsaid, in.BaselineSnapshot)
 			} else if olderNote != "" {
 				freshNote = olderNote
+			}
+			if uncapturedNote != "" {
+				freshNote = uncapturedNote
 			}
 			// The server's lag limit (#2777), once the tables and their tails
 			// are known and before anything heavier: a statement that reads
