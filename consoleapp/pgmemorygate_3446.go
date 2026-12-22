@@ -52,7 +52,9 @@ import (
 // (an update that starts then). Another router on the machine is seen by
 // what it holds; two that admit at the same instant can be one report over.
 //
-// Only the PostgreSQL router has one: the MySQL router does not come here.
+// Only the PostgreSQL router has one. The MySQL router reads the memory the
+// same way for its extra statements (routerextraslots_3717.go), which wait in
+// the pool's own line.
 
 const (
 	// pgMemoryWaitDefault and pgMemoryWaitMost bound how long a report waits

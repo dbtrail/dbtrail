@@ -46,7 +46,8 @@ Delegate=yes
 # its own weight at start; at the default (100) it keeps half the cores.
 CPUWeight=25
 # No ceiling of its own by default: it sizes itself from half of the machine,
-# since capture uses the machine too. To give it one, `systemctl edit
+# since capture uses the machine too, and starts a few statements more while
+# the machine has the memory free for them. To give it one, `systemctl edit
 # bintrail-router` and set, under [Service], for example:
 #   MemoryMax=8G
 #   CPUQuota=400%

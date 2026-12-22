@@ -66,8 +66,8 @@ Each statement on the copy runs in a worker process of its own, with some number
 
 | | MySQL router (`router`) | PostgreSQL router (`pg-router`) |
 |---|---|---|
-| Statements at once | One per two vCPUs, fewer when the memory the router may use does not hold that many at `SQL_MEMORY` plus a quarter each | `PG_ROUTER_WORKERS` (4 unless set), plus one kept for short statements |
-| Threads for each | vCPUs ÷ statements at once, at least 2 | `auto` (the default): vCPUs ÷ `PG_ROUTER_WORKERS`, rounded up, at most 16. The one kept for short statements gets as many |
+| Statements at once | One per two vCPUs, fewer when the memory the router may use does not hold that many at `SQL_MEMORY` plus a quarter each. Then up to twice that many run while the machine has the memory free, unless the router has a memory ceiling or share of its own, or runs on Kubernetes | `PG_ROUTER_WORKERS` (4 unless set), plus one kept for short statements |
+| Threads for each | vCPUs ÷ statements at once, at least 2. A statement that starts while the extra ones run gets its share of the same threads, at least 2 | `auto` (the default): vCPUs ÷ `PG_ROUTER_WORKERS`, rounded up, at most 16. The one kept for short statements gets as many |
 | Set it yourself | `ROUTER_CONCURRENCY` (`--concurrency`): statements at once; the threads follow, down to 1 | `PG_ROUTER_WORKERS` (`--workers`) and `PG_ROUTER_THREADS` (`--threads`, 1 to 16 or `auto`). A number you set is used as it is |
 
 - **The MySQL router counts all the vCPUs** in the Docker stack and the Linux packages, because it runs below capture's CPU priority there. With neither a CPU limit nor a lower priority of its own, and on Kubernetes, it takes half and leaves the rest to capture. Its startup lines say which ([time-travel-sql.md](time-travel-sql.md#the-router-the-process-that-serves-the-port)).

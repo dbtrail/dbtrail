@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -107,7 +106,7 @@ func TestAdminLoginConsoleByName(t *testing.T) {
 // the router's log says what the web interface said, never the password.
 func TestAdminLoginConsoleRefusal(t *testing.T) {
 	const pw = "s3cret-Adm1n-403"
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(prev)

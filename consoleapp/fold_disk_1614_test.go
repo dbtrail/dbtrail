@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -89,7 +88,7 @@ func TestDiskSpaceCheck(t *testing.T) {
 	t.Run("an unmeasurable disk is logged once per build, at a level an operator sees", func(t *testing.T) {
 		prev := slog.Default()
 		t.Cleanup(func() { slog.SetDefault(prev) })
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 		stubDiskTotal(t, 0, 0, nil)
 		check := newDiskSpaceCheck()

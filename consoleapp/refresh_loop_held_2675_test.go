@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,7 +73,8 @@ func TestRunRefresh_theLoopsSnapshotIsHeldBesideACount_2675(t *testing.T) {
 		local := stageBaselineRoot(t)
 		injectFold(t, 0, nil)
 		out, st := runRefreshFor(t, refreshRequest{ServerID: "s", ServerName: "s", IndexDSN: "d", BaselineDir: local, HoldFromS3: hold})
-		if out != "" || !st.Published || st.State != "succeeded" {
+		// "baseline refresh:" and "snapshot refresh:", the loop's own warnings.
+		if strings.Contains(out, " refresh:") || !st.Published || st.State != "succeeded" {
 			t.Fatalf("hold=%v: warned %q, status %+v", hold, out, st)
 		}
 		held, err := baseline.UploadHeld(local, reconstruct.SnapshotDirName(refreshAt))

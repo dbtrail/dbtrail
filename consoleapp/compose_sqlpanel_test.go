@@ -69,7 +69,7 @@ func TestSQLPanelEnvIsReportedAsRetired(t *testing.T) {
 	} {
 		t.Run("value="+tc.value, func(t *testing.T) {
 			t.Setenv("BINTRAIL_CONSOLE_SQL_PANEL", tc.value)
-			var buf bytes.Buffer
+			var buf lockedBuffer
 			prev := slog.Default()
 			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 			t.Cleanup(func() { slog.SetDefault(prev) })

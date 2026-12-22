@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"os"
@@ -23,7 +22,7 @@ func TestReportIntegrityChecks_logsTheCycleDelta(t *testing.T) {
 	t.Cleanup(baselineintegrity.ForgetVerified)
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	snap := t.TempDir()
@@ -73,7 +72,7 @@ func TestReportIntegrityChecks_logsTheCycleDelta(t *testing.T) {
 func TestRunRefresh_reportsIntegrityChecksEveryCycle(t *testing.T) {
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	ctx, cancel := context.WithCancel(context.Background())

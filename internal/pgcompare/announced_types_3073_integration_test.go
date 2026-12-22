@@ -366,7 +366,7 @@ func TestIntegrationPGCompareAnnouncedTypes3073(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}})
+	runner := copyRunner(t, exe)
 	cp, err := OpenSnapshotCopy(ctx, runner, snapshot, "public")
 	if err != nil {
 		t.Fatalf("open the copy: %v", err)

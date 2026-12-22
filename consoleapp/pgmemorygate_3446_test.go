@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,7 +45,8 @@ func TestPGMemoryWaitFrom_3446(t *testing.T) {
 
 // The setting is the PostgreSQL router's alone: the MySQL router does not
 // read it, and nothing of the gate is in a file of the MySQL router's or of
-// the packages the two share.
+// the packages the two share. The one exception is how the memory is read
+// (pgReadMemory), which the MySQL router's extra statements use too (#3717).
 func TestPGMemoryGate_mysqlIsUntouched_3446(t *testing.T) {
 	clearPGRouterEnv(t)
 	t.Setenv(pgMemoryWaitEnv, "soon")
@@ -82,6 +82,9 @@ func TestPGMemoryGate_mysqlIsUntouched_3446(t *testing.T) {
 				continue
 			}
 			uses++
+			if id.Name == "pgReadMemory" && filepath.Base(f) == "routerextraslots_3717.go" {
+				continue
+			}
 			if base := filepath.Base(f); base != "pgmemorygate_3446.go" && !strings.HasPrefix(base, "pgrouter") {
 				t.Errorf("%s uses %s", f, id.Name)
 			}
@@ -831,7 +834,7 @@ func TestPGMemoryGate_shortOnesWakeNobody_3446(t *testing.T) {
 
 // The log says the memory cannot be read once a minute.
 func TestPGMemoryGate_unreadableIsSaidOnceAMinute_3446(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	defer slog.SetDefault(old)

@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"github.com/dbtrail/dbtrail/internal/config"
@@ -158,7 +157,7 @@ func TestBootLockModeReport(t *testing.T) {
 
 // 4. A failed retry: both causes in the error, and a Warn line.
 func TestExecute_failedRetryKeepsBothCausesAndWarns(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -202,7 +201,7 @@ func TestNoTextCallsFTWRLTheConsoleDefault(t *testing.T) {
 
 // 6. A failed attempt's folder that cannot be removed is logged with its path.
 func TestDumpAttempt_logsAFolderItCannotRemove(t *testing.T) {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })

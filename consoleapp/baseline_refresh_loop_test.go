@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -294,7 +293,7 @@ func TestReportRefreshDuration_warnsOnlyOnOverrun(t *testing.T) {
 	// Window zero throughout: this test is about the interval threshold, and
 	// which READING an overrun gets is TestGradeRefresh's subject.
 	capture := func(level slog.Level, interval, took time.Duration) string {
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: level})))
 		reportRefreshDuration("srv", refreshRun{interval: interval, took: took}, refreshPace{})
 		return buf.String()
@@ -340,7 +339,7 @@ func TestReportDispatch_visibleOnlyWhenSomethingWasSkipped(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	capture := func(dispatched, skipped int) string {
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 		reportDispatch(time.Minute, dispatched, skipped, false)
 		return buf.String()
@@ -373,7 +372,7 @@ func TestReportDispatch_visibleOnlyWhenSomethingWasSkipped(t *testing.T) {
 func TestRunRefresh_doesNotAdviseTuningWhenNothingWasPublished(t *testing.T) {
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -403,7 +402,7 @@ func TestRunRefresh_doesNotAdviseTuningWhenNothingWasPublished(t *testing.T) {
 func TestRefreshTick_reportsTheCountersInTheRightOrder(t *testing.T) {
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -930,7 +929,7 @@ func TestStartBaselineRefreshLoop_namesTheKeyIndexSwitch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	sup := newBaselineSupervisor(ctx, t.TempDir(), baseline.DefaultLockMode)
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })

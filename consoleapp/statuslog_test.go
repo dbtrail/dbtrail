@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -18,7 +17,7 @@ import (
 // lineOf renders attrs the way the service's log does, so a test reads the
 // line a person would read.
 func lineOf(attrs []any) string {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey {

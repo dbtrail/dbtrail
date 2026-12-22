@@ -808,7 +808,7 @@ func (f *fakePortControl) Listening() string         { return f.addr }
 // uses, and the old one is gone from the kept file. Nothing either side does
 // writes the password to the log.
 func TestPortConnectFollowsTheWebInterface3440(t *testing.T) {
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(prev)

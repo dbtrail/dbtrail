@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -902,7 +901,7 @@ func TestStartBaselineRefreshLoopCallSitesAgree(t *testing.T) {
 func TestRunBaselinePruneCycle_reportsWhatItCouldNotReclaim(t *testing.T) {
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	targets := []baselinePruneTarget{{dir: "/b", s3: "s3://bucket/backups/"}}

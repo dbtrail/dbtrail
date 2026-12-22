@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -398,6 +397,12 @@ func TestRemoveStagedBuild_guard(t *testing.T) {
 	if n, _, err := removeStagedBuild(base, filepath.Join(base, "srv1", "missing")); err != nil || n != 0 {
 		t.Fatalf("missing build: (%d, %v), want (0, nil)", n, err)
 	}
+	// So is one under a base nothing was ever staged in: the first build can
+	// fail before it makes the folder.
+	never := filepath.Join(t.TempDir(), "sql-export")
+	if n, sized, err := removeStagedBuild(never, filepath.Join(never, "srv1", "1")); err != nil || !sized || n != 0 {
+		t.Fatalf("no sql-export folder: (%d, %v, %v), want (0, true, nil)", n, sized, err)
+	}
 	// A relative base is refused outright: it would resolve against the
 	// working directory.
 	if _, _, err := removeStagedBuild("sql-export", "sql-export/srv1/1"); err == nil {
@@ -457,6 +462,103 @@ func TestSQLExportBootSweep_neverFollowsSymlinks(t *testing.T) {
 	sweepSQLExportStaging(staging2)
 	if !onDisk(victim) {
 		t.Fatal("a linked base was swept through")
+	}
+}
+
+// TestRemoveStagedBuild_changedAfterTheCheck: what changes on disk between
+// removeStagedBuild's checks and its removal cannot lead the removal out of
+// the folder that was checked.
+func TestRemoveStagedBuild_changedAfterTheCheck(t *testing.T) {
+	outside := ""
+	for _, tc := range []struct {
+		name string
+		swap func(base string) error
+		want string // a piece of the error, "" for none
+		gone bool   // the build is not on disk after
+	}{
+		{"nothing", func(string) error { return nil }, "", true},
+		{"the folder is gone", os.RemoveAll, "", true},
+		{"a server folder became a link", func(base string) error {
+			if err := os.Rename(filepath.Join(base, "srv1"), filepath.Join(base, "moved")); err != nil {
+				return err
+			}
+			return os.Symlink(filepath.Join(outside, "srv1"), filepath.Join(base, "srv1"))
+		}, "remove ", false},
+		{"the folder became a link", func(base string) error {
+			if err := os.Rename(base, base+".moved"); err != nil {
+				return err
+			}
+			return os.Symlink(outside, base)
+		}, "was replaced", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "sql-export")
+			outside = t.TempDir()
+			build, victim := filepath.Join(base, "srv1", "7"), filepath.Join(outside, "srv1", "7", "keep.sql")
+			for _, d := range []string{build, filepath.Dir(victim)} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(victim, []byte("precious"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			prev := beforeStagedRemoval
+			t.Cleanup(func() { beforeStagedRemoval = prev })
+			swapped := false
+			beforeStagedRemoval = func() {
+				swapped = true
+				if err := tc.swap(base); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, _, err := removeStagedBuild(base, build)
+			if !swapped {
+				t.Fatal("the disk was not changed between the check and the removal")
+			}
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("err = %v, want none", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), build)):
+				t.Errorf("err = %v, want one that says %q and names %s", err, tc.want, build)
+			}
+			if !onDisk(victim) {
+				t.Fatal("the removal deleted outside the folder that was checked")
+			}
+			if tc.gone && onDisk(build) {
+				t.Error("the build is still on disk")
+			}
+		})
+	}
+}
+
+// TestSQLExportBootSweep_operatorsFolder: a working folder the operator
+// chose is swept when it is a link to a bigger disk, and when it and all in
+// it can be written by its group (the shape of a Kubernetes volume).
+func TestSQLExportBootSweep_operatorsFolder(t *testing.T) {
+	disk := t.TempDir()
+	link := filepath.Join(t.TempDir(), "staging")
+	if err := os.Symlink(disk, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, staging := range []string{disk, link} {
+		stale := filepath.Join(disk, "sql-export", "srv-old", "1")
+		if err := os.MkdirAll(stale, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Chmod, not MkdirAll's mode: the umask takes the group's write away.
+		for _, d := range []string{disk, filepath.Join(disk, "sql-export"), filepath.Dir(stale), stale} {
+			if err := os.Chmod(d, 0o775); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(stale, "shop.orders.00000.sql"), []byte("INSERT"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sweepSQLExportStaging(staging)
+		if onDisk(stale) {
+			t.Errorf("staging %s: the build of a previous process survived the sweep", staging)
+		}
 	}
 }
 
@@ -1041,7 +1143,7 @@ func TestSQLExportOrphanRetry_warnsOnlyWhenTheErrorChanges(t *testing.T) {
 
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 
 	sup.noteOrphan("srv1", orphan, fail) // the wipe's record; it warned once itself

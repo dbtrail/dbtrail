@@ -841,6 +841,14 @@ type Config struct {
 	// MaxInFlight caps how many workers run at once across all users; 0
 	// means DefaultMaxInFlight.
 	MaxInFlight int
+	// Extra is how many statements more than MaxInFlight may run at once
+	// while ExtraFits says there is room for them (#3717, extraslots.go). 0,
+	// or no ExtraFits: none.
+	Extra int
+	// ExtraFits reports whether one statement more fits beside the running
+	// ones; an error (the memory could not be read) is no room, and counted
+	// apart. It is called with no lock held, from one goroutine at a time.
+	ExtraFits func(running int) (bool, error)
 	// MaxWait is how long Reserve waits for a slot before refusing (#2033);
 	// 0 means DefaultMaxWait, a negative value refuses at once, NoMaxWait
 	// waits until a slot is free or the caller leaves.
@@ -865,7 +873,8 @@ type Config struct {
 	// another, before it is replaced (#2084). It needs Standby. 0 or 1: one
 	// statement per process. Above that a worker that answered goes back to
 	// wait for the next statement, with a new DuckDB opened for it, and there
-	// are never more workers than MaxInFlight, waiting and running together.
+	// are never more workers than MaxInFlight plus Extra, waiting and running
+	// together.
 	// A worker is also replaced when what it holds between statements passes
 	// an eighth of the statement's memory limit (retireResident), and always
 	// when its statement was stopped: at the timeout, by the caller, past the
@@ -1032,6 +1041,7 @@ type Runner struct {
 	maxWait     time.Duration
 	maxWaiters  int
 	spillRoot   string
+	extra       extraSlots
 
 	// spillMu guards the spill bookkeeping: when the last sweep ran, and the
 	// last reason a statement could not spill ("" when it could), so the log
@@ -1074,7 +1084,7 @@ type Runner struct {
 	// workerStatements above 1: a worker answers that many statements
 	// (#2084). lent, under mu, counts the workers that are out with a
 	// statement and come back, so that waiting and running together they
-	// never pass maxInFlight.
+	// never pass mostLocked.
 	workerStatements int
 	lent             int
 	standbyTimer     *time.Timer
@@ -1143,6 +1153,9 @@ func New(cfg Config) *Runner {
 	if r.standbyIdle <= 0 {
 		r.standbyIdle = DefaultStandbyIdle
 	}
+	if cfg.Extra > 0 && cfg.ExtraFits != nil {
+		r.extra = extraSlots{most: cfg.Extra, fits: cfg.ExtraFits, look: make(chan struct{}, 1), every: extraRecheck}
+	}
 	if cfg.Standby && cfg.WorkerStatements > 1 {
 		r.workerStatements = cfg.WorkerStatements
 	}
@@ -1193,14 +1206,17 @@ func (r *Runner) Running() int {
 
 func (r *Runner) Waiting() int { return r.waitingNow() }
 
-// MaxInFlight is how many statements run at once.
+// MaxInFlight is how many statements run at once with no room to be found
+// for them: the extra ones (Config.Extra, ExtraState) are not counted, so
+// that MaxInFlight running with others waiting still reads as a full pool.
 func (r *Runner) MaxInFlight() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.maxInFlight
 }
 
-// SetMaxInFlight changes how many statements run at once while the Runner
+// SetMaxInFlight changes how many statements run at once, Config.Extra not
+// counted, which stays as it is, while the Runner
 // serves (#2546): a router makes room for the copy's tails when a server
 // turns to fresh mode, and gives it back when the last one turns fast.
 // Nothing that runs is stopped. Lowered below what runs now, no statement is
@@ -1216,7 +1232,10 @@ func (r *Runner) MaxInFlight() int {
 // smaller ones, so for as long as both run the shares together can pass
 // half of the free disk, never all of it. No share rule avoids that without
 // refusing the new statements any disk; it ends with the statements that
-// started before the raise.
+// started before the raise. A statement in an extra slot (Config.Extra) is the
+// same: it takes a share worked out with itself counted, those before it keep
+// theirs, so that MaxInFlight statements have the disk they have without
+// extra slots.
 func (r *Runner) SetMaxInFlight(n int) error {
 	if n < 1 {
 		return fmt.Errorf("%d statements at once: at least 1 must run", n)
@@ -1228,7 +1247,7 @@ func (r *Runner) SetMaxInFlight(n int) error {
 	}
 	r.maxInFlight = n
 	var stop []*worker
-	if keep := max(n-r.lent, 0); len(r.standbys) > keep {
+	if keep := max(r.mostLocked()-r.lent, 0); len(r.standbys) > keep {
 		// The newest go: the oldest has had the longest to finish opening.
 		stop = append(stop, r.standbys[keep:]...)
 		clear(r.standbys[keep:])
@@ -1236,6 +1255,7 @@ func (r *Runner) SetMaxInFlight(n int) error {
 	}
 	topUp := len(r.standbys) > 0
 	r.grantLocked()
+	r.lookLocked()
 	r.mu.Unlock()
 	for _, w := range stop {
 		go stopStandby(w)
@@ -1244,6 +1264,14 @@ func (r *Runner) SetMaxInFlight(n int) error {
 		r.topUpStandbys()
 	}
 	return nil
+}
+
+// slotsInUse is how many statements run at once as things are: MaxInFlight
+// without the extra slots, or what runs now when that is more.
+func (r *Runner) slotsInUse() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return max(r.maxInFlight, r.inFlight)
 }
 
 // SpillRoom is Config.SpillRoom.
@@ -1350,7 +1378,7 @@ func (r *Runner) SpillState(memoryLimit string) (int64, error) {
 		return 0, fmt.Errorf("the temporary directory %s is in memory (tmpfs), where spilling would use memory; point TMPDIR at a folder on disk", r.spillRoot)
 	}
 	limit := SpillFactor * mem
-	slots := r.MaxInFlight()
+	slots := r.slotsInUse()
 	if free >= 0 {
 		limit = min(limit, free/int64(2*slots))
 	}
@@ -1534,6 +1562,7 @@ func (r *Runner) Reserve(ctx context.Context, user string) (*Slot, error) {
 	}
 	w := &waiter{user: user, granted: make(chan struct{})}
 	r.waiters = append(r.waiters, w)
+	r.lookLocked()
 	r.mu.Unlock()
 
 	// The wait is not the statement running: its own time cap, if it has
@@ -1559,7 +1588,7 @@ func (r *Runner) Reserve(ctx context.Context, user string) (*Slot, error) {
 	case <-ctx.Done():
 		gaveUp = ctx.Err()
 	case <-timeUp:
-		gaveUp = &BusyError{Waited: r.maxWait, MaxInFlight: r.MaxInFlight()}
+		gaveUp = &BusyError{Waited: r.maxWait, MaxInFlight: r.slotsInUse()}
 	}
 	r.mu.Lock()
 	if w.got {
@@ -1671,7 +1700,9 @@ func (s *Slot) Run(ctx context.Context, job Job) (res Result, err error) {
 	ran = true
 	// Run again in the order written, in this slot, when it ran out of
 	// memory in the copy's own (Session.RetryOutOfMemoryInWrittenOrder).
-	res, err = s.r.runWithWrittenOrderRetry(ctx, job, job.Limits.withDefaults(s.r.limits))
+	limits := job.Limits.withDefaults(s.r.limits)
+	limits.Threads = s.r.threadsNow(limits.Threads)
+	res, err = s.r.runWithWrittenOrderRetry(ctx, job, limits)
 	if err == nil {
 		res.Phases.Total = time.Since(start)
 	}
@@ -1682,9 +1713,11 @@ func (s *Slot) Run(ctx context.Context, job Job) (res Result, err error) {
 // job names a user.
 // acquireLocked takes the global slot and user's; r.mu is held.
 func (r *Runner) acquireLocked(user string) bool {
-	if r.inFlight >= r.maxInFlight {
-		return false
-	}
+	return r.inFlight < r.maxInFlight && r.takeLocked(user)
+}
+
+// takeLocked is acquireLocked with the global slot already found free.
+func (r *Runner) takeLocked(user string) bool {
 	if user != "" {
 		if r.busy[user] {
 			return false
@@ -1727,6 +1760,7 @@ func (r *Runner) release(user string) {
 		delete(r.busy, user)
 	}
 	r.grantLocked()
+	r.lookLocked()
 	r.mu.Unlock()
 }
 
@@ -2441,7 +2475,7 @@ func converse(w *worker, job []byte, wrote chan<- error, firstLine <-chan []byte
 // the Runner is closed, or when the worker has died meanwhile: the caller
 // then stops it. There is room for it by construction: it was counted as
 // lent while it was out, and waiting and lent workers together never pass
-// maxInFlight (takeStandby, spawn and addStandby keep that), unless the count
+// mostLocked (takeStandby, spawn and addStandby keep that), unless the count
 // was lowered meanwhile (SetMaxInFlight): then it is not kept.
 func (r *Runner) keep(w *worker, resident int64, memoryLimit string) bool {
 	w.served++
@@ -2454,7 +2488,7 @@ func (r *Runner) keep(w *worker, resident int64, memoryLimit string) bool {
 	if retire(w.served, r.workerStatements, resident, memoryLimit) || r.closed {
 		return false
 	}
-	if len(r.standbys)+r.lent >= r.maxInFlight {
+	if len(r.standbys)+r.lent >= r.mostLocked() {
 		// The count was lowered while it was out (SetMaxInFlight): its slot
 		// is no longer there.
 		return false
@@ -2558,7 +2592,7 @@ func (r *Runner) takeStandby(memoryLimit string) *worker {
 // capture running, a standby that waits holds about 11 MB of private memory
 // (26 MB counting its share of the binary's pages), against the memory limit
 // of up to 2 GB a running statement has. The statements running at once are
-// still at most maxInFlight; the standbys add that small, fixed amount.
+// still at most mostLocked; the standbys add that small, fixed amount.
 func (r *Runner) topUpStandbys() {
 	if !r.standby {
 		return
@@ -2582,7 +2616,7 @@ func (r *Runner) topUpStandbys() {
 func (r *Runner) addStandby() bool {
 	r.mu.Lock()
 	r.pruneStandbysLocked()
-	want := !r.closed && time.Now().After(r.standbyOffUntil) && len(r.standbys)+r.lent < r.maxInFlight
+	want := !r.closed && time.Now().After(r.standbyOffUntil) && len(r.standbys)+r.lent < r.mostLocked()
 	r.mu.Unlock()
 	if !want {
 		return false
@@ -2598,7 +2632,7 @@ func (r *Runner) addStandby() bool {
 	}
 	r.mu.Lock()
 	// Counted again: another top-up may have added one while this started.
-	if r.closed || len(r.standbys)+r.lent >= r.maxInFlight {
+	if r.closed || len(r.standbys)+r.lent >= r.mostLocked() {
 		r.mu.Unlock()
 		stopStandby(w)
 		return false

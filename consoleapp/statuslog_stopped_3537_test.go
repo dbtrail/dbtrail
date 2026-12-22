@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -26,7 +25,7 @@ type statusLine struct {
 }
 
 func renderStatus(level slog.Level, msg string, attrs []any) string {
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey {

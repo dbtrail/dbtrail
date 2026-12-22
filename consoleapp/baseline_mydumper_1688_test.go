@@ -1,7 +1,6 @@
 package consoleapp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"github.com/dbtrail/dbtrail/internal/config"
@@ -320,7 +319,7 @@ func TestBaselineWiringWarnsAboutAnUnusableMydumperAtBoot(t *testing.T) {
 	// A lock-mode typo already refuses every run with its own error; a boot
 	// line about the default mode would describe a daemon that does not exist.
 	t.Run("invalid lock mode config", func(t *testing.T) {
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 		upConsoleBaselineTrigger = true
 		upConsoleBaselineLockModeErr = errors.New("BINTRAIL_CONSOLE_BASELINE_LOCK_MODE: bad value")
@@ -333,7 +332,7 @@ func TestBaselineWiringWarnsAboutAnUnusableMydumperAtBoot(t *testing.T) {
 		}
 	})
 	for _, trigger := range []bool{true, false} {
-		var buf bytes.Buffer
+		var buf lockedBuffer
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 		upConsoleBaselineTrigger = trigger
 		ctx, cancel := context.WithCancel(context.Background())
