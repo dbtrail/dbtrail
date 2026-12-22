@@ -810,7 +810,9 @@ func TestOwnLoginRefusedBefore(t *testing.T) {
 	}{
 		{"no permission", func(h *harness, _ *ownCore, _ *fakeAdmin) {
 			h.ev.perms = `{"enabled":true,"permissions":[["alice","instances","read","*/*/*"]]}`
-		}, http.StatusForbidden, "action update on instances", false},
+		}, http.StatusForbidden, "(action update on instances), so you cannot create DBTrail's own login for it", false},
+		{"permissions unreadable", func(h *harness, _ *ownCore, _ *fakeAdmin) { h.ev.perms = `{"permissions":[]}` },
+			http.StatusBadGateway, "whether you may create DBTrail's own login for this database could not be checked: the OpenEverest API sent", false},
 		{"behind ProxySQL", func(h *harness, _ *ownCore, _ *fakeAdmin) { h.ev.conn["host"] = "db-proxysql.ns.svc" }, http.StatusUnprocessableEntity, "behind ProxySQL", false},
 		{"no CA", func(h *harness, _ *ownCore, _ *fakeAdmin) { delete(h.ev.conn, "ca.crt") }, http.StatusUnprocessableEntity, "no CA certificate", false},
 		{"not recorded", func(_ *harness, oc *ownCore, _ *fakeAdmin) { oc.registrationCore.servers = nil }, http.StatusConflict, "press Turn on DBTrail first", true},

@@ -691,7 +691,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 	fail := func(status int, format string, a ...any) (turnOnResponse, error) {
 		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
 	}
-	t, err := s.clickTarget(ctx, token, ref, user, "turn on DBTrail for it")
+	t, err := s.clickTarget(ctx, token, ref, user, clickTurnOnDoing)
 	if err != nil {
 		return none, err
 	}
@@ -863,9 +863,31 @@ func (s *server) clickTarget(ctx context.Context, token string, ref instanceRef,
 		return none, err
 	}
 	if err := s.mayTurnOn(ctx, token, ref); err != nil {
-		return none, err
+		return none, permissionRefusal(err, doing)
 	}
 	return clicked{in: in, provider: provider, family: family, conn: conn}, nil
+}
+
+// clickTurnOnDoing is what Turn on DBTrail's refusals say the user does.
+const clickTurnOnDoing = "turn on DBTrail for it"
+
+// permissionRefusal words mayTurnOn's refusal for the button pressed:
+// mayTurnOn's own texts are Turn on DBTrail's, which the status answer shows
+// too.
+func permissionRefusal(err error, doing string) error {
+	var se *statusError
+	if doing == clickTurnOnDoing || !errors.As(err, &se) {
+		return err
+	}
+	if se.message == notAllowedText {
+		return &statusError{status: se.status, message: "you may not update this database in OpenEverest (action update on instances), so you cannot " + doing}
+	}
+	const prefix = "whether you may turn on DBTrail for this database could not be checked"
+	if rest, ok := strings.CutPrefix(se.message, prefix); ok {
+		return &statusError{status: se.status, message: "whether you may " + strings.TrimSuffix(doing, " for it") + " for this database could not be checked" + rest,
+			upstream: se.upstream, code: se.code, jsonBody: se.jsonBody}
+	}
+	return err
 }
 
 // findSaved reads DBTrail's list and returns the one server that records the
