@@ -252,7 +252,7 @@ type ownFacts struct {
 	// admin has its privileges (so DROP OWNED BY works).
 	owns      int
 	senders   pgSenders
-	dropOwned       bool
+	dropOwned bool
 }
 
 // adminSession is a session of the account OpenEverest publishes, held for
@@ -760,8 +760,8 @@ var (
 // plugin could not look.
 type errOwnStreaming struct {
 	senders pgSenders
-	oid uint32
-	err error
+	oid     uint32
+	err     error
 }
 
 func (e errOwnStreaming) Error() string {

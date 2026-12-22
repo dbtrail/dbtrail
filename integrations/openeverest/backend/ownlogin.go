@@ -799,6 +799,8 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 		return fail(http.StatusConflict, "the plugin replaced the role %s (it dropped it and created it again), and DBTrail was not told. %s Then press the button again",
 			plan.Account, pgSendersText(plan.Account, streaming.senders, "the account OpenEverest publishes"))
 	}
+	var pgErr *pgconn.PgError
+	var myErr *mysql.MySQLError
 	switch {
 	case plan.family == familyPostgres && plan.Action == ownRotate && errors.As(err, &pgErr) && pgErr.Code == "2BP01":
 		// dependent_objects_still_exist: DROP ROLE refused, the transaction
