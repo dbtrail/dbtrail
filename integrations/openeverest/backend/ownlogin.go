@@ -374,11 +374,11 @@ func ownNotes(p ownLoginPlan, action string, f ownFacts) []string {
 // changed in any of it does not match.
 func planHash(p ownLoginPlan) string {
 	b, _ := json.Marshal(struct {
-		Ref                                          string
-		ServerID, Server, CurrentUser, Account       string
+		Ref                                           string
+		ServerID, Server, CurrentUser, Account        string
 		Action, Engine, Database, Publication, Reason string
-		Schemas, Statements                          []string
-		Tables                                       []string
+		Schemas, Statements                           []string
+		Tables                                        []string
 	}{
 		Ref: ownerOf(p.ref), ServerID: p.serverID, Server: p.Server, CurrentUser: p.CurrentUser, Account: p.Account,
 		Action: p.Action, Engine: p.Engine, Database: p.Database, Publication: p.Publication, Reason: p.Reason,
