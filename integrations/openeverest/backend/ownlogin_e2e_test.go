@@ -13,8 +13,10 @@ package main
 //	OE_E2E_FAMILY           mysql or postgres
 //	OE_E2E_SOURCE           host:port of the source, as this test reaches it
 //	OE_E2E_INDEX            DSN of the index server
-//	OE_E2E_ROLLBACK         set: DBTrail's checks pass and the capture's start
-//	                        is refused, so DBTrail goes back to the old login
+//	OE_E2E_ROLLBACK         set: the account loses its replication grant after
+//	                        the plugin checked it: on PostgreSQL DBTrail's checks
+//	                        pass and the capture's start is refused (rolled_back),
+//	                        on MySQL its checks fail (checks_failed)
 //
 // The names OpenEverest publishes (db-haproxy.ns.svc.cluster.local, db-rw)
 // must lead to the source, in this test's /etc/hosts and the console's.
@@ -57,7 +59,7 @@ func TestE2EOwnLogin(t *testing.T) {
 	// The table the writes go to, published for PostgreSQL.
 	if family == familyPostgres {
 		itPGTry(t, direct, itPGDropRole("dbtrail_db"), `DROP PUBLICATION IF EXISTS bintrail_pub`, `DROP TABLE IF EXISTS public.e2e_t`)
-		itPG(t, direct, `CREATE TABLE public.e2e_t (id bigint PRIMARY KEY)`, `CREATE PUBLICATION bintrail_pub FOR TABLE public.e2e_t`)
+		itPG(t, direct, `CREATE TABLE public.e2e_t (id bigint PRIMARY KEY)`, `ALTER TABLE public.e2e_t REPLICA IDENTITY FULL`, `CREATE PUBLICATION bintrail_pub FOR TABLE public.e2e_t`)
 	} else {
 		itMySQL(t, direct, "DROP USER IF EXISTS 'dbtrail_db'@'%'", "CREATE DATABASE IF NOT EXISTS shop", "DROP TABLE IF EXISTS shop.e2e_t", "CREATE TABLE shop.e2e_t (id BIGINT PRIMARY KEY)")
 	}
@@ -137,7 +139,10 @@ func TestE2EOwnLogin(t *testing.T) {
 	wantUser := "dbtrail_db"
 	if os.Getenv("OE_E2E_ROLLBACK") != "" {
 		wantUser = published["username"]
-		if res.ErrorCode != "rolled_back" || res.Login != "old" {
+		// PostgreSQL: the checks pass without REPLICATION and the start is
+		// refused; MySQL's checks ask for REPLICATION SLAVE.
+		want := map[string]string{familyPostgres: "rolled_back", familyMySQL: "checks_failed"}[family]
+		if res.ErrorCode != want || res.Login != "old" {
 			t.Errorf("rollback: %+v", res)
 		}
 	} else if res.Login != "new" || res.ErrorCode != "" {
