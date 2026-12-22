@@ -173,8 +173,8 @@ services:
   # (test/installer holds the two equal). It is not in the image: DuckDB
   # publishes it, and each installation downloads it from there.
   #
-  # Nothing in this version loads the extension yet: this puts it in place
-  # for the version that will. Nothing waits for this service and it always
+  # The console's SQL page and the MCP sql tool load it for a statement that
+  # calls one of its ST_ functions. Nothing waits for this service and it always
   # ends with exit code 0, and the programs look for the file each time, so
   # one that arrives later is found with no restart.
   # Its last line says how it ended:
@@ -226,7 +226,7 @@ services:
         # check.
         no() {
           if held; then
-            echo "spatial extension: warning: $$1 What the volume dbtrail-duckdb already holds was left there unchecked, and a later DBTrail that loads the extension could load it. $$empty"
+            echo "spatial extension: warning: $$1 What the volume dbtrail-duckdb already holds was left there unchecked, and the console could load it. $$empty"
           else
             echo "spatial extension: warning: $$1 DBTrail runs without it.$${2:+ $$2}"
           fi
@@ -245,7 +245,7 @@ services:
         case "$${DBTRAIL_SKIP_SPATIAL:-}" in
           ''|0) ;;
           1)
-            held && ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set. The volume dbtrail-duckdb still holds what an earlier run put there, and a later DBTrail that loads the extension could load it. $$empty"
+            held && ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set. The volume dbtrail-duckdb still holds what an earlier run put there, and the console could load it. $$empty"
             ok "not added: DBTRAIL_SKIP_SPATIAL=1 is set." ;;
           *) no "DBTRAIL_SKIP_SPATIAL is \"$$DBTRAIL_SKIP_SPATIAL\", and it takes 1 (do not download) or 0, so DuckDB's spatial extension was not downloaded." ;;
         esac
@@ -301,7 +301,7 @@ services:
           if rm -rf "$$file"; then
             echo "removed the file in $$dir, which is not the build this docker-compose.yml has the SHA-256 of"
           else
-            echo "spatial extension: warning: could not remove the file in $$dir, which is not the build this docker-compose.yml has the SHA-256 of (the words are in: $$logs), so a later DBTrail that loads the extension could load it. To remove it: docker compose down, then docker volume rm with the name docker volume ls shows for dbtrail-duckdb."
+            echo "spatial extension: warning: could not remove the file in $$dir, which is not the build this docker-compose.yml has the SHA-256 of (the words are in: $$logs), so the console could load it. To remove it: docker compose down, then docker volume rm with the name docker volume ls shows for dbtrail-duckdb."
             exit 0
           fi
         fi

@@ -1413,6 +1413,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 		// A server with hidden rules (#2529): the copy's files hold what
 		// the views leave out, so nothing may read them but the views.
 		NoFileReaders: in.Hidden != nil,
+		// DuckDB's spatial extension, for a statement in the copy's own
+		// dialect that calls one of its ST_ functions (sql_spatial.go).
+		Spatial: s.sqlSpatial(sess),
 		ViewsFor: func(refs sqlsandbox.Refs) (string, error) {
 			// The whole callback, refusals included, is the views_for
 			// phase (#2504): it runs inside the worker's run, after

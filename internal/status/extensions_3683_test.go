@@ -23,7 +23,7 @@ func TestStatusExtensionsSection(t *testing.T) {
 	for _, want := range []string{
 		"=== DuckDB extensions (this machine) ===",
 		"  spatial: not installed: looked for " + p + "; folder from HOME",
-		"for information only",
+		"a statement that calls one of its ST_ functions",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("text lacks %q:\n%s", want, out)
