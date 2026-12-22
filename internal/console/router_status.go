@@ -75,8 +75,8 @@ func (s *Server) RouterStatus(ctx context.Context, serverID string, sql *SQLOnCo
 			[2]string{"pool_worker_processes_started", strconv.FormatInt(runner.WorkersStarted(), 10)},
 			[2]string{"pool_statements_per_worker", fmt.Sprint(runner.WorkerStatements())})
 		if extra, n := runner.ExtraState(); extra > 0 {
-			// Those of pool_workers that start only with the memory for them
-			// (#3717).
+			// How many more than pool_workers may start while the machine has
+			// the memory for them (#3717).
 			out = append(out,
 				[2]string{"pool_workers_if_memory", strconv.Itoa(extra)},
 				[2]string{"pool_if_memory_started", strconv.FormatUint(n.Started, 10)},
@@ -193,7 +193,7 @@ type RouterPoolNumbers struct {
 	// CoresNote says the statements were given half the machine's cores and
 	// how to give them all (#2531); empty when they have all they may use.
 	CoresNote string `json:"cores_note,omitempty"`
-	// IfMemory of the Workers start only while the machine has memory free
+	// IfMemory more than Workers may start while the machine has memory free
 	// for them (#3717); the others are what they did since the router
 	// started (sqlsandbox.ExtraCounts). Absent with none, and from an older
 	// router.

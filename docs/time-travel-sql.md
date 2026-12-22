@@ -3643,7 +3643,8 @@ as the router applies it:
   router's own and outside Kubernetes: `pool_workers_if_memory` says how many,
   `pool_if_memory_started` how many statements started that way, and
   `pool_if_memory_no_room` how many times the router looked and found no
-  room, four times a second while statements wait
+  room, at least four times a second while statements wait and each time
+  one ends
   (`pool_if_memory_unreadable`, how many times it could not tell). The four
   are absent when there are none. `pool_running` above `pool_workers` means
   some of them run; equal to it with statements waiting, the pool is full.

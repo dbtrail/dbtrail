@@ -873,7 +873,8 @@ type Config struct {
 	// another, before it is replaced (#2084). It needs Standby. 0 or 1: one
 	// statement per process. Above that a worker that answered goes back to
 	// wait for the next statement, with a new DuckDB opened for it, and there
-	// are never more workers than MaxInFlight, waiting and running together.
+	// are never more workers than MaxInFlight plus Extra, waiting and running
+	// together.
 	// A worker is also replaced when what it holds between statements passes
 	// an eighth of the statement's memory limit (retireResident), and always
 	// when its statement was stopped: at the timeout, by the caller, past the

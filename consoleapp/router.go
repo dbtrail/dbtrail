@@ -904,8 +904,8 @@ func (p *routerPort) serve(ctx context.Context) error {
 
 // routerStartup is what the router says when it starts.
 type routerStartup struct {
-	// ReadMemory reads the memory the extra statements need (nil: read as
-	// readable, for tests).
+	// ReadMemory reads the memory the extra statements need; nil is
+	// routerReadMemory, the reader the extra statements use.
 	ReadMemory  func() (pgMemoryNow, error)
 	Listen      string
 	Pool        console.SQLPool
@@ -975,7 +975,11 @@ func routerStartupLines(u routerStartup) string {
 		fmt.Fprintf(&b, "Router: %s from %s, read again when it changes.\n", countOfServers(u.Servers), u.ServersFile)
 	}
 	fmt.Fprintf(&b, "Router: %s on the copy at once, %s and up to %s of memory each: %s.\n", countOfStatements(u.Pool.Workers), countOfThreads(u.Pool.Threads), u.MemoryLimit, u.Pool.Why)
-	b.WriteString(routerExtraLine(u.Pool, u.ReadMemory))
+	read := u.ReadMemory
+	if read == nil {
+		read = routerReadMemory
+	}
+	b.WriteString(routerExtraLine(u.Pool, read))
 	if u.Cfg.MaxConns > 0 {
 		fmt.Fprintf(&b, "Router: at most %d clients connected at once (--max-connections); one more is refused with error 1040. A client has %s to log in.\n", u.Cfg.MaxConns, flashbackLoginTimeout)
 	}
@@ -1260,7 +1264,7 @@ func runRouter(cmd *cobra.Command, _ []string) error {
 		ServersFile: st.ServersFile, ServersExists: statErr == nil, Servers: srv.ServerCount(),
 		PortFile: routerPortFile(st), Token: st.Token != "", MaxWait: st.MaxWait, Ignored: routerIgnoredEnv(), InContainer: inContainer(),
 		StatementTable: st.StatementTable, MetricsAddr: st.MetricsAddr, TLS: st.TLS, TLSPending: st.pendingCert != nil,
-		DrainTimeout: st.DrainTimeout, ReadMemory: routerReadMemory,
+		DrainTimeout: st.DrainTimeout,
 	}))
 	if p := st.TLS.ValidityProblem(time.Now()); p != "" {
 		// In the log as well: the startup lines are plain text on stderr.

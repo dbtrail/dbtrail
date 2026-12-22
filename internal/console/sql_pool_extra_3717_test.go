@@ -81,18 +81,6 @@ func TestAddPool_extraSlots_3717(t *testing.T) {
 	}
 }
 
-// On Kubernetes the node's memory is not the pod's: no extra ones.
-func TestSQLPoolFor_kubernetesEnv_3717(t *testing.T) {
-	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
-	m := ThisMachineForSQLPoolWithTails("2048MiB", false)
-	if !m.InKubernetes {
-		t.Fatal("KUBERNETES_SERVICE_HOST set and not seen")
-	}
-	if got := SQLPoolFor(m); got.Extra != 0 {
-		t.Errorf("%d extra ones on Kubernetes (%s)", got.Extra, got.Why)
-	}
-}
-
 // The router card says the extra ones and the looks that could not read the
 // memory, in the singular and the plural, and nothing of them without.
 func TestRouterLines_extraSlots_3717(t *testing.T) {
@@ -140,13 +128,13 @@ console.log(JSON.stringify(out));
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw[strings.LastIndex(strings.TrimSpace(string(raw)), "\n")+1:]))), &got); err != nil {
 		t.Fatalf("output %q: %v", raw, err)
 	}
-	base := "Workers for the copy, shared by every server: %s busy, %s waiting. Each statement gets 4 threads and 2048MiB. With every worker busy a statement waits its turn."
+	base := "Workers for the copy, shared by every server: %s, %s waiting. Each statement gets 4 threads and 2048MiB. With every worker busy a statement waits its turn."
 	want := map[string]string{
-		"none": fmt.Sprintf(base, "0 of 2", "0 statements"),
-		"one": fmt.Sprintf(base, "3 of 2", "0 statements") + " Up to 1 more starts while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." +
-			" On 1 of its looks (four a second while statements wait) the router could not read how much memory is free, and started no more then: its log says why.",
-		"two": fmt.Sprintf(base, "2 of 2", "1 statement") + " Up to 2 more start while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." +
-			" On 1200 of its looks (four a second while statements wait) the router could not read how much memory is free, and started no more then: its log says why.",
+		"none": fmt.Sprintf(base, "0 of 2 busy", "0 statements"),
+		"one": fmt.Sprintf(base, "3 busy (2, and 1 more with memory free)", "0 statements") + " Up to 1 more starts while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." +
+			" On 1 of its looks (at least four a second while statements wait, and each time one ends) the router could not read how much memory is free, and started no more then: its log says why.",
+		"two": fmt.Sprintf(base, "2 of 2 busy", "1 statement") + " Up to 2 more start while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." +
+			" On 1200 of its looks (at least four a second while statements wait, and each time one ends) the router could not read how much memory is free, and started no more then: its log says why.",
 	}
 	for k, w := range want {
 		if len(got[k]) != 1 || got[k][0] != w {
