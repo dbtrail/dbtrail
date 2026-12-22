@@ -3251,7 +3251,7 @@ Any status other than `200` means nothing changed. A `200` says how it ended:
 | `capturing` | Capture runs and has opened the connection it captures with. For MySQL and MariaDB that is the replication connection, which opens after a first connection to the source and can still be refused, so the first one alone does not count. |
 | `monitor` | The capture's state, as `GET /api/servers/{id}/monitor` returns it. |
 | `error_code` | What went wrong, one of the words below. Absent when nothing did. |
-| `error` | The same in words. A program decides on `error_code`, never on this text. |
+| `error` | The same in words. A program decides on `error_code`, never on this text. Passwords in it show as `***`; when the old or new password is shorter than 8 characters, a text that contains it is replaced by a note that it was withheld, because hiding a short password would also hide ordinary words. |
 | `forwarding_off` | `true` when this change stopped the PostgreSQL port from sending this server's queries to the source as the capture user (see below). |
 
 | `error_code` | What happened | Login saved |
@@ -3290,7 +3290,7 @@ Refusals that change nothing carry a `code` beside the `error` text:
 | `409` | `source_login_lock_waiting` | The capture waits for its lock on the index, which another run holds: try again once it captures. |
 | `409` | `source_login_boot_server` | The server given on the command line. |
 | `500` | `source_login_checks_did_not_run` | The checks could not run. |
-| `404`, `409` or `500` | `source_login_not_saved` | The login passed the checks and could not be saved: the server was removed meanwhile, or the registry refused the write. The log says why. |
+| `404` or the registry's own | `source_login_not_saved` | The login passed the checks and could not be saved: `404` when the server was removed meanwhile, otherwise the status of the registry's error, such as `409` for a registry that cannot be written or `500`. The log says why. |
 
 With the registration token, the refusals of that token carry its own codes:
 `registration_fields`, `registration_no_source`, `registration_needs_watch`,
