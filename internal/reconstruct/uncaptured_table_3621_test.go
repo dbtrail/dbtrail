@@ -20,6 +20,8 @@ func TestUncapturedDefinition_3621(t *testing.T) {
 		{"a name in other capitals", "CREATE TABLE `t` (\n  `b` int DEFAULT NULL,\n  UNIQUE KEY `b` (`B`)\n) ENGINE=InnoDB", noKey},
 		{"not null only in a comment", "CREATE TABLE `t` (\n  `b` int DEFAULT NULL COMMENT 'not null',\n  UNIQUE KEY `b` (`b`)\n) ENGINE=InnoDB", noKey},
 		{"the word unique in a comment", "CREATE TABLE `t` (\n  `b` int DEFAULT NULL COMMENT 'unique',\n  KEY `b` (`b`)\n) ENGINE=InnoDB", noKey},
+		{"not null only in a generated column's expression", "CREATE TABLE `t` (\n  `x` int DEFAULT NULL,\n  `g` int GENERATED ALWAYS AS (if((`x` is not null),1,NULL)) STORED,\n  UNIQUE KEY `g` (`g`)\n) ENGINE=InnoDB", noKey},
+		{"a generated column that is not null", "CREATE TABLE `t` (\n  `x` int DEFAULT NULL,\n  `g` int GENERATED ALWAYS AS (ifnull(`x`,(1))) STORED NOT NULL,\n  UNIQUE KEY `g` (`g`)\n) ENGINE=InnoDB", ""},
 		{"unique written on the column", "CREATE TABLE t (a int NOT NULL UNIQUE)", ""},
 		{"the words in a comment", "CREATE TABLE `t` (\n  `a` int COMMENT 'it''s the primary key'\n) ENGINE=InnoDB", noKey},
 		{"the words after an escaped quote", `CREATE TABLE t (a varchar(9) DEFAULT 'x\'' COMMENT 'primary key') ENGINE=InnoDB`, noKey},

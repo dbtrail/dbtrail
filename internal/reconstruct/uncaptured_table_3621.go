@@ -30,6 +30,7 @@ var (
 	primaryKeyInDDL = regexp.MustCompile(`(?i)\bPRIMARY\s+KEY\b`)
 	uniqueInDDL     = regexp.MustCompile(`(?i)\bUNIQUE\b`)
 	notNullInDDL    = regexp.MustCompile(`(?i)\bNOT\s+NULL\b`)
+	innerParens     = regexp.MustCompile(`\([^()]*\)`)
 	engineInDDL     = regexp.MustCompile(`(?i)\bENGINE\s*=?\s*(\w+)`)
 	// A unique index as SHOW CREATE TABLE writes it, on a line of its own:
 	// what follows the opening parenthesis is its columns.
@@ -76,7 +77,12 @@ func uniqueStandsForKey(ddl string) bool {
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
 		if name := quotedInDDL.FindString(l); name != "" && strings.HasPrefix(l, name) {
-			nullable[strings.ToLower(name)] = !notNullInDDL.MatchString(quotedInDDL.ReplaceAllString(l, "''"))
+			l = quotedInDDL.ReplaceAllString(l, "''")
+			// Not the NOT NULL of an expression (a generated column, a check).
+			for prev := ""; l != prev; {
+				prev, l = l, innerParens.ReplaceAllString(l, "")
+			}
+			nullable[strings.ToLower(name)] = !notNullInDDL.MatchString(l)
 		}
 	}
 	for _, l := range lines {

@@ -52,6 +52,8 @@ func TestIntegrationPortUncapturedTable_3621(t *testing.T) {
 				{"kept by an update", carried, true},
 				{"not on InnoDB", table(myISAM, time.Hour), true},
 				{"joined to a table with a key", keyed + " k JOIN " + carried + " n ON n.id = k.id", true},
+				{"only in the copy, beside a WITH that reads another", "(WITH x AS (SELECT id FROM " + keyed + "), y AS (SELECT id FROM x) SELECT id FROM y) z", false},
+				{"in a WITH that reads another", "(WITH x AS (SELECT id FROM " + carried + "), y AS (SELECT id FROM x) SELECT id FROM y) z", true},
 				{"no time of its read", table(noKeyDDL, -1), true},
 				{"read with this snapshot", table(noKeyDDL, 0), false},
 				{"a unique index that stands for the key", table(unique, time.Hour), false},

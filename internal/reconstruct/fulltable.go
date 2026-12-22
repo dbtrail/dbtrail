@@ -1762,9 +1762,6 @@ func ReconstructTable(
 	if len(pkCols) == 0 {
 		return nil, fmt.Errorf("%s.%s has no primary key in the loaded snapshot; full-table reconstruct requires a PK", schema, table)
 	}
-	if err := checkCapturedSinceRead(schema, table, refuseMeta.CreateTableSQL); err != nil {
-		return nil, err
-	}
 	// Refuse to proceed when a PK column uses a type the canonicalizer
 	// cannot handle. Emitting a warning isn't enough because operators
 	// running with --log-level error won't see it and would silently get
@@ -1784,6 +1781,9 @@ func ReconstructTable(
 		if !supportedPKType(pkCol.DataType) {
 			return nil, fullTablePKTypeRefusal(schema, table, pkCol)
 		}
+	}
+	if err := checkCapturedSinceRead(schema, table, refuseMeta.CreateTableSQL); err != nil {
+		return nil, err
 	}
 	// A generated column inside the PK can never canonicalize: the baseline
 	// omits generated columns, so every probe row would die with
