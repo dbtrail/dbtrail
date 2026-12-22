@@ -68,15 +68,18 @@ const registrationTokenActor = "registration-token"
 //   - POST /api/servers: add a server (registrationCreateRefusal);
 //   - POST /api/servers/{id}/monitor/start: start its capture, after the
 //     same checks a person's start runs.
+//   - POST /api/servers/{id}/source-login: change the user and password a server
+//     is captured with, after the same checks (source_login.go).
 var registrationAllowedRoutes = []tokenRoute{
 	{http.MethodGet, "/api/servers"},
 	{http.MethodPost, "/api/servers"},
 	{http.MethodPost, "/api/servers/{}/monitor/start"},
+	{http.MethodPost, "/api/servers/{}/source-login"},
 }
 
 // registrationRouteMessage is the 403 for a route outside
 // registrationAllowedRoutes.
-const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers and POST /api/servers/{id}/monitor/start"
+const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start and POST /api/servers/{id}/source-login"
 
 // Refusals to start (registration equal to a credential that grants more or
 // other access) and the one value that turns the token off instead.
@@ -156,6 +159,7 @@ const (
 	reasonRegistrationNoSource      = "registration_no_source"
 	reasonRegistrationNeedsWatch    = "registration_needs_watch"
 	reasonRegistrationSourceRefused = "registration_source_refused"
+	reasonRegistrationSourceTLS     = "registration_source_tls"
 )
 
 // registrationRefused answers a refusal of the registration token and logs
@@ -163,7 +167,7 @@ const (
 func registrationRefused(w http.ResponseWriter, status int, msg, reason, name, id string) {
 	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
 		"reason", reason, "server", name, "id", id, "status", status)
-	writeJSONError(w, status, msg)
+	writeJSONErrorCode(w, status, msg, reason)
 }
 
 // registrationCreateRefusal checks the keys of a create body sent with the
@@ -359,4 +363,17 @@ func requirePGTLS(dsn string) (string, error) {
 	q.Set("sslmode", "require")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
+}
+
+// registrationMayUseSource holds the registration token to the sources it
+// could have added, on the ones already saved: one inside the cluster, on the
+// address capture reads. False: the 403 is written, logged and audited.
+func registrationMayUseSource(w http.ResponseWriter, r *http.Request, e ServerEntry) bool {
+	err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN)
+	if err == nil {
+		return true
+	}
+	recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
+	registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
+	return false
 }

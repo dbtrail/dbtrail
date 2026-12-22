@@ -933,6 +933,17 @@ func connectHelper(dsn, label, mode, ca, cert, key string) (*sql.DB, error) {
 	return db, nil
 }
 
+// SourceConnectError is a failure to open the helper connection to the
+// source, which is the first thing a run opens with the source's login: a
+// login the source refuses fails here, before the replication connection is
+// tried. It reads exactly as the error it holds. It exists because that error
+// is the SQL driver's, the same type the index connection fails with, so its
+// number alone cannot say which server refused.
+type SourceConnectError struct{ Err error }
+
+func (e *SourceConnectError) Error() string { return e.Err.Error() }
+func (e *SourceConnectError) Unwrap() error { return e.Err }
+
 // tlsHint returns a parenthetical remediation appended to a helper-connection
 // error when --ssl-mode mandates TLS, so a server that lacks TLS fails with an
 // actionable message instead of a bare handshake error (#946).
@@ -2413,6 +2424,12 @@ type Hooks struct {
 	// snapshot: the console's first-run list shows the connection as its own
 	// step (#1606).
 	OnSourceConnected func()
+	// OnReplicationStarted fires once per run, after the source accepted the
+	// start of the binlog stream: the replication connection, which opens
+	// after the helper connection behind OnSourceConnected and can be refused
+	// on its own (an account that needs TLS the stream does not use, a
+	// missing REPLICATION SLAVE).
+	OnReplicationStarted func()
 	// OnPhase names a startup step that runs BEFORE capture and can take
 	// minutes, so a supervisor shows what the stream is doing instead of an
 	// unqualified "pending" (#1690). Fires with a Phase* constant when the
@@ -2683,7 +2700,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// source credentials) as for the binlog syncer built below.
 	sourceDB, err := connectHelper(cfg.SourceDSN, "source MySQL", cfg.SSLMode, cfg.SSLCA, cfg.SSLCert, cfg.SSLKey)
 	if err != nil {
-		return err
+		return &SourceConnectError{Err: err}
 	}
 	defer sourceDB.Close()
 
@@ -3531,6 +3548,9 @@ func oneRun(ctx context.Context, cfg Config) error {
 	defer syncer.Close()
 	if startErr != nil {
 		return startErr
+	}
+	if cfg.Hooks != nil && cfg.Hooks.OnReplicationStarted != nil {
+		cfg.Hooks.OnReplicationStarted()
 	}
 
 	// A run with no checkpoint writes its start point now, once the source
