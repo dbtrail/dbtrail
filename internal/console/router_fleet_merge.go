@@ -223,6 +223,10 @@ func addPool(a, b *RouterPoolNumbers, note func(string, bool)) *RouterPoolNumber
 	out.Running += b.Running
 	out.Waiting += b.Waiting
 	out.WorkerProcessesStarted += b.WorkerProcessesStarted
+	out.IfMemory += b.IfMemory
+	out.IfMemoryStarted += b.IfMemoryStarted
+	out.IfMemoryNoRoom += b.IfMemoryNoRoom
+	out.IfMemoryUnreadable += b.IfMemoryUnreadable
 	return &out
 }
 

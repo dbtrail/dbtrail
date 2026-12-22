@@ -920,7 +920,13 @@ share then applies to that ceiling, and a statement that outgrows its memory
 is stopped inside the router's own. To set the number of statements yourself,
 set `ROUTER_CONCURRENCY`. Each statement
 may reach `SQL_MEMORY` (2 GB unless set) plus a quarter, and the router keeps
-half a gigabyte for itself. `docker compose logs router` shows the numbers it
+half a gigabyte for itself. That number counts every statement at the most it
+may take, and most take far less. So with no ceiling and no share of its own
+the router may run up to as many again, within what the cores allow: one more
+starts only while the machine has memory available for every running statement
+at its full `SQL_MEMORY` plus 256 MB, itself included, with 1 GB left over.
+Without that it waits its turn like any other. A number set in
+`ROUTER_CONCURRENCY` is kept as it is. `docker compose logs router` shows the numbers it
 worked out and why, as the budget less the tails in the fresh mode.
 
 Two things to know before setting shares. A smaller share means less for
@@ -1161,7 +1167,7 @@ surface, use the demo image ([demo.md](./demo.md)).
 | `ROUTER_CPU_SHARES` | compose `router` service (optional) | CPU priority of the router against the other services (`cpu_shares`). Unset = 256, well below the default, so statements use every core and capture takes them back when it needs them. The weight it becomes depends on the runtime; the router's log says what it read |
 | `SQL_WORKER_NICE` | compose `bintrail`, `router` and `pg-router` services (optional) | How many nice steps below its service's own process each SQL statement on the copy runs, 0 to 19 (Linux only). Unset = 10: while cores are idle nothing changes, and when the statements fill them the service's own work comes first (capture in `bintrail`, the statements a router passes to your database). `off` runs them at the service's priority. Lowering a priority needs no privilege, so it works in an unprivileged container |
 | `SQL_FRESH` | compose `router` service (optional) | Unset = each server's own choice on its Snapshots page, fresh by default: the newest captured changes laid over each table's snapshot, answers about as far behind as capture, for a fifth of the router's memory and an update every second. `off` = the fast mode for every server: each table's last snapshot, as old as its last refresh. `on` = the fresh mode for every server. The Snapshots page shows each server's choice locked while it is `on` or `off` |
-| `ROUTER_CONCURRENCY` | compose `router` service (optional) | How many statements run on the copy at once, 1 to 64. Unset = the router works it out: one per two of its cores, as many as its memory holds. The rest wait their turn. Needs the current `docker-compose.yml` |
+| `ROUTER_CONCURRENCY` | compose `router` service (optional) | How many statements run on the copy at once, 1 to 64. Unset = the router works it out: one per two of its cores, as many as its memory holds, and a few more while the machine has memory free for them. The rest wait their turn. Needs the current `docker-compose.yml` |
 | `ROUTER_MAX_WAIT` | compose `router` service (optional) | How long a statement waits for its turn on the copy when every worker is busy (e.g. `30s`); past it the client gets an error. Unset = no limit: it waits for as long as its client stays connected |
 | `ROUTER_READ_ONLY` | compose `router` service (optional) | The router refuses every statement that is not a read, and never sends it to the source (default `1`). `0` forwards writes too |
 | `ROUTER_METRICS_ADDR` | compose `router` service (optional) | Container-side bind for the router's Prometheus `/metrics` and its `/status` document (default `:9091`, reachable as `router:9091` on the compose network and not published on the host; set empty to disable). `/status` asks for the token in `bintrail-router-token` |

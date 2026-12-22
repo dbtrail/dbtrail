@@ -58,8 +58,9 @@ How many statements run on the copy at once, and with how many threads each,
 is worked out from the cores and the memory this process may use: give the
 service its own ceilings (cpus and mem_limit in Docker, CPUQuota and MemoryMax
 under systemd) and it uses all of them; without them it takes half of the
-machine, since capture uses the machine too. --concurrency sets the number
-of statements by hand. When every worker is busy a
+machine, since capture uses the machine too. A few statements more start
+while the machine has the memory for them. --concurrency sets the number
+of statements by hand, and then no more than that run. When every worker is busy a
 statement waits its turn, in the order it arrived, for as long as its client
 stays connected: many clients at once are slower, not refused. Give
 --max-wait a time (30s) to refuse one with an error past it.
@@ -99,7 +100,7 @@ func addRouterFlags(cmd *cobra.Command) {
 	f.String("console-url", "", "Address of the web interface (bintrail-console watch), e.g. http://127.0.0.1:8090: given it, the web console's login may log in to the MySQL port, over an encrypted connection, to run replication statements (CHANGE REPLICATION SOURCE TO, START REPLICA, ...), also while the port is turned off. The router sends the password the client typed to the web interface's own login, so give an address on this machine, on a private network (the Docker Compose stack's http://bintrail:8090), or https. Empty: no login may run them. Env BINTRAIL_ROUTER_CONSOLE_URL.")
 	f.String("mcp-token-file", "", "Path to the managed MCP token file, when it is not the default: for the same reason as --auth-file. Env BINTRAIL_CONSOLE_MCP_TOKEN_FILE.")
 	f.String("sql-memory", "", "Memory each statement on the copy may use, e.g. 4GB; default 2GB, at least 512MB. Fewer statements run at once when each may use more, unless --concurrency sets the number. Unset, the memory saved in the web interface (Settings, MySQL clients) is used, read when the router starts: a change there takes effect when the router is restarted, since how many statements run at once was worked out from it. Env BINTRAIL_CONSOLE_SQL_MEMORY.")
-	f.String("concurrency", "", "How many statements run on the copy at once, 1 to 64, like innodb_thread_concurrency on a MySQL server. Empty or 0: worked out from the vCPUs and the memory this process may use (one statement per two vCPUs). A number above that is taken as said: each statement gets fewer threads, down to one, and the startup lines warn when the number can ask for more memory than there is. A higher number also divides the temporary disk statements may use past their memory into more shares, and keeps that many idle worker processes ready. The rest wait their turn. Env BINTRAIL_ROUTER_CONCURRENCY.")
+	f.String("concurrency", "", "How many statements run on the copy at once, 1 to 64, like innodb_thread_concurrency on a MySQL server. Empty or 0: worked out from the vCPUs and the memory this process may use (one statement per two vCPUs, and a few more while the machine has memory free for them). A number above that is taken as said: each statement gets fewer threads, down to one, and the startup lines warn when the number can ask for more memory than there is. A higher number also divides the temporary disk statements may use past their memory into more shares, and keeps that many idle worker processes ready. The rest wait their turn. Env BINTRAIL_ROUTER_CONCURRENCY.")
 	f.String("max-wait", "", "How long a statement waits for its turn on the copy when every worker is busy, e.g. 30s or 2m; past it the client gets an error (1040 on a routed connection, 1203 on one that is not). Empty or 0: no limit, it waits for as long as its client stays connected. Env BINTRAIL_ROUTER_MAX_WAIT.")
 	f.Int("max-connections", defaultRouterMaxConns, fmt.Sprintf("How many clients may be connected at once, 1 to %d; one more is refused with error 1040 (Too many connections), as a MySQL server at its max_connections does. Env BINTRAIL_ROUTER_MAX_CONNECTIONS.", maxRouterMaxConns))
 	f.Int("sql-port-max-rows", console.DefaultSQLPortMaxRows, "Most rows one statement returns; a result with more is refused with error 1104, not cut. Env BINTRAIL_CONSOLE_SQL_PORT_MAX_ROWS.")
@@ -396,6 +397,8 @@ func newRouterConsole(st routerSettings, pool console.SQLPool) (*console.Server,
 		SQLMaxInFlight:         pool.Workers,
 		SQLPoolFastWorkers:     pool.Workers,
 		SQLPoolFreshWorkers:    pool.FreshWorkers,
+		SQLExtraSlots:          pool.Extra,
+		SQLExtraFits:           routerExtraFits(st.SQLMemory, routerReadMemory),
 		SQLWorkerStatements:    sqlsandbox.DefaultWorkerStatements,
 		SQLMaxWaiters:          routerMaxWaiters,
 		SQLMaxWait:             st.MaxWait,
@@ -969,6 +972,7 @@ func routerStartupLines(u routerStartup) string {
 		fmt.Fprintf(&b, "Router: %s from %s, read again when it changes.\n", countOfServers(u.Servers), u.ServersFile)
 	}
 	fmt.Fprintf(&b, "Router: %s on the copy at once, %s and up to %s of memory each: %s.\n", countOfStatements(u.Pool.Workers), countOfThreads(u.Pool.Threads), u.MemoryLimit, u.Pool.Why)
+	b.WriteString(routerExtraLine(u.Pool))
 	if u.Cfg.MaxConns > 0 {
 		fmt.Fprintf(&b, "Router: at most %d clients connected at once (--max-connections); one more is refused with error 1040. A client has %s to log in.\n", u.Cfg.MaxConns, flashbackLoginTimeout)
 	}
@@ -1070,6 +1074,9 @@ func routerPool(st routerSettings, memoryLimit string) console.SQLPool {
 	pool := plan(envFresh)
 	if !envFresh {
 		pool.FreshWorkers = plan(true).Workers
+		// The pool moves between the two counts and the extra ones stay: at
+		// most as many again as run with either.
+		pool.Extra = min(pool.Extra, pool.FreshWorkers)
 	}
 	return pool
 }
