@@ -37,6 +37,9 @@ type wireJob struct {
 	TimeZone      string `json:"time_zone,omitempty"`
 	MySQLClock    bool   `json:"mysql_clock,omitempty"`
 	SelectLimit   int    `json:"select_limit,omitempty"`
+	// SpatialFile, SpatialUnavailable: see SpatialExtension.
+	SpatialFile        string `json:"spatial_file,omitempty"`
+	SpatialUnavailable string `json:"spatial_unavailable,omitempty"`
 	// KeepJoinOrder: see Session.KeepJoinOrder.
 	KeepJoinOrder bool `json:"keep_join_order,omitempty"`
 	// PostgresRules: see Session.PostgresRules.
@@ -114,6 +117,10 @@ type wireResult struct {
 	LockdownNS int64      `json:"lockdown_ns,omitempty"`
 	ViewsNS    int64      `json:"views_ns,omitempty"`
 	Error      *wireError `json:"error,omitempty"`
+	// SpatialNote: the statement calls an ST_ function and ran without the
+	// spatial extension, and this is why (loadSpatial). With a result or
+	// with an error.
+	SpatialNote string `json:"spatial_note,omitempty"`
 	// NoDatabase: Error is the copy's catalog error for a table written
 	// with no database, on a job with none (noDatabaseTable, #3514).
 	NoDatabase bool `json:"no_database,omitempty"`

@@ -499,7 +499,7 @@ func TestComposeSpatial_skip(t *testing.T) {
 		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
 		mustDo(t, os.WriteFile(p, raw, 0o644))
 	}})
-	if got, want := r.lastLine(t), spatialLast+"not added: DBTRAIL_SKIP_SPATIAL=1 is set. The volume dbtrail-duckdb still holds what an earlier run put there, and a later DBTrail that loads the extension could load it. "+spatialEmpty; got != want {
+	if got, want := r.lastLine(t), spatialLast+"not added: DBTRAIL_SKIP_SPATIAL=1 is set. The volume dbtrail-duckdb still holds what an earlier run put there, and the console could load it. "+spatialEmpty; got != want {
 		t.Errorf("last line:\n got %s\nwant %s", got, want)
 	}
 	if _, err := os.Stat(extPath(r.vol, fakeEngine, "linux_amd64")); err != nil {
@@ -544,7 +544,7 @@ func TestComposeSpatial_uncheckedFilesAreSaid(t *testing.T) {
 		mustDo(t, os.MkdirAll(filepath.Dir(p), 0o755))
 		mustDo(t, os.WriteFile(p, []byte("old"), 0o644))
 	}})
-	if got, want := r.lastLine(t), spatialLast+`warning: could not tell which DuckDB this image's DBTrail links (read: ""), so DuckDB's spatial extension was not added. What the volume dbtrail-duckdb already holds was left there unchecked, and a later DBTrail that loads the extension could load it. `+spatialEmpty; got != want {
+	if got, want := r.lastLine(t), spatialLast+`warning: could not tell which DuckDB this image's DBTrail links (read: ""), so DuckDB's spatial extension was not added. What the volume dbtrail-duckdb already holds was left there unchecked, and the console could load it. `+spatialEmpty; got != want {
 		t.Errorf("last line:\n got %s\nwant %s", got, want)
 	}
 	if _, err := os.Stat(extPath(r.vol, "v1.0.0", "linux_amd64")); err != nil {
@@ -691,7 +691,7 @@ func TestComposeSpatial_commandsThatFail(t *testing.T) {
 			}
 			got := r.lastLine(t)
 			if tc.bad {
-				want := spatialLast + "warning: could not remove the file in " + filepath.Join(r.vol, fakeEngine, "linux_amd64") + ", which is not the build this docker-compose.yml has the SHA-256 of " + logs + ", so a later DBTrail that loads the extension could load it. To remove it: docker compose down, then docker volume rm with the name docker volume ls shows for dbtrail-duckdb."
+				want := spatialLast + "warning: could not remove the file in " + filepath.Join(r.vol, fakeEngine, "linux_amd64") + ", which is not the build this docker-compose.yml has the SHA-256 of " + logs + ", so the console could load it. To remove it: docker compose down, then docker volume rm with the name docker volume ls shows for dbtrail-duckdb."
 				if got != want {
 					t.Errorf("last line:\n got %s\nwant %s", got, want)
 				}

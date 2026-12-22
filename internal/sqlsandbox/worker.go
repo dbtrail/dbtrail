@@ -269,7 +269,11 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 	// the parent does not run the same plan again (oomretry.go).
 	ranOrder, ranTables := "", ""
 	ranImplied, ranSemijoin, ranSemijoinNote := 0, 0, ""
+	// Why the statement ran without the spatial extension it asked for
+	// (spatial.go), with whatever it ended in.
+	spatialNote := ""
 	defer func() {
+		res.SpatialNote = spatialNote
 		if ranOrder != "" && res.Error != nil && res.Error.Kind == errQuery {
 			res.JoinOrder, res.JoinOrderTables = ranOrder, ranTables
 		}
@@ -328,13 +332,15 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			return sessionErr("%s: %v", stmt, err)
 		}
 	}
-	// An extension the copy is to use (#3683) is not loaded here yet. When
-	// it is, its folder comes in the job from the parent (childEnv drops the
-	// variable that names it), and the SET extension_directory and LOAD go
-	// before the restrictions below: whether LOAD still works after
-	// enable_external_access = false or lock_configuration is to be verified
-	// against the engine, not assumed.
-	//
+	// The spatial extension, for a statement that calls an ST_ function
+	// (#3710, spatial.go): its file comes in the job from the parent
+	// (childEnv drops the variable that names its folder). Before the
+	// restrictions; a failure leaves the statement the engine's own
+	// functions and travels with its answer.
+	var spatialRefusal string
+	if spatialNote, spatialRefusal = loadSpatial(ctx, conn, job, stmt); spatialRefusal != "" {
+		return wireResult{Error: &wireError{Kind: errRefused, Message: spatialRefusal}}
+	}
 	// Then the restrictions, then the views, then the lock. The views are
 	// installed AFTER external access is restricted so an installed view can
 	// only ever reach the copy directories, and BEFORE the lock because the

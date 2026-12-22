@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
 	"github.com/dbtrail/dbtrail/internal/telemetry"
 	"log/slog"
 	"net"
@@ -251,6 +252,11 @@ type Config struct {
 	// sized (#2531): "" unless its statements were given half the cores. The
 	// router's numbers carry it to the web interface.
 	SQLPoolCoresNote string
+	// SpatialProbe finds DuckDB's spatial extension file for the SQL worker
+	// (sqlSpatial, #3710). The binaries pass cli.ProbeSpatial, the probe
+	// doctor and status print, so the three agree. Nil: the same probe
+	// without the line of dbtrail.cnf to name.
+	SpatialProbe func() duckdbext.Result
 	// SQLWorkerSpillRoom is sqlsandbox.Config.SpillRoom: the PostgreSQL
 	// router's alone, 0 elsewhere.
 	SQLWorkerSpillRoom int64
@@ -776,6 +782,8 @@ type Server struct {
 	// zero Config.SQLLimits is sqlsandbox.DefaultLimits); the handler reads
 	// them to bound max_rows and to name the timeout in its refusal.
 	sqlLimits sqlsandbox.Limits
+	// spatialProbe is Config.SpatialProbe.
+	spatialProbe func() duckdbext.Result
 	// sqlPoolCoresNote is Config.SQLPoolCoresNote.
 	sqlPoolCoresNote string
 	// fillsCopyMirrors is Config.FillsCopyMirrors.
@@ -1209,6 +1217,7 @@ func New(cfg Config) (*Server, error) {
 	// the registry is loaded, before any loop reads it).
 	s.sqlLimits = resolveSQLLimits(cfg.SQLLimits)
 	s.sqlPoolCoresNote = cfg.SQLPoolCoresNote
+	s.spatialProbe = cfg.SpatialProbe
 	s.fillsCopyMirrors = cfg.FillsCopyMirrors
 	s.copyMirror = cfg.CopyMirror
 	s.sqlPortMaxRows = cfg.SQLPortMaxRows

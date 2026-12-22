@@ -282,6 +282,13 @@ jobs:
               - 'test/installer/server_spatial_3683_test.go'
               - 'internal/duckdbext/testdata/**'
               - '.github/workflows/ci.yml'
+              # And what loads the extension in the SQL worker (spatial-load).
+              - 'internal/sqlsandbox/spatial*.go'
+              - 'internal/sqlsandbox/worker.go'
+              - 'internal/sqlsandbox/sandbox.go'
+              - 'internal/sqlsandbox/wire.go'
+              - 'internal/duckdbext/**/*.go'
+              - 'go.mod'
             data:
               - '**/*.go'
               - 'go.mod'
@@ -412,6 +419,35 @@ jobs:
           set -o pipefail
           go test -tags spatial_fingerprints ./test/installer/ -run '^TestSpatialFingerprintsMatchDuckDB$' -count=1 -v | tee /tmp/spatial-fingerprints.log
           grep -q -- '--- PASS: TestSpatialFingerprintsMatchDuckDB ' /tmp/spatial-fingerprints.log || { echo "TestSpatialFingerprintsMatchDuckDB did not run and pass" >&2; exit 1; }
+
+  # The SQL worker loads DuckDB's real spatial extension file (#3710), on both
+  # architectures DBTrail is built for: the test downloads the extension from
+  # extensions.duckdb.org (about 28 MB), loads it through the worker, and
+  # checks that a statement still reads nothing outside the copy with it
+  # loaded. Nightly and on main, and on a pull request that changes what
+  # loads it or the DuckDB version.
+  spatial-load:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.spatial == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Download Go modules
+        run: bash scripts/go-mod-download.sh
+      - name: The SQL worker loads the real spatial extension
+        run: |
+          set -o pipefail
+          go test -tags spatial_load ./internal/sqlsandbox/ -run 'Spatial|spatial' -count=1 -v | tee /tmp/spatial-load.log
+          for t in TestRun_loadsTheRealSpatialExtension TestRun_spatialCoordinateSystemCannotNameAFile TestSpatialTextParametersAreKnown TestSpatialTableFunctionsAreRefused; do
+            grep -q -- "--- PASS: $t " /tmp/spatial-load.log || { echo "$t did not run and pass" >&2; exit 1; }
+          done
 
   # The MySQL integration suite, split in shards that run side by side.
   # It used to be ONE job per MySQL version running every package one at a

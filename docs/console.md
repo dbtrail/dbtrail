@@ -2166,6 +2166,54 @@ the same files in your own DuckDB: **Download a DuckDB schema** on the **MCP
 Server** page writes a `views.sql` over them. See
 [Query in DuckDB](https://www.dbtrail.com/docs/guides/query-in-duckdb/).
 
+#### Map functions on the SQL page
+
+On a MySQL or MariaDB server, a statement that calls one of the `ST_`
+functions of DuckDB's `spatial` extension runs with it: `ST_Contains`,
+`ST_Distance`, `ST_Area`, `ST_Transform` and the rest of
+[its functions](https://duckdb.org/docs/stable/core_extensions/spatial/functions).
+The MCP `sql` tool does the same. The functions are DuckDB's, not MySQL's:
+some carry a name MySQL has too and give another answer, which is why a
+client of the MySQL port does not get them and its spatial statements are
+answered by MySQL.
+
+The copy holds a spatial column as MySQL stores it, 4 bytes of SRID and then
+the geometry as WKB, in a `BLOB`. To use it, drop the 4 bytes:
+
+```sql
+SELECT id, ST_AsText(ST_GeomFromWKB(from_hex(substr(hex(g), 9)))) AS g
+FROM geo.places
+WHERE ST_Contains(
+        ST_GeomFromText('POLYGON((-75 3, -73 3, -73 5, -75 5, -75 3))'),
+        ST_GeomFromWKB(from_hex(substr(hex(g), 9))));
+```
+
+In a column with SRID 4326 MySQL stores longitude first, whatever
+`ST_AsText` shows there, so `ST_X` is the longitude.
+
+Three limits:
+
+- The extension is loaded only for a statement that calls one of its `ST_`
+  functions (about 30 ms, which no other statement pays). A statement that
+  uses one of its types with no such call, `NULL::POINT_2D` for one, does not
+  have it, and neither does one that calls only the eight `ST_` functions
+  DuckDB has without it (`ST_AsText`, `ST_GeomFromWKB`, `ST_SetCRS`, ...).
+- A coordinate system is given as an authority and a code written in the
+  statement, and `ST_Transform` takes both, the one it reads and the one it
+  writes: `ST_Transform(g, 'EPSG:4326', 'EPSG:3857')`, with the geometry as
+  its first argument, nothing before the name and no argument named
+  (`g.ST_Transform(...)` is refused). A PROJ string, WKT,
+  a column or an expression is refused, because the library that reads them
+  opens files on its own.
+- The functions that read map files (`ST_Read` and the like) are refused,
+  like every table function not on the SQL page's list.
+
+When the extension file is missing or was built for another DuckDB, the
+statement fails on the function it calls and the error ends by saying the
+extension could not be loaded. The console's log says why, once an hour, and
+`bintrail doctor` on the server says where the file is looked for. The installers put the file in
+place ([without Docker](install.md), [with Docker](docker.md#duckdbs-spatial-extension)).
+
 #### SQL on a server whose snapshots are only on S3
 
 A statement runs in a process with no network, so it cannot read a bucket:

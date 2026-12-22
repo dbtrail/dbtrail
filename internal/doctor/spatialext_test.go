@@ -26,7 +26,7 @@ func TestCheckSpatialExtension(t *testing.T) {
 		if got.Name != SpatialExtensionCheckName || got.Status != c.want {
 			t.Errorf("%s: %s/%s, want %s", c.r.State, got.Name, got.Status, c.want)
 		}
-		if !strings.HasPrefix(got.Detail, c.r.Summary()) || !strings.Contains(got.Detail, "for information only") {
+		if !strings.HasPrefix(got.Detail, c.r.Summary()) || !strings.Contains(got.Detail, "a statement that calls one of its ST_ functions") {
 			t.Errorf("%s: detail %q", c.r.State, got.Detail)
 		}
 		// "not checked" must not go on to say it checked.
