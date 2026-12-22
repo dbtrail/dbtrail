@@ -717,18 +717,28 @@ func removeStagedBuild(base, dir string) (freed int64, sized bool, err error) {
 		}
 	}
 	freed, sizeErr := dirBytes(dir)
+	beforeStagedRemoval()
 	if err := removeInFolder(base, baseInfo, rel); err != nil {
-		return 0, false, err
+		// The error names the path inside base only.
+		return 0, false, fmt.Errorf("remove %q: %w", dir, err)
 	}
 	return freed, sizeErr == nil, nil
 }
 
+// beforeStagedRemoval runs between removeStagedBuild's checks and the
+// removal: a test changes the disk there.
+var beforeStagedRemoval = func() {}
+
 // removeInFolder removes rel and everything in it from the folder base,
 // which must still be the folder checked was read from. Every step of the
 // removal starts at base's open handle (os.Root): a link met on the way, at
-// any moment, cannot lead it outside base.
+// any moment, cannot lead it outside base. A base that is gone has nothing
+// left to remove: another process's sweep takes an empty one away.
 func removeInFolder(base string, checked fs.FileInfo, rel string) error {
 	root, err := os.OpenRoot(base)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
