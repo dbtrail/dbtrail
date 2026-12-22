@@ -674,6 +674,10 @@ func (s *baselineSupervisor) removeSQLExportBuild(serverID, dir, why string) {
 //     components ABOVE base are not checked: an operator may legitimately
 //     point BINTRAIL_CONSOLE_BASELINE_STAGING at a link to a bigger disk.
 //
+// The removal itself goes through base opened once (removeInFolder), so
+// neither answer above can go stale before it: a component swapped for a
+// link after the check is not followed out of base.
+//
 // A dir that is already gone is a success: the goal is "not there".
 func removeStagedBuild(base, dir string) (freed int64, sized bool, err error) {
 	base, dir = filepath.Clean(base), filepath.Clean(dir)
@@ -688,7 +692,14 @@ func removeStagedBuild(base, dir string) (freed int64, sized bool, err error) {
 		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return 0, false, fmt.Errorf("refusing to remove %q: not inside the sql-export folder %q of the working folder", dir, base)
 	}
-	if fi, err := os.Lstat(base); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+	baseInfo, err := os.Lstat(base)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if baseInfo.Mode()&fs.ModeSymlink != 0 {
 		return 0, false, fmt.Errorf("refusing to remove %q: the sql-export folder %q inside the working folder is a symbolic link", dir, base)
 	}
 	cur := base
@@ -706,10 +717,30 @@ func removeStagedBuild(base, dir string) (freed int64, sized bool, err error) {
 		}
 	}
 	freed, sizeErr := dirBytes(dir)
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeInFolder(base, baseInfo, rel); err != nil {
 		return 0, false, err
 	}
 	return freed, sizeErr == nil, nil
+}
+
+// removeInFolder removes rel and everything in it from the folder base,
+// which must still be the folder checked was read from. Every step of the
+// removal starts at base's open handle (os.Root): a link met on the way, at
+// any moment, cannot lead it outside base.
+func removeInFolder(base string, checked fs.FileInfo, rel string) error {
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(checked, opened) {
+		return fmt.Errorf("refusing to remove %q: the folder %q was replaced after it was checked", rel, base)
+	}
+	return root.RemoveAll(rel)
 }
 
 // dirBytes sums the regular files under dir without following symbolic

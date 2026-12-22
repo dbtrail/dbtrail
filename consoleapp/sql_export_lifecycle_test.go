@@ -459,6 +459,100 @@ func TestSQLExportBootSweep_neverFollowsSymlinks(t *testing.T) {
 	}
 }
 
+// TestRemoveInFolder_staysInside: what changes between the check and the
+// removal cannot lead the removal out of the folder that was checked. The
+// two swaps are made before the call, which is what the removal sees when
+// they happen after removeStagedBuild's own checks.
+func TestRemoveInFolder_staysInside(t *testing.T) {
+	setup := func(t *testing.T) (base, outside, victim string, checked os.FileInfo) {
+		t.Helper()
+		base = filepath.Join(t.TempDir(), "sql-export")
+		outside = t.TempDir()
+		victim = filepath.Join(outside, "srv1", "7", "keep.sql")
+		for _, d := range []string{filepath.Join(base, "srv1", "7"), filepath.Dir(victim)} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(victim, []byte("precious"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checked, err := os.Lstat(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base, outside, victim, checked
+	}
+	rel := filepath.Join("srv1", "7")
+
+	t.Run("nothing changed", func(t *testing.T) {
+		base, _, _, checked := setup(t)
+		if err := removeInFolder(base, checked, rel); err != nil {
+			t.Fatal(err)
+		}
+		if onDisk(filepath.Join(base, rel)) {
+			t.Fatal("the build is still on disk")
+		}
+	})
+	t.Run("a server folder became a link", func(t *testing.T) {
+		base, outside, victim, checked := setup(t)
+		if err := os.Rename(filepath.Join(base, "srv1"), filepath.Join(base, "moved")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "srv1"), filepath.Join(base, "srv1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeInFolder(base, checked, rel); err == nil {
+			t.Error("the removal through a link was not refused")
+		}
+		if !onDisk(victim) {
+			t.Fatal("the removal followed the link and deleted outside the folder")
+		}
+	})
+	t.Run("the folder itself became a link", func(t *testing.T) {
+		base, outside, victim, checked := setup(t)
+		if err := os.Rename(base, base+".moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, base); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeInFolder(base, checked, rel); err == nil || !strings.Contains(err.Error(), "was replaced") {
+			t.Errorf("err = %v, want the refusal of a replaced folder", err)
+		}
+		if !onDisk(victim) {
+			t.Fatal("the removal deleted from another folder")
+		}
+	})
+}
+
+// TestSQLExportBootSweep_operatorsFolder: a working folder the operator
+// chose is swept when it is a link to a bigger disk, and when its group can
+// write into it (the shape of a Kubernetes volume).
+func TestSQLExportBootSweep_operatorsFolder(t *testing.T) {
+	disk := t.TempDir()
+	if err := os.Chmod(disk, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "staging")
+	if err := os.Symlink(disk, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, staging := range []string{disk, link} {
+		stale := filepath.Join(disk, "sql-export", "srv-old", "1")
+		if err := os.MkdirAll(stale, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stale, "shop.orders.00000.sql"), []byte("INSERT"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sweepSQLExportStaging(staging)
+		if onDisk(stale) {
+			t.Errorf("staging %s: the build of a previous process survived the sweep", staging)
+		}
+	}
+}
+
 // onDisk reports whether p exists at all (file, dir or dangling link), so
 // the guard tests can check a victim FILE as well as a build directory.
 func onDisk(p string) bool {
