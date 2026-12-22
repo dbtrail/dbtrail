@@ -315,7 +315,9 @@ func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
 		var out []string
 		switch action {
 		case ownRotate:
-			out = append(out, "ALTER ROLE "+role+" WITH LOGIN REPLICATION PASSWORD "+secret+";")
+			// Without LOGIN first, committed, then the check that nobody is
+			// logged in as it (pgSessionCheck), then the grants and LOGIN.
+			out = append(out, "ALTER ROLE "+role+" WITH NOLOGIN REPLICATION PASSWORD "+secret+";", pgSessionCheck)
 		default:
 			out = append(out, "CREATE ROLE "+role+" WITH LOGIN REPLICATION PASSWORD "+secret+";")
 			if action == ownCreate {
@@ -334,6 +336,9 @@ func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
 				}
 			}
 			out = append(out, "GRANT SELECT ON TABLE "+strings.Join(tables, ", ")+" TO "+role+";")
+		}
+		if action == ownRotate {
+			out = append(out, "ALTER ROLE "+role+" WITH LOGIN;")
 		}
 		return out
 	}
@@ -769,6 +774,20 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 		return fail(http.StatusConflict, "another session is changing the role %s right now, so nothing was changed. Wait for it to end and read the plan again", plan.Account)
 	case errors.Is(err, errOwnChanged):
 		return fail(http.StatusConflict, "the role %s changed between the plan and this click, so nothing was changed. Read the plan again", plan.Account)
+	}
+	var sessions errOwnSessions
+	if errors.As(err, &sessions) {
+		// The first transaction committed: new password, no LOGIN.
+		return fail(http.StatusConflict, "%d session(s) are logged in as the role %s, and this plugin opened none of them: whoever made that role may still be using it. "+
+			"The plugin gave the role a new password and took away its LOGIN, granted nothing, and DBTrail was not told. Review the sessions, and end them if they are not yours:\n"+
+			"SELECT pid, usename, client_addr, backend_start, state FROM pg_catalog.pg_stat_activity WHERE usename = %s;\n"+
+			"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = %s;\n"+
+			"Then press the button again: it finishes the change", sessions.n, plan.Account, "'"+plan.Account+"'", "'"+plan.Account+"'")
+	}
+	var second errOwnSecondStep
+	if errors.As(err, &second) {
+		return fail(http.StatusBadGateway, "the role %s has its new password and no LOGIN: the grants and LOGIN did not go through (%s), and DBTrail was not told. "+
+			"Read the plan again and press the button: it finishes the change", plan.Account, ownDBError(second.err, ctx, adminPassword))
 	}
 	var pgErr *pgconn.PgError
 	var myErr *mysql.MySQLError

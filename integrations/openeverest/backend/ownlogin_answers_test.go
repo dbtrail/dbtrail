@@ -255,3 +255,32 @@ func TestBuildOwnPlanPostgresRoleNotTheirs(t *testing.T) {
 		t.Errorf("%+v", p)
 	}
 }
+
+func TestOwnLoginRotateSessionTexts(t *testing.T) {
+	for _, c := range []struct {
+		err    error
+		status int
+		says   []string
+	}{
+		{errOwnSessions{2}, http.StatusConflict, []string{"2 session(s) are logged in as the role dbtrail_db", "took away its LOGIN, granted nothing",
+			"WHERE usename = 'dbtrail_db';", "pg_terminate_backend", "press the button again"}},
+		{errOwnSecondStep{&pgconn.PgError{Code: "42501", Message: "permission denied"}}, http.StatusBadGateway, []string{"new password and no LOGIN", "permission denied", "finishes the change"}},
+	} {
+		h, oc, fa := ownHarness(t, "provider-cloudnative-pg")
+		fa.facts.exists, fa.facts.owner, fa.facts.mayAlter = true, ownerOf(ownRef), true
+		fa.execErr = c.err
+		_, p, _ := h.ownPlan(t)
+		code, _, body := h.ownApply(t, planBody(p))
+		if code != c.status || len(oc.logins) != 0 {
+			t.Errorf("%v: %d %s", c.err, code, body)
+		}
+		for _, w := range c.says {
+			if !strings.Contains(body, w) {
+				t.Errorf("%v: no %q in %s", c.err, w, body)
+			}
+		}
+		if strings.Contains(body, "MySQL") {
+			t.Errorf("names MySQL: %s", body)
+		}
+	}
+}

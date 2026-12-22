@@ -380,7 +380,8 @@ func TestBuildOwnPlanPostgres(t *testing.T) {
 	}
 	in.facts.exists, in.facts.owner, in.facts.mayAlter = true, "main/ns/db", true
 	p = buildOwnPlan(in)
-	if p.Statements[0] != `ALTER ROLE "dbtrail_db" WITH LOGIN REPLICATION PASSWORD <a generated password, not shown>;` ||
+	if p.Statements[0] != `ALTER ROLE "dbtrail_db" WITH NOLOGIN REPLICATION PASSWORD <a generated password, not shown>;` || p.Statements[1] != pgSessionCheck ||
+		p.Statements[len(p.Statements)-1] != `ALTER ROLE "dbtrail_db" WITH LOGIN;` ||
 		slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "COMMENT") }) {
 		t.Errorf("rotate: %q", p.Statements)
 	}
@@ -933,11 +934,13 @@ func TestOwnLoginHidesThePassword(t *testing.T) {
 // be saving the password this click sent.
 func TestOwnLoginLostAnswer(t *testing.T) {
 	h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
-	shortTurnOn(t, 300*time.Millisecond)
+	old := ownLoginDeadline
+	ownLoginDeadline = 300 * time.Millisecond
+	t.Cleanup(func() { ownLoginDeadline = old })
 	oc.delay, oc.switchTo = time.Second, false
 	_, p, _ := h.ownPlan(t)
 	code, _, body := h.ownApply(t, planBody(p))
-	if code != http.StatusGatewayTimeout || !strings.Contains(body, "DBTrail may be using it now") || !strings.Contains(body, "still shows root") ||
+	if code != http.StatusGatewayTimeout || !strings.Contains(body, "DBTrail may be using it now") || !strings.Contains(body, "still shows root") || !strings.Contains(body, "within the 300ms") ||
 		strings.Contains(body, "no answer") {
 		t.Fatalf("%d %s", code, body)
 	}

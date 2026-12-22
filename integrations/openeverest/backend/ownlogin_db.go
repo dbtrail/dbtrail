@@ -740,6 +740,11 @@ func (p *pgAdmin) lock(_ context.Context, account string) (bool, error) {
 	return true, nil
 }
 
+// pgSessionCheck splits a rotation's statements: what comes before it is
+// committed, then no session may run as the role, then the rest runs. As a
+// line of the plan it is a comment of SQL.
+const pgSessionCheck = "-- commit; then the plugin stops if any session runs as this role, and goes on in a second transaction"
+
 // Errors of exec's lock: another session changes the account now, or the
 // role is not what the plan read.
 var (
@@ -747,10 +752,45 @@ var (
 	errOwnChanged  = errors.New("the role changed since the plan was read")
 )
 
-// exec runs the statements in one transaction that first takes the lock,
-// then reads the role again: what was read before the lock (inspect) must
-// still hold under it.
+// errOwnSessions: sessions run as the role, which the plugin did not open.
+// The role is left without LOGIN.
+type errOwnSessions struct{ n int }
+
+func (e errOwnSessions) Error() string { return fmt.Sprintf("%d session(s) run as the role", e.n) }
+
+// errOwnSecondStep: the first transaction of a rotation committed (the role
+// has the new password and no LOGIN) and the second failed.
+type errOwnSecondStep struct{ err error }
+
+func (e errOwnSecondStep) Error() string { return e.err.Error() }
+func (e errOwnSecondStep) Unwrap() error { return e.err }
+
+// exec runs the statements in transactions that first take the lock, then
+// read the role again: what was read before the lock (inspect) must still
+// hold under it. A rotation runs in two (pgSessionCheck): a role made by
+// someone else with the plugin's mark may have a session open already, which
+// a new password does not end and which the grants would reach.
 func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
+	first, rest, split := stmts, []string(nil), false
+	if i := slices.Index(stmts, pgSessionCheck); i >= 0 {
+		first, rest, split = stmts[:i], stmts[i+1:], true
+	}
+	if err := p.execTx(ctx, first, false); err != nil || !split {
+		return err
+	}
+	if err := p.execTx(ctx, rest, true); err != nil {
+		var s errOwnSessions
+		if errors.As(err, &s) {
+			return err
+		}
+		return errOwnSecondStep{err}
+	}
+	return nil
+}
+
+// execTx runs stmts in one transaction under the lock. With sessions, no
+// session may run as the role, before the statements and before the commit.
+func (p *pgAdmin) execTx(ctx context.Context, stmts []string, sessions bool) error {
 	tx, err := pgBegin(ctx, p.pg)
 	if err != nil {
 		return err
@@ -772,10 +812,35 @@ func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
 			return errOwnChanged
 		}
 	}
+	noSessions := func() error {
+		if !sessions || p.account == "" {
+			return nil
+		}
+		var n int
+		// A transaction keeps one snapshot of the statistics: drop it, for
+		// the second look to see sessions opened since the first.
+		if _, err := tx.Exec(ctx, "SELECT pg_catalog.pg_stat_clear_snapshot()"); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity a
+JOIN pg_catalog.pg_roles r ON r.oid = a.usesysid WHERE r.rolname = $1::pg_catalog.text`, p.account).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return errOwnSessions{n}
+		}
+		return nil
+	}
+	if err := noSessions(); err != nil {
+		return err
+	}
 	for _, q := range stmts {
 		if _, err := tx.Exec(ctx, strings.TrimSuffix(q, ";")); err != nil {
 			return err
 		}
+	}
+	if err := noSessions(); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

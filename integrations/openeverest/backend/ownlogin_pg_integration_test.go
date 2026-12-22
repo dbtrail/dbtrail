@@ -14,6 +14,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -275,4 +276,134 @@ func TestIntegrationPostgresThroughPgBouncer(t *testing.T) {
 		}
 		c.Close(ctx)
 	}
+}
+
+// A role made with the plugin's mark by someone who still has a session open
+// as it: the rotation takes LOGIN away, finds the session, grants nothing and
+// says so; once the session ends, the button finishes the change.
+func TestIntegrationPostgresRotateWithASessionOpen(t *testing.T) {
+	root, in := itPGRoundTwo(t)
+	ctx := itContext(t)
+	mark := "'" + pgOwnerPrefix + ownerOf(ownRef) + "'"
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS `+mark)
+	planted := *root
+	planted.Username, planted.Password = "dbtrail_db", "Planted-pass-12345"
+	cfg, err := pgConfig(&planted, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	rotate := func() (ownLoginPlan, ownFacts, string, error) {
+		t.Helper()
+		p, f := itPlan(t, ctx, admin, in, nil)
+		if p.Action != ownRotate {
+			t.Fatalf("%+v %+v", p, f)
+		}
+		pw, _ := generatePassword()
+		v, _ := scramVerifier(pw)
+		secret, _ := sqlLiteral(pw)
+		v, _ = sqlLiteral(v)
+		_, _ = admin.lock(ctx, p.Account)
+		return p, f, pw, admin.exec(ctx, ownStatements(p, ownRotate, secret, v))
+	}
+	p, _, _, err := rotate()
+	var open errOwnSessions
+	if !errors.As(err, &open) || open.n != 1 {
+		t.Fatalf("rotation with a session open: %v", err)
+	}
+	t.Log(ownExecError(err, ctx, p, root.Password, func(s string) string { return s }))
+	var n int
+	if err := spy.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Errorf("the open session reads a published table: %v", err)
+	}
+	var login bool
+	direct := itPGConn(t, root)
+	if err := direct.QueryRow(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&login); err != nil || login {
+		t.Errorf("LOGIN after the refusal: %t %v", login, err)
+	}
+	if _, err := pgx.ConnectConfig(ctx, cfg); err == nil {
+		t.Error("the old password still logs in")
+	}
+	spy.Close(ctx)
+	waitNoSessions(t, direct, "dbtrail_db")
+
+	// The button again: LOGIN, the grants, the new password.
+	p, f, pw, err := rotate()
+	if err != nil {
+		t.Fatalf("rotation once the session ended: %v", err)
+	}
+	if err := direct.QueryRow(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&login); err != nil || !login {
+		t.Errorf("no LOGIN after the rotation: %t %v", login, err)
+	}
+	ok := *root
+	ok.Username, ok.Password = p.Account, pw
+	if err := verifyLogin(ctx, &ok, true, p, f); err != nil {
+		t.Errorf("verify: %v", err)
+	}
+}
+
+// The second transaction fails: the role stays without LOGIN, and the
+// button finishes the change later.
+func TestIntegrationPostgresRotateSecondStepFails(t *testing.T) {
+	root, in := itPGRoundTwo(t)
+	ctx := itContext(t)
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	p, _ := itPlan(t, ctx, admin, in, nil)
+	stmts := ownStatements(p, ownRotate, "'Unused-pass-12345'", "'Unused-pass-12345'")
+	last := len(stmts) - 1
+	stmts = append(stmts[:last:last], `GRANT SELECT ON TABLE public.no_such_table TO "dbtrail_db";`, stmts[last])
+	_, _ = admin.lock(ctx, p.Account)
+	err = admin.exec(ctx, stmts)
+	var second errOwnSecondStep
+	if !errors.As(err, &second) {
+		t.Fatalf("%v", err)
+	}
+	if msg := ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error(); !strings.Contains(msg, "no LOGIN") {
+		t.Errorf("%s", msg)
+	}
+	var login bool
+	if err := itPGConn(t, root).QueryRow(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&login); err != nil || login {
+		t.Errorf("LOGIN after a failed second step: %t %v", login, err)
+	}
+	if p2, f2 := itPlan(t, ctx, admin, in, nil); p2.Action != ownRotate {
+		t.Errorf("the plan after a failed second step: %+v %+v", p2, f2)
+	}
+}
+
+func itPGConn(t *testing.T, conn *connection) *pgx.Conn {
+	t.Helper()
+	cfg, _ := pgConfig(conn, true)
+	c, err := pgx.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
+func waitNoSessions(t *testing.T, c *pgx.Conn, role string) {
+	t.Helper()
+	for range 50 {
+		var n int
+		_, _ = c.Exec(context.Background(), "SELECT pg_stat_clear_snapshot()")
+		if err := c.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity WHERE usename = $1", role).Scan(&n); err == nil && n == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("the session did not end")
 }
