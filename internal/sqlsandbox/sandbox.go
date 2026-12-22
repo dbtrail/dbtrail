@@ -230,6 +230,9 @@ type Job struct {
 	// port's SET time_zone and SET sql_select_limit). The zero value changes
 	// nothing.
 	Session Session
+	// Spatial is DuckDB's spatial extension for this statement (#3710). The
+	// zero value: the engine's own functions only.
+	Spatial SpatialExtension
 	// Limits override the Runner's defaults field by field.
 	Limits Limits
 }
@@ -2002,6 +2005,7 @@ func marshalJob(job Job, limits Limits, spill spillSpec, spool string, more bool
 		MaxResultBytes: limits.MaxResultBytes, TimeoutNS: int64(limits.Timeout),
 		SpillDir: spill.Dir, SpillMaxBytes: spill.MaxBytes, More: more,
 		SpoolDir: spool, SpoolMaxBytes: spoolMax(spool, limits),
+		SpatialFile: job.Spatial.File, SpatialUnavailable: job.Spatial.Unavailable,
 	})
 }
 
@@ -2302,6 +2306,7 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 	logJoinOrderByShapeNote(out)
 	logImpliedInFilters(out)
 	logSemijoinFilters(out)
+	logSpatialNote(out)
 	if out.Error != nil {
 		switch out.Error.Kind {
 		case errRefused:
@@ -2313,7 +2318,11 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 				slog.Info("sql on the copy: a statement run with its tables in a connected order failed in the engine",
 					"order", out.JoinOrderTables)
 			}
-			return Result{}, engineError(out, spill, noSpill)
+			qe := engineError(out, spill, noSpill)
+			if out.SpatialNote != "" {
+				qe.Message += "\n" + spatialHint
+			}
+			return Result{}, qe
 		case errTooLarge:
 			return Result{}, ErrResultTooLarge
 		case errJoinTooBig:
@@ -2779,9 +2788,9 @@ func (r *Runner) Close() {
 // that staying true).
 //
 // BINTRAIL_DUCKDB_EXTENSION_DIR is not kept either (#3683). A worker that is
-// to load an extension gets the folder resolved in this, the parent,
-// process (duckdbext.BaseDir with the engine's version and platform) and
-// passed in its request, never re-read from the environment here. HOME is
+// to load an extension gets its file found in this, the parent, process
+// (duckdbext.Probe) and passed in its request (Job.Spatial), never re-read
+// from the environment here. HOME is
 // kept but may already be the temporary folder duckdbutil.LoadHTTPFS moved
 // it to, which duckdbext refuses as an extension folder.
 func childEnv() []string {

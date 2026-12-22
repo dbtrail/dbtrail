@@ -2723,6 +2723,7 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		SQLMaxInFlight:    opts.SQLMaxInFlight,
 		// --sql-memory (#2210); "" keeps the sandbox default.
 		SQLLimits:        sqlsandbox.Limits{MemoryLimit: opts.SQLMemoryLimit},
+		SpatialProbe:     cli.ProbeSpatial,
 		SQLPortMaxRows:   opts.SQLPortMaxRows,
 		FlashbackNotice:  opts.SQLPortNotice,
 		RouterURL:        opts.RouterURL,

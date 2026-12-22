@@ -874,7 +874,8 @@ type StatusData struct {
 	// on the machine it runs on (#3683), or nil when the caller did not look:
 	// the console and the MCP status tool do not, because the file that
 	// matters is on the host that runs the copy, which need not be theirs.
-	// Informational only; nothing loads these extensions yet.
+	// Informational only. The console's SQL worker loads spatial for a
+	// statement that calls one of its ST_ functions (#3710).
 	Extensions []duckdbext.Result `json:"-"`
 }
 
@@ -1064,7 +1065,7 @@ func writeExtensions(w io.Writer, exts []duckdbext.Result) {
 	for _, e := range exts {
 		fmt.Fprintf(w, "  %s: %s\n", e.Name, e.Summary())
 	}
-	fmt.Fprintln(w, "  Nothing in this version loads them; listed for information only.")
+	fmt.Fprintln(w, "  The console's SQL page and the MCP sql tool load spatial for a statement that calls one of its ST_ functions.")
 }
 
 // writeBaselinesUnavailable renders a visible Baselines block when the

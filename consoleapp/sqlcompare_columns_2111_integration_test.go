@@ -39,7 +39,8 @@ type orderTable struct {
 // CREATE TABLE in the footer.
 func writeOrderSnapshot(t *testing.T, dir, schema string, tables []orderTable) {
 	t.Helper()
-	snap := time.Now().UTC().Add(-time.Minute).Format("2006-01-02T15-04-05Z")
+	at := time.Now().UTC().Add(-time.Minute)
+	snap := at.Format("2006-01-02T15-04-05Z")
 	for _, tb := range tables {
 		cols, err := baseline.ParseSchemaText(tb.ddl)
 		if err != nil {
@@ -47,7 +48,8 @@ func writeOrderSnapshot(t *testing.T, dir, schema string, tables []orderTable) {
 		}
 		cfg := baseline.WriterConfig{Compression: "none", RowGroupSize: 100}
 		if tb.footer {
-			cfg.Metadata = map[string]string{baseline.MetaKeyCreateTableSQL: tb.ddl}
+			cfg.Metadata = map[string]string{baseline.MetaKeyCreateTableSQL: tb.ddl,
+				baseline.MetaKeySnapshotTimestamp: at.Format(time.RFC3339)}
 		}
 		w, err := baseline.NewWriter(filepath.Join(dir, snap, schema, tb.name+".parquet"), cols, cfg)
 		if err != nil {

@@ -27,9 +27,9 @@
 // such a folder too), and the probe says so when the file is then missing
 // from the home folder.
 //
-// For whatever comes to LOAD an extension from here: set DuckDB's
-// extension_directory to BaseDir() for that load only, never as the
-// session's general extension folder. httpfs and the other extensions DuckDB
+// For whatever comes to LOAD an extension from here: load the file by its
+// full path, as the SQL worker does (LOAD '<Result.Path>'), and never set
+// DuckDB's extension_directory to BaseDir() as the session's extension folder. httpfs and the other extensions DuckDB
 // installs on its own would then be written to, and looked for in, a folder
 // that only root may change.
 //

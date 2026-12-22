@@ -60,7 +60,7 @@ func TestDoctorCommandReportsTheSpatialExtension(t *testing.T) {
 		}
 	}
 	if len(lines) != 1 || !strings.HasPrefix(lines[0], "- ") || !strings.Contains(lines[0], "not installed: looked for "+want+"; folder from the environment variable "+duckdbext.DirEnv) ||
-		!strings.Contains(lines[0], "for information only") {
+		!strings.Contains(lines[0], "a statement that calls one of its ST_ functions") {
 		t.Fatalf("spatial extension line: %q\n%s", lines, out)
 	}
 

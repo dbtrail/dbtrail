@@ -258,6 +258,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		Telemetry:     serveTelemetry{},
 		TelemetryFrom: cli.PreciseOrigin("BINTRAIL_TELEMETRY"),
 		SQLLimits:     sqlsandbox.Limits{MemoryLimit: sqlMemory},
+		SpatialProbe:  cli.ProbeSpatial,
 		// Settable in the web interface too when not given here (#2210).
 		SQLSettingsPath: sqlSettingsFilePath(serversPath),
 		SQLMemoryFrom:   sqlMemoryOrigin(cmd),
