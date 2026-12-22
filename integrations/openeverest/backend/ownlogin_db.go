@@ -185,6 +185,25 @@ func pgOwner(comment *string) string {
 // mysqlIdent quotes a MySQL identifier.
 func mysqlIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
+// mysqlGrantDB is a database name as a GRANT ... ON <db>.* takes it, quoted.
+// There _ and % match any character and any run of them, so shop_1 would
+// cover shopA1 too: unless literal, they are escaped with a backslash (and a
+// backslash with another), which is also the form
+// information_schema.SCHEMA_PRIVILEGES lists the grant in. literal is for a
+// MySQL with partial_revokes on, which reads the name as it is: escaped
+// there, the grant would name a database called shop\_1.
+func mysqlGrantDB(s string, literal bool) string {
+	if !literal {
+		s = mysqlGrantPattern(s)
+	}
+	return mysqlIdent(s)
+}
+
+// mysqlGrantPattern escapes the wildcards of a GRANT's database name.
+func mysqlGrantPattern(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `_`, `\_`, `%`, `\%`).Replace(s)
+}
+
 // pgTable is a published table.
 type pgTable struct{ schema, table string }
 
@@ -215,6 +234,9 @@ type ownFacts struct {
 	// tables and views of each recorded one, -1 for one that does not exist.
 	databases []string
 	tables    map[string]int
+	// literalDB: partial_revokes is on (MySQL 8.0.16 and later), so a
+	// GRANT's database name has no wildcards (mysqlGrantDB).
+	literalDB bool
 
 	// PostgreSQL: the database, whether the publication exists, its tables,
 	// and whether every role may connect to the database without a GRANT
@@ -251,7 +273,7 @@ func openAdmin(ctx context.Context, conn *connection, encrypt bool, family strin
 		if err != nil {
 			return nil, err
 		}
-		pg, err := pgx.ConnectConfig(ctx, cfg)
+		pg, err := pgConnect(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -374,6 +396,15 @@ func (m *mysqlAdmin) inspect(ctx context.Context, account string, schemas []stri
 		f.engine = "mariadb"
 		return f, nil
 	}
+	// Before the early return: the SQL shown to run by hand names the
+	// databases the same way.
+	if mysqlVersionAtLeast(f.version, 8, 0, 16) {
+		var on int
+		if err := m.c.QueryRowContext(ctx, "SELECT @@GLOBAL.partial_revokes").Scan(&on); err != nil {
+			return f, err
+		}
+		f.literalDB = on != 0
+	}
 	if f.marks = mysqlVersionAtLeast(f.version, 8, 0, 21); !f.marks {
 		return f, nil
 	}
@@ -424,10 +455,18 @@ func (m *mysqlAdmin) inspect(ctx context.Context, account string, schemas []stri
 			f.missing = append(f.missing, p+" ON *.* WITH GRANT OPTION")
 		}
 	}
+	// SCHEMA_PRIVILEGES lists a grant by its pattern, so the admin's own
+	// grant on a name is found under the form the new one is made with. A
+	// grant of the admin's on a wider pattern is not looked into: the plugin
+	// then shows the SQL instead.
 	for _, s := range schemas {
+		key := s
+		if !f.literalDB {
+			key = mysqlGrantPattern(s)
+		}
 		for _, p := range mysqlSchemaGrants {
-			if !global[p] && !onSchema[s][p] {
-				f.missing = append(f.missing, p+" ON "+mysqlIdent(s)+".* WITH GRANT OPTION")
+			if !global[p] && !onSchema[key][p] {
+				f.missing = append(f.missing, p+" ON "+mysqlGrantDB(s, f.literalDB)+".* WITH GRANT OPTION")
 			}
 		}
 	}
@@ -498,9 +537,13 @@ func (p *pgAdmin) inspect(ctx context.Context, account string, _ []string, publi
 	f := ownFacts{engine: familyPostgres, marks: true}
 	var num int
 	var super, createRole, replication bool
-	if err := p.pg.QueryRow(ctx, `SELECT current_user, current_setting('server_version'), current_setting('server_version_num')::int,
-       r.rolsuper, r.rolcreaterole, r.rolreplication, current_database()
-FROM pg_roles r WHERE r.rolname = current_user`).Scan(&f.admin, &f.version, &num, &super, &createRole, &replication, &f.database); err != nil {
+	// Every name is qualified, on top of the pinned search_path (pgConnect),
+	// and privileges are asked by oid: by name, a schema the admin may not
+	// use is an error instead of an answer.
+	if err := p.pg.QueryRow(ctx, `SELECT CURRENT_USER::pg_catalog.text, pg_catalog.current_setting('server_version'),
+       pg_catalog.current_setting('server_version_num')::pg_catalog.int4,
+       r.rolsuper, r.rolcreaterole, r.rolreplication, pg_catalog.current_database()::pg_catalog.text
+FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER`).Scan(&f.admin, &f.version, &num, &super, &createRole, &replication, &f.database); err != nil {
 		return f, err
 	}
 	switch {
@@ -517,27 +560,29 @@ FROM pg_roles r WHERE r.rolname = current_user`).Scan(&f.admin, &f.version, &num
 		}
 	}
 
-	if err := p.pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", publication).Scan(&f.pubExists); err != nil {
+	if err := p.pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = $1::pg_catalog.text)", publication).Scan(&f.pubExists); err != nil {
 		return f, err
 	}
 	if f.pubExists {
-		rows, err := p.pg.Query(ctx, `SELECT schemaname, tablename,
-       has_table_privilege(format('%I.%I', schemaname, tablename), 'SELECT WITH GRANT OPTION')
-FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1, 2`, publication)
+		rows, err := p.pg.Query(ctx, pgPublishedTables+`, pg_catalog.has_table_privilege(c.oid, 'SELECT WITH GRANT OPTION'),
+       pg_catalog.has_schema_privilege(n.oid, 'USAGE WITH GRANT OPTION'))`+pgPublishedFrom, publication)
 		if err != nil {
 			return f, err
 		}
-		var noGrant []string
+		var noGrant, noUsage []string
 		for rows.Next() {
 			var t pgTable
-			var ok bool
-			if err := rows.Scan(&t.schema, &t.table, &ok); err != nil {
+			var sel, usage bool
+			if err := rows.Scan(&t.schema, &t.table, &sel, &usage); err != nil {
 				rows.Close()
 				return f, err
 			}
 			f.published = append(f.published, t)
-			if !ok {
+			if !sel {
 				noGrant = append(noGrant, t.quoted())
+			}
+			if !usage && !slices.Contains(noUsage, t.schema) {
+				noUsage = append(noUsage, t.schema)
 			}
 		}
 		rows.Close()
@@ -547,19 +592,13 @@ FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1, 2`, publication)
 		if len(noGrant) > 0 {
 			f.missing = append(f.missing, fmt.Sprintf("SELECT WITH GRANT OPTION on %d published table(s), such as %s", len(noGrant), noGrant[0]))
 		}
-		for _, s := range pgSchemas(f.published) {
-			var ok bool
-			if err := p.pg.QueryRow(ctx, "SELECT has_schema_privilege($1::text, 'USAGE WITH GRANT OPTION')", s).Scan(&ok); err != nil {
-				return f, err
-			}
-			if !ok {
-				f.missing = append(f.missing, "USAGE WITH GRANT OPTION on schema "+pgIdent(s))
-			}
+		for _, s := range noUsage {
+			f.missing = append(f.missing, "USAGE WITH GRANT OPTION on schema "+pgIdent(s))
 		}
 	}
-	if err := p.pg.QueryRow(ctx, `SELECT has_database_privilege(current_database(), 'CONNECT WITH GRANT OPTION'),
-       d.datacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(d.datacl) a WHERE a.grantee = 0 AND a.privilege_type = 'CONNECT')
-FROM pg_database d WHERE d.datname = current_database()`).Scan(&f.grantConnect, &f.publicCanUse); err != nil {
+	if err := p.pg.QueryRow(ctx, `SELECT pg_catalog.has_database_privilege(d.oid, 'CONNECT WITH GRANT OPTION'),
+       d.datacl IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(d.datacl) a WHERE a.grantee = 0 AND a.privilege_type = 'CONNECT')
+FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()`).Scan(&f.grantConnect, &f.publicCanUse); err != nil {
 		return f, err
 	}
 	if !f.grantConnect && !f.publicCanUse {
@@ -567,8 +606,8 @@ FROM pg_database d WHERE d.datname = current_database()`).Scan(&f.grantConnect, 
 	}
 
 	var comment *string
-	err := p.pg.QueryRow(ctx, `SELECT shobj_description(oid, 'pg_authid'), pg_has_role(current_user, oid, 'MEMBER WITH ADMIN OPTION')
-FROM pg_roles WHERE rolname = $1`, account).Scan(&comment, &f.mayAlter)
+	err := p.pg.QueryRow(ctx, `SELECT pg_catalog.shobj_description(oid, 'pg_authid'), pg_catalog.pg_has_role(CURRENT_USER, oid, 'MEMBER WITH ADMIN OPTION')
+FROM pg_catalog.pg_roles WHERE rolname = $1::pg_catalog.text`, account).Scan(&comment, &f.mayAlter)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 	case err != nil:
@@ -579,6 +618,19 @@ FROM pg_roles WHERE rolname = $1`, account).Scan(&comment, &f.mayAlter)
 	}
 	return f, nil
 }
+
+// pgPublishedTables and pgPublishedFrom frame a query of a publication's
+// tables, $1, with their oids at hand: the caller adds its own columns
+// between them.
+const (
+	pgPublishedTables = `SELECT pt.schemaname::pg_catalog.text, pt.tablename::pg_catalog.text`
+	pgPublishedFrom   = `
+FROM pg_catalog.pg_publication_tables pt
+JOIN pg_catalog.pg_namespace n ON n.nspname = pt.schemaname
+JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
+WHERE pt.pubname = $1::pg_catalog.text
+ORDER BY 1, 2`
+)
 
 // pgSchemas are the schemas of tables, in order, once each.
 func pgSchemas(tables []pgTable) []string {
@@ -593,7 +645,7 @@ func pgSchemas(tables []pgTable) []string {
 
 func (p *pgAdmin) lock(ctx context.Context, account string) (bool, error) {
 	var got bool
-	if err := p.pg.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext($1::text))", lockName(account)).Scan(&got); err != nil {
+	if err := p.pg.QueryRow(ctx, "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtext($1::pg_catalog.text))", lockName(account)).Scan(&got); err != nil {
 		return false, err
 	}
 	return got, nil
@@ -734,9 +786,13 @@ func verifyMySQL(ctx context.Context, conn *connection, encrypt bool, p ownLogin
 		return err
 	}
 	for _, s := range p.Schemas {
+		key := s // SCHEMA_PRIVILEGES lists the grant's pattern
+		if !p.literalDB {
+			key = mysqlGrantPattern(s)
+		}
 		for _, priv := range mysqlSchemaGrants {
-			if !onSchema[s][priv] {
-				miss = append(miss, priv+" ON "+mysqlIdent(s)+".*")
+			if !onSchema[key][priv] {
+				miss = append(miss, priv+" ON "+mysqlGrantDB(s, p.literalDB)+".*")
 			}
 		}
 		// A database with tables the session does not see is one it cannot
@@ -762,7 +818,7 @@ func verifyPostgres(ctx context.Context, conn *connection, encrypt bool, p ownLo
 	if err != nil {
 		return err
 	}
-	pg, err := pgx.ConnectConfig(ctx, cfg)
+	pg, err := pgConnect(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -773,7 +829,7 @@ func verifyPostgres(ctx context.Context, conn *connection, encrypt bool, p ownLo
 	}()
 	var current string
 	var replication, canLogin bool
-	if err := pg.QueryRow(ctx, "SELECT current_user, rolreplication, rolcanlogin FROM pg_roles WHERE rolname = current_user").Scan(&current, &replication, &canLogin); err != nil {
+	if err := pg.QueryRow(ctx, "SELECT CURRENT_USER::pg_catalog.text, rolreplication, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER").Scan(&current, &replication, &canLogin); err != nil {
 		return err
 	}
 	var miss missingGrants
@@ -788,20 +844,20 @@ func verifyPostgres(ctx context.Context, conn *connection, encrypt bool, p ownLo
 	}
 	// Connected, so CONNECT is there. The tables as the server judges them
 	// for this session, with every role it belongs to.
-	rows, err := pg.Query(ctx, `SELECT format('%I.%I', schemaname, tablename),
-       has_schema_privilege(schemaname, 'USAGE'), has_table_privilege(format('%I.%I', schemaname, tablename), 'SELECT')
-FROM pg_publication_tables WHERE pubname = $1 ORDER BY 1`, p.Publication)
+	rows, err := pg.Query(ctx, pgPublishedTables+`, pg_catalog.has_schema_privilege(n.oid, 'USAGE'),
+       pg_catalog.has_table_privilege(c.oid, 'SELECT')`+pgPublishedFrom, p.Publication)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	seen := 0
 	for rows.Next() {
-		var name string
+		var t pgTable
 		var usage, sel bool
-		if err := rows.Scan(&name, &usage, &sel); err != nil {
+		if err := rows.Scan(&t.schema, &t.table, &usage, &sel); err != nil {
 			return err
 		}
+		name := t.quoted()
 		seen++
 		switch {
 		case !usage:

@@ -202,7 +202,7 @@ func TestBuildOwnPlanMySQL(t *testing.T) {
 		"CREATE USER 'dbtrail_db'@'%' IDENTIFIED BY <a generated password, not shown> ATTRIBUTE '{\"dbtrail_openeverest\":\"main/ns/db\"}';",
 		"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'dbtrail_db'@'%';",
 		"GRANT SELECT, SHOW VIEW ON `shop`.* TO 'dbtrail_db'@'%';",
-		"GRANT SELECT, SHOW VIEW ON `a_b`.* TO 'dbtrail_db'@'%';",
+		"GRANT SELECT, SHOW VIEW ON `a\\_b`.* TO 'dbtrail_db'@'%';",
 		"GRANT SELECT, SHOW VIEW ON `empty`.* TO 'dbtrail_db'@'%';",
 		"GRANT SELECT, SHOW VIEW ON `later`.* TO 'dbtrail_db'@'%';",
 		"GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO 'dbtrail_db'@'%';",
@@ -212,7 +212,7 @@ func TestBuildOwnPlanMySQL(t *testing.T) {
 	}
 	notes := strings.Join(p.Notes, "\n")
 	for _, s := range []string{"'dbtrail_db'@'%': it may log in from any address", "root now. That account is not changed",
-		"later does not exist yet", "empty has no tables yet", "_ and % in a database name", "shop, a_b, empty, later"} {
+		"later does not exist yet", "empty has no tables yet", `the grants write them as \_ and \%`, "shop, a_b, empty, later"} {
 		if !strings.Contains(notes, s) {
 			t.Errorf("notes lack %q:\n%s", s, notes)
 		}
@@ -966,5 +966,78 @@ func TestOwnLoginConcurrent(t *testing.T) {
 	}
 	if len(oc.logins) != 1 {
 		t.Errorf("%d changes of login", len(oc.logins))
+	}
+}
+
+func TestMySQLGrantDB(t *testing.T) {
+	for _, c := range []struct {
+		in      string
+		literal bool
+		want    string
+	}{
+		{"shop", false, "`shop`"},
+		{"shop_1", false, "`shop\\_1`"},
+		{"a%b", false, "`a\\%b`"},
+		{`a\b`, false, "`a\\\\b`"},
+		{`a\_b`, false, "`a\\\\\\_b`"},
+		{"we`ird_x", false, "`we``ird\\_x`"},
+		{"", false, "``"},
+		{"shop_1", true, "`shop_1`"},
+		{"a%b", true, "`a%b`"},
+	} {
+		if got := mysqlGrantDB(c.in, c.literal); got != c.want {
+			t.Errorf("mysqlGrantDB(%q, %t) = %s, want %s", c.in, c.literal, got, c.want)
+		}
+	}
+}
+
+// The grants name each database alone, in every SQL the plugin runs or
+// shows; with partial_revokes on, the server reads the name as it is.
+func TestOwnPlanGrantsOneDatabaseEach(t *testing.T) {
+	in := mysqlPlanInput()
+	in.srv.Schemas = "shop_1,a%b"
+	in.facts.tables = map[string]int{"shop_1": 1, "a%b": 1}
+	in.facts.databases = []string{"a%b", "shop_1"}
+	p := buildOwnPlan(in)
+	if !slices.Contains(p.Statements, "GRANT SELECT, SHOW VIEW ON `shop\\_1`.* TO 'dbtrail_db'@'%';") ||
+		!slices.Contains(p.Statements, "GRANT SELECT, SHOW VIEW ON `a\\%b`.* TO 'dbtrail_db'@'%';") {
+		t.Errorf("escaped: %q", p.Statements)
+	}
+	lit := in
+	lit.facts.literalDB = true
+	pl := buildOwnPlan(lit)
+	if !slices.Contains(pl.Statements, "GRANT SELECT, SHOW VIEW ON `shop_1`.* TO 'dbtrail_db'@'%';") || strings.Contains(strings.Join(pl.Notes, " "), `\_`) {
+		t.Errorf("partial_revokes on: %q %q", pl.Statements, pl.Notes)
+	}
+	if pl.Hash == p.Hash {
+		t.Error("the hash does not tell the two apart")
+	}
+	maria := in
+	maria.facts.engine, maria.facts.version, maria.facts.marks = "mariadb", "11.4.2-MariaDB", false
+	pm := buildOwnPlan(maria)
+	if pm.Action != ownManual || !slices.Contains(pm.Statements, "GRANT SELECT, SHOW VIEW ON `shop\\_1`.* TO 'dbtrail_db'@'%';") {
+		t.Errorf("manual: %+v", pm)
+	}
+}
+
+// Every PostgreSQL function and catalog the plugin's queries name is
+// pg_catalog's, written out: the pinned search_path (pgConnect) is one belt,
+// and this the other. It reads the package's source, so a new query is
+// covered too.
+func TestPostgresQueriesQualifyTheCatalog(t *testing.T) {
+	bare := regexp.MustCompile(`(^|[^._a-z])(format|has_\w+_privilege|pg_has_role|shobj_description|current_setting|current_database|set_config|aclexplode|hashtext|pg_try_advisory_lock|count)\(|(FROM|JOIN)\s+pg_\w+($|[^.\w])`)
+	for _, file := range []string{"checks.go", "ownlogin_db.go"} {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(src), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "//") || strings.Contains(line, "information_schema") {
+				continue // comments, and MySQL's catalog
+			}
+			if m := bare.FindString(line); m != "" {
+				t.Errorf("%s:%d: %q is not qualified with pg_catalog.: %s", file, i+1, m, strings.TrimSpace(line))
+			}
+		}
 	}
 }

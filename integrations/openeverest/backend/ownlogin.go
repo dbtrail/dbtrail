@@ -97,6 +97,9 @@ type ownLoginPlan struct {
 	ref              instanceRef
 	published        []pgTable
 	grantConnect     bool
+	// literalDB: the MySQL server reads _ and % in a GRANT's database name
+	// as themselves (partial_revokes on), so mysqlGrantDB leaves them.
+	literalDB bool
 }
 
 // ownPlanInput is everything a plan is made from.
@@ -154,7 +157,7 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 	p := ownLoginPlan{
 		Engine: engineName(in.family, f), Server: in.srv.Name, CurrentUser: in.srv.SourceUser,
 		Account: ownAccountName(in.ref.name, in.family),
-		family:  in.family, serverID: in.srv.ID, ref: in.ref,
+		family:  in.family, serverID: in.srv.ID, ref: in.ref, literalDB: f.literalDB,
 	}
 	pg := in.family == familyPostgres
 	word := "account"
@@ -318,7 +321,7 @@ func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
 	// The web interface's lines (grantBlocks in internal/console/assets/app.js).
 	out = append(out, "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO "+acct+";")
 	for _, s := range p.Schemas {
-		out = append(out, "GRANT SELECT, SHOW VIEW ON "+mysqlIdent(s)+".* TO "+acct+";")
+		out = append(out, "GRANT SELECT, SHOW VIEW ON "+mysqlGrantDB(s, p.literalDB)+".* TO "+acct+";")
 	}
 	if p.Engine == "MariaDB" {
 		out = append(out, "GRANT RELOAD, PROCESS ON *.* TO "+acct+";")
@@ -362,8 +365,8 @@ func ownNotes(p ownLoginPlan, action string, f ownFacts) []string {
 				n = append(n, fmt.Sprintf("The database %s has no tables yet.", s))
 			}
 		}
-		if slices.ContainsFunc(p.Schemas, func(s string) bool { return strings.ContainsAny(s, "_%") }) {
-			n = append(n, "In a GRANT, _ and % in a database name match any character: a name with one also covers databases named alike.")
+		if !p.literalDB && slices.ContainsFunc(p.Schemas, func(s string) bool { return strings.ContainsAny(s, "_%") }) {
+			n = append(n, `In a GRANT, _ and % in a database name match any character, so the grants write them as \_ and \%: each covers the one database it names.`)
 		}
 	}
 	n = append(n, fmt.Sprintf("Before DBTrail is told, the plugin logs in as %s and checks these grants. DBTrail then runs its own checks with it; if one fails, DBTrail keeps %s.", p.Account, p.CurrentUser))

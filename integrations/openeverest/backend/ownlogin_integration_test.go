@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"slices"
@@ -383,7 +384,7 @@ END $$`,
 	itPG(t, root, `REVOKE SELECT ON public.orders FROM dbtrail_db`, `ALTER ROLE dbtrail_db NOREPLICATION`)
 	var miss missingGrants
 	err = verifyLogin(ctx, &login, true, p2, f2)
-	if !errors.As(err, &miss) || !slices.Contains(miss, "REPLICATION") || !slices.Contains(miss, "SELECT on public.orders") {
+	if !errors.As(err, &miss) || !slices.Contains(miss, "REPLICATION") || !slices.Contains(miss, `SELECT on "public"."orders"`) {
 		t.Errorf("verify after a revoke: %v", err)
 	}
 	t.Logf("verification after a revoke: %v", err)
@@ -444,5 +445,129 @@ END $$`,
 	defer pg.Close(ctx)
 	if err := pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'bintrail_pub')").Scan(&exists); err != nil || exists {
 		t.Errorf("the plugin created a publication: %t %v", exists, err)
+	}
+}
+
+// A database name with _ in it: the grant covers that database and no other
+// it would match as a pattern, with partial_revokes off and on.
+func TestIntegrationOwnLoginMySQLWildcards(t *testing.T) {
+	root := itServer(t, "OE_TEST_MYSQL", "root", "OE_TEST_MYSQL_PASSWORD", "")
+	ctx := itContext(t)
+	t.Cleanup(func() { itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'%'", "SET GLOBAL partial_revokes = OFF") })
+	itMySQL(t, root, "SET GLOBAL partial_revokes = OFF",
+		"DROP DATABASE IF EXISTS shop_1", "DROP DATABASE IF EXISTS shopA1",
+		"CREATE DATABASE shop_1", "CREATE TABLE shop_1.t (id INT PRIMARY KEY)",
+		"CREATE DATABASE shopA1", "CREATE TABLE shopA1.t (id INT PRIMARY KEY)")
+	srv := dbtrailServer{ID: "srv1", Name: "db.ns", HasSource: true, SourceHost: "db-haproxy.ns.svc", SourcePort: "3306",
+		SourceUser: "root", Schemas: "shop_1", SSLMode: "required"}
+	in := ownPlanInput{ref: ownRef, family: familyMySQL, srv: srv, servers: []dbtrailServer{srv}, publishedUser: "root"}
+	for _, partial := range []bool{false, true} {
+		itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'%'")
+		if partial {
+			itMySQL(t, root, "SET GLOBAL partial_revokes = ON")
+		}
+		admin, err := openAdmin(ctx, root, true, familyMySQL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, f := itPlan(t, ctx, admin, in, []string{"shop_1"})
+		itLogPlan(t, fmt.Sprintf("MySQL plan, a database named shop_1, partial_revokes %t", partial), p)
+		if p.Action != ownCreate || f.literalDB != partial {
+			t.Fatalf("partial_revokes %t: %+v %+v", partial, p, f)
+		}
+		pw, _ := generatePassword()
+		secret, _ := sqlLiteral(pw)
+		if err := admin.exec(ctx, ownStatements(p, ownCreate, secret, "")); err != nil {
+			t.Fatal(err)
+		}
+		admin.close()
+		login := *root
+		login.Username, login.Password = p.Account, pw
+		if err := verifyLogin(ctx, &login, true, p, f); err != nil {
+			t.Errorf("partial_revokes %t: verify: %v", partial, err)
+		}
+		db, _, err := openMySQL(&login, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, "SELECT COUNT(*) FROM shop_1.t"); err != nil {
+			t.Errorf("partial_revokes %t: the recorded database: %v", partial, err)
+		}
+		if _, err := db.ExecContext(ctx, "SELECT COUNT(*) FROM shopA1.t"); err == nil {
+			t.Errorf("partial_revokes %t: the account reads shopA1, a database it was not granted", partial)
+		}
+		db.Close()
+	}
+}
+
+// A function planted in a schema a user of the database may create in, that
+// a query would pick over pg_catalog's for its argument types, never runs in
+// the plugin's sessions.
+func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
+	root := itServer(t, "OE_TEST_PG", "postgres", "OE_TEST_PG_PASSWORD", "shop")
+	ctx := itContext(t)
+	planted := []string{"format(text, name, name)", "has_table_privilege(text, text)", "has_schema_privilege(name, text)"}
+	drop := func() {
+		for _, f := range planted {
+			itPG(t, root, "DROP FUNCTION IF EXISTS public."+f)
+		}
+	}
+	drop()
+	t.Cleanup(drop)
+	itPG(t, root, `DROP PUBLICATION IF EXISTS planted_pub`, `CREATE TABLE IF NOT EXISTS public.orders (id int PRIMARY KEY)`,
+		`CREATE PUBLICATION planted_pub FOR TABLE public.orders`)
+	t.Cleanup(func() { itPG(t, root, `DROP PUBLICATION IF EXISTS planted_pub`) })
+	body := ` LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'a planted function ran'; END $$`
+	itPG(t, root,
+		`CREATE FUNCTION public.format(text, name, name) RETURNS text`+body,
+		`CREATE FUNCTION public.has_table_privilege(text, text) RETURNS boolean`+body,
+		`CREATE FUNCTION public.has_schema_privilege(name, text) RETURNS boolean`+body)
+
+	cfg, err := pgConfig(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, err := pgConnect(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	if err := pg.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path != pgSearchPath {
+		t.Errorf("search_path %q, %v", path, err)
+	}
+	// The plant works: outside the plugin's sessions, it runs.
+	plain, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s string
+	if err := plain.QueryRow(ctx, "SELECT format('%I.%I', schemaname, tablename) FROM pg_publication_tables WHERE pubname = 'planted_pub'").Scan(&s); err == nil ||
+		!strings.Contains(err.Error(), "a planted function ran") {
+		t.Errorf("the planted function did not run where it should: %q %v", s, err)
+	}
+	plain.Close(ctx)
+	pg.Close(ctx)
+
+	if _, err := probePostgres(ctx, root, "planted_pub", true); err != nil {
+		t.Errorf("checks: %v", err)
+	}
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	f, err := admin.inspect(ctx, "dbtrail_planted", nil, "planted_pub")
+	if err != nil || len(f.published) != 1 {
+		t.Errorf("inspect: %+v %v", f, err)
+	}
+	if _, err := admin.lock(ctx, "dbtrail_planted"); err != nil {
+		t.Errorf("lock: %v", err)
+	}
+	p := ownLoginPlan{Account: "postgres", Publication: "planted_pub"}
+	if err := verifyLogin(ctx, root, true, p, f); err != nil {
+		var miss missingGrants
+		if !errors.As(err, &miss) {
+			t.Errorf("verify: %v", err)
+		}
 	}
 }
