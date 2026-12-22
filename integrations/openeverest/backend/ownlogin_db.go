@@ -697,14 +697,11 @@ type pgSenders struct{ n, unseen int }
 func (s pgSenders) any() bool { return s.n > 0 || s.unseen > 0 }
 
 // pgStreaming counts the sessions logged in as the role of oid (0: none), or
-// as a role dropped since, that are replication connections or may be. A
-// transaction keeps one snapshot of the statistics: it is dropped first, for
-// a second look to see what started since the first.
+// as a role dropped since, that are replication connections or may be. Each
+// look is the first read of the statistics in its transaction, so it sees
+// them as they are then.
 func pgStreaming(ctx context.Context, q pgx.Tx, oid uint32) (pgSenders, error) {
 	var s pgSenders
-	if _, err := q.Exec(ctx, "SELECT pg_catalog.pg_stat_clear_snapshot()"); err != nil {
-		return s, err
-	}
 	err := q.QueryRow(ctx, `SELECT pg_catalog.count(*) FILTER (WHERE a.backend_type = 'walsender'),
        pg_catalog.count(*) FILTER (WHERE a.backend_type IS NULL)
 FROM pg_catalog.pg_stat_activity a
@@ -803,6 +800,7 @@ func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
 			return err
 		}
 	}
+	pgBeforeCommit()
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -1063,3 +1061,7 @@ func mysqlGalera(ctx context.Context, c *sql.Conn) (bool, error) {
 	}
 	return galera, rows.Err()
 }
+
+// pgBeforeCommit runs in exec just before the commit; a test opens a
+// replication connection there, as one could while the change runs.
+var pgBeforeCommit = func() {}

@@ -523,3 +523,51 @@ func itPGConn(t *testing.T, conn *connection) *pgx.Conn {
 func itPGDropRole(role string) string {
 	return `DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = '` + role + `') THEN EXECUTE 'DROP OWNED BY ` + role + `'; EXECUTE 'DROP ROLE ` + role + `'; END IF; END $$`
 }
+
+// A replication connection that logs in as the old role while the change
+// runs, before the commit, is found after it.
+func TestIntegrationPostgresStreamingDuringTheChange(t *testing.T) {
+	root, in := itPGRoundTwo(t)
+	ctx := itContext(t)
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN REPLICATION PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+	planted := *root
+	planted.Username, planted.Password = "dbtrail_db", "Planted-pass-12345"
+	cfg := itPGConfig(t, &planted)
+	cfg.RuntimeParams["replication"] = "database"
+	var walsender *pgconn.PgConn
+	var connectErr error
+	pgBeforeCommit = func() {
+		c, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		walsender, connectErr = pgconn.ConnectConfig(c, &cfg.Config)
+	}
+	t.Cleanup(func() {
+		pgBeforeCommit = func() {}
+		if walsender != nil {
+			_ = walsender.Close(context.Background())
+		}
+		waitNoOrphans(t, root)
+	})
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	p, _, _, err := itPGReplace(t, ctx, admin, in)
+	if connectErr != nil {
+		t.Fatalf("a replication connection could not log in during the change: %v", connectErr)
+	}
+	var s errOwnStreaming
+	if !errors.As(err, &s) || s.senders.n != 1 || s.err != nil {
+		t.Fatalf("exec with a replication connection opened during the change: %v", err)
+	}
+	msg := ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error()
+	t.Log(msg)
+	if !strings.Contains(msg, "replaced the role dbtrail_db") || !strings.Contains(msg, "1 replication connection(s) are logged in") {
+		t.Errorf("%s", msg)
+	}
+	// The next plan refuses until it ends.
+	if p2, f2 := itPlan(t, ctx, admin, in, nil); p2.Action != ownRefused || f2.senders.n != 1 {
+		t.Errorf("the next plan: %+v %+v", p2, f2)
+	}
+}
