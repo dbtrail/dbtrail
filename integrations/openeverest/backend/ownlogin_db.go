@@ -246,14 +246,18 @@ type ownFacts struct {
 	published    []pgTable
 	publicCanUse bool
 	grantConnect bool
+	// unsafe: on PostgreSQL, what makes the existing role more than the
+	// plugin makes (pgRoleOf), so that its mark alone does not make it the
+	// plugin's.
+	unsafe []string
 }
 
 // adminSession is a session of the account OpenEverest publishes, held for
 // a whole click: the lock it takes lasts as long as the session.
 type adminSession interface {
 	inspect(ctx context.Context, account string, schemas []string, publication string) (ownFacts, error)
-	// lock takes the lock of account's change in the database, false when
-	// another session holds it.
+	// lock takes, or names for exec to take, the lock of account's change in
+	// the database: false when another session holds it.
 	lock(ctx context.Context, account string) (bool, error)
 	// exec runs the statements in order, inside one transaction where the
 	// engine has transactional DDL (PostgreSQL).
@@ -508,12 +512,29 @@ func (m *mysqlAdmin) inspect(ctx context.Context, account string, schemas []stri
 	return f, nil
 }
 
+// lock takes GET_LOCK for the session, except on a Galera cluster (Percona
+// XtraDB Cluster, wsrep_on): there, with pxc_strict_mode at its default
+// (ENFORCING), the server refuses GET_LOCK, and where it allows it the lock
+// holds on one node only. The plugin then relies on its own one click at a
+// time per instance (turnOns), which holds since its chart runs one pod.
 func (m *mysqlAdmin) lock(ctx context.Context, account string) (bool, error) {
+	var name, value string
+	err := m.c.QueryRowContext(ctx, "SHOW GLOBAL VARIABLES LIKE 'wsrep_on'").Scan(&name, &value)
+	switch {
+	case err == nil && strings.EqualFold(value, "ON"):
+		return true, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return false, err
+	}
 	var got sql.NullInt64
 	if err := m.c.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", lockName(account)).Scan(&got); err != nil {
 		return false, err
 	}
-	return got.Valid && got.Int64 == 1, nil
+	if !got.Valid {
+		// NULL: an error of the server's, not another holder.
+		return false, errors.New("GET_LOCK returned NULL, an error of the server's")
+	}
+	return got.Int64 == 1, nil
 }
 
 func (m *mysqlAdmin) exec(ctx context.Context, stmts []string) error {
@@ -525,7 +546,12 @@ func (m *mysqlAdmin) exec(ctx context.Context, stmts []string) error {
 	return nil
 }
 
-type pgAdmin struct{ pg *pgx.Conn }
+// pgAdmin is the admin session on PostgreSQL. account is the account lock
+// named, and seen the role as inspect read it (pgRole.key).
+type pgAdmin struct {
+	pg            *pgx.Conn
+	account, seen string
+}
 
 func (p *pgAdmin) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -535,12 +561,17 @@ func (p *pgAdmin) close() {
 
 func (p *pgAdmin) inspect(ctx context.Context, account string, _ []string, publication string) (ownFacts, error) {
 	f := ownFacts{engine: familyPostgres, marks: true}
+	tx, err := pgBegin(ctx, p.pg)
+	if err != nil {
+		return f, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
 	var num int
 	var super, createRole, replication bool
-	// Every name is qualified, on top of the pinned search_path (pgConnect),
+	// Every name is qualified, on top of the pinned search_path (pgBegin),
 	// and privileges are asked by oid: by name, a schema the admin may not
 	// use is an error instead of an answer.
-	if err := p.pg.QueryRow(ctx, `SELECT CURRENT_USER::pg_catalog.text, pg_catalog.current_setting('server_version'),
+	if err := tx.QueryRow(ctx, `SELECT CURRENT_USER::pg_catalog.text, pg_catalog.current_setting('server_version'),
        pg_catalog.current_setting('server_version_num')::pg_catalog.int4,
        r.rolsuper, r.rolcreaterole, r.rolreplication, pg_catalog.current_database()::pg_catalog.text
 FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER`).Scan(&f.admin, &f.version, &num, &super, &createRole, &replication, &f.database); err != nil {
@@ -560,11 +591,11 @@ FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER`).Scan(&f.admin, &f.ve
 		}
 	}
 
-	if err := p.pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = $1::pg_catalog.text)", publication).Scan(&f.pubExists); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = $1::pg_catalog.text)", publication).Scan(&f.pubExists); err != nil {
 		return f, err
 	}
 	if f.pubExists {
-		rows, err := p.pg.Query(ctx, pgPublishedTables+`, pg_catalog.has_table_privilege(c.oid, 'SELECT WITH GRANT OPTION'),
+		rows, err := tx.Query(ctx, pgPublishedTables+`, pg_catalog.has_table_privilege(c.oid, 'SELECT WITH GRANT OPTION'),
        pg_catalog.has_schema_privilege(n.oid, 'USAGE WITH GRANT OPTION')`+pgPublishedFrom, publication)
 		if err != nil {
 			return f, err
@@ -596,7 +627,7 @@ FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER`).Scan(&f.admin, &f.ve
 			f.missing = append(f.missing, "USAGE WITH GRANT OPTION on schema "+pgIdent(s))
 		}
 	}
-	if err := p.pg.QueryRow(ctx, `SELECT pg_catalog.has_database_privilege(d.oid, 'CONNECT WITH GRANT OPTION'),
+	if err := tx.QueryRow(ctx, `SELECT pg_catalog.has_database_privilege(d.oid, 'CONNECT WITH GRANT OPTION'),
        d.datacl IS NULL OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(d.datacl) a WHERE a.grantee = 0 AND a.privilege_type = 'CONNECT')
 FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()`).Scan(&f.grantConnect, &f.publicCanUse); err != nil {
 		return f, err
@@ -605,18 +636,74 @@ FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()`).
 		f.missing = append(f.missing, "CONNECT WITH GRANT OPTION on database "+pgIdent(f.database))
 	}
 
+	role, err := pgRoleOf(ctx, tx, account)
+	if err != nil {
+		return f, err
+	}
+	f.exists, f.owner, f.mayAlter, f.unsafe = role.exists, role.owner, role.mayAlter, role.unsafe
+	p.seen = role.key()
+	return f, nil
+}
+
+// pgRole is what the plugin reads of the role it would create or change.
+type pgRole struct {
+	exists   bool
+	owner    string
+	mayAlter bool
+	// unsafe says what makes an existing role more than the plugin makes,
+	// which a role of the same mark someone else created would have.
+	unsafe []string
+}
+
+func (r pgRole) key() string { return fmt.Sprintf("%t|%s|%t|%q", r.exists, r.owner, r.mayAlter, r.unsafe) }
+
+// pgRoleOf reads the role account. The plugin's mark is a comment, which any
+// role with CREATEROLE can write on a role it creates (on PostgreSQL 16 and
+// later, it then administers that role): so a role with the mark that has a
+// member other than the admin (or the admin's membership granted by another
+// than itself or the bootstrap superuser, as PostgreSQL 16 grants it to the
+// role's creator), that is a member of another role, or that has an attribute
+// the plugin never gives, is not taken for the plugin's.
+func pgRoleOf(ctx context.Context, q pgx.Tx, account string) (pgRole, error) {
+	var r pgRole
 	var comment *string
-	err := p.pg.QueryRow(ctx, `SELECT pg_catalog.shobj_description(oid, 'pg_authid'), pg_catalog.pg_has_role(CURRENT_USER, oid, 'MEMBER WITH ADMIN OPTION')
-FROM pg_catalog.pg_roles WHERE rolname = $1::pg_catalog.text`, account).Scan(&comment, &f.mayAlter)
+	var super, createRole, createDB, bypass bool
+	var members, memberOf []string
+	err := q.QueryRow(ctx, `SELECT pg_catalog.shobj_description(r.oid, 'pg_authid'),
+       pg_catalog.pg_has_role(CURRENT_USER, r.oid, 'MEMBER WITH ADMIN OPTION')
+         OR (SELECT a.rolsuper FROM pg_catalog.pg_roles a WHERE a.rolname = CURRENT_USER),
+       r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolbypassrls,
+       ARRAY(SELECT pg_catalog.concat(mr.rolname, ' (granted by ', gr.rolname, ')')
+             FROM pg_catalog.pg_auth_members m
+             JOIN pg_catalog.pg_roles mr ON mr.oid = m.member
+             LEFT JOIN pg_catalog.pg_roles gr ON gr.oid = m.grantor
+             WHERE m.roleid = r.oid AND NOT (mr.rolname = CURRENT_USER AND (m.grantor = mr.oid OR m.grantor = 10))
+             ORDER BY 1),
+       ARRAY(SELECT g.rolname::pg_catalog.text FROM pg_catalog.pg_auth_members m
+             JOIN pg_catalog.pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid ORDER BY 1)
+FROM pg_catalog.pg_roles r WHERE r.rolname = $1::pg_catalog.text`, account).Scan(&comment, &r.mayAlter, &super, &createRole, &createDB, &bypass, &members, &memberOf)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
+		return pgRole{}, nil
 	case err != nil:
-		return f, err
-	default:
-		f.exists, f.owner = true, pgOwner(comment)
-		f.mayAlter = f.mayAlter || super
+		return r, err
 	}
-	return f, nil
+	r.exists, r.owner = true, pgOwner(comment)
+	for _, a := range []struct {
+		on   bool
+		name string
+	}{{super, "SUPERUSER"}, {createRole, "CREATEROLE"}, {createDB, "CREATEDB"}, {bypass, "BYPASSRLS"}} {
+		if a.on {
+			r.unsafe = append(r.unsafe, "it has "+a.name)
+		}
+	}
+	if len(members) > 0 {
+		r.unsafe = append(r.unsafe, "other roles are members of it: "+strings.Join(members, ", "))
+	}
+	if len(memberOf) > 0 {
+		r.unsafe = append(r.unsafe, "it is a member of "+strings.Join(memberOf, ", "))
+	}
+	return r, nil
 }
 
 // pgPublishedTables and pgPublishedFrom frame a query of a publication's
@@ -643,20 +730,48 @@ func pgSchemas(tables []pgTable) []string {
 	return out
 }
 
-func (p *pgAdmin) lock(ctx context.Context, account string) (bool, error) {
-	var got bool
-	if err := p.pg.QueryRow(ctx, "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtext($1::pg_catalog.text))", lockName(account)).Scan(&got); err != nil {
-		return false, err
-	}
-	return got, nil
+// lock names the account whose change exec locks. The lock itself is taken
+// inside exec's transaction (pg_try_advisory_xact_lock): a lock of the session
+// would stay behind a pgBouncer in transaction mode on a server connection
+// that the pool hands to the database's own clients, until that connection
+// closes.
+func (p *pgAdmin) lock(_ context.Context, account string) (bool, error) {
+	p.account = account
+	return true, nil
 }
 
+// Errors of exec's lock: another session changes the account now, or the
+// role is not what the plan read.
+var (
+	errOwnLockBusy = errors.New("another session holds the lock of this account's change")
+	errOwnChanged  = errors.New("the role changed since the plan was read")
+)
+
+// exec runs the statements in one transaction that first takes the lock,
+// then reads the role again: what was read before the lock (inspect) must
+// still hold under it.
 func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
-	tx, err := p.pg.Begin(ctx)
+	tx, err := pgBegin(ctx, p.pg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if p.account != "" {
+		var got bool
+		if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtext($1::pg_catalog.text))", lockName(p.account)).Scan(&got); err != nil {
+			return err
+		}
+		if !got {
+			return errOwnLockBusy
+		}
+		role, err := pgRoleOf(ctx, tx, p.account)
+		if err != nil {
+			return err
+		}
+		if role.key() != p.seen {
+			return errOwnChanged
+		}
+	}
 	for _, q := range stmts {
 		if _, err := tx.Exec(ctx, strings.TrimSuffix(q, ";")); err != nil {
 			return err
@@ -827,9 +942,14 @@ func verifyPostgres(ctx context.Context, conn *connection, encrypt bool, p ownLo
 		defer ccancel()
 		_ = pg.Close(cctx)
 	}()
+	tx, err := pgBegin(ctx, pg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
 	var current string
 	var replication, canLogin bool
-	if err := pg.QueryRow(ctx, "SELECT CURRENT_USER::pg_catalog.text, rolreplication, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER").Scan(&current, &replication, &canLogin); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT CURRENT_USER::pg_catalog.text, rolreplication, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER").Scan(&current, &replication, &canLogin); err != nil {
 		return err
 	}
 	var miss missingGrants
@@ -844,7 +964,7 @@ func verifyPostgres(ctx context.Context, conn *connection, encrypt bool, p ownLo
 	}
 	// Connected, so CONNECT is there. The tables as the server judges them
 	// for this session, with every role it belongs to.
-	rows, err := pg.Query(ctx, pgPublishedTables+`, pg_catalog.has_schema_privilege(n.oid, 'USAGE'),
+	rows, err := tx.Query(ctx, pgPublishedTables+`, pg_catalog.has_schema_privilege(n.oid, 'USAGE'),
        pg_catalog.has_table_privilege(c.oid, 'SELECT')`+pgPublishedFrom, p.Publication)
 	if err != nil {
 		return err

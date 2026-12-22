@@ -480,7 +480,7 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 		log.Printf("dbtrail %s: %v", what, err)
 		if ctx.Err() != nil {
 			return fmt.Errorf("%w: %w", errMaybeDone, &statusError{status: http.StatusGatewayTimeout,
-				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", turnOnDeadline)})
+				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", clickBudget(ctx))})
 		}
 		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s failed before its answer arrived", c.base))
 	}
@@ -933,4 +933,15 @@ func wrapStatus(err error, before, after string) error {
 	}
 	return &statusError{status: se.status, message: before + strings.TrimSuffix(se.message, ".") + after,
 		upstream: se.upstream, code: se.code, jsonBody: se.jsonBody}
+}
+
+// clickBudgetKey carries the time a click is given, for the words of a
+// call that ran out of it; without it, Turn on DBTrail's.
+type clickBudgetKey struct{}
+
+func clickBudget(ctx context.Context) time.Duration {
+	if d, ok := ctx.Value(clickBudgetKey{}).(time.Duration); ok {
+		return d
+	}
+	return turnOnDeadline
 }

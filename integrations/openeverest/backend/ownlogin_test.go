@@ -415,7 +415,7 @@ func TestOwnLoginPostgresTextsSayNoMySQL(t *testing.T) {
 		texts = append(texts, ownLoginMessage(p, ans, "role", " stays.", func(s string) string { return s }))
 	}
 	for _, code := range refusalCodes {
-		texts = append(texts, ownRefusal(&statusError{status: 409, upstream: 409, code: code, jsonBody: true, message: "x"}, p, " stays.", func(s string) string { return s }).Error())
+		texts = append(texts, ownRefusal(&statusError{status: 409, upstream: 409, code: code, jsonBody: true, message: "x"}, p, " stays.", "http://dbtrail", func(s string) string { return s }).Error())
 	}
 	for _, s := range texts {
 		if strings.Contains(s, "MySQL") || strings.Contains(s, "MariaDB") {
@@ -475,10 +475,7 @@ func TestScramVerifierShape(t *testing.T) {
 var (
 	sourceLoginCodes = []string{"checks_failed", "rolled_back", "rollback_failed", "restart_failed", "still_stopping",
 		"lock_waiting", "not_reached_yet", "wait_cut"}
-	refusalCodes = []string{"source_login_busy", "source_login_edited", "source_login_forwarding_is_capture",
-		"source_login_forwarding_user", "source_login_not_editable", "source_login_unstorable", "source_login_boot_server",
-		"source_login_lock_waiting", "source_login_checks_did_not_run", "source_login_not_saved", "registration_no_source",
-		"registration_needs_watch", "registration_source_tls", "registration_source_refused", "registration_fields"}
+	refusalCodes = sourceLoginRefusalCodes
 )
 
 // fakeAdmin is the database as the account OpenEverest publishes sees it.
@@ -491,6 +488,10 @@ type fakeAdmin struct {
 	lockBusy  bool
 	execErr   error
 	openErr   error
+	verifyErr error
+	// The sessions the plugin opened: as the admin, and as the new account.
+	openConn, verifyConn       connection
+	openEncrypt, verifyEncrypt bool
 }
 
 func (f *fakeAdmin) record(c string) {
@@ -542,6 +543,9 @@ type ownCore struct {
 	status int
 	raw    string
 	delay  time.Duration
+	// queue answers the next changes of login, one each, before status and
+	// raw do.
+	queue []ownAnswer
 	// switchTo, when set, is the user the server is saved with after a
 	// change that went well (what DBTrail lists next).
 	switchTo bool
@@ -562,14 +566,22 @@ func ownHarness(t *testing.T, provider string) (*harness, *ownCore, *fakeAdmin) 
 			published: []pgTable{{"public", "orders"}}, grantConnect: true}
 	}
 	c.servers = []map[string]any{srv}
-	h.srv.openAdmin = func(context.Context, *connection, bool, string) (adminSession, error) {
+	h.srv.openAdmin = func(_ context.Context, conn *connection, encrypt bool, _ string) (adminSession, error) {
+		fa.mu.Lock()
+		fa.openConn, fa.openEncrypt = *conn, encrypt
+		fa.mu.Unlock()
 		fa.record("open")
 		if fa.openErr != nil {
 			return nil, fa.openErr
 		}
 		return fa, nil
 	}
-	verifyOwnLogin = func(context.Context, *connection, bool, ownLoginPlan, ownFacts) error { return nil }
+	verifyOwnLogin = func(_ context.Context, conn *connection, encrypt bool, _ ownLoginPlan, _ ownFacts) error {
+		fa.mu.Lock()
+		defer fa.mu.Unlock()
+		fa.verifyConn, fa.verifyEncrypt = *conn, encrypt
+		return fa.verifyErr
+	}
 	t.Cleanup(func() { verifyOwnLogin = verifyLogin })
 	// The core's routes, with the source-login one on top.
 	inner := c.handler()
@@ -585,6 +597,9 @@ func ownHarness(t *testing.T, provider string) (*harness, *ownCore, *fakeAdmin) 
 		oc.mu.Lock()
 		oc.logins = append(oc.logins, body)
 		status, raw, delay := oc.status, oc.raw, oc.delay
+		if len(oc.queue) > 0 {
+			status, raw, oc.queue = oc.queue[0].status, oc.queue[0].raw, oc.queue[1:]
+		}
 		oc.mu.Unlock()
 		time.Sleep(delay)
 		if status != 0 {
@@ -1036,7 +1051,7 @@ func TestPostgresQueriesQualifyTheCatalog(t *testing.T) {
 			t.Fatal(err)
 		}
 		// One connect, in pgConnect: every other session opens through it.
-		connects += strings.Count(string(src), "pgx.Connect")
+		connects += pgConnects(string(src))
 		for i, line := range strings.Split(string(src), "\n") {
 			if strings.HasPrefix(strings.TrimSpace(line), "//") || strings.Contains(line, "information_schema") {
 				continue // comments, and MySQL's catalog
@@ -1055,9 +1070,20 @@ func TestPostgresQueriesQualifyTheCatalog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		connects += strings.Count(string(src), "pgx.Connect")
+		connects += pgConnects(string(src))
 	}
 	if connects != 1 {
-		t.Errorf("%d PostgreSQL connects, want 1, the one in pgConnect, which pins search_path", connects)
+		t.Errorf("%d PostgreSQL connects or queries outside pgBegin's transaction, want 1, the connect in pgConnect", connects)
 	}
+}
+
+// pgConnects counts the ways to open a PostgreSQL session in src, and the
+// queries on a session outside a transaction (pgBegin pins search_path in
+// its transaction only).
+func pgConnects(src string) int {
+	n := 0
+	for _, s := range []string{"pgx.Connect", "pgconn.Connect", "pgxpool.", `sql.Open("pgx`, "stdlib.Open", "pg.Query(", "pg.QueryRow(", "pg.Exec(", "pg.SendBatch("} {
+		n += strings.Count(src, s)
+	}
+	return n
 }

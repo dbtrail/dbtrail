@@ -420,22 +420,28 @@ func pgConfig(conn *connection, encrypt bool) (*pgx.ConnConfig, error) {
 // superuser's.
 const pgSearchPath = "pg_catalog, pg_temp"
 
-// pgConnect connects and pins the session's search_path before any other
-// statement. It is set by a statement, not as a startup parameter, which a
-// pgBouncer in front of the database refuses unless it is told to ignore it.
-// Every PostgreSQL session of the plugin opens through here.
+// pgConnect connects. Every PostgreSQL session of the plugin opens through
+// here, and every query of the plugin runs inside pgBegin's transaction.
 func pgConnect(ctx context.Context, cfg *pgx.ConnConfig) (*pgx.Conn, error) {
-	pg, err := pgx.ConnectConfig(ctx, cfg)
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
+// pgBegin begins a transaction whose first statement pins search_path for
+// that transaction only. Not for the session: behind a pgBouncer in
+// transaction mode the session is a pool's, and a session setting would
+// stay on a server connection that the database's own clients use next. Not
+// as a startup parameter either, which a pgBouncer refuses unless it is told
+// to ignore it.
+func pgBegin(ctx context.Context, pg *pgx.Conn) (pgx.Tx, error) {
+	tx, err := pg.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pg.Exec(ctx, "SELECT pg_catalog.set_config('search_path', $1::pg_catalog.text, false)", pgSearchPath); err != nil {
-		cctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = pg.Close(cctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_catalog.set_config('search_path', $1::pg_catalog.text, true)", pgSearchPath); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
 		return nil, err
 	}
-	return pg, nil
+	return tx, nil
 }
 
 // probePostgres reads the settings, whether the publication exists and how
@@ -459,8 +465,14 @@ func probePostgres(ctx context.Context, conn *connection, publication string, en
 		_ = pg.Close(cctx)
 	}()
 
+	tx, err := pgBegin(ctx, pg)
+	if err != nil {
+		return p, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
+
 	p.vars = map[string]string{}
-	rows, err := pg.Query(ctx, "SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY($1::pg_catalog.text[])", pgSettings)
+	rows, err := tx.Query(ctx, "SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY($1::pg_catalog.text[])", pgSettings)
 	if err != nil {
 		return p, err
 	}
@@ -477,17 +489,17 @@ func probePostgres(ctx context.Context, conn *connection, publication string, en
 		return p, err
 	}
 
-	if err := pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = $1::pg_catalog.text)", publication).Scan(&p.pubExists); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = $1::pg_catalog.text)", publication).Scan(&p.pubExists); err != nil {
 		return p, err
 	}
 	if !p.pubExists {
 		return p, nil
 	}
-	if err := pg.QueryRow(ctx, "SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_tables WHERE pubname = $1::pg_catalog.text", publication).Scan(&p.pubTables); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_tables WHERE pubname = $1::pg_catalog.text", publication).Scan(&p.pubTables); err != nil {
 		return p, err
 	}
 
-	rows, err = pg.Query(ctx, `
+	rows, err = tx.Query(ctx, `
 SELECT pg_catalog.format('%I.%I', pt.schemaname, pt.tablename)
 FROM pg_catalog.pg_publication_tables pt
 JOIN pg_catalog.pg_namespace n ON n.nspname = pt.schemaname

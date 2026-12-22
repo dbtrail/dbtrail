@@ -106,7 +106,8 @@ func TestIntegrationOwnLoginMySQL(t *testing.T) {
 		t.Fatalf("%+v %+v", p, f)
 	}
 
-	// The lock is one per account, across sessions.
+	// The lock is one per account, across sessions; a Galera node takes none.
+	galera := itGalera(t, root)
 	if got, err := admin.lock(ctx, p.Account); err != nil || !got {
 		t.Fatalf("lock: %t %v", got, err)
 	}
@@ -114,8 +115,8 @@ func TestIntegrationOwnLoginMySQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := other.lock(ctx, p.Account); err != nil || got {
-		t.Errorf("a second session took the lock: %t %v", got, err)
+	if got, err := other.lock(ctx, p.Account); err != nil || got != galera {
+		t.Errorf("a second session's lock: %t %v (Galera %t)", got, err, galera)
 	}
 	other.close()
 
@@ -348,17 +349,19 @@ END $$`,
 	if b, _ := json.Marshal(p); strings.Contains(string(b), "MySQL") {
 		t.Errorf("a PostgreSQL plan names MySQL: %s", b)
 	}
+	// The lock is taken in exec's transaction: held by another session,
+	// exec changes nothing.
 	if got, err := admin.lock(ctx, p.Account); err != nil || !got {
 		t.Fatalf("lock: %t %v", got, err)
 	}
-	other, err := openAdmin(ctx, root, true, familyPostgres)
-	if err != nil {
-		t.Fatal(err)
+	holder := itPGHold(t, root, p.Account)
+	if err := admin.exec(ctx, nil); !errors.Is(err, errOwnLockBusy) {
+		t.Errorf("exec under another session's lock: %v", err)
 	}
-	if got, err := other.lock(ctx, p.Account); err != nil || got {
-		t.Errorf("a second session took the lock: %t %v", got, err)
+	holder()
+	if err := admin.exec(ctx, nil); err != nil {
+		t.Errorf("exec once the lock is free: %v", err)
 	}
-	other.close()
 
 	create := func(p ownLoginPlan, a adminSession) string {
 		t.Helper()
@@ -586,8 +589,18 @@ func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
 		t.Fatal(err)
 	}
 	var path string
-	if err := pg.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path != pgSearchPath {
-		t.Errorf("search_path %q, %v", path, err)
+	tx, err := pgBegin(ctx, pg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path != pgSearchPath {
+		t.Errorf("search_path in the plugin's transaction: %q, %v", path, err)
+	}
+	_ = tx.Rollback(ctx)
+	// The session's own setting is the server's, not the plugin's: behind a
+	// pooler it would be another client's.
+	if err := pg.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path == pgSearchPath {
+		t.Errorf("search_path of the session after the transaction: %q, %v", path, err)
 	}
 	// The plant works: outside the plugin's sessions, it runs.
 	plain, err := pgx.ConnectConfig(ctx, cfg)
@@ -610,8 +623,8 @@ func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.close()
-	if err := admin.(*pgAdmin).pg.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path != pgSearchPath {
-		t.Errorf("the admin session's search_path: %q, %v", path, err)
+	if err := admin.(*pgAdmin).pg.QueryRow(ctx, "SHOW search_path").Scan(&path); err != nil || path == pgSearchPath {
+		t.Errorf("the admin session's own search_path is the plugin's: %q, %v", path, err)
 	}
 	f, err := admin.inspect(ctx, "dbtrail_planted", nil, "planted_pub")
 	if err != nil || len(f.published) != 1 {

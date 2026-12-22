@@ -46,12 +46,35 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ownLoginHold is how long an instance stays taken after DBTrail's answer to
 // a change of login did not arrive: DBTrail gives the change 60 seconds once
 // its checks passed (sourceLoginApplyTimeout).
 var ownLoginHold = 75 * time.Second
+
+// ownLoginDeadline bounds one click of the button: the database's part
+// (log in, read, create, check, each bounded by ownLoginDBTimeout and
+// usually a second or two), then DBTrail's change of login, which DBTrail
+// bounds at 60 s and which waits up to about 9 s for the capture to settle.
+// ownLoginCoreBudget is what a call to DBTrail is given at least: a busy
+// DBTrail is asked again only while one more call fits. The hold above is
+// longer than DBTrail's own bound, so a change whose answer was lost has
+// ended in DBTrail before another click can begin. Vars for tests.
+var (
+	ownLoginDeadline   = 100 * time.Second
+	ownLoginCoreBudget = 62 * time.Second
+	ownLoginBusyPause  = 3 * time.Second
+)
+
+// isCode says whether err is a refusal of DBTrail's with code.
+func isCode(err error, code string) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.upstream != 0 && se.code == code
+}
 
 // The actions of a plan.
 const (
@@ -261,6 +284,12 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 		return done(ownRefused, fmt.Sprintf("a %s named %s exists already, created by this plugin for another database (%s), so the plugin does not change it.", word, p.Account, f.owner))
 	case f.exists && pg && !f.mayAlter:
 		return done(ownRefused, fmt.Sprintf("the role %s exists, created by this plugin, and the account OpenEverest publishes (%s) may not change it (it needs ADMIN OPTION on it).", p.Account, f.admin))
+	case f.exists && pg && len(f.unsafe) > 0:
+		return done(ownRefused, fmt.Sprintf("the role %s exists with this plugin's mark, and %s, which the plugin never gives it. "+
+			"The mark is a comment that any role with CREATEROLE can write, so the plugin does not take this role for its own and does not give it REPLICATION or a new password. "+
+			"Check who made it, with SELECT r.rolname, m.member::regrole, m.grantor::regrole FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid WHERE m.roleid = '%s'::regrole OR m.member = '%s'::regrole; "+
+			"drop it if it is not yours (DROP OWNED BY %s; DROP ROLE %s;), then press again.",
+			p.Account, strings.Join(f.unsafe, "; "), p.Account, p.Account, p.Account, p.Account))
 	}
 	action := ownCreate
 	if f.exists {
@@ -425,6 +454,14 @@ func (c *registrationClient) sourceLogin(ctx context.Context, id, user, password
 		Password string `json:"password"`
 	}{user, password}
 	if err := c.post(ctx, path, body, password, http.StatusOK, &out); err != nil {
+		var se *statusError
+		if errors.As(err, &se) && se.upstream >= 500 && !slices.Contains(sourceLoginRefusalCodes, se.code) {
+			// An error of DBTrail's that is not one of its refusals: it may
+			// have failed after it saved the login.
+			log.Printf("dbtrail POST %s: HTTP %d with the code %q, not a refusal the plugin knows", path, se.upstream, se.code)
+			return out, fmt.Errorf("%w: %w", errMaybeDone, &statusError{status: http.StatusBadGateway,
+				message: fmt.Sprintf("DBTrail answered HTTP %d with an error that does not say whether it changed the login: %s", se.upstream, se.message)})
+		}
 		return out, err
 	}
 	switch out.Login {
@@ -441,6 +478,15 @@ const (
 	sourceLoginOld   = "old"
 	sourceLoginOther = "other"
 )
+
+// sourceLoginRefusalCodes are the codes of DBTrail's refusals of a change of
+// login (internal/console, POST /api/servers/{id}/source-login), each worded
+// by ownRefusal. A 5xx with another code, or none, does not say that nothing
+// was changed.
+var sourceLoginRefusalCodes = []string{"source_login_busy", "source_login_edited", "source_login_forwarding_is_capture",
+	"source_login_forwarding_user", "source_login_not_editable", "source_login_unstorable", "source_login_boot_server",
+	"source_login_lock_waiting", "source_login_checks_did_not_run", "source_login_not_saved", "registration_no_source",
+	"registration_needs_watch", "registration_source_tls", "registration_source_refused", "registration_fields"}
 
 // ownLoginResult is the answer to a click that reached DBTrail.
 type ownLoginResult struct {
@@ -499,7 +545,9 @@ func (s *server) handleOwnLoginPlan(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleOwnLoginApply(w http.ResponseWriter, r *http.Request) {
 	// Not the request's context: a closed tab must not cut the work off
 	// between the database and DBTrail.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), turnOnDeadline)
+	// Longer than the server's WriteTimeout, which this answer alone outlasts.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(ownLoginDeadline + 5*time.Second))
+	ctx, cancel := context.WithTimeout(context.WithValue(context.WithoutCancel(r.Context()), clickBudgetKey{}, ownLoginDeadline), ownLoginDeadline)
 	defer cancel()
 	token, err := userToken(r)
 	if err != nil {
@@ -658,12 +706,7 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	}
 	stays := fmt.Sprintf(" The %s %s stays in the database, marked as this plugin's: pressing the button again gives it a new password and tries again.", word, plan.Account)
 	if err := admin.exec(ctx, ownStatements(plan, plan.Action, secret, verifier)); err != nil {
-		msg := ownDBError(err, ctx, conn.Password)
-		if plan.family == familyPostgres {
-			// One transaction: nothing of it stays.
-			return fail(http.StatusBadGateway, "the database refused the SQL that creates the role %s, so nothing was created and DBTrail was not told: %s", plan.Account, msg)
-		}
-		return fail(http.StatusBadGateway, "the database refused the SQL for the account %s, so DBTrail was not told: %s. The account may exist now, without every grant; pressing the button again gives it a new password and the grants.", plan.Account, msg)
+		return plan, none, ownExecError(err, ctx, plan, conn.Password, hide)
 	}
 	login := *conn
 	login.Username, login.Password = plan.Account, pw
@@ -676,14 +719,35 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	}
 
 	ans, err := s.registration.sourceLogin(ctx, saved.ID, plan.Account, pw)
+	for tries := 1; isCode(err, "source_login_busy"); tries++ {
+		// DBTrail is changing this server's login already, maybe with this
+		// account's previous password from an earlier click whose answer was
+		// lost: that one no longer logs in. The same password again, while a
+		// whole change still fits in the click.
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < ownLoginCoreBudget+ownLoginBusyPause {
+			s.turnOns.hold(ref, ownLoginHold)
+			changed := "given a new password"
+			if plan.Action == ownCreate {
+				changed = "created"
+			}
+			return fail(http.StatusConflict, "the %s %s was %s in the database, and DBTrail refused it %d time(s) because it was changing this server's login already, maybe for an earlier click. "+
+				"What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show %s.%s",
+				word, plan.Account, changed, tries, plan.Account, stays)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(ownLoginBusyPause):
+		}
+		ans, err = s.registration.sourceLogin(ctx, saved.ID, plan.Account, pw)
+	}
 	if errors.Is(err, errMaybeDone) {
 		s.turnOns.hold(ref, ownLoginHold)
 		return plan, none, wrapStatus(&statusError{status: statusOf(err), message: hide(statusText(err))},
-			fmt.Sprintf("The %s %s is ready and was sent to DBTrail, and DBTrail's answer did not arrive: ", word, plan.Account),
+			fmt.Sprintf("The %s %s is ready and was sent to DBTrail, and DBTrail's answer does not say how it ended: ", word, plan.Account),
 			fmt.Sprintf(". DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows %s.", plan.CurrentUser))
 	}
 	if err != nil {
-		return plan, none, ownRefusal(err, plan, stays, hide)
+		return plan, none, ownRefusal(err, plan, stays, s.registration.base, hide)
 	}
 	clean := func(v string) string { return cutText(hide(v), turnOnMaxCheck) }
 	res := ownLoginResult{Account: plan.Account, Server: saved.Name, Created: created, Login: ans.Login,
@@ -691,6 +755,39 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	res.Checks, res.Warnings = ans.Doctor.split(clean)
 	res.Message = ownLoginMessage(plan, ans, word, stays, clean)
 	return plan, res, nil
+}
+
+// ownExecError words a failure of the SQL that creates or changes the
+// account. DBTrail was not told in any of them.
+func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPassword string, hide func(string) string) error {
+	fail := func(status int, format string, a ...any) error {
+		return &statusError{status: status, message: hide(fmt.Sprintf(format, a...))}
+	}
+	msg := ownDBError(err, ctx, adminPassword)
+	switch {
+	case errors.Is(err, errOwnLockBusy):
+		return fail(http.StatusConflict, "another session is changing the role %s right now, so nothing was changed. Wait for it to end and read the plan again", plan.Account)
+	case errors.Is(err, errOwnChanged):
+		return fail(http.StatusConflict, "the role %s changed between the plan and this click, so nothing was changed. Read the plan again", plan.Account)
+	}
+	var pgErr *pgconn.PgError
+	var myErr *mysql.MySQLError
+	switch {
+	case plan.family == familyPostgres && errors.As(err, &pgErr):
+		// The database refused a statement: the transaction is undone.
+		return fail(http.StatusBadGateway, "the database refused the SQL that creates the role %s, so nothing was created and DBTrail was not told: %s", plan.Account, msg)
+	case plan.family == familyPostgres:
+		// Cut off or out of time, maybe while committing: the plugin cannot
+		// tell whether the transaction was.
+		return fail(http.StatusBadGateway, "the plugin lost its session with the database while it created the role %s, and cannot tell whether the database committed it: %s. "+
+			"The role may exist now. DBTrail was not told. Read the plan again: it shows whether the role is there", plan.Account, msg)
+	case plan.Action == ownCreate && errors.As(err, &myErr) && myErr.Number == 1396:
+		// ER_CANNOT_USER: an account of that name appeared since the plan.
+		return fail(http.StatusConflict, "an account named %s was created in the database after the plan was read, so the plugin created nothing and DBTrail was not told. "+
+			"Read the plan again: it says whose that account is", plan.Account)
+	}
+	return fail(http.StatusBadGateway, "the database refused the SQL for the account %s, so DBTrail was not told: %s. The account may exist now, without every grant; "+
+		"read the plan again, which shows it as this plugin's, and pressing the button then gives it a new password and the grants.", plan.Account, msg)
 }
 
 // statusOf is the status of a *statusError, 502 for another error.
@@ -714,6 +811,16 @@ func statusText(err error) string {
 
 // ownLoginMessage says what DBTrail's 200 means, from its words only.
 func ownLoginMessage(p ownLoginPlan, ans sourceLoginAnswer, word, stays string, clean func(string) string) string {
+	msg := ownLoginWords(p, ans, word, stays, clean)
+	if ans.Login != sourceLoginNew && !strings.HasSuffix(msg, stays) {
+		// DBTrail does not use the account: it is there all the same.
+		msg += stays
+	}
+	return msg
+}
+
+// ownLoginWords is ownLoginMessage without the closing word on the account.
+func ownLoginWords(p ownLoginPlan, ans sourceLoginAnswer, word, stays string, clean func(string) string) string {
 	var uses string
 	switch ans.Login {
 	case sourceLoginNew:
@@ -774,7 +881,7 @@ func ownLoginMessage(p ownLoginPlan, ans sourceLoginAnswer, word, stays string, 
 
 // ownRefusal is a refusal of DBTrail's to a change of login, in words of its
 // code: nothing was changed in DBTrail, and the account stays.
-func ownRefusal(err error, p ownLoginPlan, stays string, hide func(string) string) error {
+func ownRefusal(err error, p ownLoginPlan, stays, base string, hide func(string) string) error {
 	var se *statusError
 	if !errors.As(err, &se) {
 		return err
@@ -818,10 +925,17 @@ func ownRefusal(err error, p ownLoginPlan, stays string, hide func(string) strin
 		text = "DBTrail refused the fields the plugin sent: this plugin and this DBTrail do not match. Upgrade the one that is older."
 	case "":
 		switch {
-		case se.upstream == http.StatusForbidden, se.upstream == http.StatusNotFound && !se.jsonBody:
-			text = "This DBTrail is too old for this button: it has no way to change a server's login with the registration token. Upgrade DBTrail and its chart."
-		case se.upstream == http.StatusNotFound:
+		case se.upstream == http.StatusForbidden && se.jsonBody:
+			// DBTrail's own refusal of the route to this token, which a
+			// DBTrail without the route answers.
+			return &statusError{status: se.status, message: "This DBTrail does not let the registration token change a server's login, so it is older than this button: upgrade DBTrail and its chart. " +
+				"DBTrail's words: " + strings.TrimSuffix(hide(se.message), ".") + "." + nothing + stays}
+		case se.upstream == http.StatusNotFound && se.jsonBody:
 			text = "DBTrail no longer has this server. Read the plan again."
+		case se.upstream == http.StatusForbidden, se.upstream == http.StatusNotFound:
+			// Not DBTrail's words: a proxy, a service mesh, or another server.
+			return &statusError{status: se.status, message: fmt.Sprintf("Something between the plugin and DBTrail answered HTTP %d, without DBTrail's own words: a proxy, a service mesh, "+
+				"or a dbtrail.url that does not point at DBTrail's web interface. Check dbtrail.url (it is %s).", se.upstream, base) + stays}
 		default:
 			return &statusError{status: se.status, message: hide(se.message) + "." + nothing + stays}
 		}
