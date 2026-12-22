@@ -46,6 +46,9 @@ type sqlFreshState struct {
 	pool                      slotSetter
 	fastWorkers, freshWorkers int
 	lowered                   bool
+	// extra is how many more may run while the machine has memory free
+	// (Config.SQLExtraSlots, #3717), for the log.
+	extra int
 }
 
 func (f *sqlFreshState) resizes() bool {
@@ -204,7 +207,7 @@ func (s *Server) applySQLFresh() {
 		} else {
 			f.lowered = true
 			slog.Info("Engine Routing: a server turned to fresh mode; fewer statements run at once, to leave memory for the copy's tails",
-				"statements_at_once", f.freshWorkers, "was", f.fastWorkers)
+				"statements_at_once", f.freshWorkers, "was", f.fastWorkers, "plus_if_memory", f.extra)
 		}
 	}
 	f.mu.Lock()
@@ -250,7 +253,7 @@ func (s *Server) applySQLFresh() {
 		}
 		f.lowered = false
 		slog.Info("Engine Routing: no server is in fresh mode; the statements that run at once are back to their count",
-			"statements_at_once", f.fastWorkers)
+			"statements_at_once", f.fastWorkers, "plus_if_memory", f.extra)
 	}
 }
 

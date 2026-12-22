@@ -1205,12 +1205,13 @@ func (r *Runner) Running() int {
 
 func (r *Runner) Waiting() int { return r.waitingNow() }
 
-// MaxInFlight is how many statements run at once at most, those that need
-// room to be found for them (Config.Extra) included.
+// MaxInFlight is how many statements run at once with no room to be found
+// for them: the extra ones (Config.Extra, ExtraState) are not counted, so
+// that MaxInFlight running with others waiting still reads as a full pool.
 func (r *Runner) MaxInFlight() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.mostLocked()
+	return r.maxInFlight
 }
 
 // SetMaxInFlight changes how many statements run at once, Config.Extra not

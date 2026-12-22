@@ -2,6 +2,12 @@ package console
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -52,14 +58,14 @@ func TestRouterStatus_extraSlots_3717(t *testing.T) {
 		}
 		want := map[string]string{"pool_workers": "2", "pool_workers_if_memory": "", "pool_if_memory_started": "", "pool_if_memory_no_room": "", "pool_if_memory_unreadable": ""}
 		if extra > 0 {
-			want = map[string]string{"pool_workers": "4", "pool_workers_if_memory": "2", "pool_if_memory_started": "0", "pool_if_memory_no_room": "0", "pool_if_memory_unreadable": "0"}
+			want = map[string]string{"pool_workers": "2", "pool_workers_if_memory": "2", "pool_if_memory_started": "0", "pool_if_memory_no_room": "0", "pool_if_memory_unreadable": "0"}
 		}
 		for k, w := range want {
 			if got[k] != w {
 				t.Errorf("%d extra: %s = %q, want %q", extra, k, got[k], w)
 			}
 		}
-		if p := srv.RouterNumbers().Pool; p.IfMemory != extra || p.Workers != 2+extra {
+		if p := srv.RouterNumbers().Pool; p.IfMemory != extra || p.Workers != 2 {
 			t.Errorf("%d extra: the document says %d of %d", extra, p.IfMemory, p.Workers)
 		}
 	}
@@ -72,5 +78,79 @@ func TestAddPool_extraSlots_3717(t *testing.T) {
 	want := RouterPoolNumbers{Workers: 6, IfMemory: 3, IfMemoryStarted: 13, IfMemoryNoRoom: 25, IfMemoryUnreadable: 37}
 	if *got != want {
 		t.Errorf("%+v, want %+v", *got, want)
+	}
+}
+
+// On Kubernetes the node's memory is not the pod's: no extra ones.
+func TestSQLPoolFor_kubernetesEnv_3717(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+	m := ThisMachineForSQLPoolWithTails("2048MiB", false)
+	if !m.InKubernetes {
+		t.Fatal("KUBERNETES_SERVICE_HOST set and not seen")
+	}
+	if got := SQLPoolFor(m); got.Extra != 0 {
+		t.Errorf("%d extra ones on Kubernetes (%s)", got.Extra, got.Why)
+	}
+}
+
+// The router card says the extra ones and the looks that could not read the
+// memory, in the singular and the plural, and nothing of them without.
+func TestRouterLines_extraSlots_3717(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv(requireNodeEnv) != "" {
+			t.Fatalf("%s is set and node is not on PATH", requireNodeEnv)
+		}
+		t.Skip("node is not installed")
+	}
+	appJS, err := filepath.Abs("assets/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := func(p RouterPoolNumbers) routerViewDTO {
+		p.ThreadsEach, p.MemoryEach, p.StatementsPerWorker = 4, "2048MiB", 500
+		return routerViewDTO{Configured: true, URL: "http://router:9091/status", ReadAt: "2026-12-21T14:31:00Z",
+			Status: &RouterStatusDoc{Version: 1, Listen: "0.0.0.0:3309", ReadOnly: true, CopySnapshotsReadAt: "2026-12-21T14:30:50Z",
+				RouterNumbers: RouterNumbers{CountingSince: "2026-12-21T09:00:00Z", Servers: map[string]RouterServerNumbers{}, Pool: &p}}}
+	}
+	payload, err := json.Marshal(map[string]routerViewDTO{
+		"none": view(RouterPoolNumbers{Workers: 2}),
+		"one":  view(RouterPoolNumbers{Workers: 2, Running: 3, IfMemory: 1, IfMemoryUnreadable: 1}),
+		"two":  view(RouterPoolNumbers{Workers: 2, Running: 2, Waiting: 1, IfMemory: 2, IfMemoryUnreadable: 1200}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := renderHarnessJS + `
+const lines = vm.runInContext("routerLines", ctx);
+const views = ` + string(payload) + `;
+const out = {};
+for (const k of Object.keys(views)) out[k] = (lines(views[k], { id: "s1", name: "shop" }) || []).map((l) => l.text).filter((l) => l.startsWith("Workers for the copy"));
+console.log(JSON.stringify(out));
+`
+	path := filepath.Join(t.TempDir(), "lines.js")
+	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := exec.Command(node, path, appJS).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node: %v\n%s", err, raw)
+	}
+	var got map[string][]string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw[strings.LastIndex(strings.TrimSpace(string(raw)), "\n")+1:]))), &got); err != nil {
+		t.Fatalf("output %q: %v", raw, err)
+	}
+	base := "Workers for the copy, shared by every server: %s busy, %s waiting. Each statement gets 4 threads and 2048MiB. With every worker busy a statement waits its turn."
+	want := map[string]string{
+		"none": fmt.Sprintf(base, "0 of 2", "0 statements"),
+		"one": fmt.Sprintf(base, "3 of 2", "0 statements") + " Up to 1 more starts while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." +
+			" On 1 of its looks (four a second while statements wait) the router could not read how much memory is free, and started no more then: its log says why.",
+		"two": fmt.Sprintf(base, "2 of 2", "1 statement") + " Up to 2 more start while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." +
+			" On 1200 of its looks (four a second while statements wait) the router could not read how much memory is free, and started no more then: its log says why.",
+	}
+	for k, w := range want {
+		if len(got[k]) != 1 || got[k][0] != w {
+			t.Errorf("%s:\n%q\nwant\n%q", k, got[k], w)
+		}
 	}
 }

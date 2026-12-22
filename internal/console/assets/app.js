@@ -17189,8 +17189,8 @@ function routerLines(view, cur) {
   if (p) {
     out.push({ text: "Workers for the copy, shared by every server: " + (p.running || 0) + " of " + (p.workers || 0) + " busy, " + (p.waiting || 0) + " " + ((p.waiting || 0) === 1 ? "statement" : "statements") + " waiting. Each statement gets " +
       (p.threads_each || 0) + ((p.threads_each || 0) === 1 ? " thread and " : " threads and ") + (p.memory_each || "its default memory") + ". With every worker busy a statement waits its turn." +
-      (p.if_memory ? " " + p.if_memory + " of them " + (p.if_memory === 1 ? "starts" : "start") + " only while the router's machine has memory free for one more statement; without it, statements wait with those free." : "") +
-      (p.if_memory_unreadable ? " The router could not read how much memory is free " + p.if_memory_unreadable + (p.if_memory_unreadable === 1 ? " time" : " times") + ", and started none of them then: its log says why." : "") });
+      (p.if_memory ? " Up to " + p.if_memory + " more " + (p.if_memory === 1 ? "starts" : "start") + " while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." : "") +
+      (p.if_memory_unreadable ? " On " + p.if_memory_unreadable + " of its looks (four a second while statements wait) the router could not read how much memory is free, and started no more then: its log says why." : "") });
     // #2531: the statements run on half the cores, and how to give them all.
     if (p.cores_note) out.push({ text: p.cores_note.charAt(0).toUpperCase() + p.cores_note.slice(1) + "." });
   }

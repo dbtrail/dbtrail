@@ -3638,12 +3638,15 @@ as the router applies it:
   number with `--concurrency`
   ([The router](#the-router-the-process-that-serves-the-port)). Statements
   for the same server can run at the same time. `SHOW ROUTER STATUS` shows
-  the number as `pool_workers`. Some of those may start only while the
-  machine has memory free for them: `pool_workers_if_memory` says how many,
+  the number as `pool_workers`. Up to as many more may start while the
+  machine has memory free for them, with no memory ceiling or share of the
+  router's own and outside Kubernetes: `pool_workers_if_memory` says how many,
   `pool_if_memory_started` how many statements started that way, and
   `pool_if_memory_no_room` how many times the router looked and found no
-  room (`pool_if_memory_unreadable`, how many times it could not tell). The
-  four are absent when there are none.
+  room, four times a second while statements wait
+  (`pool_if_memory_unreadable`, how many times it could not tell). The four
+  are absent when there are none. `pool_running` above `pool_workers` means
+  some of them run; equal to it with statements waiting, the pool is full.
 - **The rest wait.** A read that finds every worker taken waits until one
   comes free, then runs on the copy. The turn is in order of arrival.
 - **A read waits for as long as its client stays connected.** There is no

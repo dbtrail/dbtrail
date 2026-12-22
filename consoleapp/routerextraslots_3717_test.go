@@ -60,7 +60,7 @@ func TestRouterExtraFits_unreadable_3717(t *testing.T) {
 }
 
 func TestRouterExtraLine_3717(t *testing.T) {
-	if got := routerExtraLine(console.SQLPool{Workers: 2}); got != "" {
+	if got := routerExtraLine(console.SQLPool{Workers: 2}, nil); got != "" {
 		t.Errorf("no extra statements: %q", got)
 	}
 	want := "Router: up to 2 more at once while this machine has the memory for them (each counted at its full memory, and 1.0 GiB left over); without it they wait their turn. With them running, each that starts gets fewer threads. --concurrency sets one fixed number instead.\n"
@@ -80,9 +80,47 @@ func TestNewRouterConsole_extraSlots_3717(t *testing.T) {
 			t.Fatal(err)
 		}
 		most, _ := runner.ExtraState()
-		if most != 2 || runner.MaxInFlight() != 4 {
-			t.Errorf("memory %q: %d extra of %d at once, want 2 of 4", memory, most, runner.MaxInFlight())
+		if most != 2 || runner.MaxInFlight() != 2 {
+			t.Errorf("memory %q: %d extra and %d at once, want 2 and 2", memory, most, runner.MaxInFlight())
 		}
 		runner.Close()
+	}
+}
+
+// A memory that cannot be read at startup is said at startup, in place of
+// the promise.
+func TestRouterExtraLine_unreadable_3717(t *testing.T) {
+	got := routerExtraLine(console.SQLPool{Workers: 2, Extra: 2}, func() (pgMemoryNow, error) { return pgMemoryNow{}, errors.New("no meminfo here") })
+	want := "Router: WARNING: this machine's available memory cannot be read (no meminfo here), so the up to 2 more statements that start while it has memory free do not, until it can.\n"
+	if got != want {
+		t.Errorf("%q\nwant %q", got, want)
+	}
+	if got := routerExtraLine(console.SQLPool{Workers: 2, Extra: 2}, func() (pgMemoryNow, error) { return pgMemoryNow{}, nil }); !strings.Contains(got, "up to 2 more at once") {
+		t.Errorf("readable: %q", got)
+	}
+}
+
+// The extra ones stay at most the fresh count, in both modes; a fresh plan
+// from the start keeps its own, and a number set has none.
+func TestRouterPoolFrom_extraCapped_3717(t *testing.T) {
+	plan := func(fast, fresh console.SQLPool) func(bool) console.SQLPool {
+		return func(withTails bool) console.SQLPool {
+			if withTails {
+				return fresh
+			}
+			return fast
+		}
+	}
+	got := routerPoolFrom(false, plan(console.SQLPool{Workers: 2, Extra: 2}, console.SQLPool{Workers: 1, Extra: 1}))
+	if got.Workers != 2 || got.FreshWorkers != 1 || got.Extra != 1 {
+		t.Errorf("fast first: %+v, want 2 workers, 1 fresh and 1 extra", got)
+	}
+	got = routerPoolFrom(true, plan(console.SQLPool{Workers: 2, Extra: 2}, console.SQLPool{Workers: 1, Extra: 1}))
+	if got.Workers != 1 || got.Extra != 1 || got.FreshWorkers != 0 {
+		t.Errorf("tails on: %+v, want the fresh plan as it is", got)
+	}
+	got = routerPoolFrom(false, plan(console.SQLPool{Workers: 4}, console.SQLPool{Workers: 4}))
+	if got.Extra != 0 {
+		t.Errorf("a number set: %+v, want no extra ones", got)
 	}
 }

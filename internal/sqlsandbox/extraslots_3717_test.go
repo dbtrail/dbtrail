@@ -2,7 +2,9 @@ package sqlsandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -90,8 +92,8 @@ func TestExtraSlots_upToTheMost_3717(t *testing.T) {
 	}
 	mu.Unlock()
 	slots = append(slots, reserveN(t, r, 2)...)
-	if r.Running() != 4 || r.MaxInFlight() != 4 {
-		t.Fatalf("running %d of %d, want 4 of 4", r.Running(), r.MaxInFlight())
+	if r.Running() != 4 || r.MaxInFlight() != 2 {
+		t.Fatalf("running %d with %d at once, want 4 with 2", r.Running(), r.MaxInFlight())
 	}
 	mu.Lock()
 	if len(asked) != 2 || asked[0] != 2 || asked[1] != 3 {
@@ -274,6 +276,9 @@ func TestExtraSlots_neverPastTheMost_3717(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Wait()
+	if _, n := r.ExtraState(); n.Started == 0 {
+		t.Error("no statement ran in an extra slot: the test proves nothing")
+	}
 	if high.Load() > 4 || r.Running() != 0 || r.Waiting() != 0 {
 		t.Errorf("at most %d at once (want 4 or fewer), %d run and %d wait at the end", high.Load(), r.Running(), r.Waiting())
 	}
@@ -343,4 +348,47 @@ func TestExtraSlots_threads_3717(t *testing.T) {
 	if err := r.SetMaxInFlight(1); err != nil || r.threadsNow(4) != 4 {
 		t.Errorf("no extra slots: %d threads, %v, want 4", r.threadsNow(4), err)
 	}
+}
+
+// A statement that starts in an extra slot runs with fewer threads in its
+// worker, and one alone again with its own.
+func TestExtraSlots_threadsReachTheWorker_3717(t *testing.T) {
+	f := newCopyFixture(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := testLimits()
+	limits.Threads = 4
+	r := New(Config{Exe: exe, Args: []string{}, Limits: limits, MaxInFlight: 1, MaxWait: 10 * time.Second, Extra: 1, ExtraFits: always})
+	t.Cleanup(r.Close)
+	threads := func(s *Slot) string {
+		t.Helper()
+		res, err := s.Run(context.Background(), f.job("SELECT current_setting('threads')"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := json.Marshal(res.Rows)
+		return string(got)
+	}
+	first := reserveN(t, r, 1)[0]
+	extra := reserveN(t, r, 1)[0]
+	if got := threads(extra); got != "[[2]]" {
+		t.Errorf("in the extra slot: %s threads, want 2", got)
+	}
+	extra.Release()
+	first.Release()
+	alone := reserveN(t, r, 1)[0]
+	defer alone.Release()
+	if got := threads(alone); got != "[[4]]" {
+		t.Errorf("alone: %s threads, want 4", got)
+	}
+}
+
+// The standbys kept are as many as may run, the extra ones included.
+func TestExtraSlots_standbys_3717(t *testing.T) {
+	f := newCopyFixture(t)
+	r := newStandbyRunner(t, Config{MaxInFlight: 1, Extra: 1, ExtraFits: always})
+	mustRun(t, r, f.job("SELECT 1"))
+	waitStandbys(t, r, 2)
 }

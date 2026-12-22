@@ -1232,7 +1232,7 @@ func New(cfg Config) (*Server, error) {
 		Extra: cfg.SQLExtraSlots, ExtraFits: cfg.SQLExtraFits})
 	s.sqlPortSharedSlots = cfg.SQLPortSharedSlots
 	s.sqlRunner, s.sqlSpillState, s.sqlFenceState = sandboxRunner{runner}, runner.SpillState, runner.FenceState
-	s.fresh.pool, s.fresh.fastWorkers, s.fresh.freshWorkers = runner, cfg.SQLPoolFastWorkers, cfg.SQLPoolFreshWorkers
+	s.fresh.pool, s.fresh.fastWorkers, s.fresh.freshWorkers, s.fresh.extra = runner, cfg.SQLPoolFastWorkers, cfg.SQLPoolFreshWorkers, cfg.SQLExtraSlots
 	s.sqlMaxInFlight = cfg.SQLMaxInFlight
 	if s.sqlMaxInFlight < 1 {
 		s.sqlMaxInFlight = sqlsandbox.DefaultMaxInFlight
