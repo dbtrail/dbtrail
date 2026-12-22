@@ -296,27 +296,33 @@ func itPG(t *testing.T, conn *connection, stmts ...string) {
 
 // itPGTry is itPG that goes on past an error, for cleaning up what an
 // earlier run left.
-func itPGTry(conn *connection, stmts ...string) {
+func itPGTry(t *testing.T, conn *connection, stmts ...string) {
+	t.Helper()
 	cfg, err := pgConfig(conn, true)
 	if err != nil {
+		t.Logf("cleanup as %s: %v", conn.Username, err)
 		return
 	}
 	pg, err := pgx.ConnectConfig(context.Background(), cfg)
 	if err != nil {
+		t.Logf("cleanup as %s: %v", conn.Username, err)
 		return
 	}
 	defer pg.Close(context.Background())
 	for _, q := range stmts {
-		_, _ = pg.Exec(context.Background(), q)
+		if _, err := pg.Exec(context.Background(), q); err != nil {
+			t.Logf("cleanup as %s, %s: %v", conn.Username, q, err)
+		}
 	}
 }
+
 func TestIntegrationOwnLoginPostgres(t *testing.T) {
 	root := itServer(t, "OE_TEST_PG", "postgres", "OE_TEST_PG_PASSWORD", "shop")
 	ctx := itContext(t)
 	// What admin2 granted, only admin2 revokes: an owner's REVOKE leaves it.
 	a2conn := *root
 	a2conn.Username, a2conn.Password = "admin2", "Admin2-pass-12345"
-	itPGTry(&a2conn, admin2Revokes...)
+	itPGTry(t, &a2conn, admin2Revokes...)
 	itPG(t, root,
 		`DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dbtrail_db') THEN EXECUTE 'DROP OWNED BY dbtrail_db'; EXECUTE 'DROP ROLE dbtrail_db'; END IF;
@@ -444,7 +450,7 @@ END $$`,
 	}
 
 	// Somebody's role of that name.
-	itPGTry(&a2conn, admin2Revokes...)
+	itPGTry(t, &a2conn, admin2Revokes...)
 	itPG(t, root, `DROP OWNED BY dbtrail_db`, `DROP ROLE dbtrail_db`, `CREATE ROLE dbtrail_db LOGIN`)
 	pf, _ := itPlan(t, ctx, admin, in, nil)
 	itLogPlan(t, "PostgreSQL plan, a role of that name the plugin did not create", pf)
