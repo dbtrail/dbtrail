@@ -547,6 +547,16 @@ func TestIntegrationOwnLoginMySQLWildcards(t *testing.T) {
 	}
 	defer sa.close()
 	ps, fs := itPlan(t, ctx, sa, in, []string{"shop_1"})
+	if itGalera(t, root) {
+		// Percona XtraDB Cluster 8.0.46 records GRANT BACKUP_ADMIN ... WITH
+		// GRANT OPTION without the grant option (mysql.global_grants has
+		// WITH_GRANT_OPTION = 'N'), so this admin may not pass it on: the
+		// plan shows the SQL to run instead.
+		if ps.Action != ownManual || !slices.Contains(fs.missing, "BACKUP_ADMIN ON *.* WITH GRANT OPTION") {
+			t.Errorf("XtraDB Cluster, an admin granted shop_1 alone: %+v %+v", ps, fs)
+		}
+		return
+	}
 	if ps.Action != ownCreate || len(fs.missing) > 0 {
 		t.Fatalf("an admin granted shop_1 alone: %+v %+v", ps, fs)
 	}

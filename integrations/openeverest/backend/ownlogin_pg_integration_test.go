@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -327,11 +328,21 @@ UNION ALL SELECT m.roleid::regrole::text FROM pg_auth_members m WHERE m.member =
 }
 
 // A replication connection keeps streaming once its role is dropped (seen on
-// PostgreSQL 16), so one logged in as the role refuses the plan.
+// PostgreSQL 16), so one logged in as the role, or as a role dropped since,
+// refuses the plan; and so does a session an admin may not see the kind of.
 func TestIntegrationPostgresRoleStreaming(t *testing.T) {
 	root, in := itPGRoundTwo(t)
 	ctx := itContext(t)
-	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN REPLICATION PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+	drop := func() { itPGTry(t, root, itPGDropRole("admin3")) }
+	drop()
+	t.Cleanup(drop)
+	// An admin as a managed PostgreSQL gives one: CREATEROLE and REPLICATION,
+	// not a superuser, without pg_read_all_stats.
+	itPG(t, root, `CREATE ROLE admin3 LOGIN CREATEROLE REPLICATION PASSWORD 'Admin3-pass-12345'`, `GRANT CREATE ON DATABASE shop TO admin3`,
+		`GRANT USAGE ON SCHEMA public TO admin3 WITH GRANT OPTION`, `GRANT SELECT ON public.orders TO admin3 WITH GRANT OPTION`)
+	admin3 := *root
+	admin3.Username, admin3.Password = "admin3", "Admin3-pass-12345"
+	itPG(t, &admin3, `CREATE ROLE dbtrail_db LOGIN REPLICATION PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
 	planted := *root
 	planted.Username, planted.Password = "dbtrail_db", "Planted-pass-12345"
 	cfg := itPGConfig(t, &planted)
@@ -342,18 +353,55 @@ func TestIntegrationPostgresRoleStreaming(t *testing.T) {
 	}
 	defer walsender.Close(ctx)
 	before := itPGOID(t, root, "dbtrail_db")
-	admin, err := openAdmin(ctx, root, true, familyPostgres)
-	if err != nil {
-		t.Fatal(err)
+
+	plan := func(conn *connection) (ownLoginPlan, ownFacts) {
+		t.Helper()
+		admin, err := openAdmin(ctx, conn, true, familyPostgres)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.close()
+		return itPlan(t, ctx, admin, in, nil)
 	}
-	defer admin.close()
-	p, f := itPlan(t, ctx, admin, in, nil)
-	if p.Action != ownRefused || f.streaming != 1 || !strings.Contains(p.Reason, "1 replication connection(s) are logged in as the role dbtrail_db") {
-		t.Errorf("%+v %+v", p, f)
+	if p, f := plan(root); p.Action != ownRefused || f.senders != (pgSenders{n: 1}) || !strings.Contains(p.Reason, "1 replication connection(s) are logged in as the role dbtrail_db") {
+		t.Errorf("as a superuser: %+v %+v", p, f)
 	}
+	p, f := plan(&admin3)
+	itLogPlan(t, "PostgreSQL plan by an admin without pg_read_all_stats, a replication connection open", p)
+	if p.Action != ownRefused || !f.senders.any() {
+		t.Errorf("as an admin without pg_read_all_stats: %+v %+v", p, f)
+	}
+	t.Logf("what admin3 sees: %+v", f.senders)
 	if itPGOID(t, root, "dbtrail_db") != before {
 		t.Error("the role changed")
 	}
+
+	// The role dropped with the connection open: the next plan, which would
+	// create the role, is refused too, by either admin.
+	itPG(t, root, `DROP ROLE dbtrail_db`)
+	for name, c := range map[string]*connection{"superuser": root, "admin3": &admin3} {
+		if p, f := plan(c); p.Action != ownRefused || !f.senders.any() || f.exists {
+			t.Errorf("%s, a dropped role's connection: %+v %+v", name, p, f)
+		}
+	}
+	walsender.Close(ctx)
+	waitNoOrphans(t, root)
+	if p, _ := plan(root); p.Action != ownCreate {
+		t.Errorf("once the connection ended: %+v", p)
+	}
+}
+
+func waitNoOrphans(t *testing.T, conn *connection) {
+	t.Helper()
+	c := itPGConn(t, conn)
+	for range 50 {
+		var n int
+		if err := c.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity a WHERE a.usesysid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid = a.usesysid)").Scan(&n); err == nil && n == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("a session of a dropped role is still there")
 }
 
 // A role that owns something is not dropped: refused, nothing changes.

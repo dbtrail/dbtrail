@@ -293,11 +293,8 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 			"SELECT db.datname, pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_shdepend d LEFT JOIN pg_catalog.pg_database db ON db.oid = d.dbid "+
 			"WHERE d.refobjid = '%s'::pg_catalog.regrole AND d.deptype = 'o';\nGive those objects to another role (REASSIGN OWNED BY %s TO <role>;, in each database) or drop them, then press again.",
 			p.Account, f.owns, p.Account, p.Account))
-	case f.exists && pg && f.streaming > 0:
-		return done(ownRefused, fmt.Sprintf("%d replication connection(s) are logged in as the role %s, and DBTrail does not use that role. Dropping the role would not end them, so the plugin changed nothing. "+
-			"See them, and end them if they are not yours:\nSELECT pid, client_addr, backend_start FROM pg_catalog.pg_stat_activity WHERE usename = '%s' AND backend_type = 'walsender';\n"+
-			"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = '%s' AND backend_type = 'walsender';\nThen press again.",
-			f.streaming, p.Account, p.Account, p.Account))
+	case pg && f.senders.any():
+		return done(ownRefused, "the plugin changed nothing. "+pgSendersText(p.Account, f.senders, "the account OpenEverest publishes ("+f.admin+")")+" Then press again.")
 	}
 	action := ownCreate
 	if f.exists {
@@ -797,17 +794,11 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 		// Committed: the role is the new one, DBTrail was not told.
 		if streaming.err != nil {
 			return fail(http.StatusBadGateway, "the plugin replaced the role %s (it dropped it and created it again), then could not look for replication connections still logged in as the old one: %s. "+
-				"DBTrail was not told. See them with: SELECT pid, client_addr, backend_start FROM pg_catalog.pg_stat_activity WHERE usesysid = %d AND backend_type = 'walsender'; "+
-				"then press the button again", plan.Account, ownDBError(streaming.err, ctx, adminPassword), streaming.oid)
+				"DBTrail was not told. %s Then press the button again", plan.Account, ownDBError(streaming.err, ctx, adminPassword), pgSendersSQL(plan.Account))
 		}
-		return fail(http.StatusConflict, "the plugin replaced the role %s (it dropped it and created it again), and %d replication connection(s) logged in as the old role, which opened while it did, still stream: "+
-			"dropping a role does not end them. DBTrail was not told. See them, and end them if they are not yours:\n"+
-			"SELECT pid, client_addr, backend_start FROM pg_catalog.pg_stat_activity WHERE usesysid = %d AND backend_type = 'walsender';\n"+
-			"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usesysid = %d AND backend_type = 'walsender';\nThen press the button again",
-			plan.Account, streaming.n, streaming.oid, streaming.oid)
+		return fail(http.StatusConflict, "the plugin replaced the role %s (it dropped it and created it again), and DBTrail was not told. %s Then press the button again",
+			plan.Account, pgSendersText(plan.Account, streaming.senders, "the account OpenEverest publishes"))
 	}
-	var pgErr *pgconn.PgError
-	var myErr *mysql.MySQLError
 	switch {
 	case plan.family == familyPostgres && plan.Action == ownRotate && errors.As(err, &pgErr) && pgErr.Code == "2BP01":
 		// dependent_objects_still_exist: DROP ROLE refused, the transaction
@@ -987,4 +978,29 @@ func ownRefusal(err error, p ownLoginPlan, stays, base string, hide func(string)
 		return &statusError{status: se.status, message: hide(se.message) + "." + nothing + stays}
 	}
 	return &statusError{status: se.status, message: text + nothing + stays}
+}
+
+// pgSendersText says what pgStreaming found: sessions logged in as account,
+// or as a role dropped since, that stream a role's changes or may, which
+// dropping a role does not end (seen on PostgreSQL 16).
+func pgSendersText(account string, s pgSenders, admin string) string {
+	var parts []string
+	if s.n > 0 {
+		parts = append(parts, fmt.Sprintf("%d replication connection(s) are logged in as the role %s, or as a role dropped since", s.n, account))
+	}
+	if s.unseen > 0 {
+		parts = append(parts, fmt.Sprintf("%d session(s) logged in as the role %s, or as a role dropped since, could not be checked: %s may not read what kind of session they are (that needs pg_read_all_stats), "+
+			"so the plugin takes them for replication connections", s.unseen, account, admin))
+	}
+	return strings.Join(parts, "; and ") + ". A replication connection keeps streaming after its role is dropped, so the plugin does not replace the role while one is there. " +
+		pgSendersSQL(account)
+}
+
+// pgSendersSQL is the SQL, for a superuser, that shows the sessions
+// pgStreaming counts and ends them.
+func pgSendersSQL(account string) string {
+	where := "FROM pg_catalog.pg_stat_activity a WHERE a.usesysid IS NOT NULL AND (a.usename = '" + account +
+		"' OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid = a.usesysid)) AND (a.backend_type = 'walsender' OR a.backend_type IS NULL)"
+	return "See them as a superuser, and end them if they are not yours:\nSELECT a.pid, a.usesysid, a.usename, a.backend_type, a.client_addr, a.backend_start " + where +
+		";\nSELECT pg_catalog.pg_terminate_backend(a.pid) " + where + ";\n"
 }

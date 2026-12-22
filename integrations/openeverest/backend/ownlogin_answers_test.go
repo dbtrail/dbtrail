@@ -253,13 +253,22 @@ func TestBuildOwnPlanPostgresRoleRefusals(t *testing.T) {
 	if p := buildOwnPlan(in); p.Action != ownRefused || !strings.Contains(p.Reason, "owns 2 object(s)") || !strings.Contains(p.Reason, "'dbtrail_db'::pg_catalog.regrole") || len(p.Statements) != 0 {
 		t.Errorf("owns: %+v", p)
 	}
-	in.facts.owns, in.facts.streaming = 0, 1
-	if p := buildOwnPlan(in); p.Action != ownRefused || !strings.Contains(p.Reason, "1 replication connection(s) are logged in as the role dbtrail_db") ||
-		!strings.Contains(p.Reason, "backend_type = 'walsender'") || len(p.Statements) != 0 {
+	in.facts.owns, in.facts.senders = 0, pgSenders{n: 1}
+	if p := buildOwnPlan(in); p.Action != ownRefused || !strings.Contains(p.Reason, "1 replication connection(s) are logged in as the role dbtrail_db, or as a role dropped since") ||
+		!strings.Contains(p.Reason, "a.backend_type IS NULL") || len(p.Statements) != 0 {
 		t.Errorf("streaming: %+v", p)
 	}
+	in.facts.senders = pgSenders{unseen: 2}
+	if p := buildOwnPlan(in); p.Action != ownRefused || !strings.Contains(p.Reason, "2 session(s) logged in as the role dbtrail_db, or as a role dropped since, could not be checked") ||
+		!strings.Contains(p.Reason, "pg_read_all_stats") || strings.Contains(p.Reason, "replication connection(s) are") {
+		t.Errorf("unseen: %+v", p)
+	}
+	// No role at all, and a replication connection of a dropped one: refused too.
+	in.facts.exists, in.facts.owner = false, ""
+	if p := buildOwnPlan(in); p.Action != ownRefused {
+		t.Errorf("no role, a dropped role streaming: %+v", p)
+	}
 }
-
 func TestOwnLoginReplaceTexts(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -267,8 +276,8 @@ func TestOwnLoginReplaceTexts(t *testing.T) {
 		status int
 		says   []string
 	}{
-		{"streaming after", errOwnStreaming{n: 1, oid: 16461}, http.StatusConflict, []string{"replaced the role dbtrail_db", "1 replication connection(s) logged in as the old role",
-			"usesysid = 16461 AND backend_type = 'walsender'", "pg_terminate_backend"}},
+		{"streaming after", errOwnStreaming{senders: pgSenders{n: 1, unseen: 1}, oid: 16461}, http.StatusConflict, []string{"replaced the role dbtrail_db", "1 replication connection(s) are logged in", "1 session(s) logged in",
+			"NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid = a.usesysid)", "pg_terminate_backend"}},
 		{"could not look", errOwnStreaming{oid: 16461, err: io.ErrUnexpectedEOF}, http.StatusBadGateway, []string{"replaced the role dbtrail_db", "could not look for replication connections"}},
 		{"drop refused", &pgconn.PgError{Code: "2BP01", Message: "role \"dbtrail_db\" cannot be dropped because some objects depend on it"}, http.StatusConflict,
 			[]string{"refused to drop the role dbtrail_db", "nothing changed", "pg_shdepend", "DROP OWNED BY dbtrail_db"}},

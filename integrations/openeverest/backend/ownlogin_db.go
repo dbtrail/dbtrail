@@ -247,9 +247,11 @@ type ownFacts struct {
 	publicCanUse bool
 	grantConnect bool
 	// PostgreSQL, an existing role: how many objects it owns in any
-	// database, how many replication connections run as it, and whether the
+	// database, the sessions that may stream as it or as a role dropped
+	// since (pgStreaming, read whether the role exists or not), and whether the
 	// admin has its privileges (so DROP OWNED BY works).
-	owns, streaming int
+	owns      int
+	senders   pgSenders
 	dropOwned       bool
 }
 
@@ -637,23 +639,24 @@ FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()`).
 		return f, err
 	}
 	f.exists, f.owner, f.mayAlter = role.exists, role.owner, role.mayAlter
-	f.owns, f.streaming, f.dropOwned = role.owns, role.streaming, role.dropOwned
+	f.owns, f.senders, f.dropOwned = role.owns, role.senders, role.dropOwned
 	p.seen = role.key()
 	return f, nil
 }
 
 // pgRole is what the plugin reads of the role it would create or replace.
 type pgRole struct {
-	exists          bool
-	oid             uint32
-	owner           string
-	mayAlter        bool
-	owns, streaming int
-	dropOwned       bool
+	exists    bool
+	oid       uint32
+	owner     string
+	mayAlter  bool
+	owns      int
+	dropOwned bool
+	senders   pgSenders
 }
 
 func (r pgRole) key() string {
-	return fmt.Sprintf("%t|%d|%s|%t|%d|%d|%t", r.exists, r.oid, r.owner, r.mayAlter, r.owns, r.streaming, r.dropOwned)
+	return fmt.Sprintf("%t|%d|%s|%t|%d|%t|%+v", r.exists, r.oid, r.owner, r.mayAlter, r.owns, r.dropOwned, r.senders)
 }
 
 // pgRoleOf reads the role account. The plugin's mark is a comment, which any
@@ -662,7 +665,7 @@ func (r pgRole) key() string {
 // new role has a new oid, so a session logged in as the old one, a role that
 // had SET ROLE to it and the memberships of it gain nothing. A replication
 // connection opened as the old role does keep streaming once it is dropped
-// (seen on PostgreSQL 16), so streaming counts them.
+// (seen on PostgreSQL 16), so senders counts them, with the role there or not.
 func pgRoleOf(ctx context.Context, q pgx.Tx, account string) (pgRole, error) {
 	var r pgRole
 	var comment *string
@@ -675,26 +678,39 @@ FROM pg_catalog.pg_roles r, pg_catalog.pg_roles a
 WHERE r.rolname = $1::pg_catalog.text AND a.rolname = CURRENT_USER`, account).Scan(&r.oid, &comment, &r.mayAlter, &r.dropOwned, &r.owns)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
-		return pgRole{}, nil
+		r = pgRole{}
 	case err != nil:
 		return r, err
+	default:
+		r.exists, r.owner = true, pgOwner(comment)
 	}
-	r.exists, r.owner = true, pgOwner(comment)
-	r.streaming, err = pgStreaming(ctx, q, r.oid)
+	r.senders, err = pgStreaming(ctx, q, r.oid)
 	return r, err
 }
 
-// pgStreaming counts the replication connections logged in as the role of
-// oid. A transaction keeps one snapshot of the statistics: it is dropped
-// first, for a second look to see what started since the first.
-func pgStreaming(ctx context.Context, q pgx.Tx, oid uint32) (int, error) {
+// pgSenders counts the sessions that may stream a role's changes: n are
+// replication connections, unseen are sessions whose kind the admin may not
+// read (without pg_read_all_stats, backend_type is NULL for the sessions of
+// other roles; usesysid is not).
+type pgSenders struct{ n, unseen int }
+
+func (s pgSenders) any() bool { return s.n > 0 || s.unseen > 0 }
+
+// pgStreaming counts the sessions logged in as the role of oid (0: none), or
+// as a role dropped since, that are replication connections or may be. A
+// transaction keeps one snapshot of the statistics: it is dropped first, for
+// a second look to see what started since the first.
+func pgStreaming(ctx context.Context, q pgx.Tx, oid uint32) (pgSenders, error) {
+	var s pgSenders
 	if _, err := q.Exec(ctx, "SELECT pg_catalog.pg_stat_clear_snapshot()"); err != nil {
-		return 0, err
+		return s, err
 	}
-	var n int
-	err := q.QueryRow(ctx, `SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity
-WHERE usesysid = $1::pg_catalog.oid AND backend_type = 'walsender'`, oid).Scan(&n)
-	return n, err
+	err := q.QueryRow(ctx, `SELECT pg_catalog.count(*) FILTER (WHERE a.backend_type = 'walsender'),
+       pg_catalog.count(*) FILTER (WHERE a.backend_type IS NULL)
+FROM pg_catalog.pg_stat_activity a
+WHERE a.usesysid IS NOT NULL AND (a.backend_type = 'walsender' OR a.backend_type IS NULL)
+  AND (a.usesysid = $1::pg_catalog.oid OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid = a.usesysid))`, oid).Scan(&s.n, &s.unseen)
+	return s, err
 }
 
 // pgPublishedTables and pgPublishedFrom frame a query of a publication's
@@ -738,11 +754,12 @@ var (
 	errOwnChanged  = errors.New("the role changed since the plan was read")
 )
 
-// errOwnStreaming: the transaction committed, and n replication connections
-// logged in as the role it dropped (of oid) still stream, or err says why the
+// errOwnStreaming: the transaction committed, and sessions that may stream
+// remain logged in as the role it dropped (of oid) or another dropped role
+// (senders), or err says why the
 // plugin could not look.
 type errOwnStreaming struct {
-	n   int
+	senders pgSenders
 	oid uint32
 	err error
 }
@@ -751,7 +768,7 @@ func (e errOwnStreaming) Error() string {
 	if e.err != nil {
 		return "the replication connections of the dropped role could not be looked for: " + e.err.Error()
 	}
-	return fmt.Sprintf("%d replication connection(s) of the dropped role still stream", e.n)
+	return fmt.Sprintf("%d replication connection(s), and %d session(s) of an unknown kind, of a dropped role remain", e.senders.n, e.senders.unseen)
 }
 
 // exec runs the statements in one transaction that first takes the lock,
@@ -797,12 +814,12 @@ func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
 		return errOwnStreaming{oid: old.oid, err: err}
 	}
 	defer func() { _ = check.Rollback(context.WithoutCancel(ctx)) }()
-	n, err := pgStreaming(ctx, check, old.oid)
+	senders, err := pgStreaming(ctx, check, old.oid)
 	if err != nil {
 		return errOwnStreaming{oid: old.oid, err: err}
 	}
-	if n > 0 {
-		return errOwnStreaming{n: n, oid: old.oid}
+	if senders.any() {
+		return errOwnStreaming{senders: senders, oid: old.oid}
 	}
 	return nil
 }
