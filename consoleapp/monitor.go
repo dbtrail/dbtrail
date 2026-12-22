@@ -144,6 +144,12 @@ type monitorJob struct {
 	// sourceConnected: this run's stream has opened the source connection
 	// (the OnSourceConnected hook). Every new run starts false.
 	sourceConnected bool
+	// captureConnected: this run's stream opened the connection it captures
+	// with: the MySQL family's replication connection (OnReplicationStarted),
+	// which opens after the helper connection that sets sourceConnected and
+	// can still be refused; PostgreSQL's, whose OnSourceConnected already
+	// fires once replication started. Reset with sourceConnected.
+	captureConnected bool
 	// phase is the long startup step the stream is inside right now (the
 	// OnPhase hook), "" when none. EVERY transition out of it clears it —
 	// set, setRetrying and the pending→running flip in progress() — because a
@@ -207,7 +213,7 @@ func (j *monitorJob) set(state, lastErr string) {
 	j.phase, j.phaseDetail = "", "" // a state change ends whatever startup step was running
 	j.sourceLostSince, j.sourceLostReason = time.Time{}, ""
 	if state == "pending" {
-		j.sourceConnected = false // every run connects again
+		j.sourceConnected, j.captureConnected = false, false // every run connects again
 	}
 	j.mu.Unlock()
 }
@@ -344,6 +350,14 @@ func (j *monitorJob) markSourceConnected() {
 	j.mu.Unlock()
 }
 
+// markCaptureConnected records that this run's stream opened the connection
+// it captures with.
+func (j *monitorJob) markCaptureConnected() {
+	j.mu.Lock()
+	j.captureConnected = true
+	j.mu.Unlock()
+}
+
 // setPhase records the long startup step the stream is inside ("" = none).
 func (j *monitorJob) setPhase(phase string) {
 	j.mu.Lock()
@@ -417,10 +431,13 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 		OnIndexed:         func(int64) { j.progress() },
 		OnGapAutoAdvance:  j.markLostPosition,
 		OnSourceConnected: j.markSourceConnected,
-		OnPhase:           j.setPhase,
-		OnPhaseDetail:     j.setPhaseDetail,
-		OnRunStart:        j.newPass,
-		OnSourceLost:      j.sourceLost,
+		// The replication connection opens later than the helper one and can
+		// be refused on its own.
+		OnReplicationStarted: j.markCaptureConnected,
+		OnPhase:              j.setPhase,
+		OnPhaseDetail:        j.setPhaseDetail,
+		OnRunStart:           j.newPass,
+		OnSourceLost:         j.sourceLost,
 	}
 }
 
@@ -433,9 +450,10 @@ func (j *monitorJob) streamHooks() *streamrun.Hooks {
 // (resume_cleanup_waiting, while the claim of the capture waits on it).
 func (j *monitorJob) pgStreamHooks() *pgstreamrun.Hooks {
 	return &pgstreamrun.Hooks{
-		OnCheckpoint:      j.progressIfConnected,
-		OnIndexed:         func(int64) { j.progress() },
-		OnSourceConnected: j.markSourceConnected,
+		OnCheckpoint: j.progressIfConnected,
+		OnIndexed:    func(int64) { j.progress() },
+		// Replication has started on the slot when this fires (pgstreamrun).
+		OnSourceConnected: func() { j.markSourceConnected(); j.markCaptureConnected() },
 		OnPhase:           j.setPhase,
 		OnPhaseDetail:     j.setPhaseDetail,
 	}
@@ -452,7 +470,7 @@ func (j *monitorJob) pgStreamHooks() *pgstreamrun.Hooks {
 func (j *monitorJob) snapshot() console.MonitorStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	st := console.MonitorStatus{State: j.state, LastError: j.lastErr, SourceConnected: j.sourceConnected, Retrying: j.retrying, Phase: j.phase, PhaseDetail: j.phaseDetail, ErrorCode: j.errCode, FlavorWarning: j.flavorWarning}
+	st := console.MonitorStatus{State: j.state, LastError: j.lastErr, SourceConnected: j.sourceConnected, CaptureConnected: j.captureConnected, Retrying: j.retrying, Phase: j.phase, PhaseDetail: j.phaseDetail, ErrorCode: j.errCode, FlavorWarning: j.flavorWarning}
 	if j.sourceLostLive() {
 		if j.lostPosition != "" {
 			// A recorded data loss beats the outage, and both are said
@@ -959,6 +977,24 @@ func (m *monitorSupervisor) start(ctx context.Context, e console.ServerEntry, ex
 			lock.Release()
 			stopped()
 			return
+		}
+		// The entry was read when the wait began, which can be hours ago: a
+		// login changed since in another process would otherwise be captured
+		// with the one from before, and retried with it. Read it again, as
+		// restartAfterLoss does. The index it was provisioned on is the one
+		// this lock lives on; an entry that names another one is not this
+		// job's to start.
+		if m.registry != nil {
+			cur, ok := m.registry.Get(e.ID)
+			if !ok || !cur.MonitorDesired || cur.SourceDSN == "" || cur.DSN != e.DSN {
+				slog.Info("took the capture lock, but this server is no longer to be captured as it was when the wait began; not starting",
+					"server", e.Name, "entry", e.ID, "removed", !ok)
+				job.waitingLock.Store(false)
+				lock.Release()
+				stopped()
+				return
+			}
+			e = cur
 		}
 		slog.Info("took the capture lock; starting capture", "server", e.Name, "entry", e.ID, "lock", lockName)
 		job.waitingLock.Store(false)
@@ -1479,6 +1515,11 @@ func (m *monitorSupervisor) ReloadSchema(ctx context.Context, e console.ServerEn
 	return true, nil
 }
 
+// restartCaptureBeforeStart, when set, runs in RestartCapture just before it
+// starts the stream: a seam for tests of what another caller does there. It
+// is nil outside tests.
+var restartCaptureBeforeStart func(id string)
+
 // RestartCapture implements console.MonitorController: it ends entry id's
 // stream and starts it again with what the registry holds now, for a change
 // of the login the source is read with. Like ReloadSchema it does not go
@@ -1530,6 +1571,9 @@ func (m *monitorSupervisor) RestartCapture(ctx context.Context, id string) error
 		e, ok := m.registry.Get(id)
 		if !ok || !e.MonitorDesired {
 			return nil // removed or stopped meanwhile
+		}
+		if restartCaptureBeforeStart != nil {
+			restartCaptureBeforeStart(id)
 		}
 		var reserved *monitorJob
 		err := m.start(ctx, e, job, &reserved)

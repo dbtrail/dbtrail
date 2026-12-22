@@ -2424,6 +2424,12 @@ type Hooks struct {
 	// snapshot: the console's first-run list shows the connection as its own
 	// step (#1606).
 	OnSourceConnected func()
+	// OnReplicationStarted fires once per run, after the source accepted the
+	// start of the binlog stream: the replication connection, which opens
+	// after the helper connection behind OnSourceConnected and can be refused
+	// on its own (an account that needs TLS the stream does not use, a
+	// missing REPLICATION SLAVE).
+	OnReplicationStarted func()
 	// OnPhase names a startup step that runs BEFORE capture and can take
 	// minutes, so a supervisor shows what the stream is doing instead of an
 	// unqualified "pending" (#1690). Fires with a Phase* constant when the
@@ -3542,6 +3548,9 @@ func oneRun(ctx context.Context, cfg Config) error {
 	defer syncer.Close()
 	if startErr != nil {
 		return startErr
+	}
+	if cfg.Hooks != nil && cfg.Hooks.OnReplicationStarted != nil {
+		cfg.Hooks.OnReplicationStarted()
 	}
 
 	// A run with no checkpoint writes its start point now, once the source

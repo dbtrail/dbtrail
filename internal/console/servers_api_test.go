@@ -601,7 +601,7 @@ func (c *stubMonitorCtrl) RestartCapture(ctx context.Context, id string) error {
 	if c.restart != nil {
 		return c.restart(id)
 	}
-	c.status = MonitorStatus{State: "pending", SourceConnected: true}
+	c.status = MonitorStatus{State: "pending", SourceConnected: true, CaptureConnected: true}
 	return nil
 }
 func (c *stubMonitorCtrl) Status(string) MonitorStatus {

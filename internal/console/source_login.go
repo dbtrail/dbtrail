@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-
-	"github.com/dbtrail/dbtrail/internal/config"
 )
 
 // POST /api/servers/{id}/source-login changes the user and password DBTrail
@@ -103,6 +101,7 @@ const (
 	sourceLoginBootServer          = "source_login_boot_server"
 	sourceLoginLockWaiting         = "source_login_lock_waiting"
 	sourceLoginChecksDidNotRun     = "source_login_checks_did_not_run"
+	sourceLoginNotSaved            = "source_login_not_saved"
 )
 
 // sourceLoginApplyTimeout bounds the change once the checks passed, and the
@@ -227,14 +226,21 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
+		msg := hide(err.Error())
+		code := sourceLoginNotSaved
 		switch {
 		case errors.Is(err, errRouteWasCapture):
-			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginForwardingIsCapture)
+			code = sourceLoginForwardingIsCapture
 		case changed || errors.Is(err, errSourceEdited):
-			writeJSONErrorCode(w, http.StatusConflict, err.Error(), sourceLoginEdited)
-		default:
-			writeJSONError(w, registryErrStatus(err), err.Error())
+			code = sourceLoginEdited
 		}
+		slog.Warn("monitor: the new source login passed the checks but was not saved; nothing was changed",
+			"server", e.Name, "id", e.ID, "code", code, "error", msg)
+		status := http.StatusConflict
+		if code == sourceLoginNotSaved {
+			status = registryErrStatus(err)
+		}
+		writeJSONErrorCode(w, status, msg, code)
 		return
 	}
 	out := sourceLoginResponse{Doctor: report}
@@ -438,11 +444,14 @@ func (s *Server) restartCapture(ctx context.Context, id string) restartResult {
 	}
 }
 
-// captureUp reports a capture that runs and reached its source.
+// captureUp reports a capture that runs and opened the connection it
+// captures with: for the MySQL family the replication connection, not the
+// helper one that opens first, so a login the stream itself is refused with
+// is not taken for one that works.
 func captureUp(st MonitorStatus) bool {
 	switch st.State {
 	case "running", "pending", "lost_position":
-		return st.SourceConnected
+		return st.CaptureConnected
 	}
 	return false
 }
@@ -568,30 +577,53 @@ func sourceDSNWithLogin(dsn, flavor, user, password string) (string, error) {
 }
 
 // hideLogins returns a function that takes the passwords of the entries'
-// sources out of a text, as typed and as a URL writes them.
-// config.ScrubDSNText alone does not read a PostgreSQL URL. A PostgreSQL
-// password shorter than minHiddenPassword could match ordinary words, so a
-// text that holds it is withheld whole instead (as the OpenEverest plugin
-// does).
+// sources out of a text, as typed and as a URL writes them, for MySQL and
+// PostgreSQL alike (config.ScrubDSNText alone does not read a PostgreSQL URL).
+// The longest password goes first, so one that starts with another is not
+// left half shown. A password shorter than minHiddenPassword could match
+// ordinary words (an old "min" inside "Access denied for user
+// 'dbtrail_min'"), so a text that holds it is withheld whole instead, as the
+// OpenEverest plugin does.
 func hideLogins(entries ...ServerEntry) func(string) string {
-	var dsns, pairs, short []string
+	var dsns, long, short []string
+	add := func(password string) {
+		if password == "" {
+			return
+		}
+		forms := []string{password, strings.TrimPrefix(url.UserPassword("", password).String(), ":")}
+		if len(password) < minHiddenPassword {
+			short = append(short, forms...)
+			return
+		}
+		long = append(long, forms...)
+	}
 	for _, e := range entries {
-		dsns = append(dsns, e.SourceDSN)
-		if !e.IsPostgres() {
+		if e.SourceDSN == "" {
 			continue
 		}
-		if p, err := parsePGRouteURL(e.SourceDSN); err == nil && p.password != "" {
-			escaped := strings.TrimPrefix(url.UserPassword("", p.password).String(), ":")
-			if len(p.password) < minHiddenPassword {
-				short = append(short, p.password, escaped)
-				continue
+		dsns = append(dsns, e.SourceDSN)
+		if e.IsPostgres() {
+			if p, err := parsePGRouteURL(e.SourceDSN); err == nil {
+				add(p.password)
 			}
-			pairs = append(pairs, escaped, "***", p.password, "***")
+		} else if cfg, err := mysql.ParseDSN(e.SourceDSN); err == nil {
+			add(cfg.Passwd)
 		}
+	}
+	byLength := func(s []string) {
+		sort.SliceStable(s, func(i, j int) bool { return len(s[i]) > len(s[j]) })
+	}
+	byLength(dsns)
+	byLength(long)
+	pairs := make([]string, 0, 2*len(long))
+	for _, p := range long {
+		pairs = append(pairs, p, "***")
 	}
 	plain := strings.NewReplacer(pairs...)
 	return func(text string) string {
-		text = config.ScrubDSNText(text, dsns...)
+		for _, d := range dsns {
+			text = strings.ReplaceAll(text, d, "<dsn>")
+		}
 		for _, p := range short {
 			if strings.Contains(text, p) {
 				return withheldLoginText
@@ -601,8 +633,7 @@ func hideLogins(entries ...ServerEntry) func(string) string {
 	}
 }
 
-// minHiddenPassword is the shortest PostgreSQL password replaced inside a
-// text.
+// minHiddenPassword is the shortest password replaced inside a text.
 const minHiddenPassword = 8
 
 // withheldLoginText replaces a text that holds a password too short to

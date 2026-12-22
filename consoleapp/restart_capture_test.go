@@ -295,3 +295,62 @@ func TestMonitorErrorCodeSourceLogin(t *testing.T) {
 		}
 	}
 }
+
+// A MySQL-family stream reached its source with the helper connection before
+// the one it captures with opens, and that one can still be refused; a
+// PostgreSQL stream reports the two at once. A new run forgets both.
+func TestMonitorJobCaptureConnected(t *testing.T) {
+	j := &monitorJob{}
+	j.set("pending", "")
+	h := j.streamHooks()
+	h.OnSourceConnected()
+	if st := j.snapshot(); !st.SourceConnected || st.CaptureConnected {
+		t.Fatalf("after the helper connection: %+v, want source connected and not capturing", st)
+	}
+	h.OnReplicationStarted()
+	if st := j.snapshot(); !st.CaptureConnected {
+		t.Fatalf("after the replication connection: %+v", st)
+	}
+	j.set("pending", "")
+	if st := j.snapshot(); st.SourceConnected || st.CaptureConnected {
+		t.Fatalf("a new run: %+v, want both forgotten", st)
+	}
+	pg := &monitorJob{}
+	pg.set("pending", "")
+	pg.pgStreamHooks().OnSourceConnected()
+	if st := pg.snapshot(); !st.SourceConnected || !st.CaptureConnected {
+		t.Fatalf("PostgreSQL after replication started: %+v", st)
+	}
+}
+
+// A capture somebody started between the end of the old stream and this
+// call's start is idempotent there (no slot reserved, no error), and it may
+// run with the login from before: it is restarted too.
+func TestRestartCaptureStartedJustBeforeItsStart(t *testing.T) {
+	m, _, id := restartRig(t, true)
+	var cancelled atomic.Bool
+	other := &monitorJob{done: make(chan struct{})}
+	other.cancel = func() {
+		if cancelled.CompareAndSwap(false, true) {
+			other.set("stopped", "")
+			close(other.done)
+		}
+	}
+	other.set("running", "")
+	var once atomic.Bool
+	restartCaptureBeforeStart = func(id string) {
+		if once.CompareAndSwap(false, true) {
+			m.mu.Lock()
+			m.jobs[id] = other
+			m.mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { restartCaptureBeforeStart = nil })
+	_ = m.RestartCapture(context.Background(), id) // the index does not answer: an error, retried in the background
+	m.mu.Lock()
+	now := m.jobs[id]
+	m.mu.Unlock()
+	if !cancelled.Load() || now == other {
+		t.Errorf("the capture started just before was left running: cancelled %v", cancelled.Load())
+	}
+}

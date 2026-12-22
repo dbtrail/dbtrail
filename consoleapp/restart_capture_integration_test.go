@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/streamrun"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -115,7 +116,7 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 	if err := src.QueryRow("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = ? AND COMMAND LIKE 'Binlog Dump%'", user).Scan(&dumps); err != nil || dumps != 1 {
 		t.Errorf("binary log readers of the new user = %d, %v; want 1", dumps, err)
 	}
-	if st := sup.Status(id); st.State != "lost_position" || st.LastError != "lost for the test" || !st.SourceConnected {
+	if st := sup.Status(id); st.State != "lost_position" || st.LastError != "lost for the test" || !st.SourceConnected || !st.CaptureConnected {
 		t.Errorf("status = %+v, want the recorded loss still raised", st)
 	}
 	if got := str("SELECT gap_acked_at FROM stream_state WHERE id = 1"); got != "" {
@@ -147,7 +148,7 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 	if got := sup.Status(id).ErrorCode; got != console.MonitorErrSourceLogin {
 		t.Errorf("a password the source refuses: error code %q, want %q", got, console.MonitorErrSourceLogin)
 	}
-	if st := sup.Status(id); !strings.Contains(st.LastError, "Access denied") || strings.Contains(st.LastError, "wr0ng") || st.SourceConnected {
+	if st := sup.Status(id); !strings.Contains(st.LastError, "Access denied") || strings.Contains(st.LastError, "wr0ng") || st.SourceConnected || st.CaptureConnected {
 		t.Errorf("status = %+v", st)
 	}
 	setSource(t, reg, id, minDSN)
@@ -160,6 +161,55 @@ func TestIntegrationRestartCaptureMySQL(t *testing.T) {
 		if !once(pk) {
 			t.Errorf("change %s is not in the index exactly once", pk)
 		}
+	}
+
+	// Through POST /api/servers/{id}/source-login with the real supervisor: a
+	// user that passes the checks loses REPLICATION SLAVE before the capture
+	// starts (the controller below takes it away once the checks ran), so
+	// the helper connection opens and the source refuses the binlog stream.
+	// The change goes back to the login before, inside the answer's wait.
+	lose := fmt.Sprintf("relogin_lose%d", n)
+	t.Cleanup(func() { _, _ = src.Exec("DROP USER IF EXISTS '" + lose + "'@'%'") })
+	for _, q := range []string{
+		"CREATE USER '" + lose + "'@'%' IDENTIFIED BY 'Lose1-pass'",
+		"GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '" + lose + "'@'%'",
+		"GRANT SELECT ON " + schema + ".* TO '" + lose + "'@'%'",
+	} {
+		testutil.MustExec(t, src, q)
+	}
+	ctrl := doctorThen{MonitorController: sup, after: func() {
+		testutil.MustExec(t, src, "REVOKE REPLICATION SLAVE ON *.* FROM '"+lose+"'@'%'")
+	}}
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:18095", Token: "t", Registry: reg, MonitorCtrl: ctrl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "http://127.0.0.1:18095/api/servers/"+id+"/source-login", strings.NewReader(`{"user":"`+lose+`","password":"Lose1-pass"}`))
+	req.Host = "127.0.0.1:18095"
+	req.Header.Set("Authorization", "Bearer t")
+	rec := httptest.NewRecorder()
+	began := time.Now()
+	srv.Handler().ServeHTTP(rec, req)
+	took := time.Since(began)
+	var out struct {
+		Login, Error string
+		ErrorCode    string `json:"error_code"`
+		Capturing    bool
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
+		t.Fatalf("source-login = %d %s", rec.Code, rec.Body)
+	}
+	t.Logf("source-login losing REPLICATION SLAVE, in %s: %s", took.Round(time.Millisecond), out.Error)
+	if out.Login != "old" || out.ErrorCode != "rolled_back" || !out.Capturing {
+		t.Errorf("answer = %s, want the previous login back and capturing", rec.Body)
+	}
+	if e, _ := reg.Get(id); e.SourceDSN != minDSN {
+		t.Errorf("saved source %q, want the previous login", e.SourceDSN)
+	}
+	testutil.MustExec(t, src, "INSERT INTO "+schema+".items VALUES (4, 1)")
+	waitRestart(t, "a change after the way back", func() bool { return once("4") })
+	if !once("3") {
+		t.Error("change 3 is not in the index exactly once after the way back")
 	}
 }
 
@@ -324,5 +374,94 @@ func TestIntegrationRestartCapturePostgres(t *testing.T) {
 		if n := count(i); n != 1 {
 			t.Errorf("change %d is in the index %d times, want once", i, n)
 		}
+	}
+}
+
+// doctorThen runs after once the checks ran, before the change is saved: it
+// changes the source the way a password rotation or a revoked privilege does
+// between the checks and the capture.
+type doctorThen struct {
+	console.MonitorController
+	after func()
+}
+
+func (d doctorThen) Doctor(ctx context.Context, e console.ServerEntry) (*console.DoctorReport, error) {
+	r, err := d.MonitorController.Doctor(ctx, e)
+	d.after()
+	return r, err
+}
+
+// A process that waits for the capture lock starts, once it takes it, with
+// the server as saved then: a login changed meanwhile in another process is
+// the one it captures with, and a server stopped meanwhile is not started.
+func TestIntegrationLockWaiterReadsTheServerAgain(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	shortCaptureLockTimings(t)
+	for _, c := range []struct {
+		name      string
+		meanwhile func(reg *console.Registry, id string)
+		want      string // the source the stream starts with; "" none
+	}{
+		{"login changed", func(reg *console.Registry, id string) {
+			setSource(t, reg, id, "new_login:New1-pass@tcp(127.0.0.1:1)/")
+		}, "new_login:New1-pass@tcp(127.0.0.1:1)/"},
+		{"stopped", func(reg *console.Registry, id string) { setDesired(t, reg, id, false) }, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			bootDB, bootName := testutil.CreateTestDB(t)
+			reg := testRegistryWithEntries(t, console.ServerEntry{Name: "waiter", DSN: "u:p@tcp(127.0.0.1:1)/x",
+				SourceDSN: "old_login:Old1-pass@tcp(127.0.0.1:1)/", MonitorDesired: true})
+			id := reg.List()[0].ID
+			sup := newMonitorSupervisor(ctx, testutil.IntegrationDSN(bootName), reg, nil)
+			derived, err := sup.DeriveIndexDSN(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.UpdateWith(id, func(e console.ServerEntry) (console.ServerEntry, bool) {
+				e.DSN, e.SourceServerID = derived, 4242
+				return e, true
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = bootDB.Exec("DROP DATABASE IF EXISTS bintrail_idx_" + id) })
+			started := make(chan string, 4)
+			sup.streamFn = func(c context.Context, cfg streamrun.Config) error {
+				started <- cfg.SourceDSN
+				<-c.Done()
+				return c.Err()
+			}
+			// GET_LOCK is the server's: another connection to it holds the name.
+			held, err := tryCaptureLock(ctx, testutil.IntegrationDSN(bootName), monitorLockName(id))
+			if err != nil || held == nil {
+				t.Fatalf("the other process's lock: %v %v", held, err)
+			}
+			entry, _ := reg.Get(id)
+			if err := sup.Start(ctx, entry); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sup.Stop(context.Background(), id) })
+			waitRestart(t, "the wait for the lock", func() bool { return sup.Status(id).Phase == monitorPhaseLockWaiting })
+			c.meanwhile(reg, id)
+			held.Release()
+			wait := 20 * time.Second
+			if c.want == "" {
+				wait = 6 * time.Second // the takeover delay is 2 s here
+			}
+			select {
+			case got := <-started:
+				if got != c.want {
+					t.Errorf("the stream started with %q, want %q", got, c.want)
+				}
+			case <-time.After(wait):
+				if c.want != "" {
+					t.Fatalf("the stream never started; status %+v", sup.Status(id))
+				}
+				if st := sup.Status(id); st.State != "stopped" {
+					t.Errorf("a server stopped meanwhile: %+v, want stopped", st)
+				}
+			}
+		})
 	}
 }

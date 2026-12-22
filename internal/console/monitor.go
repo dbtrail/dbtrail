@@ -87,6 +87,12 @@ type MonitorStatus struct {
 	// (#1606). It resets when a run starts, and keeps that run's value while
 	// the run waits to retry or after it stops.
 	SourceConnected bool `json:"source_connected,omitempty"`
+	// CaptureConnected: the latest run's stream opened the connection it
+	// captures with. For the MySQL family that is the replication
+	// connection, which opens after the one behind SourceConnected and can
+	// be refused on its own; for PostgreSQL the two are set together. Not
+	// in the API: a change of the source login reads it.
+	CaptureConnected bool `json:"-"`
 	// Retrying: a failed state the supervisor will retry on its own after a
 	// backoff. False for a failure it gave up on and for a Start that failed
 	// while setting up, which both wait for Start (#1606).

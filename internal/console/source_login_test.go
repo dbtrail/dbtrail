@@ -60,7 +60,7 @@ func newLoginServer(t *testing.T, ctrl *stubMonitorCtrl, captured bool) (*Server
 	requireTLS(t, srv, id)
 	if captured {
 		want(t, srv, id, true)
-		ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
+		ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 	}
 	return srv, id
 }
@@ -103,7 +103,8 @@ func postLogin(t *testing.T, srv *Server, id, bearer, body string) (*httptest.Re
 // writes it or as JSON does.
 func noLoginSecret(t *testing.T, where, text string) {
 	t.Helper()
-	for _, s := range []string{"n3w-S3ntinel", monTestSourceSecret} {
+	// The short ones too: hideLogins withholds a text that holds one.
+	for _, s := range []string{"n3w-S3ntinel", monTestSourceSecret, "Sec0nd-pass", "Ax7q", "Rx7q", "Ty7q"} {
 		if strings.Contains(text, s) {
 			t.Errorf("the %s holds the password %q: %s", where, s, text)
 		}
@@ -245,10 +246,10 @@ func TestSourceLoginBody(t *testing.T) {
 // Stop (which would acknowledge a loss). Everything but the login is kept.
 func TestSourceLoginOnACapturedServer(t *testing.T) {
 	for _, state := range []MonitorStatus{
-		{State: "running", SourceConnected: true},
+		{State: "running", SourceConnected: true, CaptureConnected: true},
 		{State: "pending"},
-		{State: "stalled", SourceConnected: true},
-		{State: "lost_position", LastError: "events lost", SourceConnected: true},
+		{State: "stalled", SourceConnected: true, CaptureConnected: true},
+		{State: "lost_position", LastError: "events lost", SourceConnected: true, CaptureConnected: true},
 		{State: "failed", Retrying: true, LastError: "Access denied (retrying)"},
 		{State: "failed", LastError: "gave up"},
 	} {
@@ -261,7 +262,7 @@ func TestSourceLoginOnACapturedServer(t *testing.T) {
 				if got := sourceOf(t, srv, id).SourceDSN; !strings.HasPrefix(got, loginTestUser+":") {
 					t.Error("the capture restarted before the new login was saved")
 				}
-				ctrl.status = MonitorStatus{State: "pending", SourceConnected: true}
+				ctrl.status = MonitorStatus{State: "pending", SourceConnected: true, CaptureConnected: true}
 				return nil
 			}
 			rec, out := postLogin(t, srv, id, regTestToken, loginTestBody)
@@ -365,7 +366,7 @@ func refusedBySource(t *testing.T, ctrl *stubMonitorCtrl, srv *Server, backFails
 				LastError: "Access denied for " + loginTestPass + " (retrying)"}
 			return nil
 		}
-		ctrl.status = MonitorStatus{State: "pending", SourceConnected: true}
+		ctrl.status = MonitorStatus{State: "pending", SourceConnected: true, CaptureConnected: true}
 		return nil
 	}
 }
@@ -442,7 +443,7 @@ func TestSourceLoginStreamStillStopping(t *testing.T) {
 	ctrl := &stubMonitorCtrl{}
 	srv, id := newLoginServer(t, ctrl, true)
 	ctrl.restart = func(string) error {
-		ctrl.status = MonitorStatus{State: "failed", Retrying: true, SourceConnected: true}
+		ctrl.status = MonitorStatus{State: "failed", Retrying: true, SourceConnected: true, CaptureConnected: true}
 		return ErrCaptureStillStopping
 	}
 	_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
@@ -531,7 +532,7 @@ func TestSourceLoginFailsAfterTheWait(t *testing.T) {
 				ctrl.status = MonitorStatus{State: "failed", Retrying: true, LastError: "lost it with " + loginTestPass + " (retrying)"}
 			}
 		}
-		ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
+		ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 		return nil
 	}
 	_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
@@ -783,14 +784,19 @@ func TestSourceLoginRefusals(t *testing.T) {
 		}
 	}
 	// A PostgreSQL installation of its own: one family per installation.
-	pgSrv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+	pgCtrl := &stubMonitorCtrl{}
+	pgSrv := newEmptyRegistrationServer(t, pgCtrl)
+	const notEditable = "postgres://repl@pg.shop.svc/app?sslmode=require&passfile=/x"
 	pgEntry, err := pgSrv.cm.reg.Add(ServerEntry{Name: "pg params", DSN: "u:p@tcp(127.0.0.1:9)/i", Flavor: "postgres", SourceSlot: "s", SourcePublication: "p",
-		SourceDSN: "postgres://repl@pg.shop.svc/app?sslmode=require&passfile=/x"})
+		SourceDSN: notEditable})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rec, _ := postLogin(t, pgSrv, pgEntry.ID, monTestAccess, loginTestBody); rec.Code != 400 || !hasCode(rec, sourceLoginNotEditable) {
 		t.Errorf("a source that cannot be edited = %d %s", rec.Code, rec.Body)
+	}
+	if len(pgCtrl.checked)+len(pgCtrl.restarted) != 0 || sourceOf(t, pgSrv, pgEntry.ID).SourceDSN != notEditable {
+		t.Errorf("a source that cannot be edited reached the checks or the capture, or changed: %q", sourceOf(t, pgSrv, pgEntry.ID).SourceDSN)
 	}
 	if len(ctrl.checked)+len(ctrl.restarted) != 0 {
 		t.Error("a refused request reached the checks or the capture")
@@ -927,7 +933,7 @@ func TestSourceLoginPostgres(t *testing.T) {
 						LastError: "permission denied to start WAL sender; " + loginTestPass + " " + sourceOf(t, srv, id).SourceDSN + " (retrying)"}
 					return nil
 				}
-				ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
+				ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 				return nil
 			}
 			rec, out := postLogin(t, srv, e.ID, regTestToken, `{"user":"`+c.user+`","password":"`+loginTestPass+`"}`)
@@ -991,7 +997,7 @@ func TestSourceLoginWayBackDoesNotForwardAgain(t *testing.T) {
 	shortSourceLoginWaits(t)
 	srv := newEmptyRegistrationServer(t, ctrl)
 	e, err := srv.cm.reg.Add(ServerEntry{Name: "pg", DSN: "u:p@tcp(127.0.0.1:9)/i", Flavor: "postgres", MonitorDesired: true,
-		SourceDSN: "postgres://admin:x@pg.shop.svc:5432/app?sslmode=require", SourceSlot: "s", SourcePublication: "p"})
+		SourceDSN: "postgres://admin:Ax7q@pg.shop.svc:5432/app?sslmode=require", SourceSlot: "s", SourcePublication: "p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1007,7 +1013,7 @@ func TestSourceLoginWayBackDoesNotForwardAgain(t *testing.T) {
 			ctrl.status = MonitorStatus{State: "failed", ErrorCode: MonitorErrSourceLogin, LastError: "x"}
 			return nil
 		}
-		ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
+		ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 		return nil
 	}
 	_, out := postLogin(t, srv, e.ID, regTestToken, loginTestBody)
@@ -1025,10 +1031,10 @@ func TestSourceLoginWayBackDoesNotForwardAgain(t *testing.T) {
 // send queries as the login being replaced: refused, before the checks and
 // again on the server as it is when the login is saved.
 func TestSourceLoginDoesNotMakeTheOldLoginTheForwardingOne(t *testing.T) {
-	const mySource, pgSource = "admin:x@tcp(db.shop.svc:3306)/", "postgres://admin:x@pg.shop.svc:5432/app?sslmode=require"
+	const mySource, pgSource = "admin:Ax7q@tcp(db.shop.svc:3306)/", "postgres://admin:Ax7q@pg.shop.svc:5432/app?sslmode=require"
 	for _, c := range []struct{ name, flavor, source, route string }{
-		{"mysql", "", mySource, "admin:x@tcp(DB.shop.svc.:3306)/"},
-		{"postgres", "postgres", pgSource, "postgres://admin:x@pg.shop.svc/app"},
+		{"mysql", "", mySource, "admin:Ax7q@tcp(DB.shop.svc.:3306)/"},
+		{"postgres", "postgres", pgSource, "postgres://admin:Ax7q@pg.shop.svc/app"},
 	} {
 		for _, meanwhile := range []bool{false, true} {
 			t.Run(c.name+",meanwhile="+strconv.FormatBool(meanwhile), func(t *testing.T) {
@@ -1084,7 +1090,7 @@ func TestSourceLoginDoesNotMakeTheOldLoginTheForwardingOne(t *testing.T) {
 // The registration token sends no password to a source that may be read in
 // plain text, not even for the checks. A person's session does.
 func TestSourceLoginRegistrationTokenNeedsTLS(t *testing.T) {
-	const my, pg = "repl:x@tcp(db.shop.svc:3306)/", "postgres://repl:x@pg.shop.svc:5432/app"
+	const my, pg = "repl:Rx7q@tcp(db.shop.svc:3306)/", "postgres://repl:Rx7q@pg.shop.svc:5432/app"
 	for _, c := range []struct {
 		flavor, source, mode string
 		ok                   bool
@@ -1217,7 +1223,7 @@ func TestSourceLoginLostPositionIsCapturing(t *testing.T) {
 	ctrl := &stubMonitorCtrl{}
 	srv, id := newLoginServer(t, ctrl, true)
 	sourceLoginSettle, sourceLoginHold = 8*time.Second, time.Second
-	lost := MonitorStatus{State: "lost_position", LastError: "events lost", SourceConnected: true}
+	lost := MonitorStatus{State: "lost_position", LastError: "events lost", SourceConnected: true, CaptureConnected: true}
 	ctrl.status = lost
 	ctrl.restart = func(string) error { ctrl.status = lost; return nil }
 	start := time.Now()
@@ -1236,7 +1242,7 @@ func TestSourceLoginLostPositionIsCapturing(t *testing.T) {
 // rule (config.ConnectSSLWith) opens over TLS, with no second try without it
 // when the server offers none.
 func TestSourceRequiresTLSMatchesTheConnectRule(t *testing.T) {
-	const my = "repl:x@tcp(db.shop.svc:3306)/"
+	const my = "repl:Rx7q@tcp(db.shop.svc:3306)/"
 	for _, c := range []struct{ source, mode string }{
 		{my, ""}, {my, "disabled"}, {my, "preferred"}, {my, "required"}, {my, "verify-ca"}, {my, "verify-identity"},
 		{my + "?tls=true", ""}, {my + "?tls=false", "required"}, {my + "?tls=preferred", "required"},
@@ -1320,7 +1326,7 @@ func TestSourceLoginForwardingOffOnlyForThisChange(t *testing.T) {
 	shortSourceLoginWaits(t)
 	srv := newEmptyRegistrationServer(t, ctrl)
 	e, err := srv.cm.reg.Add(ServerEntry{Name: "pg", DSN: "u:p@tcp(127.0.0.1:9)/i", Flavor: "postgres", MonitorDesired: true,
-		SourceDSN: "postgres://admin:x@pg.shop.svc:5432/app?sslmode=require", SourceSlot: "s", SourcePublication: "p"})
+		SourceDSN: "postgres://admin:Ax7q@pg.shop.svc:5432/app?sslmode=require", SourceSlot: "s", SourcePublication: "p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1329,12 +1335,12 @@ func TestSourceLoginForwardingOffOnlyForThisChange(t *testing.T) {
 	}
 	ctrl.restart = func(id string) error {
 		if err := srv.cm.reg.UpdateWith(id, func(e ServerEntry) (ServerEntry, bool) {
-			e.SourceDSN = "postgres://third:y@pg.shop.svc:5432/app?sslmode=require"
+			e.SourceDSN = "postgres://third:Ty7q@pg.shop.svc:5432/app?sslmode=require"
 			return e, true
 		}); err != nil {
 			t.Error(err)
 		}
-		ctrl.status = MonitorStatus{State: "running", SourceConnected: true}
+		ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 		return nil
 	}
 	_, out := postLogin(t, srv, e.ID, regTestToken, loginTestBody)
@@ -1357,5 +1363,119 @@ func TestSourceLoginRegistrationLogAtEveryEnd(t *testing.T) {
 	const line = "source login change sent with the registration token"
 	if strings.Count(log, line) != 3 || !strings.Contains(log, "status=400") || !strings.Contains(log, "status=409") || !strings.Contains(log, "status=200") {
 		t.Errorf("want one line per call with its status: %s", log)
+	}
+}
+
+// The MySQL family opens a helper connection to the source before the one it
+// captures with, and the second can be refused on its own (an account that
+// needs TLS the stream does not use): the first alone is not a capture that
+// came back.
+func TestSourceLoginHelperConnectionIsNotCapturing(t *testing.T) {
+	t.Run("refused on the replication connection", func(t *testing.T) {
+		ctrl := &stubMonitorCtrl{}
+		srv, id := newLoginServer(t, ctrl, true)
+		ctrl.restart = func(id string) error {
+			if !strings.HasPrefix(sourceOf(t, srv, id).SourceDSN, loginTestUser+":") {
+				ctrl.onStatus = nil
+				ctrl.status = MonitorStatus{State: "pending", SourceConnected: true, CaptureConnected: true}
+				return nil
+			}
+			// Past the hold with the helper connection alone, then refused.
+			polls := 0
+			ctrl.status = MonitorStatus{State: "pending", SourceConnected: true}
+			ctrl.onStatus = func(int) {
+				if polls++; polls == 3 {
+					ctrl.status = MonitorStatus{State: "failed", Retrying: true, ErrorCode: MonitorErrSourceLogin,
+						LastError: "Access denied for user 'dbtrail_min' (retrying)"}
+				}
+			}
+			return nil
+		}
+		_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
+		if out.Login != "old" || out.ErrorCode != sourceLoginErrRolledBack || !out.Capturing || len(ctrl.restarted) != 2 {
+			t.Errorf("answer = %+v, restarts %v; want the previous login back", out, ctrl.restarted)
+		}
+	})
+	t.Run("never past the helper connection", func(t *testing.T) {
+		ctrl := &stubMonitorCtrl{}
+		srv, id := newLoginServer(t, ctrl, true)
+		ctrl.restart = func(string) error {
+			ctrl.status = MonitorStatus{State: "pending", SourceConnected: true}
+			return nil
+		}
+		_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
+		if out.Login != "new" || out.Capturing || out.ErrorCode != sourceLoginErrNotReachedYet {
+			t.Errorf("answer = %+v, want the new login, not capturing yet", out)
+		}
+	})
+}
+
+// A short MySQL password withholds the text as a short PostgreSQL one does,
+// and a password that starts with another is hidden whole.
+func TestHideLoginsMySQLAndPrefixes(t *testing.T) {
+	old := ServerEntry{SourceDSN: "dbtrail_min:min@tcp(db.shop.svc:3306)/"}
+	next := ServerEntry{SourceDSN: "dbtrail_min:Sh0rt!x@tcp(db.shop.svc:3306)/"}
+	if got := hideLogins(old, next)("Error 1045 (28000): Access denied for user 'dbtrail_min'@'10.0.0.7'"); got != withheldLoginText {
+		t.Errorf("a short old MySQL password: %q, want the text withheld", got)
+	}
+	old.SourceDSN = "u:hunter2-long@tcp(db.shop.svc:3306)/"
+	next.SourceDSN = "u:hunter2-long!x@tcp(db.shop.svc:3306)/"
+	for _, order := range [][]ServerEntry{{old, next}, {next, old}} {
+		hide := hideLogins(order...)
+		for in, want := range map[string]string{
+			"tried hunter2-long!x and hunter2-long":               "tried *** and ***",
+			"dsn u:hunter2-long!x@tcp(db.shop.svc:3306)/ refused": "dsn <dsn> refused",
+		} {
+			if got := hide(in); got != want {
+				t.Errorf("hide(%q) = %q, want %q", in, got, want)
+			}
+		}
+	}
+	pg := ServerEntry{Flavor: "postgres", SourceDSN: "postgres://u:pw%2F1@pg.shop.svc/app"}
+	if got := hideLogins(pg)("password authentication failed: pw/1"); got != withheldLoginText {
+		t.Errorf("a short PostgreSQL password: %q", got)
+	}
+}
+
+// A login that passed the checks and could not be saved says why, in the
+// answer and in the log, with a code for every cause.
+func TestSourceLoginNotSaved(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		meanwhile func(srv *Server, id string)
+		status    int
+		code      string
+	}{
+		{"removed", func(srv *Server, id string) {
+			if err := srv.cm.reg.Delete(id); err != nil {
+				t.Error(err)
+			}
+		}, http.StatusNotFound, sourceLoginNotSaved},
+		{"edited", func(srv *Server, id string) {
+			if err := srv.cm.reg.UpdateWith(id, func(e ServerEntry) (ServerEntry, bool) {
+				e.SourceDSN = "other:Ax7q@tcp(db.shop.svc:3306)/?tls=true"
+				return e, true
+			}); err != nil {
+				t.Error(err)
+			}
+		}, http.StatusConflict, sourceLoginEdited},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureLog(t)
+			ctrl := &stubMonitorCtrl{}
+			srv, id := newLoginServer(t, ctrl, true)
+			ctrl.onDoctor = func(context.Context) { c.meanwhile(srv, id) }
+			rec, _ := postLogin(t, srv, id, regTestToken, loginTestBody)
+			if rec.Code != c.status || !hasCode(rec, c.code) {
+				t.Errorf("answer = %d %s, want %d %q", rec.Code, rec.Body, c.status, c.code)
+			}
+			if !strings.Contains(buf.String(), "passed the checks but was not saved") || !strings.Contains(buf.String(), "code="+c.code) {
+				t.Errorf("the log does not say it: %s", buf.String())
+			}
+			if len(ctrl.restarted) != 0 {
+				t.Errorf("restarted %v", ctrl.restarted)
+			}
+			noLoginSecret(t, "log", buf.String())
+		})
 	}
 }

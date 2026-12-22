@@ -3248,7 +3248,7 @@ Any status other than `200` means nothing changed. A `200` says how it ended:
 |---|---|
 | `doctor` | The checks, as `monitor/start` returns them. |
 | `login` | The login saved now: `new`, `old`, or `other` when somebody edited or removed the server meanwhile. |
-| `capturing` | Capture runs and has reached the source. |
+| `capturing` | Capture runs and has opened the connection it captures with. For MySQL and MariaDB that is the replication connection, which opens after a first connection to the source and can still be refused, so the first one alone does not count. |
 | `monitor` | The capture's state, as `GET /api/servers/{id}/monitor` returns it. |
 | `error_code` | What went wrong, one of the words below. Absent when nothing did. |
 | `error` | The same in words. A program decides on `error_code`, never on this text. |
@@ -3257,8 +3257,8 @@ Any status other than `200` means nothing changed. A `200` says how it ended:
 | `error_code` | What happened | Login saved |
 |---|---|---|
 | `checks_failed` | A required check failed; `error` lists the failed checks. | old |
-| `rolled_back` | The source refused the new login; the previous one is saved and capture started again with it. | old |
-| `rollback_failed` | The source refused the new login, and the previous one could not be saved back (somebody edited or removed the server meanwhile) or capture failed with it too. | old or other |
+| `rolled_back` | The source refused the new login; the previous one is saved and capture was started again with it. That restart can still be under way or fail: read `capturing`, and `GET /api/servers/{id}/monitor` after it. | old |
+| `rollback_failed` | The source refused the new login, and either the previous one could not be saved back (somebody edited or removed the server meanwhile, or the registry could not be written, which leaves the new one) or capture failed with it too. | old, new or other |
 | `restart_failed` | Capture failed for another reason, for example the index. | new |
 | `still_stopping` | The stream did not end in time; capture starts again by itself, with the new login, once it has. | new |
 | `lock_waiting` | The capture waits for its lock on the index, which another run holds; it starts with the new login once it has the lock. | new |
@@ -3278,6 +3278,9 @@ Refusals that change nothing carry a `code` beside the `error` text:
 | Status | `code` | Why |
 |---|---|---|
 | `400` | none | A field other than `user` and `password`, one of them empty, or a server with no source. |
+| `403` | none | A console that only reads (`bintrail-console serve`): the change needs `watch`. |
+| `404` | none | No server with that id. |
+| `413` | none | A body over 4 KB. |
 | `400` | `source_login_unstorable` | The user or password cannot be saved as written, or a MySQL user with a colon. |
 | `400` | `source_login_not_editable` | A saved source this call cannot edit safely: edit the server instead. |
 | `400` | `source_login_forwarding_user` | The new user is the one the port forwards with. |
@@ -3287,6 +3290,7 @@ Refusals that change nothing carry a `code` beside the `error` text:
 | `409` | `source_login_lock_waiting` | The capture waits for its lock on the index, which another run holds: try again once it captures. |
 | `409` | `source_login_boot_server` | The server given on the command line. |
 | `500` | `source_login_checks_did_not_run` | The checks could not run. |
+| `404`, `409` or `500` | `source_login_not_saved` | The login passed the checks and could not be saved: the server was removed meanwhile, or the registry refused the write. The log says why. |
 
 With the registration token, the refusals of that token carry its own codes:
 `registration_fields`, `registration_no_source`, `registration_needs_watch`,
@@ -3500,7 +3504,7 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `POST /api/servers/{id}/test`, `POST /api/servers/test` | Write-free reachability probe (short timeout): `{ok, server_version, dbname, latency_ms, has_index, schema_current}`. Accepts an unsaved candidate body; with `{id}`, a blank password merges the stored one. |
 | `POST /api/servers/{id}/monitor/start` | Supervisor only (403 on standalone `serve`): doctor preflight → on green, record intent + provision + stream. Returns `{doctor, started, monitor}`. |
 | `POST /api/servers/{id}/monitor/stop` | Supervisor only: clear intent, drain the stream (final checkpoint), release the advisory lock. |
-| `POST /api/servers/{id}/source-login` | Supervisor only (403 on standalone `serve`): change the user and password a saved server is captured with, after the startup checks, and restart its capture ([details](#change-the-user-a-server-is-captured-with)). Returns `{doctor, login, capturing, monitor, error, forwarding_off}`. |
+| `POST /api/servers/{id}/source-login` | Supervisor only (403 on standalone `serve`): change the user and password a saved server is captured with, after the startup checks, and restart its capture ([details](#change-the-user-a-server-is-captured-with)). Returns `{doctor, login, capturing, monitor, error_code, error, forwarding_off}`. |
 | `GET /api/servers/{id}/monitor` | Supervisor only: `{monitor: {state, last_error, since, source_connected, retrying, phase}}` — `stopped\|pending\|running\|stalled\|lost_position\|failed`. `phase` names a long startup step a `pending` stream is inside, currently only `resume_cleanup` (the pre-capture delete of changes a replayed window would save twice); absent when none is running. |
 | `GET /api/servers/{id}/first-run` | Supervisor only, servers with a source: `{complete, steps: [{name, state, detail, fix}], check_error}`, the Overview's Getting started list. `state` is `waiting\|running\|done\|failed`. Each capture step is done from evidence: the server's own index database exists, the supervisor reports `source_connected` for the latest run (reset when a run starts), a schema snapshot (MySQL only), a saved stream position, and a change in the index; a later step's evidence marks the earlier ones done, and the first step not done takes the supervisor's state. `complete` is true once a backup exists for the server. A first-backup step follows the capture steps: with its job's state when backups from the web interface are enabled and the server has its own baseline location, and as `waiting` with a `detail` and `fix` when backups are turned off for the daemon or the server has no baseline location of its own (#1677). It is left out only for a PostgreSQL server with no slot or publication (the server form refuses to save one), which cannot capture either. `complete` is the backup step being done (#1801). A backup ends the list whatever the capture steps are still doing, since seeing the first change is not something anyone can make happen; a backup step that FAILED is not a done one, so it keeps the list up. A capture step that failed deliberately does not, so a finished list never comes back days later: a dead stream is reported by the Overview's own "stopped updating" note, and capture failing before any backup exists keeps the list by the same rule. The server's own backup locations are read for a complete snapshot, at most once a minute per server since an S3 location is a listing over the network, so a backup made before a restart or from the command line ends the step, and one that cannot be read is reported on the step (`detail`) instead of counting as "no backup". The job's own state comes first: a backup that failed or is running outranks an older snapshot. `check_error` means the index database could not be read, and nothing is marked done from it. |
 | `GET /api/rotation` | Effective global rotation policy: `{retain, interval, add_future, source, enabled}`; `source` is `"override"` (saved in the web interface) or `"default"` (daemon `--rotate-*`). With table deltas on and a copy updated on a schedule of less than a day it also carries `deltas: {min_retain, recommended_retain, too_short, note}`: the shortest retention a `PUT` accepts, the one from which table deltas work on every update, whether the retention in use is below the shortest, and the sentence the form shows. |
