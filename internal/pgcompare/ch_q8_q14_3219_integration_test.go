@@ -15,7 +15,6 @@ import (
 	"github.com/dbtrail/dbtrail/internal/pgbaseline"
 	"github.com/dbtrail/dbtrail/internal/pgshim"
 	"github.com/dbtrail/dbtrail/internal/snapshotdir"
-	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -128,7 +127,7 @@ func TestIntegrationPGCompareCHQ8Q14(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp, err := OpenSnapshotCopy(ctx, sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}}), snapshot, "public")
+	cp, err := OpenSnapshotCopy(ctx, copyRunner(t, exe), snapshot, "public")
 	if err != nil {
 		t.Fatalf("open the copy: %v", err)
 	}
