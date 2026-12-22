@@ -123,6 +123,36 @@ func TestSQLAPI_answersFromAnEarlierCopy(t *testing.T) {
 		}
 	})
 
+	// #3621: the earlier copy's own warning is kept beside it.
+	t.Run("an earlier copy that holds a table capture leaves out says both", func(t *testing.T) {
+		f := newSQLFixture(t, runner, false)
+		addChain(t, f.schemaDir, "orders")
+		writeOrdersSnapshot(t, f.root, "2026-04-30T02-00-00Z", "at two")
+		ddl := "CREATE TABLE `log` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;\n"
+		cols, err := baseline.ParseSchemaText(ddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{sqlSnapshotDirName, "2026-04-30T02-00-00Z"} {
+			w, err := baseline.NewWriter(filepath.Join(f.root, dir, "shop", "log.parquet"), cols, baseline.WriterConfig{Compression: "none", RowGroupSize: 100,
+				Metadata: map[string]string{baseline.MetaKeyCreateTableSQL: ddl, baseline.MetaKeySnapshotTimestamp: one.Format(time.RFC3339)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.WriteRow([]string{"1"}, []bool{false}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := ask(f, "SELECT o.status FROM shop.orders o JOIN shop.log l ON l.id = o.id")
+		if a.code != http.StatusOK || a.status != "at two" || !strings.HasPrefix(a.older, "Answered from the copy of 2026-04-30 02:00 UTC") ||
+			!strings.Contains(a.older, "This answer may hold old rows: shop.log is in the copy as it was last read in full at 2026-04-30 01:00:00 UTC") {
+			t.Fatalf("got %+v", a)
+		}
+	})
+
 	t.Run("a CSV of an earlier copy carries the copy and why as headers", func(t *testing.T) {
 		f := newSQLFixture(t, runner, false)
 		addChain(t, f.schemaDir, "orders")

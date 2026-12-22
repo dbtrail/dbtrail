@@ -971,6 +971,9 @@ type sqlOutcome struct {
 	// OlderCopyNote says why the statement was answered from an earlier
 	// copy than the newest (#2210), "" when it was not.
 	OlderCopyNote string
+	// UncapturedNote is copyMissesUncaptured\'s warning, also in
+	// OlderCopyNote: kept apart for a run that writes another note there.
+	UncapturedNote string
 	// ReadFrom is the files whose footers bound how far the data the
 	// statement read was indexed, by snapshot directory (copyReadFrom), from
 	// the views that ran; ReadFromOK is false when that cannot be told.
@@ -1117,6 +1120,9 @@ func (s *Server) runSQLVouched(ctx context.Context, b *bundle, user, statement, 
 		return out, err
 	}
 	older.OlderCopyNote = sqlOlderCopyNote(heavy, at)
+	if older.UncapturedNote != "" {
+		older.OlderCopyNote += " " + older.UncapturedNote
+	}
 	// Debug, not Info: while a table stays over the line every statement
 	// naming it comes here, and a dashboard polling the port would flood the
 	// log. The answer itself says it, and the audit record carries the copy.
@@ -1370,6 +1376,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	// freshNote says a fresh-mode answer came from the snapshot alone, and
 	// why (statementTailsFresh); "" when it did not.
 	var freshNote string
+	// uncapturedNote names a table the copy may hold old rows of
+	// (copyMissesUncaptured); it is the answer's note when there is one.
+	var uncapturedNote string
 	// dateScales are how MySQL declares the answer's date and time columns
 	// (sqlDateScales, #2849), set once the views are decided.
 	var dateScales []sqlsandbox.DateScale
@@ -1458,6 +1467,20 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			if why := sqlHiddenNameRefusal(refs, readTables); why != "" {
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
+			}
+			// A table an update published as its last full read left it
+			// (copy_uncaptured.go): MySQL answers under routing, and
+			// elsewhere the copy does, saying so.
+			maybeOld := readTables
+			if known, ok := sqlTailTables(in, refs, narrowed.OnlyViews, named); ok {
+				maybeOld = known // not the whole copy for a WITH that reads another
+			}
+			if why := s.copyMissesUncaptured(maybeOld); why != "" {
+				if sess.StrictStar {
+					viewsRefusal = &sqlChangedRefusal{why}
+					return "", viewsRefusal
+				}
+				uncapturedNote = "This answer may hold old rows: " + why + "."
 			}
 			// The char(n) columns the PostgreSQL port took as read without
 			// their padding are so in the snapshot this statement reads
@@ -1580,6 +1603,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				freshNote = freshSnapshotNote(unsaid, in.BaselineSnapshot)
 			} else if olderNote != "" {
 				freshNote = olderNote
+			}
+			if uncapturedNote != "" {
+				freshNote = uncapturedNote
 			}
 			// The server's lag limit (#2777), once the tables and their tails
 			// are known and before anything heavier: a statement that reads
@@ -1807,7 +1833,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	res.Waived = waived
 	return sqlOutcome{Result: res, CopyUpdatedAt: copyUpdatedAt, Phases: parent,
 		ReadFrom: readFrom, ReadFromOK: readFromOK, TailThrough: tailThrough, TailThroughID: tailThroughID, AllTailed: allTailed,
-		ReadCopyTables: len(readTables) > 0, PrintNote: printNote, OlderCopyNote: freshNote}, nil
+		ReadCopyTables: len(readTables) > 0, PrintNote: printNote, OlderCopyNote: freshNote, UncapturedNote: uncapturedNote}, nil
 }
 
 // sqlWantedViews decides which of the copy's views a statement needs, from

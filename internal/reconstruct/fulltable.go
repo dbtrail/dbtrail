@@ -529,7 +529,8 @@ type TableReport struct {
 	// NotCovered, set with CarriedForward on a PostgreSQL table capture
 	// dropped changes of since its rows were read (pgskips.go), or on a MySQL
 	// table whose first update after a full read waits for capture to pass
-	// the read (postponeAfterFullRead, #3577), says why the table was
+	// the read (postponeAfterFullRead, #3577), or on a MySQL table capture
+	// leaves out (carryUncaptured, #3621), says why the table was
 	// published as it was instead of brought up to date.
 	NotCovered string
 	// PGChainFault, on a PostgreSQL table, says why it was written again in
@@ -1700,6 +1701,11 @@ func ReconstructTable(
 			baselinePath)
 	}
 
+	// ── 2a. A table capture leaves out: published as its full read left it ──
+	if done, err := carryUncaptured(ctx, cfg, db, resolver, schema, table, baselinePath, snapshotTime, bmeta, rep, start); err != nil || done {
+		return rep, err
+	}
+
 	// ── 2b. Table deltas (#1638): resume from the delta, not from the base ──
 	// snapshotTime is already the chain's START when the base has a delta
 	// beside it (FindBaseline), which is the bound every window-wide check
@@ -1775,6 +1781,9 @@ func ReconstructTable(
 		if !supportedPKType(pkCol.DataType) {
 			return nil, fullTablePKTypeRefusal(schema, table, pkCol)
 		}
+	}
+	if err := checkCapturedSinceRead(schema, table, refuseMeta.CreateTableSQL); err != nil {
+		return nil, err
 	}
 	// A generated column inside the PK can never canonicalize: the baseline
 	// omits generated columns, so every probe row would die with
