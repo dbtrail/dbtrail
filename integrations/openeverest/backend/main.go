@@ -7,11 +7,13 @@
 //
 // It reads the database's settings, DBTrail's capture state with its
 // read-only monitoring token, and, when a history token is set, the change
-// history and generated undo SQL. Adding a database and starting its capture is
-// all it changes in DBTrail, and only with a registration token. It changes
-// nothing in the database itself (on PostgreSQL, DBTrail then creates its
-// replication slot there), stores no password, and holds no Kubernetes
-// credentials.
+// history and generated undo SQL. Adding a database, starting its capture and
+// changing the login DBTrail captures it with are all it changes in DBTrail,
+// and only with a registration token. In the database itself it changes one
+// thing, on a user's click: Create DBTrail's own login creates an account for
+// DBTrail there (ownlogin.go). Otherwise it changes nothing in the database
+// (on PostgreSQL, DBTrail then creates its replication slot there), stores no
+// password, and holds no Kubernetes credentials.
 package main
 
 import (
@@ -76,6 +78,8 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /api/history/events", s.handleHistoryEvents)
 	mux.HandleFunc("POST /api/history/undo", s.handleHistoryUndo)
 	mux.HandleFunc("POST /api/turn-on", s.handleTurnOn)
+	mux.HandleFunc("GET /api/own-login", s.handleOwnLoginPlan)
+	mux.HandleFunc("POST /api/own-login", s.handleOwnLoginApply)
 	return mux
 }
 
@@ -105,6 +109,7 @@ func config() (*server, error) {
 		release:       strings.TrimSpace(os.Getenv("DBTRAIL_RELEASE")),
 		probeMySQL:    probeMySQL,
 		probePostgres: probePostgres,
+		openAdmin:     openAdmin,
 	}
 	if s.k8sCluster == "" {
 		s.k8sCluster = defaultK8sCluster

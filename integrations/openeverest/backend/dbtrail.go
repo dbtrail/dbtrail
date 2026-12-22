@@ -34,6 +34,22 @@ type dbtrailServer struct {
 	// server ("" when it does): one added with the registration token has no
 	// answer yet to whether the port may forward to it.
 	PGPortRefused string `json:"pg_port_refused"`
+
+	// The fields below are in the monitoring token's full view only (the
+	// history and registration tokens get a shorter one), and are read by
+	// the own-login button (ownlogin.go). SourceUser is the account DBTrail
+	// connects with now; Schemas the comma-separated databases a MySQL or
+	// MariaDB server records ("" for every one); SSLMode the TLS it requires
+	// of a MySQL or MariaDB source ("" for the default, preferred).
+	SourceUser string `json:"source_user,omitempty"`
+	Schemas    string `json:"schemas,omitempty"`
+	SSLMode    string `json:"ssl_mode,omitempty"`
+	// RouteUser is the separate account DBTrail's port forwards with, and
+	// RouteIsCapture says that account is the capture account itself.
+	RouteUser      string `json:"route_user,omitempty"`
+	RouteIsCapture bool   `json:"route_is_capture,omitempty"`
+	// SourcePublication is the publication a PostgreSQL server reads.
+	SourcePublication string `json:"source_publication,omitempty"`
 }
 
 // monitorStatus is a server's capture state (GET /api/servers/{id}/monitor).

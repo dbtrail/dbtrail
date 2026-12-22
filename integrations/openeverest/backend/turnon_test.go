@@ -863,10 +863,14 @@ func TestRegistrationClientRoutes(t *testing.T) {
 		t.Errorf("redirect: %v", err)
 	}
 	_, _ = c.start(context.Background(), "../a b/c", "")
-	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start"}; !slices.Equal(got, want) {
+	_, _ = c.sourceLogin(context.Background(), "../a b/c", "u", "pw-long-enough")
+	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start", "POST /api/servers/..%2Fa%20b%2Fc/source-login"}; !slices.Equal(got, want) {
 		t.Errorf("sent %v, want %v", got, want)
 	}
-	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 2 {
+	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 3 {
+		t.Errorf("an empty id was sent: %v", got)
+	}
+	if _, err := c.sourceLogin(context.Background(), "", "u", "pw-long-enough"); err == nil || len(got) != 3 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
 }

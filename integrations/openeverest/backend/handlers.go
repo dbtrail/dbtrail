@@ -75,6 +75,9 @@ type server struct {
 	registrationProblem string
 	// turnOns lets one click at a time run for an instance.
 	turnOns turnOns
+	// openAdmin opens a session as the account OpenEverest publishes, for
+	// the own-login button (ownlogin.go); replaced in tests.
+	openAdmin func(ctx context.Context, conn *connection, encrypt bool, family string) (adminSession, error)
 }
 
 type captureView struct {

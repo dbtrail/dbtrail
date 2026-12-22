@@ -1,0 +1,830 @@
+package main
+
+// Create DBTrail's own login: a button that gives DBTrail an account of its
+// own on the database, with only what DBTrail reads, in place of the account
+// OpenEverest publishes (which Turn on DBTrail registers, and which can do
+// everything).
+//
+// The password of the account DBTrail uses is never changed. The plugin
+// creates a NEW account, named after the instance (ownAccountName), marks it
+// as its own (a MySQL account attribute, a PostgreSQL role comment), grants
+// it what DBTrail reads, logs in with it to check those grants, and only then
+// hands it to DBTrail through POST /api/servers/{id}/source-login with the
+// registration token. DBTrail runs its own checks with it and goes back to the
+// previous login if the database refuses the new one.
+//
+// Two steps. GET /api/own-login reads, as the account OpenEverest publishes,
+// what the button would do and returns it as a plan with a hash. POST
+// /api/own-login with that hash does it, after reading everything again under
+// a lock: a plan that changed meanwhile (another current login, other
+// databases recorded) is refused, and the user reads the new one.
+//
+// Where the plugin cannot mark an account (MariaDB, MySQL before 8.0.21), or
+// the published account cannot create one, the plan is the SQL to run by
+// hand, and nothing is created.
+//
+// Concurrency. One click per instance and plugin pod (turnOns, shared with
+// Turn on DBTrail); across pods, a lock in the database taken on the admin
+// session before anything is read for the click and held until DBTrail
+// answered (GET_LOCK, pg_try_advisory_lock). On an XtraDB Cluster GET_LOCK
+// holds on the node the session reached only; the chart runs one plugin pod.
+// An answer of DBTrail's that did not arrive leaves the change possibly
+// running there, so the instance stays taken for ownLoginHold: a second click
+// must not replace the password DBTrail may be saving.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// ownLoginHold is how long an instance stays taken after DBTrail's answer to
+// a change of login did not arrive: DBTrail gives the change 60 seconds once
+// its checks passed (sourceLoginApplyTimeout).
+var ownLoginHold = 75 * time.Second
+
+// The actions of a plan.
+const (
+	ownCreate  = "create"
+	ownRotate  = "rotate"
+	ownManual  = "manual"
+	ownAlready = "already"
+	ownRefused = "refused"
+)
+
+// ownLoginPlan is what the button would do. The password is never in it.
+type ownLoginPlan struct {
+	Action string `json:"action"`
+	// Engine is the database's kind as the tab names it.
+	Engine string `json:"engine"`
+	// Server is DBTrail's server for the database, CurrentUser the account
+	// DBTrail connects with now.
+	Server      string `json:"server"`
+	CurrentUser string `json:"current_user"`
+	// Account is the account the button creates; Host, on MySQL and
+	// MariaDB, the host part of it.
+	Account string `json:"account"`
+	Host    string `json:"host,omitempty"`
+	// Schemas are the MySQL or MariaDB databases it gets SELECT and SHOW VIEW
+	// on; Database, Publication and Tables, on PostgreSQL, the database, the
+	// publication, and how many tables of it it gets SELECT on.
+	Schemas     []string `json:"schemas,omitempty"`
+	Database    string   `json:"database,omitempty"`
+	Publication string   `json:"publication,omitempty"`
+	Tables      int      `json:"tables,omitempty"`
+	// Statements are the SQL the button runs, with the password left out,
+	// or, for manual, the SQL to run by hand.
+	Statements []string `json:"statements,omitempty"`
+	Notes      []string `json:"notes,omitempty"`
+	// Reason says why the plan is manual, already or refused; NextStep, for
+	// manual, what to do once the SQL ran.
+	Reason   string `json:"reason,omitempty"`
+	NextStep string `json:"next_step,omitempty"`
+	// Hash is what POST /api/own-login is sent back.
+	Hash string `json:"hash"`
+
+	family, serverID string
+	ref              instanceRef
+	published        []pgTable
+	grantConnect     bool
+}
+
+// ownPlanInput is everything a plan is made from.
+type ownPlanInput struct {
+	ref    instanceRef
+	family string
+	// srv is DBTrail's server for the instance, servers all of DBTrail's.
+	srv     dbtrailServer
+	servers []dbtrailServer
+	// publishedUser is the account OpenEverest publishes.
+	publishedUser string
+	publication   string
+	facts         ownFacts
+}
+
+// engineName names f's engine for the tab.
+func engineName(family string, f ownFacts) string {
+	switch {
+	case family == familyPostgres:
+		return "PostgreSQL"
+	case f.engine == "mariadb":
+		return "MariaDB"
+	}
+	return "MySQL"
+}
+
+// recordedSchemas are the databases a MySQL or MariaDB server records, read
+// as DBTrail and the web interface read its list: comma-separated, trimmed,
+// blanks dropped, once each, a line break as a comma. The two schemas nobody
+// is granted anything on are left out, as the web interface leaves them out.
+// bad names one that cannot be a database name.
+func recordedSchemas(list string) (schemas []string, bad string) {
+	for part := range strings.FieldsFuncSeq(list, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
+		name := strings.TrimSpace(part)
+		switch {
+		case name == "", slices.Contains(schemas, name):
+			continue
+		case strings.EqualFold(name, "information_schema"), strings.EqualFold(name, "performance_schema"):
+			continue
+		case len(name) > 64 || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }):
+			return nil, name
+		}
+		schemas = append(schemas, name)
+	}
+	return schemas, ""
+}
+
+// mysqlSSLRequired are the ssl_mode values DBTrail sends a new login over
+// (registrationMaySendLogin in internal/console).
+var mysqlSSLRequired = []string{"required", "verify-ca", "verify-identity"}
+
+// buildOwnPlan makes the plan from what was read. It reads nothing itself.
+func buildOwnPlan(in ownPlanInput) ownLoginPlan {
+	f := in.facts
+	p := ownLoginPlan{
+		Engine: engineName(in.family, f), Server: in.srv.Name, CurrentUser: in.srv.SourceUser,
+		Account: ownAccountName(in.ref.name, in.family),
+		family:  in.family, serverID: in.srv.ID, ref: in.ref,
+	}
+	pg := in.family == familyPostgres
+	word := "account"
+	if pg {
+		word = "role"
+		p.Database, p.Publication = f.database, in.publication
+	} else {
+		p.Host = "%"
+	}
+	done := func(action, reason string) ownLoginPlan {
+		p.Action, p.Reason = action, reason
+		p.Hash = planHash(p)
+		return p
+	}
+	if !accountName.MatchString(p.Account) || !ownerMark.MatchString(ownerOf(in.ref)) {
+		return done(ownRefused, "the plugin could not make an account name out of this instance's name")
+	}
+	if strings.TrimSpace(in.srv.SourceUser) == "" {
+		return done(ownRefused, "DBTrail's list does not say which account it connects to this database with, so the plugin cannot tell whether it would change the account in use. Upgrade DBTrail.")
+	}
+	if in.srv.SourceUser == p.Account {
+		return done(ownAlready, fmt.Sprintf("DBTrail already connects to this database as %s, the %s this button creates. There is nothing to do.", p.Account, word))
+	}
+	switch {
+	case in.srv.ID == "default":
+		return done(ownRefused, "this is the server given on DBTrail's command line, whose login is the one given there. Change it where DBTrail is started.")
+	case in.srv.RouteIsCapture:
+		return done(ownRefused, "DBTrail's port is set to forward statements for this server with a separate account that is the very account DBTrail captures with. "+
+			"DBTrail does not change the capture login while that is so: remove or change that forwarding account in DBTrail first.")
+	case in.srv.RouteUser != "" && in.srv.RouteUser == p.Account:
+		return done(ownRefused, fmt.Sprintf("%s is the account DBTrail's port forwards statements with for this server, which DBTrail keeps apart from the one it captures with.", p.Account))
+	case in.publishedUser == p.Account:
+		return done(ownRefused, fmt.Sprintf("%s is the account OpenEverest publishes for this database, so it is not one this button may create or change.", p.Account))
+	}
+	for _, o := range in.servers {
+		if o.ID != in.srv.ID && o.SourceUser == p.Account && o.HasSource &&
+			normHost(o.SourceHost, "") == normHost(in.srv.SourceHost, "") && o.SourcePort == in.srv.SourcePort {
+			return done(ownRefused, fmt.Sprintf("DBTrail's server %s connects to this database as %s already, so this button does not change that %s.", o.Name, p.Account, word))
+		}
+	}
+
+	if pg {
+		switch {
+		case !f.pubExists:
+			return done(ownRefused, fmt.Sprintf("the publication %s does not exist in the database %s, and the plugin does not create it. "+
+				"Create it with the tables to record, then press again.", in.publication, f.database))
+		case len(f.published) == 0:
+			return done(ownRefused, fmt.Sprintf("the publication %s has no tables, so there is nothing to grant SELECT on. Add the tables to record to it, then press again.", in.publication))
+		}
+		p.Tables, p.published = len(f.published), f.published
+	} else {
+		if !slices.Contains(mysqlSSLRequired, strings.ToLower(in.srv.SSLMode)) {
+			mode := in.srv.SSLMode
+			if mode == "" {
+				mode = "preferred, the default"
+			}
+			return done(ownRefused, fmt.Sprintf("DBTrail does not require TLS to this database (its ssl_mode is %s), so a new password could go to it in plain text. "+
+				"Set the server's ssl_mode to required in DBTrail first.", mode))
+		}
+		schemas, bad := recordedSchemas(in.srv.Schemas)
+		if bad != "" {
+			return done(ownRefused, fmt.Sprintf("DBTrail's list of databases for this server has %q, which is not a database name the plugin can grant on.", bad))
+		}
+		if len(schemas) == 0 {
+			reason := "DBTrail records every database of this server (it has no list of databases), those created later too. " +
+				"An account of its own reads only the databases it is granted, so name them first in DBTrail, then press again"
+			if len(f.databases) > 0 {
+				reason += ". The databases there now: " + strings.Join(f.databases, ", ") + ". In the DBTrail pod: " +
+					serverCommand("server edit", in.srv.Name) + " --schemas " + shellWord(strings.Join(f.databases, ","))
+			}
+			return done(ownRefused, reason+".")
+		}
+		p.Schemas = schemas
+	}
+
+	manual := ""
+	switch {
+	case f.engine == "mariadb":
+		manual = "MariaDB keeps no attribute on an account, so the plugin cannot mark one as its own and does not create it."
+	case !f.marks:
+		manual = fmt.Sprintf("MySQL %s keeps no attribute on an account (8.0.21 and later do), so the plugin cannot mark one as its own and does not create it.", f.version)
+	case len(f.missing) > 0:
+		manual = fmt.Sprintf("the account OpenEverest publishes (%s) cannot create this %s and give it what DBTrail needs: it lacks %s.", f.admin, word, strings.Join(f.missing, ", "))
+	}
+	if manual != "" {
+		p.Statements = ownStatements(p, ownManual, "<choose a password>", "")
+		p.NextStep = "Run this as an administrator, with a password of your own where it says <choose a password> (in quotes; as written the line is refused on purpose). " +
+			"Then, in the DBTrail pod, run " + serverCommand("server edit", in.srv.Name) + " -u " + shellWord(p.Account) +
+			" -p and type that password: DBTrail stops recording while it checks the new login, and starts again."
+		return done(ownManual, manual+" Run the SQL below yourself.")
+	}
+
+	switch {
+	case len(f.otherHosts) > 0:
+		return done(ownRefused, fmt.Sprintf("an account named %s exists for the host %s, which this plugin did not create. Remove it or rename this instance's account by hand.",
+			p.Account, strings.Join(f.otherHosts, ", ")))
+	case f.exists && f.owner == "":
+		return done(ownRefused, fmt.Sprintf("a %s named %s exists already and was not created by this plugin, so the plugin does not change it. "+
+			"Remove it, or give DBTrail a login by hand.", word, p.Account))
+	case f.exists && f.owner != ownerOf(in.ref):
+		return done(ownRefused, fmt.Sprintf("a %s named %s exists already, created by this plugin for another database (%s), so the plugin does not change it.", word, p.Account, f.owner))
+	case f.exists && pg && !f.mayAlter:
+		return done(ownRefused, fmt.Sprintf("the role %s exists, created by this plugin, and the account OpenEverest publishes (%s) may not change it (it needs ADMIN OPTION on it).", p.Account, f.admin))
+	}
+	action := ownCreate
+	if f.exists {
+		action = ownRotate
+	}
+	p.grantConnect = pg && f.grantConnect
+	p.Statements = ownStatements(p, action, "<a generated password, not shown>", "")
+	p.Notes = ownNotes(p, action, f)
+	return done(action, "")
+}
+
+// ownStatements is the SQL of a plan. password is the SQL text in the
+// password's place: the quoted password, or a placeholder that is no SQL.
+// verifier, on PostgreSQL, replaces password with the SCRAM verifier when it
+// is not "".
+func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
+	if p.family == familyPostgres {
+		role := pgIdent(p.Account)
+		secret := password
+		if verifier != "" {
+			secret = verifier
+		}
+		var out []string
+		switch action {
+		case ownRotate:
+			out = append(out, "ALTER ROLE "+role+" WITH LOGIN REPLICATION PASSWORD "+secret+";")
+		default:
+			out = append(out, "CREATE ROLE "+role+" WITH LOGIN REPLICATION PASSWORD "+secret+";")
+			if action == ownCreate {
+				out = append(out, "COMMENT ON ROLE "+role+" IS '"+pgOwnerPrefix+ownerOf(p.ref)+"';")
+			}
+		}
+		if p.grantConnect || action == ownManual {
+			out = append(out, "GRANT CONNECT ON DATABASE "+pgIdent(p.Database)+" TO "+role+";")
+		}
+		for _, s := range pgSchemas(p.published) {
+			out = append(out, "GRANT USAGE ON SCHEMA "+pgIdent(s)+" TO "+role+";")
+			var tables []string
+			for _, t := range p.published {
+				if t.schema == s {
+					tables = append(tables, t.quoted())
+				}
+			}
+			out = append(out, "GRANT SELECT ON TABLE "+strings.Join(tables, ", ")+" TO "+role+";")
+		}
+		return out
+	}
+	acct := "'" + p.Account + "'@'%'"
+	var out []string
+	switch action {
+	case ownRotate:
+		out = append(out, "ALTER USER "+acct+" IDENTIFIED BY "+password+";")
+	case ownCreate:
+		out = append(out, "CREATE USER "+acct+" IDENTIFIED BY "+password+" ATTRIBUTE '"+mysqlOwnerAttribute(p.ref)+"';")
+	default:
+		out = append(out, "CREATE USER "+acct+" IDENTIFIED BY "+password+";")
+	}
+	// The web interface's lines (grantBlocks in internal/console/assets/app.js).
+	out = append(out, "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO "+acct+";")
+	for _, s := range p.Schemas {
+		out = append(out, "GRANT SELECT, SHOW VIEW ON "+mysqlIdent(s)+".* TO "+acct+";")
+	}
+	if p.Engine == "MariaDB" {
+		out = append(out, "GRANT RELOAD, PROCESS ON *.* TO "+acct+";")
+	} else {
+		out = append(out, "GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO "+acct+";")
+	}
+	return out
+}
+
+// ownNotes say, in words, what a plan that creates or changes an account does.
+func ownNotes(p ownLoginPlan, action string, f ownFacts) []string {
+	var n []string
+	if p.family == familyPostgres {
+		n = append(n, fmt.Sprintf("DBTrail connects as %s now. That role is not changed.", p.CurrentUser))
+		if action == ownRotate {
+			n = append(n, fmt.Sprintf("The role %s exists already: this plugin created it for this database, and DBTrail does not use it now. Its password is replaced and the grants are given again; a grant it has beyond these stays.", p.Account))
+		}
+		n = append(n,
+			"Its password is generated by the plugin (28 characters) and sent to DBTrail only. The database gets it as a SCRAM-SHA-256 verifier, so no log of the database holds it, and the plugin keeps no copy.",
+			fmt.Sprintf("It gets LOGIN and REPLICATION, USAGE on the schemas of the publication %s, and SELECT on its %d table(s), which the first copy reads. Nothing else.", p.Publication, p.Tables),
+			fmt.Sprintf("A table added to the publication later needs GRANT SELECT for %s too. The plugin creates no publication and no slot.", p.Account))
+		if !p.grantConnect {
+			n = append(n, fmt.Sprintf("Every role may connect to the database %s (PUBLIC has CONNECT), so it needs no GRANT CONNECT.", p.Database))
+		}
+	} else {
+		n = append(n, fmt.Sprintf("DBTrail connects as %s now. That account is not changed.", p.CurrentUser))
+		if action == ownRotate {
+			n = append(n, fmt.Sprintf("The account %s exists already: this plugin created it for this database, and DBTrail does not use it now. Its password is replaced and the grants are given again; a grant it has beyond these stays.", p.Account))
+		}
+		n = append(n,
+			fmt.Sprintf("The account is '%s'@'%%': it may log in from any address, because the address of DBTrail's pod changes when the pod restarts.", p.Account),
+			"Its password is generated by the plugin (28 characters) and sent to the database and to DBTrail only. The plugin keeps no copy.",
+			"It gets what DBTrail reads: REPLICATION SLAVE and REPLICATION CLIENT for the binary log, SELECT and SHOW VIEW on the databases DBTrail records ("+
+				strings.Join(p.Schemas, ", ")+") and on no other, and RELOAD, BACKUP_ADMIN and PROCESS for snapshots.",
+			fmt.Sprintf("A database added to DBTrail's list later needs GRANT SELECT, SHOW VIEW for %s too.", p.Account))
+		for _, s := range p.Schemas {
+			switch t := f.tables[s]; {
+			case t < 0:
+				n = append(n, fmt.Sprintf("The database %s does not exist yet. The grant covers it once it is created.", s))
+			case t == 0:
+				n = append(n, fmt.Sprintf("The database %s has no tables yet.", s))
+			}
+		}
+		if slices.ContainsFunc(p.Schemas, func(s string) bool { return strings.ContainsAny(s, "_%") }) {
+			n = append(n, "In a GRANT, _ and % in a database name match any character: a name with one also covers databases named alike.")
+		}
+	}
+	n = append(n, fmt.Sprintf("Before DBTrail is told, the plugin logs in as %s and checks these grants. DBTrail then runs its own checks with it; if one fails, DBTrail keeps %s.", p.Account, p.CurrentUser))
+	return n
+}
+
+// planHash is the hash of everything a plan shows and does, so a plan that
+// changed in any of it does not match.
+func planHash(p ownLoginPlan) string {
+	b, _ := json.Marshal(struct {
+		Ref                                          string
+		ServerID, Server, CurrentUser, Account       string
+		Action, Engine, Database, Publication, Reason string
+		Schemas, Statements                          []string
+		Tables                                       []string
+	}{
+		Ref: ownerOf(p.ref), ServerID: p.serverID, Server: p.Server, CurrentUser: p.CurrentUser, Account: p.Account,
+		Action: p.Action, Engine: p.Engine, Database: p.Database, Publication: p.Publication, Reason: p.Reason,
+		Schemas: p.Schemas, Statements: p.Statements, Tables: tableNames(p.published),
+	})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+func tableNames(ts []pgTable) []string {
+	out := make([]string, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, t.quoted())
+	}
+	return out
+}
+
+// sourceLoginAnswer is DBTrail's 200 to a change of login
+// (sourceLoginResponse in internal/console/source_login.go).
+type sourceLoginAnswer struct {
+	Doctor        doctorReport  `json:"doctor"`
+	Login         string        `json:"login"`
+	Capturing     bool          `json:"capturing"`
+	Monitor       monitorStatus `json:"monitor"`
+	ErrorCode     string        `json:"error_code"`
+	Error         string        `json:"error"`
+	ForwardingOff bool          `json:"forwarding_off"`
+}
+
+// sourceLogin changes the login DBTrail captures server id with. The
+// registration token may call it on a server whose host is a service name of
+// the cluster and whose saved source requires TLS.
+func (c *registrationClient) sourceLogin(ctx context.Context, id, user, password string) (sourceLoginAnswer, error) {
+	var out sourceLoginAnswer
+	if id == "" {
+		return out, badGateway("DBTrail listed this database's server without an id, so the plugin cannot change its login")
+	}
+	path := "/api/servers/" + url.PathEscape(id) + "/source-login"
+	body := struct {
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}{user, password}
+	if err := c.post(ctx, path, body, password, http.StatusOK, &out); err != nil {
+		return out, err
+	}
+	switch out.Login {
+	case sourceLoginNew, sourceLoginOld, sourceLoginOther:
+	default:
+		return out, c.unreadable("POST " + path)
+	}
+	return out, nil
+}
+
+// The logins DBTrail's answer names.
+const (
+	sourceLoginNew   = "new"
+	sourceLoginOld   = "old"
+	sourceLoginOther = "other"
+)
+
+// ownLoginResult is the answer to a click that reached DBTrail.
+type ownLoginResult struct {
+	Account string `json:"account"`
+	Server  string `json:"server"`
+	// Created: this click created the account; else it gave it a new
+	// password.
+	Created bool `json:"created"`
+	// Login, Capturing, State and ErrorCode are DBTrail's: which login is
+	// saved now (new, old or other), whether the capture runs with it, its
+	// state, and what went wrong ("" when nothing did).
+	Login     string `json:"login"`
+	Capturing bool   `json:"capturing"`
+	State     string `json:"state,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
+	// Message says what happened, in words.
+	Message  string        `json:"message"`
+	Checks   []failedCheck `json:"checks,omitempty"`
+	Warnings []failedCheck `json:"warnings,omitempty"`
+	// ForwardingOff: DBTrail's PostgreSQL port stopped forwarding this
+	// server's queries as the capture account (it was a yes about the old
+	// one).
+	ForwardingOff bool `json:"forwarding_off,omitempty"`
+}
+
+// GET /api/own-login?k8sCluster=&namespace=&instance=
+//
+// The plan of the button. It reads and changes nothing in DBTrail but its
+// list, and nothing in the database.
+func (s *server) handleOwnLoginPlan(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), statusDeadline)
+	defer cancel()
+	token, err := userToken(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	ref, err := parseInstanceRef(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	user := "a user OpenEverest did not confirm"
+	plan, _, err := s.ownLogin(ctx, token, ref, &user, "")
+	if err != nil {
+		log.Printf("own login plan: %s/%s/%s by %q: %v", ref.k8sCluster, ref.namespace, ref.name, user, err)
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+// POST /api/own-login?k8sCluster=&namespace=&instance=, body {"plan": hash}
+//
+// Does what the plan of that hash says, when the plan is still the same.
+func (s *server) handleOwnLoginApply(w http.ResponseWriter, r *http.Request) {
+	// Not the request's context: a closed tab must not cut the work off
+	// between the database and DBTrail.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), turnOnDeadline)
+	defer cancel()
+	token, err := userToken(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	ref, err := parseInstanceRef(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	var body struct {
+		Plan string `json:"plan"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body) != nil || strings.TrimSpace(body.Plan) == "" {
+		writeError(w, &statusError{status: http.StatusBadRequest, message: `send {"plan": "<the hash of the plan GET /api/own-login returned>"}`})
+		return
+	}
+	user := "a user OpenEverest did not confirm"
+	_, res, err := s.ownLogin(ctx, token, ref, &user, body.Plan)
+	where := fmt.Sprintf("own login: %s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, user)
+	if err != nil {
+		log.Printf("%s: %v", where, err)
+		writeError(w, err)
+		return
+	}
+	log.Printf("%s: account %q for server %q, created %t, DBTrail's login %s, capturing %t, error code %q",
+		where, res.Account, res.Server, res.Created, res.Login, res.Capturing, res.ErrorCode)
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ownLogin makes the plan, and with want (a plan's hash) does it.
+func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, user *string, want string) (ownLoginPlan, ownLoginResult, error) {
+	var none ownLoginResult
+	fail := func(status int, format string, a ...any) (ownLoginPlan, ownLoginResult, error) {
+		return ownLoginPlan{}, none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
+	}
+	t, err := s.clickTarget(ctx, token, ref, user, "create DBTrail's own login for it")
+	if err != nil {
+		return ownLoginPlan{}, none, err
+	}
+	conn := t.conn
+	if t.family == familyMySQL {
+		svc, err := clusterServiceHost(conn.Host, ref.namespace)
+		if err != nil {
+			svc = conn.Host
+		}
+		service, _, _ := strings.Cut(svc, ".")
+		if proxy := mysqlProxy(t.in, service); proxy != "" {
+			return fail(http.StatusUnprocessableEntity, "OpenEverest publishes an address behind %s, which DBTrail does not record through, so the plugin creates no login for it", proxy)
+		}
+	}
+	if strings.TrimSpace(conn.Host) == "" {
+		return fail(http.StatusUnprocessableEntity, "OpenEverest publishes no address for this database")
+	}
+	encrypt := s.skipCAVerify
+	if !encrypt && conn.CA == "" {
+		return fail(http.StatusUnprocessableEntity, "%s", strings.Replace(errNoCA.Error(), "its settings were not read", "the plugin does not log in to it", 1))
+	}
+	account := ownAccountName(ref.name, t.family)
+	if want != "" {
+		if !s.turnOns.beginFor(ref, clickOwnLogin) {
+			return fail(http.StatusConflict, "%s", s.turnOns.busyText(ref))
+		}
+		defer s.turnOns.end(ref)
+	}
+
+	admin, err := s.openAdmin(ctx, conn, encrypt, t.family)
+	if err != nil {
+		return fail(http.StatusBadGateway, "the plugin could not log in to the database as %s, the account OpenEverest publishes: %s", conn.Username, ownDBError(err, ctx, conn.Password))
+	}
+	defer admin.close()
+	if want != "" {
+		// Before anything is read: another pod's click must not act on what
+		// this one is about to change.
+		got, err := admin.lock(ctx, account)
+		switch {
+		case err != nil:
+			return fail(http.StatusBadGateway, "the plugin could not take its lock in the database: %s", ownDBError(err, ctx, conn.Password))
+		case !got:
+			return fail(http.StatusConflict, "another plugin pod is creating DBTrail's own login for this database right now. Wait for it to end and read the plan again")
+		}
+	}
+
+	servers, err := s.dbtrail.servers(ctx)
+	if err != nil {
+		return fail(http.StatusBadGateway, "%s", err.Error())
+	}
+	saved, err := s.findSavedIn(servers, ref, t.provider, t.family, t.in, conn)
+	if err != nil {
+		return ownLoginPlan{}, none, err
+	}
+	if saved == nil {
+		return fail(http.StatusConflict, "DBTrail does not record this database yet: press Turn on DBTrail first")
+	}
+	publication := saved.SourcePublication
+	if publication == "" {
+		publication = s.publication
+	}
+	var schemas []string
+	if t.family == familyMySQL {
+		schemas, _ = recordedSchemas(saved.Schemas)
+	}
+	facts, err := admin.inspect(ctx, account, schemas, publication)
+	if err != nil {
+		return fail(http.StatusBadGateway, "the plugin could not read what it needs from the database as %s: %s", conn.Username, ownDBError(err, ctx, conn.Password))
+	}
+	plan := buildOwnPlan(ownPlanInput{ref: ref, family: t.family, srv: *saved, servers: servers,
+		publishedUser: conn.Username, publication: publication, facts: facts})
+	if want == "" {
+		return plan, none, nil
+	}
+	if want != plan.Hash {
+		return fail(http.StatusConflict, "what the button would do changed since its plan was shown (the login DBTrail uses, the databases it records, or the account in the database). Nothing was changed: read the plan again")
+	}
+	if plan.Action != ownCreate && plan.Action != ownRotate {
+		return fail(http.StatusConflict, "the plan creates no account: %s", strings.TrimSuffix(plan.Reason, "."))
+	}
+	return s.applyOwnLogin(ctx, ref, conn, encrypt, admin, plan, facts, *saved)
+}
+
+// ownDBError is a database error for the tab, without the password.
+func ownDBError(err error, ctx context.Context, password string) string {
+	if ctx.Err() != nil {
+		return errPluginTimeout.Error()
+	}
+	return redact(err, password)
+}
+
+// applyOwnLogin creates or changes the account, checks it, and gives it to
+// DBTrail. The admin session holds the lock all along.
+func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *connection, encrypt bool, admin adminSession, plan ownLoginPlan, facts ownFacts, saved dbtrailServer) (ownLoginPlan, ownLoginResult, error) {
+	var none ownLoginResult
+	pw, err := newPassword()
+	if err != nil {
+		return plan, none, &statusError{status: http.StatusInternalServerError, message: "the plugin could not make a password"}
+	}
+	hide := func(v string) string { return redactText(redactText(v, pw), conn.Password) }
+	fail := func(status int, format string, a ...any) (ownLoginPlan, ownLoginResult, error) {
+		return plan, none, &statusError{status: status, message: hide(fmt.Sprintf(format, a...))}
+	}
+	secret, err := sqlLiteral(pw)
+	verifier := ""
+	if err == nil && plan.family == familyPostgres {
+		if verifier, err = scramVerifier(pw); err == nil {
+			verifier, err = sqlLiteral(verifier)
+		}
+	}
+	if err != nil {
+		return fail(http.StatusInternalServerError, "the plugin could not write the password into SQL")
+	}
+	created := plan.Action == ownCreate
+	word := "account"
+	if plan.family == familyPostgres {
+		word = "role"
+	}
+	stays := fmt.Sprintf(" The %s %s stays in the database, marked as this plugin's: pressing the button again gives it a new password and tries again.", word, plan.Account)
+	if err := admin.exec(ctx, ownStatements(plan, plan.Action, secret, verifier)); err != nil {
+		msg := ownDBError(err, ctx, conn.Password)
+		if plan.family == familyPostgres {
+			// One transaction: nothing of it stays.
+			return fail(http.StatusBadGateway, "the database refused the SQL that creates the role %s, so nothing was created and DBTrail was not told: %s", plan.Account, msg)
+		}
+		return fail(http.StatusBadGateway, "the database refused the SQL for the account %s, so DBTrail was not told: %s. The account may exist now, without every grant; pressing the button again gives it a new password and the grants.", plan.Account, msg)
+	}
+	login := *conn
+	login.Username, login.Password = plan.Account, pw
+	if err := verifyOwnLogin(ctx, &login, encrypt, plan, facts); err != nil {
+		var miss missingGrants
+		if errors.As(err, &miss) {
+			return fail(http.StatusBadGateway, "the plugin logged in as %s, and it lacks what DBTrail needs: %s. DBTrail was not told and still connects as %s.%s", plan.Account, miss.Error(), plan.CurrentUser, stays)
+		}
+		return fail(http.StatusBadGateway, "the plugin could not log in as the new %s %s: %s. DBTrail was not told and still connects as %s.%s", word, plan.Account, ownDBError(err, ctx, pw), plan.CurrentUser, stays)
+	}
+
+	ans, err := s.registration.sourceLogin(ctx, saved.ID, plan.Account, pw)
+	if errors.Is(err, errMaybeDone) {
+		s.turnOns.hold(ref, ownLoginHold)
+		return plan, none, wrapStatus(&statusError{status: statusOf(err), message: hide(statusText(err))},
+			fmt.Sprintf("The %s %s is ready and was sent to DBTrail, and DBTrail's answer did not arrive: ", word, plan.Account),
+			fmt.Sprintf(". DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows %s.", plan.CurrentUser))
+	}
+	if err != nil {
+		return plan, none, ownRefusal(err, plan, stays, hide)
+	}
+	clean := func(v string) string { return cutText(hide(v), turnOnMaxCheck) }
+	res := ownLoginResult{Account: plan.Account, Server: saved.Name, Created: created, Login: ans.Login,
+		Capturing: ans.Capturing, State: ans.Monitor.State, ErrorCode: ans.ErrorCode, ForwardingOff: ans.ForwardingOff}
+	res.Checks, res.Warnings = ans.Doctor.split(clean)
+	res.Message = ownLoginMessage(plan, ans, word, stays, clean)
+	return plan, res, nil
+}
+
+// statusOf is the status of a *statusError, 502 for another error.
+func statusOf(err error) int {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.status
+	}
+	return http.StatusBadGateway
+}
+
+// statusText is the message of a *statusError inside err, without what
+// wraps it.
+func statusText(err error) string {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.message
+	}
+	return err.Error()
+}
+
+// ownLoginMessage says what DBTrail's 200 means, from its words only.
+func ownLoginMessage(p ownLoginPlan, ans sourceLoginAnswer, word, stays string, clean func(string) string) string {
+	var uses string
+	switch ans.Login {
+	case sourceLoginNew:
+		uses = "DBTrail now connects as " + p.Account + "."
+	case sourceLoginOld:
+		uses = "DBTrail still connects as " + p.CurrentUser + "."
+	default:
+		uses = "Somebody changed this server in DBTrail meanwhile, and DBTrail connects with the login they saved. Check the server in DBTrail."
+	}
+	capture := ""
+	switch {
+	case ans.Capturing:
+		capture = " Its capture runs and has reached the database."
+	case ans.Monitor.State == "stopped":
+		capture = " Its capture was stopped, and stays stopped."
+	case ans.Monitor.State != "":
+		capture = " Its capture is " + ans.Monitor.State + "."
+	}
+	said := ""
+	if e := strings.TrimSpace(clean(ans.Error)); e != "" {
+		said = " DBTrail says: " + e
+		if !strings.HasSuffix(e, ".") {
+			said += "."
+		}
+	}
+	forwarding := ""
+	if ans.ForwardingOff {
+		forwarding = " DBTrail's PostgreSQL port stopped forwarding this server's queries as the capture account, since that was allowed for the previous login: allow it again in DBTrail if you still want it."
+	}
+	var what string
+	switch ans.ErrorCode {
+	case "":
+		return uses + capture + forwarding
+	case "checks_failed":
+		what = "DBTrail's checks failed with " + p.Account + ", so it changed nothing."
+		return what + " " + uses + forwarding + stays
+	case "rolled_back":
+		what = fmt.Sprintf("The database refused %s when DBTrail's capture connected with it, so DBTrail went back to the previous login.", p.Account)
+		return what + " " + uses + capture + said + forwarding + stays
+	case "rollback_failed":
+		what = fmt.Sprintf("The database refused %s when DBTrail's capture connected with it, and DBTrail could not go back to the previous login cleanly.", p.Account)
+		return what + " " + uses + capture + said + forwarding
+	case "restart_failed":
+		what = "DBTrail's capture failed after the change, for a reason other than the login."
+	case "still_stopping":
+		what = "DBTrail's capture was still stopping when DBTrail answered; it starts again by itself with the login saved."
+	case "lock_waiting":
+		what = "DBTrail's capture waits for its lock on DBTrail's index, which another DBTrail run holds; it starts with the login saved once it has it."
+	case "not_reached_yet":
+		what = "DBTrail's capture had not reached the database yet when DBTrail answered. The tab shows its state."
+	case "wait_cut":
+		what = "DBTrail ran out of its time while it waited for the capture. The tab shows its state."
+	default:
+		what = "DBTrail answered with a result this plugin does not know (" + shellWord(cutText(ans.ErrorCode, 60)) + ")."
+	}
+	return uses + " " + what + capture + said + forwarding
+}
+
+// ownRefusal is a refusal of DBTrail's to a change of login, in words of its
+// code: nothing was changed in DBTrail, and the account stays.
+func ownRefusal(err error, p ownLoginPlan, stays string, hide func(string) string) error {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return err
+	}
+	if se.upstream == 0 {
+		// Not DBTrail's refusal: the plugin's own words about the call.
+		return &statusError{status: se.status, message: hide(se.message) + "." + stays}
+	}
+	nothing := " DBTrail changed nothing and still connects as " + p.CurrentUser + "."
+	var text string
+	switch se.code {
+	case "source_login_busy":
+		text = "DBTrail is changing this server's login already."
+	case "source_login_edited":
+		text = "The server was edited in DBTrail while DBTrail checked the new login."
+	case "source_login_forwarding_is_capture":
+		text = "DBTrail's port is set to forward statements for this server with a separate account that is the very account DBTrail captures with: remove or change that forwarding account in DBTrail first."
+	case "source_login_forwarding_user":
+		text = p.Account + " is the account DBTrail's port forwards statements with for this server."
+	case "source_login_not_editable":
+		text = "DBTrail cannot change the login of this server's saved source by itself: edit the server in DBTrail."
+	case "source_login_unstorable":
+		text = "DBTrail cannot save this login as it was written."
+	case "source_login_boot_server":
+		text = "This is the server given on DBTrail's command line, whose login is the one given there."
+	case "source_login_lock_waiting":
+		text = "This server's capture waits for its lock on DBTrail's index, which another DBTrail run holds. Press again once it records."
+	case "source_login_checks_did_not_run":
+		text = "DBTrail's checks of the new login could not run."
+	case "source_login_not_saved":
+		text = "The new login passed DBTrail's checks and DBTrail could not save it: the server was removed meanwhile, or DBTrail could not write its list of servers. DBTrail's log says why."
+	case "registration_no_source":
+		text = "DBTrail has no source saved for this server."
+	case "registration_needs_watch":
+		text = "This DBTrail only reads (bintrail-console serve): changing a login needs the one that records (watch)."
+	case "registration_source_tls":
+		text = "DBTrail does not require TLS to this database, and does not send a new password to it without TLS. Require TLS for the server in DBTrail first."
+	case "registration_source_refused":
+		text = "The server's address is not a service name of the cluster, and DBTrail changes the login of such a server only for a person."
+	case "registration_fields":
+		text = "DBTrail refused the fields the plugin sent: this plugin and this DBTrail do not match. Upgrade the one that is older."
+	case "":
+		switch {
+		case se.upstream == http.StatusForbidden, se.upstream == http.StatusNotFound && !se.jsonBody:
+			text = "This DBTrail is too old for this button: it has no way to change a server's login with the registration token. Upgrade DBTrail and its chart."
+		case se.upstream == http.StatusNotFound:
+			text = "DBTrail no longer has this server. Read the plan again."
+		default:
+			return &statusError{status: se.status, message: hide(se.message) + "." + nothing + stays}
+		}
+	default:
+		// A code of a newer DBTrail: its own words, which are what is known.
+		return &statusError{status: se.status, message: hide(se.message) + "." + nothing + stays}
+	}
+	return &statusError{status: se.status, message: text + nothing + stays}
+}

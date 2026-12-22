@@ -129,22 +129,52 @@ func registrationToken(value string, present bool, monitoring, history string) (
 // turnOns holds the instances a click is running for. The mutex guards the
 // map only and is never held over a request. A second click is refused, not
 // queued: waiting would use up its own time. The zero value is ready.
+//
+// held keeps an instance busy for a while after a click ended: a change of
+// login whose answer from DBTrail was lost may still be running there
+// (ownlogin.go), and a second click must not replace the password it sent.
 type turnOns struct {
-	mu      sync.Mutex
-	running map[instanceRef]bool
+	mu sync.Mutex
+	// running names the button each running click is of.
+	running map[instanceRef]string
+	held    map[instanceRef]time.Time
 }
 
-func (t *turnOns) begin(ref instanceRef) bool {
+// The buttons that share turnOns.
+const (
+	clickTurnOn   = "turn on"
+	clickOwnLogin = "own login"
+)
+
+// begin is beginFor of Turn on DBTrail.
+func (t *turnOns) begin(ref instanceRef) bool { return t.beginFor(ref, clickTurnOn) }
+
+// beginFor takes ref for a click of button, false when it is taken.
+func (t *turnOns) beginFor(ref instanceRef, button string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.running[ref] {
+	if t.running[ref] != "" || time.Now().Before(t.held[ref]) {
 		return false
 	}
+	delete(t.held, ref)
 	if t.running == nil {
-		t.running = map[instanceRef]bool{}
+		t.running = map[instanceRef]string{}
 	}
-	t.running[ref] = true
+	t.running[ref] = button
 	return true
+}
+
+// busyText is the refusal of a click while ref is taken.
+func (t *turnOns) busyText(ref instanceRef) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch t.running[ref] {
+	case "":
+		return heldText
+	case clickOwnLogin:
+		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses"
+	}
+	return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded"
 }
 
 func (t *turnOns) end(ref instanceRef) {
@@ -152,6 +182,20 @@ func (t *turnOns) end(ref instanceRef) {
 	defer t.mu.Unlock()
 	delete(t.running, ref)
 }
+
+// hold keeps ref busy for d after its running click ends.
+func (t *turnOns) hold(ref instanceRef, d time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held == nil {
+		t.held = map[instanceRef]time.Time{}
+	}
+	t.held[ref] = time.Now().Add(d)
+}
+
+// heldText is the refusal of a click while ref is held.
+const heldText = "a change of the login DBTrail uses for this database ended a moment ago without DBTrail's answer, and may still be running in DBTrail. " +
+	"Wait a minute: the tab then shows which login DBTrail uses"
 
 // clusterServiceHost turns a host OpenEverest publishes into the one form
 // the plugin registers, <service>.<namespace>.svc, in lower case. DBTrail
@@ -369,7 +413,8 @@ func cutText(s string, max int) string {
 }
 
 // registrationClient calls DBTrail's web interface with the registration
-// token. It has two calls, add and start, and no way to send another route.
+// token. It has three calls, add, start and sourceLogin (ownlogin.go), and no
+// way to send another route.
 // Its fields are set once by config and only read afterwards.
 type registrationClient struct {
 	base  string
@@ -473,9 +518,10 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 	}
 	var e struct {
 		Error string `json:"error"`
+		Code  string `json:"code"`
 	}
-	_ = json.Unmarshal(data, &e) // no JSON error: the status says it
-	if resp.StatusCode >= 500 && strings.TrimSpace(e.Error) == "" {
+	jsonBody := json.Unmarshal(data, &e) == nil && strings.TrimSpace(e.Error) != "" // else the status says it
+	if resp.StatusCode >= 500 && !jsonBody {
 		// Not DBTrail's refusal: a proxy's, or a DBTrail that broke halfway.
 		log.Printf("dbtrail %s: HTTP %d without DBTrail's error", what, resp.StatusCode)
 		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("DBTrail's web interface at %s answered HTTP %d to %s and did not say why", c.base, resp.StatusCode, what))
@@ -493,7 +539,9 @@ func (c *registrationClient) post(ctx context.Context, path string, body any, pa
 	if msg != "" {
 		text += ": " + msg
 	}
-	return &statusError{status: status, message: text}
+	// The code is a word of DBTrail's list, and a word of another list is
+	// only compared, never shown.
+	return &statusError{status: status, message: text, upstream: resp.StatusCode, code: e.Code, jsonBody: jsonBody}
 }
 
 // unreadable is an answer that says it went well and cannot be read.
@@ -525,17 +573,36 @@ type failedCheck struct {
 // internal/console/servers_api.go). DBTrail answers 200 with started:false
 // when a check failed.
 type startAnswer struct {
-	Started *bool `json:"started"`
-	Doctor  struct {
-		Checks []struct {
-			failedCheck
-			Status   string `json:"status"`
-			Optional bool   `json:"optional"`
-		} `json:"checks"`
-		FixBlock string   `json:"fix_block"`
-		FixNotes []string `json:"fix_notes"`
-	} `json:"doctor"`
+	Started *bool         `json:"started"`
+	Doctor  doctorReport  `json:"doctor"`
 	Monitor monitorStatus `json:"monitor"`
+}
+
+// doctorReport is DBTrail's report of its checks (DoctorReport in
+// internal/console/monitor.go), as a start and a change of login return it.
+type doctorReport struct {
+	Checks []struct {
+		failedCheck
+		Status   string `json:"status"`
+		Optional bool   `json:"optional"`
+	} `json:"checks"`
+	FixBlock string   `json:"fix_block"`
+	FixNotes []string `json:"fix_notes"`
+}
+
+// split returns the failed checks and the warnings that are not optional,
+// each text passed through clean.
+func (d doctorReport) split(clean func(string) string) (failed, warnings []failedCheck) {
+	for _, c := range d.Checks {
+		check := failedCheck{Name: clean(c.Name), Detail: clean(c.Detail), Remediation: clean(c.Remediation)}
+		switch {
+		case c.Status == "fail":
+			failed = append(failed, check)
+		case c.Status == "warn" && !c.Optional:
+			warnings = append(warnings, check)
+		}
+	}
+	return failed, warnings
 }
 
 // start starts a server's capture, after DBTrail's own checks.
@@ -624,45 +691,15 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 	fail := func(status int, format string, a ...any) (turnOnResponse, error) {
 		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
 	}
-	switch {
-	case s.dbtrail == nil:
-		return fail(http.StatusServiceUnavailable, "no DBTrail is set for this plugin (dbtrail.url)")
-	case s.registration == nil:
-		if s.registrationProblem != "" {
-			return fail(http.StatusServiceUnavailable, "%s. The plugin was given one it cannot use: %s", turnOnNotSetUp, s.registrationProblem)
-		}
-		return fail(http.StatusServiceUnavailable, "%s", turnOnNotSetUp)
-	}
-	in, err := s.everest.getInstance(ctx, token, ref)
+	t, err := s.clickTarget(ctx, token, ref, user, "turn on DBTrail for it")
 	if err != nil {
 		return none, err
 	}
-	*user = tokenSubject(token)
-	provider := strings.TrimSpace(in.Spec.ProviderRef.Name)
-	family := providerFamily(provider)
-	switch {
-	case family == "":
-		return fail(http.StatusNotFound, "DBTrail does not record this kind of database")
-	case s.family != "" && s.family != family:
-		return fail(http.StatusNotFound, "this DBTrail installation records a different kind of database")
-	case ref.k8sCluster != s.k8sCluster:
-		return fail(http.StatusNotFound, "this database runs in the OpenEverest cluster %s and DBTrail in %s, and DBTrail reaches databases of its own cluster only", ref.k8sCluster, s.k8sCluster)
-	}
-	conn, err := s.everest.getConnection(ctx, token, ref)
-	if isStatus(err, http.StatusForbidden) {
-		return fail(http.StatusForbidden, "you may not read this database's connection details in OpenEverest, so you cannot turn on DBTrail for it: DBTrail connects with them")
-	}
-	if err != nil {
-		return none, err
-	}
-	// One check for the add and the start, before DBTrail is called at all.
-	if err := s.mayTurnOn(ctx, token, ref); err != nil {
-		return none, err
-	}
+	in, provider, family, conn := t.in, t.provider, t.family, t.conn
 	// Only a user who may turn it on gets this far, so no
 	// one else can hold an instance's turn.
 	if !s.turnOns.begin(ref) {
-		return fail(http.StatusConflict, "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded")
+		return fail(http.StatusConflict, "%s", s.turnOns.busyText(ref))
 	}
 	defer s.turnOns.end(ref)
 
@@ -741,15 +778,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 	}
 	resp.Started, resp.State = *ans.Started, ans.Monitor.State
 	clean := func(v string) string { return cutText(redactText(v, conn.Password), turnOnMaxCheck) }
-	for _, c := range ans.Doctor.Checks {
-		check := failedCheck{Name: clean(c.Name), Detail: clean(c.Detail), Remediation: clean(c.Remediation)}
-		switch {
-		case c.Status == "fail":
-			resp.Checks = append(resp.Checks, check)
-		case c.Status == "warn" && !c.Optional:
-			resp.Warnings = append(resp.Warnings, check)
-		}
-	}
+	resp.Checks, resp.Warnings = ans.Doctor.split(clean)
 	if resp.Started {
 		resp.SnapshotCommand = serverCommand("snapshot run", saved.Name)
 		return resp, nil
@@ -785,6 +814,60 @@ func primaryOf(provider string, in *instance, ref instanceRef) string {
 	return host
 }
 
+// clicked is the instance a click is for, as clickTarget read it.
+type clicked struct {
+	in               *instance
+	provider, family string
+	conn             *connection
+}
+
+// clickTarget reads what a click that changes something needs, as the user,
+// and refuses one this DBTrail cannot serve or this user may not make: the
+// same permission for every button (mayTurnOn), checked before DBTrail is
+// called at all. doing words the refusal of a user who may not read the
+// connection details. It sets user once OpenEverest accepted the token.
+func (s *server) clickTarget(ctx context.Context, token string, ref instanceRef, user *string, doing string) (clicked, error) {
+	var none clicked
+	fail := func(status int, format string, a ...any) (clicked, error) {
+		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
+	}
+	switch {
+	case s.dbtrail == nil:
+		return fail(http.StatusServiceUnavailable, "no DBTrail is set for this plugin (dbtrail.url)")
+	case s.registration == nil:
+		if s.registrationProblem != "" {
+			return fail(http.StatusServiceUnavailable, "%s. The plugin was given one it cannot use: %s", turnOnNotSetUp, s.registrationProblem)
+		}
+		return fail(http.StatusServiceUnavailable, "%s", turnOnNotSetUp)
+	}
+	in, err := s.everest.getInstance(ctx, token, ref)
+	if err != nil {
+		return none, err
+	}
+	*user = tokenSubject(token)
+	provider := strings.TrimSpace(in.Spec.ProviderRef.Name)
+	family := providerFamily(provider)
+	switch {
+	case family == "":
+		return fail(http.StatusNotFound, "DBTrail does not record this kind of database")
+	case s.family != "" && s.family != family:
+		return fail(http.StatusNotFound, "this DBTrail installation records a different kind of database")
+	case ref.k8sCluster != s.k8sCluster:
+		return fail(http.StatusNotFound, "this database runs in the OpenEverest cluster %s and DBTrail in %s, and DBTrail reaches databases of its own cluster only", ref.k8sCluster, s.k8sCluster)
+	}
+	conn, err := s.everest.getConnection(ctx, token, ref)
+	if isStatus(err, http.StatusForbidden) {
+		return fail(http.StatusForbidden, "you may not read this database's connection details in OpenEverest, so you cannot %s: DBTrail connects with them", doing)
+	}
+	if err != nil {
+		return none, err
+	}
+	if err := s.mayTurnOn(ctx, token, ref); err != nil {
+		return none, err
+	}
+	return clicked{in: in, provider: provider, family: family, conn: conn}, nil
+}
+
 // findSaved reads DBTrail's list and returns the one server that records the
 // instance, nil when there is none, and an error when the plugin cannot tell.
 func (s *server) findSaved(ctx context.Context, ref instanceRef, provider, family string, in *instance, conn *connection) (*dbtrailServer, error) {
@@ -792,6 +875,11 @@ func (s *server) findSaved(ctx context.Context, ref instanceRef, provider, famil
 	if err != nil {
 		return nil, badGateway("%s", err.Error())
 	}
+	return s.findSavedIn(servers, ref, provider, family, in, conn)
+}
+
+// findSavedIn is findSaved on a list already read.
+func (s *server) findSavedIn(servers []dbtrailServer, ref instanceRef, provider, family string, in *instance, conn *connection) (*dbtrailServer, error) {
 	m := s.matchInstance(servers, ref, family, conn, primaryOf(provider, in, ref))
 	conflict := func(format string, a ...any) (*dbtrailServer, error) {
 		return nil, &statusError{status: http.StatusConflict, message: fmt.Sprintf(format, a...)}
@@ -821,5 +909,6 @@ func wrapStatus(err error, before, after string) error {
 	if !errors.As(err, &se) {
 		return err
 	}
-	return &statusError{status: se.status, message: before + strings.TrimSuffix(se.message, ".") + after}
+	return &statusError{status: se.status, message: before + strings.TrimSuffix(se.message, ".") + after,
+		upstream: se.upstream, code: se.code, jsonBody: se.jsonBody}
 }

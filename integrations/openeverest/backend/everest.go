@@ -37,6 +37,12 @@ func everestAPIURL() string {
 type statusError struct {
 	status  int
 	message string
+	// For a refusal of DBTrail's (registrationClient.post): the status
+	// DBTrail answered, the code of its JSON error ("" without one), and
+	// whether the answer was a JSON error at all.
+	upstream int
+	code     string
+	jsonBody bool
 }
 
 func (e *statusError) Error() string { return e.message }
