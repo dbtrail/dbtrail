@@ -294,9 +294,30 @@ func itPG(t *testing.T, conn *connection, stmts ...string) {
 	}
 }
 
+
+// itPGTry is itPG that goes on past an error, for cleaning up what an
+// earlier run left.
+func itPGTry(conn *connection, stmts ...string) {
+	cfg, err := pgConfig(conn, true)
+	if err != nil {
+		return
+	}
+	pg, err := pgx.ConnectConfig(context.Background(), cfg)
+	if err != nil {
+		return
+	}
+	defer pg.Close(context.Background())
+	for _, q := range stmts {
+		_, _ = pg.Exec(context.Background(), q)
+	}
+}
 func TestIntegrationOwnLoginPostgres(t *testing.T) {
 	root := itServer(t, "OE_TEST_PG", "postgres", "OE_TEST_PG_PASSWORD", "shop")
 	ctx := itContext(t)
+	// What admin2 granted, only admin2 revokes: an owner's REVOKE leaves it.
+	a2conn := *root
+	a2conn.Username, a2conn.Password = "admin2", "Admin2-pass-12345"
+	itPGTry(&a2conn, `DROP OWNED BY dbtrail_db`)
 	itPG(t, root,
 		`DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dbtrail_db') THEN EXECUTE 'DROP OWNED BY dbtrail_db'; EXECUTE 'DROP ROLE dbtrail_db'; END IF;
@@ -394,8 +415,6 @@ END $$`,
 	// once it has it.
 	itPG(t, root, `DROP OWNED BY dbtrail_db`, `DROP ROLE dbtrail_db`,
 		`CREATE ROLE admin2 LOGIN CREATEROLE REPLICATION PASSWORD 'Admin2-pass-12345'`)
-	a2conn := *root
-	a2conn.Username, a2conn.Password = "admin2", "Admin2-pass-12345"
 	a2, err := openAdmin(ctx, &a2conn, true, familyPostgres)
 	if err != nil {
 		t.Fatal(err)
@@ -426,6 +445,7 @@ END $$`,
 	}
 
 	// Somebody's role of that name.
+	itPGTry(&a2conn, `DROP OWNED BY dbtrail_db`)
 	itPG(t, root, `DROP OWNED BY dbtrail_db`, `DROP ROLE dbtrail_db`, `CREATE ROLE dbtrail_db LOGIN`)
 	pf, _ := itPlan(t, ctx, admin, in, nil)
 	itLogPlan(t, "PostgreSQL plan, a role of that name the plugin did not create", pf)
@@ -454,7 +474,9 @@ END $$`,
 func TestIntegrationOwnLoginMySQLWildcards(t *testing.T) {
 	root := itServer(t, "OE_TEST_MYSQL", "root", "OE_TEST_MYSQL_PASSWORD", "")
 	ctx := itContext(t)
-	t.Cleanup(func() { itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'%'", "SET GLOBAL partial_revokes = OFF") })
+	t.Cleanup(func() {
+		itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'%'", "SET GLOBAL partial_revokes = OFF", "DROP DATABASE IF EXISTS shop_1", "DROP DATABASE IF EXISTS shopA1")
+	})
 	itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'localhost'")
 	itMySQL(t, root, "SET GLOBAL partial_revokes = OFF",
 		"DROP DATABASE IF EXISTS shop_1", "DROP DATABASE IF EXISTS shopA1",
