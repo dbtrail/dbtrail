@@ -605,8 +605,8 @@ func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
 // OWNED does not: admin2 administers that role without being a member.
 var admin2Revokes = []string{
 	`REVOKE ALL ON DATABASE shop FROM dbtrail_db`,
-	`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM dbtrail_db`,
+	`REVOKE ALL ON public.orders FROM dbtrail_db`,
 	`REVOKE ALL ON SCHEMA public FROM dbtrail_db`,
-	`REVOKE ALL ON ALL TABLES IN SCHEMA "Odd" FROM dbtrail_db`,
+	`REVOKE ALL ON "Odd"."we""ird" FROM dbtrail_db`,
 	`REVOKE ALL ON SCHEMA "Odd" FROM dbtrail_db`,
 }
