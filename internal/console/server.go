@@ -260,6 +260,10 @@ type Config struct {
 	// and different, the pool moves between them as servers are switched;
 	// otherwise it stays at SQLMaxInFlight.
 	SQLPoolFastWorkers, SQLPoolFreshWorkers int
+	// SQLExtraSlots and SQLExtraFits are sqlsandbox.Config.Extra and
+	// ExtraFits (#3717): the MySQL router's alone.
+	SQLExtraSlots int
+	SQLExtraFits  func(running int) (bool, error)
 	// SQLPortMaxRows is the most rows one statement returns on the embedded
 	// MySQL port. Its own number, not SQLLimits.MaxRows: that one is how
 	// many rows the web interface's SQL page shows, and a program that
@@ -1224,10 +1228,11 @@ func New(cfg Config) (*Server, error) {
 		slog.Warn(niceWarn)
 	}
 	runner := sqlsandbox.New(sqlsandbox.Config{Limits: s.sqlLimits, MaxInFlight: cfg.SQLMaxInFlight, Standby: true,
-		WorkerStatements: cfg.SQLWorkerStatements, MaxWaiters: cfg.SQLMaxWaiters, MaxWait: cfg.SQLMaxWait, WorkerNice: workerNice, SpillRoom: cfg.SQLWorkerSpillRoom})
+		WorkerStatements: cfg.SQLWorkerStatements, MaxWaiters: cfg.SQLMaxWaiters, MaxWait: cfg.SQLMaxWait, WorkerNice: workerNice, SpillRoom: cfg.SQLWorkerSpillRoom,
+		Extra: cfg.SQLExtraSlots, ExtraFits: cfg.SQLExtraFits})
 	s.sqlPortSharedSlots = cfg.SQLPortSharedSlots
 	s.sqlRunner, s.sqlSpillState, s.sqlFenceState = sandboxRunner{runner}, runner.SpillState, runner.FenceState
-	s.fresh.pool, s.fresh.fastWorkers, s.fresh.freshWorkers = runner, cfg.SQLPoolFastWorkers, cfg.SQLPoolFreshWorkers
+	s.fresh.pool, s.fresh.fastWorkers, s.fresh.freshWorkers, s.fresh.extra = runner, cfg.SQLPoolFastWorkers, cfg.SQLPoolFreshWorkers, cfg.SQLExtraSlots
 	s.sqlMaxInFlight = cfg.SQLMaxInFlight
 	if s.sqlMaxInFlight < 1 {
 		s.sqlMaxInFlight = sqlsandbox.DefaultMaxInFlight

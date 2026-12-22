@@ -3638,7 +3638,16 @@ as the router applies it:
   number with `--concurrency`
   ([The router](#the-router-the-process-that-serves-the-port)). Statements
   for the same server can run at the same time. `SHOW ROUTER STATUS` shows
-  the number as `pool_workers`.
+  the number as `pool_workers`. Up to as many more may start while the
+  machine has memory free for them, with no memory ceiling or share of the
+  router's own and outside Kubernetes: `pool_workers_if_memory` says how many,
+  `pool_if_memory_started` how many statements started that way, and
+  `pool_if_memory_no_room` how many times the router looked and found no
+  room, at least four times a second while statements wait and each time
+  one ends
+  (`pool_if_memory_unreadable`, how many times it could not tell). The four
+  are absent when there are none. `pool_running` above `pool_workers` means
+  some of them run; equal to it with statements waiting, the pool is full.
 - **The rest wait.** A read that finds every worker taken waits until one
   comes free, then runs on the copy. The turn is in order of arrival.
 - **A read waits for as long as its client stays connected.** There is no
@@ -4224,14 +4233,16 @@ Why it is a process of its own:
   ([capacity.md](capacity.md#threads-and-cpu-priority)). Nothing has to be set by hand. Give the service its own
   ceilings (`cpus` and `mem_limit` in Docker, `CPUQuota=` and `MemoryMax=`
   under systemd) and it uses all of them. With none it plans with half of the
-  machine's memory, since capture uses the machine too. It uses every vCPU
+  machine's memory, since capture uses the machine too, and may run up to as
+  many statements again while the machine has the memory free for them
+  ([docker.md](docker.md)). It uses every vCPU
   when it runs below capture's CPU priority, as the Docker stack and the
   packages set it, and half of them otherwise. The numbers and where they
   came from are printed when it starts.
 - **Or you say how many.** `--concurrency 16` (`BINTRAIL_ROUTER_CONCURRENCY`,
   `ROUTER_CONCURRENCY` in the Docker stack's `.env`) sets how many statements
   run on the copy at once, from 1 to 64, the way `innodb_thread_concurrency`
-  does on a MySQL server. The number is taken as said. Above one per two
+  does on a MySQL server. The number is taken as said, and no more than that run. Above one per two
   vCPUs each statement runs with fewer threads, down to one, so more run
   at once and each is slower; above the number of vCPUs they take turns. Each statement keeps its own memory (2 GB by default, plus a
   quarter), so the startup lines print a `WARNING` with the sum when the

@@ -74,6 +74,15 @@ func (s *Server) RouterStatus(ctx context.Context, serverID string, sql *SQLOnCo
 			[2]string{"pool_memory_each", memory},
 			[2]string{"pool_worker_processes_started", strconv.FormatInt(runner.WorkersStarted(), 10)},
 			[2]string{"pool_statements_per_worker", fmt.Sprint(runner.WorkerStatements())})
+		if extra, n := runner.ExtraState(); extra > 0 {
+			// How many more than pool_workers may start while the machine has
+			// the memory for them (#3717).
+			out = append(out,
+				[2]string{"pool_workers_if_memory", strconv.Itoa(extra)},
+				[2]string{"pool_if_memory_started", strconv.FormatUint(n.Started, 10)},
+				[2]string{"pool_if_memory_no_room", strconv.FormatUint(n.NoRoom, 10)},
+				[2]string{"pool_if_memory_unreadable", strconv.FormatUint(n.Unreadable, 10)})
+		}
 	}
 	return out
 }
@@ -184,6 +193,14 @@ type RouterPoolNumbers struct {
 	// CoresNote says the statements were given half the machine's cores and
 	// how to give them all (#2531); empty when they have all they may use.
 	CoresNote string `json:"cores_note,omitempty"`
+	// IfMemory more than Workers may start while the machine has memory free
+	// for them (#3717); the others are what they did since the router
+	// started (sqlsandbox.ExtraCounts). Absent with none, and from an older
+	// router.
+	IfMemory           int    `json:"if_memory,omitempty"`
+	IfMemoryStarted    uint64 `json:"if_memory_started,omitempty"`
+	IfMemoryNoRoom     uint64 `json:"if_memory_no_room,omitempty"`
+	IfMemoryUnreadable uint64 `json:"if_memory_unreadable,omitempty"`
 }
 
 // RouterServerNumbers is one server's decisions since CountingSince.
@@ -413,6 +430,8 @@ func (s *Server) RouterNumbers() RouterNumbers {
 			WorkerProcessesStarted: runner.WorkersStarted(), StatementsPerWorker: runner.WorkerStatements(),
 			CoresNote: s.sqlPoolCoresNote,
 		}
+		extra, n := runner.ExtraState()
+		out.Pool.IfMemory, out.Pool.IfMemoryStarted, out.Pool.IfMemoryNoRoom, out.Pool.IfMemoryUnreadable = extra, n.Started, n.NoRoom, n.Unreadable
 	}
 	return out
 }

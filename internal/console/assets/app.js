@@ -17187,8 +17187,10 @@ function routerLines(view, cur) {
   }
   const p = st.pool;
   if (p) {
-    out.push({ text: "Workers for the copy, shared by every server: " + (p.running || 0) + " of " + (p.workers || 0) + " busy, " + (p.waiting || 0) + " " + ((p.waiting || 0) === 1 ? "statement" : "statements") + " waiting. Each statement gets " +
-      (p.threads_each || 0) + ((p.threads_each || 0) === 1 ? " thread and " : " threads and ") + (p.memory_each || "its default memory") + ". With every worker busy a statement waits its turn." });
+    out.push({ text: "Workers for the copy, shared by every server: " + ((p.running || 0) > (p.workers || 0) ? (p.running || 0) + " busy (" + (p.workers || 0) + ", and " + ((p.running || 0) - (p.workers || 0)) + " more with memory free)" : (p.running || 0) + " of " + (p.workers || 0) + " busy") + ", " + (p.waiting || 0) + " " + ((p.waiting || 0) === 1 ? "statement" : "statements") + " waiting. Each statement gets " +
+      (p.threads_each || 0) + ((p.threads_each || 0) === 1 ? " thread and " : " threads and ") + (p.memory_each || "its default memory") + ". With every worker busy a statement waits its turn." +
+      (p.if_memory ? " Up to " + p.if_memory + " more " + (p.if_memory === 1 ? "starts" : "start") + " while the router's machine has memory free for one more statement, with fewer threads each; without it, statements wait their turn." : "") +
+      (p.if_memory_unreadable ? " On " + p.if_memory_unreadable + " of its looks (at least four a second while statements wait, and each time one ends) the router could not read how much memory is free, and started no more then: its log says why." : "") });
     // #2531: the statements run on half the cores, and how to give them all.
     if (p.cores_note) out.push({ text: p.cores_note.charAt(0).toUpperCase() + p.cores_note.slice(1) + "." });
   }

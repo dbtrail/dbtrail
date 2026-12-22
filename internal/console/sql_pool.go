@@ -70,6 +70,14 @@ type SQLPool struct {
 	// least one server is in fresh mode (#2546); 0 when the pool was
 	// planned for tails already (BINTRAIL_SQL_TAILS=on) and never moves.
 	FreshWorkers int
+	// Extra is how many statements more than Workers may run at once while
+	// this machine has the memory for them (#3717): Workers counts each at
+	// the most it may take, against half of the machine, and most take far
+	// less. Up to as many again, within what the cores allow. 0 with a
+	// memory ceiling of its own (Workers was given all of it), on Kubernetes
+	// (what the node has free is other pods' too), with a memory that cannot
+	// be told, and with the operator's own number, which is kept as it is.
+	Extra int
 }
 
 const (
@@ -130,7 +138,7 @@ func SQLPoolFor(in SQLPoolInput) SQLPool {
 		}
 	}
 	byCores := max(cores/sqlPoolMinThreads, 1)
-	workers := byCores
+	workers, extra := byCores, 0
 	why := fmt.Sprintf("%s%s", countOf(cores, "core", "allows", "allow")+" "+strconv.Itoa(byCores), coresWhy)
 
 	ceiling, err := sqlsandbox.CeilingBytes(in.MemoryLimit)
@@ -163,13 +171,17 @@ func SQLPoolFor(in SQLPoolInput) SQLPool {
 			why += fmt.Sprintf("; %s of memory%s allow %d at up to %s each", gibText(mem), memWhy, byMem, gibText(uint64(ceiling)))
 		}
 		workers = min(workers, byMem)
+		if !in.MemoryOwn && !in.InKubernetes {
+			extra = min(workers, byCores-workers)
+		}
 	}
 	if workers > SQLPoolMaxWorkers {
 		workers = SQLPoolMaxWorkers
 		why += fmt.Sprintf("; at most %d run at once", SQLPoolMaxWorkers)
 	}
+	extra = min(extra, SQLPoolMaxWorkers-workers)
 	if in.Asked <= 0 {
-		return SQLPool{Workers: workers, Threads: max(cores/workers, sqlPoolMinThreads), Why: why, CoresNote: coresNote}
+		return SQLPool{Workers: workers, Threads: max(cores/workers, sqlPoolMinThreads), Why: why, CoresNote: coresNote, Extra: extra}
 	}
 	// The operator's number. A statement gets its share of the cores, down
 	// to one thread: asked for more statements than the cores divide into
