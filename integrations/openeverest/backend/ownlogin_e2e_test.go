@@ -8,7 +8,9 @@ package main
 //	OE_E2E_DBTRAIL_URL      the console, e.g. http://127.0.0.1:8090
 //	OE_E2E_MONITOR_TOKEN    its monitoring token
 //	OE_E2E_REGISTER_TOKEN   its registration token
-//	OE_E2E_FAMILY           mysql or postgresql
+//	OE_E2E_ACCESS_TOKEN     its access token, to name the databases a MySQL
+//	                        server records, as the plan asks
+//	OE_E2E_FAMILY           mysql or postgres
 //	OE_E2E_SOURCE           host:port of the source, as this test reaches it
 //	OE_E2E_INDEX            DSN of the index server
 //	OE_E2E_ROLLBACK         set: DBTrail's checks pass and the capture's start
@@ -20,8 +22,11 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -71,6 +76,11 @@ func TestE2EOwnLogin(t *testing.T) {
 		t.Fatalf("turn on: %d %s", code, body)
 	}
 	waitCapturing(t, h, "root", "postgres")
+	if family == familyMySQL {
+		// As the plan asks: name the databases DBTrail records first.
+		patchSchemas(t, url, os.Getenv("OE_E2E_ACCESS_TOKEN"), "shop")
+		waitCapturing(t, h, "root")
+	}
 
 	// Writes, one row every 10 ms, through the whole change.
 	var inserted atomic.Int64
@@ -255,4 +265,43 @@ func waitIndexed(t *testing.T, family string, want int64) (int64, int64) {
 		time.Sleep(time.Second)
 	}
 	return got, distinct
+}
+
+// patchSchemas sets the databases the server db.ns records, with the
+// console's access token, as dbtrail server edit --schemas does.
+func patchSchemas(t *testing.T, base, token, schemas string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, base+"/api/servers", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list struct {
+		Servers []struct{ ID, Name string } `json:"servers"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&list)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range list.Servers {
+		if s.Name != "db.ns" {
+			continue
+		}
+		req, _ := http.NewRequest(http.MethodPatch, base+"/api/servers/"+s.ID, strings.NewReader(`{"schemas":"`+schemas+`"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PATCH schemas: %d %s", resp.StatusCode, b)
+		}
+		return
+	}
+	t.Fatal("no server db.ns")
 }
