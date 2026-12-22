@@ -359,8 +359,18 @@ in the plan changed since it was read.
 - **PostgreSQL:** a role with `LOGIN REPLICATION`, `CONNECT` on the database,
   `USAGE` on the schemas of the publication and `SELECT` on its tables. The
   plugin creates no publication and no slot. The password reaches the
-  database as a SCRAM-SHA-256 verifier, and the plugin's sessions run with
-  `search_path` set to `pg_catalog, pg_temp`.
+  database as a SCRAM-SHA-256 verifier. Every query of the plugin runs in a
+  transaction with `search_path` set to `pg_catalog, pg_temp` for that
+  transaction only, and its lock is a transaction lock, so a pgBouncer in
+  transaction mode keeps nothing of them.
+- **A PostgreSQL role that exists is never kept.** Any role with `CREATEROLE`
+  can write the plugin's comment on a role it makes, so the plugin drops the
+  marked role and creates it again, in one transaction. The plan refuses, and
+  shows the SQL to look, while the role owns an object, or while a
+  replication connection is logged in as it or as a role dropped since (one
+  keeps streaming after its role is dropped). When the account OpenEverest
+  publishes may not read what kind of session another role has (it lacks
+  `pg_read_all_stats`), such a session counts as one.
 - **When the plugin cannot do it**, the plan shows the SQL to run by hand
   instead: on MariaDB and MySQL before 8.0.21 (no place for the mark), and
   when the account OpenEverest publishes lacks what it takes (on MySQL,
@@ -373,9 +383,10 @@ in the plan changed since it was read.
 - **Before DBTrail is told**, the plugin logs in as the new account and checks
   its grants. DBTrail then runs its own checks with it and keeps the old login
   if one fails. The new account stays in the database either way, and pressing
-  again gives it a new password.
+  again gives it a new password (on PostgreSQL, replaces it).
 - One click at a time per database, shared with Turn on DBTrail, and a lock in
-  the database for plugin pods side by side. When DBTrail's answer is lost, the
+  the database for plugin pods side by side (not on XtraDB Cluster, which
+  refuses `GET_LOCK`; the chart runs one pod). When DBTrail's answer is lost, the
   database stays busy for a little over a minute, since the change may still be
   running in DBTrail.
 
