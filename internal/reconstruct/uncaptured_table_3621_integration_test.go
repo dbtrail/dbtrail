@@ -79,9 +79,9 @@ func TestRefreshKeepsUncapturedTable_3621(t *testing.T) {
 		{"no primary key", noKey3621, exclude(metadata.ExclusionReasonNoPrimaryKey), notCovered, "it has no primary key, so its changes are not captured"},
 		{"not on InnoDB", myISAM3621, exclude(metadata.ExclusionReasonNotInnoDB), notCovered, "it is not on InnoDB"},
 		{"a statement before the read", noKey3621, ddl("ALTER TABLE", "ALTER TABLE v ADD COLUMN c int", -time.Minute, 2), notCovered, "no primary key"},
-		{"a column added since", noKey3621, ddl("ALTER TABLE", "ALTER TABLE v ADD COLUMN d int", 20*time.Second, 150), refusedDDL, "ALTER TABLE is recorded"},
-		{"recorded late, by position", noKey3621, ddl("ALTER TABLE", "ALTER TABLE v ADD COLUMN d int", -time.Minute, 150), refusedDDL, "ALTER TABLE is recorded"},
-		{"truncated since", noKey3621, ddl("TRUNCATE TABLE", "TRUNCATE TABLE v", 20*time.Second, 150), refused, "TRUNCATE"},
+		{"a column added since", noKey3621, ddl("ALTER TABLE", "ALTER TABLE v ADD COLUMN d int", 20*time.Second, 150), refusedDDL, "ALTER TABLE was recorded"},
+		{"recorded late, by position", noKey3621, ddl("ALTER TABLE", "ALTER TABLE v ADD COLUMN d int", -time.Minute, 150), refusedDDL, "ALTER TABLE was recorded"},
+		{"truncated since", noKey3621, ddl("TRUNCATE TABLE", "TRUNCATE TABLE v", 20*time.Second, 150), refusedDDL, "TRUNCATE"},
 		{"had a key when it was read", keyed3621, exclude(metadata.ExclusionReasonNoPrimaryKey), refused, "is excluded from snapshot"},
 		{"in no schema snapshot", noKey3621, func(*testing.T, *sql.DB, func(time.Duration) string) {}, refused, "not found in snapshot"},
 		{"a key now, none when it was read", noKey3621, func(t *testing.T, db *sql.DB, stamp func(time.Duration) string) {

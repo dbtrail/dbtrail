@@ -119,7 +119,7 @@ func checkNoDDLSinceRead(ctx context.Context, db *sql.DB, schema, table string, 
 	}
 	for _, d := range rows {
 		if w.place(d.destructiveDDL) != ddlOutside {
-			return fmt.Errorf("%w: %s.%s: a %s is recorded at %s, after the table was read; a new full snapshot of the table is needed",
+			return fmt.Errorf("%w: %s.%s: %s was recorded at %s, after the table was read; a new full snapshot of the table is needed",
 				ErrSchemaChanged, schema, table, d.Type, d.at())
 		}
 	}

@@ -49,7 +49,7 @@ func TestIntegrationPortUncapturedTable_3621(t *testing.T) {
 				{"named in capitals", ledger(after, "", strings.ToUpper(name)), name, true},
 				{"a list cut short", ledger(after, `,"tables_truncated":true`, "shop.other"), name, true},
 				{"joined to a table with a key", ledger(after, "", name), "shop." + keyed.Table + " k JOIN " + name + " n ON n.id = k.id", true},
-				{"a record that cannot be read", `{`, name, true},
+				{"a record that cannot be read", `[]`, name, true},
 				{"written before the read only", ledger(before, "", name), name, false},
 				{"nothing left out", `{}`, name, false},
 				{"another one nobody writes to", ledger(after, "", name), "shop." + quiet.Table, false},
