@@ -370,8 +370,9 @@ volume. It downloads the build for the DuckDB version the image links and
 keeps it only when its SHA-256 is one the compose file has, the same list
 `install-server.sh` uses. `bintrail`, `router` and `pg-router` mount that
 volume read-only at `/var/lib/dbtrail-duckdb`, where DBTrail looks for the
-file, so there is nothing to configure. Nothing in this version loads the
-extension yet: the service puts it in place for the version that will.
+file, so there is nothing to configure. The console's SQL page and the MCP
+`sql` tool load it for a statement that calls one of its `ST_` functions
+([Map functions](console.md#map-functions-on-the-sql-page)).
 
 The service runs on every `docker compose up -d` and then stops. When the
 right file is already in the volume it downloads nothing, so a restart needs

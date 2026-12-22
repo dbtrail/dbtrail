@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
 	"github.com/dbtrail/dbtrail/internal/telemetry"
 	"log/slog"
 	"net"
@@ -118,8 +119,9 @@ type Config struct {
 	// RegistrationToken is an OPT-IN credential for a program that adds a
 	// database inside the same Kubernetes cluster and starts its capture
 	// (registration_token.go): accepted as a Bearer on GET and POST
-	// /api/servers and POST /api/servers/{id}/monitor/start only. Empty turns
-	// it off. New refuses a value equal to Token, the managed MCP token, the
+	// /api/servers, POST /api/servers/{id}/monitor/start and
+	// POST /api/servers/{id}/source-login only. Empty turns it off. New refuses
+	// a value equal to Token, the managed MCP token, the
 	// local token or HistoryToken; one equal to MonitoringToken or with spaces
 	// in it is turned off instead. It is not a credential for the bind policy.
 	RegistrationToken string
@@ -251,6 +253,11 @@ type Config struct {
 	// sized (#2531): "" unless its statements were given half the cores. The
 	// router's numbers carry it to the web interface.
 	SQLPoolCoresNote string
+	// SpatialProbe finds DuckDB's spatial extension file for the SQL worker
+	// (sqlSpatial, #3710). The binaries pass cli.ProbeSpatial, the probe
+	// doctor and status print, so the three agree. Nil: the same probe
+	// without the line of dbtrail.cnf to name.
+	SpatialProbe func() duckdbext.Result
 	// SQLWorkerSpillRoom is sqlsandbox.Config.SpillRoom: the PostgreSQL
 	// router's alone, 0 elsewhere.
 	SQLWorkerSpillRoom int64
@@ -583,6 +590,9 @@ type BaselineRefreshDefaults struct {
 // gates) lives in a connManager bundle resolved per request from the
 // X-Bintrail-Server header.
 type Server struct {
+	// sourceLogins holds the ids of the servers whose source login is being
+	// changed right now (source_login.go): one change per server at a time.
+	sourceLogins sync.Map
 	// pgStamps is each server's last stamp of its copy for the PostgreSQL
 	// port, by registry id (*pgStampMemo, PGCopyStamp).
 	pgStamps sync.Map
@@ -776,6 +786,8 @@ type Server struct {
 	// zero Config.SQLLimits is sqlsandbox.DefaultLimits); the handler reads
 	// them to bound max_rows and to name the timeout in its refusal.
 	sqlLimits sqlsandbox.Limits
+	// spatialProbe is Config.SpatialProbe.
+	spatialProbe func() duckdbext.Result
 	// sqlPoolCoresNote is Config.SQLPoolCoresNote.
 	sqlPoolCoresNote string
 	// fillsCopyMirrors is Config.FillsCopyMirrors.
@@ -1209,6 +1221,7 @@ func New(cfg Config) (*Server, error) {
 	// the registry is loaded, before any loop reads it).
 	s.sqlLimits = resolveSQLLimits(cfg.SQLLimits)
 	s.sqlPoolCoresNote = cfg.SQLPoolCoresNote
+	s.spatialProbe = cfg.SpatialProbe
 	s.fillsCopyMirrors = cfg.FillsCopyMirrors
 	s.copyMirror = cfg.CopyMirror
 	s.sqlPortMaxRows = cfg.SQLPortMaxRows
@@ -1454,6 +1467,7 @@ func (s *Server) buildHandler() http.Handler {
 	// (`bintrail-console watch`). The standalone console stays read-only.
 	api.HandleFunc("POST /api/servers/{id}/monitor/start", s.handleMonitorStart)
 	api.HandleFunc("POST /api/servers/{id}/monitor/stop", s.handleMonitorStop)
+	api.HandleFunc("POST /api/servers/{id}/source-login", s.handleSourceLogin)
 	api.HandleFunc("GET /api/servers/{id}/monitor", s.handleMonitorStatus)
 	api.HandleFunc("GET /api/servers/{id}/first-run", s.handleFirstRun)
 	// Baseline trigger: enqueue an in-process baseline (dump→convert→upload) for

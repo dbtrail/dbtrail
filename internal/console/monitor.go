@@ -1,6 +1,9 @@
 package console
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // This file defines the seam between the console (which renders and gates the
 // monitoring surface) and the control-plane supervisor (which actually runs
@@ -84,6 +87,12 @@ type MonitorStatus struct {
 	// (#1606). It resets when a run starts, and keeps that run's value while
 	// the run waits to retry or after it stops.
 	SourceConnected bool `json:"source_connected,omitempty"`
+	// CaptureConnected: the latest run's stream opened the connection it
+	// captures with. For the MySQL family that is the replication
+	// connection, which opens after the one behind SourceConnected and can
+	// be refused on its own; for PostgreSQL the two are set together. Not
+	// in the API: a change of the source login reads it.
+	CaptureConnected bool `json:"-"`
 	// Retrying: a failed state the supervisor will retry on its own after a
 	// backoff. False for a failure it gave up on and for a Start that failed
 	// while setting up, which both wait for Start (#1606).
@@ -128,6 +137,23 @@ const MonitorErrSameReplicationID = "same_replication_id"
 // state stays running: Start does nothing for it, and Stop is what ends it.
 const MonitorErrSourceLost = "source_lost"
 
+// MonitorErrSourceLogin is the ErrorCode of a stream the source refused for
+// its user or its permissions: a wrong password, a user that does not exist,
+// or a missing privilege (MySQL and MariaDB 1044, 1045 and 1227 when the
+// capture opens its connections to the source, never the index's;
+// PostgreSQL 28P01, 28000 and 42501, which is also a role without
+// REPLICATION).
+const MonitorErrSourceLogin = "source_login_refused"
+
+// ErrCaptureStillStopping is RestartCapture's answer when the stream did not end
+// in time: capture starts again by itself, with what is saved, once it has.
+var ErrCaptureStillStopping = errors.New("the capture is still stopping; it starts again by itself, with the login saved now, once it has")
+
+// ErrCaptureLockWaiting is RestartCapture's answer for a capture that waits for
+// its capture lock on the index: the run that holds it is the one capturing,
+// so nothing is restarted.
+var ErrCaptureLockWaiting = errors.New("this server's capture is waiting for its lock on the index, which another run holds, so it was not restarted; it starts by itself, with the login saved now, once it holds the lock")
+
 // MonitorController is the control-plane supervisor as the console sees it.
 // All methods must be safe for concurrent use. Errors returned to handlers
 // are written into HTTP responses — implementations must pre-scrub DSN
@@ -156,6 +182,11 @@ type MonitorController interface {
 	// Stop cancels the entry's stream and releases its advisory lock.
 	// Idempotent for an already stopped entry.
 	Stop(ctx context.Context, entryID string) error
+	// RestartCapture ends entry id's stream and starts it again with what the
+	// registry holds, from its saved position. Unlike Stop it acknowledges no
+	// recorded capture loss. It does nothing for an entry whose capture is not
+	// wanted. After an error it keeps trying to start in the background.
+	RestartCapture(ctx context.Context, id string) error
 	// Status reports the entry's current monitor state.
 	Status(entryID string) MonitorStatus
 }

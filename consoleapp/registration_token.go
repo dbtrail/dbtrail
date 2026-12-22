@@ -2,7 +2,8 @@ package consoleapp
 
 // The web interface's registration token (console.Config.RegistrationToken):
 // a credential a program sends as a Bearer to add a database inside the same
-// Kubernetes cluster and start its capture, on GET and POST /api/servers and
+// Kubernetes cluster, start its capture and change the login it is captured
+// with, on GET and POST /api/servers, POST /api/servers/{id}/source-login and
 // POST /api/servers/{id}/monitor/start only. Read like the history token
 // (history_token.go): environment or file, never a flag, with the charts'
 // registration-token.off file beside the file. dbtrail.cnf sets the same two

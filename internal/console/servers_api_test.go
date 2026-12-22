@@ -543,7 +543,14 @@ type stubMonitorCtrl struct {
 	started   []string
 	stopped   []string
 	startErr  error
-	unsaved   []ServerEntry // entries DoctorUnsaved was asked about
+	unsaved   []ServerEntry         // entries DoctorUnsaved was asked about
+	checked   []ServerEntry         // entries Doctor was asked about
+	entries   []ServerEntry         // entries Start was given
+	restart   func(id string) error // RestartCapture; nil starts it
+	restarted []string
+	onDoctor  func(ctx context.Context) // runs inside Doctor
+	onStatus  func(n int)               // runs inside Status, with the count of its calls
+	statusN   int
 }
 
 func (c *stubMonitorCtrl) DeriveIndexDSN(entryID string) (string, error) {
@@ -555,7 +562,11 @@ func (c *stubMonitorCtrl) DeriveIndexDSN(entryID string) (string, error) {
 	}
 	return "mon:pw@tcp(idx:3306)/bintrail_idx_" + entryID, nil
 }
-func (c *stubMonitorCtrl) Doctor(_ context.Context, _ ServerEntry) (*DoctorReport, error) {
+func (c *stubMonitorCtrl) Doctor(ctx context.Context, e ServerEntry) (*DoctorReport, error) {
+	c.checked = append(c.checked, e)
+	if c.onDoctor != nil {
+		c.onDoctor(ctx)
+	}
 	if c.report != nil {
 		return c.report, nil
 	}
@@ -573,6 +584,7 @@ func (c *stubMonitorCtrl) Start(_ context.Context, e ServerEntry) error {
 		return c.startErr
 	}
 	c.started = append(c.started, e.ID)
+	c.entries = append(c.entries, e)
 	c.status = MonitorStatus{State: "running"}
 	return nil
 }
@@ -581,7 +593,22 @@ func (c *stubMonitorCtrl) Stop(_ context.Context, id string) error {
 	c.status = MonitorStatus{State: "stopped"}
 	return nil
 }
+func (c *stubMonitorCtrl) RestartCapture(ctx context.Context, id string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	c.restarted = append(c.restarted, id)
+	if c.restart != nil {
+		return c.restart(id)
+	}
+	c.status = MonitorStatus{State: "pending", SourceConnected: true, CaptureConnected: true}
+	return nil
+}
 func (c *stubMonitorCtrl) Status(string) MonitorStatus {
+	c.statusN++
+	if c.onStatus != nil {
+		c.onStatus(c.statusN)
+	}
 	if c.status.State == "" {
 		return MonitorStatus{State: "stopped"}
 	}
@@ -642,6 +669,7 @@ func TestMonitorVerbsRefuseOnStandaloneConsole(t *testing.T) {
 		{"POST", "/api/servers/abc/monitor/start"},
 		{"POST", "/api/servers/abc/monitor/stop"},
 		{"GET", "/api/servers/abc/monitor"},
+		{"POST", "/api/servers/abc/source-login"},
 	} {
 		rec, body := doServersReq(t, srv, m.method, m.path, "{}")
 		if rec.Code != 403 {
