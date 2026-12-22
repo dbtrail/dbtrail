@@ -527,6 +527,31 @@ func TestIntegrationOwnLoginMySQLWildcards(t *testing.T) {
 		}
 		db.Close()
 	}
+
+	// An admin granted shop_1 alone, by the escaped pattern: the plugin finds
+	// that grant and may create the account.
+	itMySQL(t, root, "SET GLOBAL partial_revokes = OFF", "DROP USER IF EXISTS 'dbtrail_db'@'%', 'scoped'@'%'",
+		"CREATE USER 'scoped'@'%' IDENTIFIED BY 'Scoped-pass-12345'",
+		"GRANT CREATE USER, REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, PROCESS ON *.* TO 'scoped'@'%' WITH GRANT OPTION",
+		"GRANT BACKUP_ADMIN ON *.* TO 'scoped'@'%' WITH GRANT OPTION",
+		"GRANT SELECT, SHOW VIEW ON `shop\\_1`.* TO 'scoped'@'%' WITH GRANT OPTION")
+	t.Cleanup(func() { itMySQL(t, root, "DROP USER IF EXISTS 'scoped'@'%'") })
+	scoped := *root
+	scoped.Username, scoped.Password = "scoped", "Scoped-pass-12345"
+	sa, err := openAdmin(ctx, &scoped, true, familyMySQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sa.close()
+	ps, fs := itPlan(t, ctx, sa, in, []string{"shop_1"})
+	if ps.Action != ownCreate || len(fs.missing) > 0 {
+		t.Fatalf("an admin granted shop_1 alone: %+v %+v", ps, fs)
+	}
+	pw, _ := generatePassword()
+	secret, _ := sqlLiteral(pw)
+	if err := sa.exec(ctx, ownStatements(ps, ownCreate, secret, "")); err != nil {
+		t.Fatalf("made by the scoped admin: %v", err)
+	}
 }
 
 // A function planted in a schema a user of the database may create in, that
