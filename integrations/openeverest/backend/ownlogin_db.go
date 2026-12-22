@@ -246,10 +246,11 @@ type ownFacts struct {
 	published    []pgTable
 	publicCanUse bool
 	grantConnect bool
-	// unsafe: on PostgreSQL, what makes the existing role more than the
-	// plugin makes (pgRoleOf), so that its mark alone does not make it the
-	// plugin's.
-	unsafe []string
+	// PostgreSQL, an existing role: how many objects it owns in any
+	// database, how many replication connections run as it, and whether the
+	// admin has its privileges (so DROP OWNED BY works).
+	owns, streaming int
+	dropOwned       bool
 }
 
 // adminSession is a session of the account OpenEverest publishes, held for
@@ -518,13 +519,8 @@ func (m *mysqlAdmin) inspect(ctx context.Context, account string, schemas []stri
 // holds on one node only. The plugin then relies on its own one click at a
 // time per instance (turnOns), which holds since its chart runs one pod.
 func (m *mysqlAdmin) lock(ctx context.Context, account string) (bool, error) {
-	var name, value string
-	err := m.c.QueryRowContext(ctx, "SHOW GLOBAL VARIABLES LIKE 'wsrep_on'").Scan(&name, &value)
-	switch {
-	case err == nil && strings.EqualFold(value, "ON"):
-		return true, nil
-	case err != nil && !errors.Is(err, sql.ErrNoRows):
-		return false, err
+	if galera, err := mysqlGalera(ctx, m.c); err != nil || galera {
+		return galera, err
 	}
 	var got sql.NullInt64
 	if err := m.c.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", lockName(account)).Scan(&got); err != nil {
@@ -640,48 +636,43 @@ FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()`).
 	if err != nil {
 		return f, err
 	}
-	f.exists, f.owner, f.mayAlter, f.unsafe = role.exists, role.owner, role.mayAlter, role.unsafe
+	f.exists, f.owner, f.mayAlter = role.exists, role.owner, role.mayAlter
+	f.owns, f.streaming, f.dropOwned = role.owns, role.streaming, role.dropOwned
 	p.seen = role.key()
 	return f, nil
 }
 
-// pgRole is what the plugin reads of the role it would create or change.
+// pgRole is what the plugin reads of the role it would create or replace.
 type pgRole struct {
-	exists   bool
-	owner    string
-	mayAlter bool
-	// unsafe says what makes an existing role more than the plugin makes,
-	// which a role of the same mark someone else created would have.
-	unsafe []string
+	exists          bool
+	oid             uint32
+	owner           string
+	mayAlter        bool
+	owns, streaming int
+	dropOwned       bool
 }
 
-func (r pgRole) key() string { return fmt.Sprintf("%t|%s|%t|%q", r.exists, r.owner, r.mayAlter, r.unsafe) }
+func (r pgRole) key() string {
+	return fmt.Sprintf("%t|%d|%s|%t|%d|%d|%t", r.exists, r.oid, r.owner, r.mayAlter, r.owns, r.streaming, r.dropOwned)
+}
 
 // pgRoleOf reads the role account. The plugin's mark is a comment, which any
-// role with CREATEROLE can write on a role it creates (on PostgreSQL 16 and
-// later, it then administers that role): so a role with the mark that has a
-// member other than the admin (or the admin's membership granted by another
-// than itself or the bootstrap superuser, as PostgreSQL 16 grants it to the
-// role's creator), that is a member of another role, or that has an attribute
-// the plugin never gives, is not taken for the plugin's.
+// role with CREATEROLE can write on a role it creates, so the plugin never
+// keeps an existing role: it drops it and creates it again (ownStatements). A
+// new role has a new oid, so a session logged in as the old one, a role that
+// had SET ROLE to it and the memberships of it gain nothing. A replication
+// connection opened as the old role does keep streaming once it is dropped
+// (seen on PostgreSQL 16), so streaming counts them.
 func pgRoleOf(ctx context.Context, q pgx.Tx, account string) (pgRole, error) {
 	var r pgRole
 	var comment *string
-	var super, createRole, createDB, bypass bool
-	var members, memberOf []string
-	err := q.QueryRow(ctx, `SELECT pg_catalog.shobj_description(r.oid, 'pg_authid'),
-       pg_catalog.pg_has_role(CURRENT_USER, r.oid, 'MEMBER WITH ADMIN OPTION')
-         OR (SELECT a.rolsuper FROM pg_catalog.pg_roles a WHERE a.rolname = CURRENT_USER),
-       r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolbypassrls,
-       ARRAY(SELECT pg_catalog.concat(mr.rolname, ' (granted by ', gr.rolname, ')')
-             FROM pg_catalog.pg_auth_members m
-             JOIN pg_catalog.pg_roles mr ON mr.oid = m.member
-             LEFT JOIN pg_catalog.pg_roles gr ON gr.oid = m.grantor
-             WHERE m.roleid = r.oid AND NOT (mr.rolname = CURRENT_USER AND (m.grantor = mr.oid OR m.grantor = 10))
-             ORDER BY 1),
-       ARRAY(SELECT g.rolname::pg_catalog.text FROM pg_catalog.pg_auth_members m
-             JOIN pg_catalog.pg_roles g ON g.oid = m.roleid WHERE m.member = r.oid ORDER BY 1)
-FROM pg_catalog.pg_roles r WHERE r.rolname = $1::pg_catalog.text`, account).Scan(&comment, &r.mayAlter, &super, &createRole, &createDB, &bypass, &members, &memberOf)
+	err := q.QueryRow(ctx, `SELECT r.oid, pg_catalog.shobj_description(r.oid, 'pg_authid'),
+       pg_catalog.pg_has_role(CURRENT_USER, r.oid, 'MEMBER WITH ADMIN OPTION') OR a.rolsuper,
+       pg_catalog.pg_has_role(CURRENT_USER, r.oid, 'USAGE') OR a.rolsuper,
+       (SELECT pg_catalog.count(*) FROM pg_catalog.pg_shdepend d
+         WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid = r.oid AND d.deptype = 'o')
+FROM pg_catalog.pg_roles r, pg_catalog.pg_roles a
+WHERE r.rolname = $1::pg_catalog.text AND a.rolname = CURRENT_USER`, account).Scan(&r.oid, &comment, &r.mayAlter, &r.dropOwned, &r.owns)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return pgRole{}, nil
@@ -689,21 +680,21 @@ FROM pg_catalog.pg_roles r WHERE r.rolname = $1::pg_catalog.text`, account).Scan
 		return r, err
 	}
 	r.exists, r.owner = true, pgOwner(comment)
-	for _, a := range []struct {
-		on   bool
-		name string
-	}{{super, "SUPERUSER"}, {createRole, "CREATEROLE"}, {createDB, "CREATEDB"}, {bypass, "BYPASSRLS"}} {
-		if a.on {
-			r.unsafe = append(r.unsafe, "it has "+a.name)
-		}
+	r.streaming, err = pgStreaming(ctx, q, r.oid)
+	return r, err
+}
+
+// pgStreaming counts the replication connections logged in as the role of
+// oid. A transaction keeps one snapshot of the statistics: it is dropped
+// first, for a second look to see what started since the first.
+func pgStreaming(ctx context.Context, q pgx.Tx, oid uint32) (int, error) {
+	if _, err := q.Exec(ctx, "SELECT pg_catalog.pg_stat_clear_snapshot()"); err != nil {
+		return 0, err
 	}
-	if len(members) > 0 {
-		r.unsafe = append(r.unsafe, "other roles are members of it: "+strings.Join(members, ", "))
-	}
-	if len(memberOf) > 0 {
-		r.unsafe = append(r.unsafe, "it is a member of "+strings.Join(memberOf, ", "))
-	}
-	return r, nil
+	var n int
+	err := q.QueryRow(ctx, `SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity
+WHERE usesysid = $1::pg_catalog.oid AND backend_type = 'walsender'`, oid).Scan(&n)
+	return n, err
 }
 
 // pgPublishedTables and pgPublishedFrom frame a query of a publication's
@@ -740,11 +731,6 @@ func (p *pgAdmin) lock(_ context.Context, account string) (bool, error) {
 	return true, nil
 }
 
-// pgSessionCheck splits a rotation's statements: what comes before it is
-// committed, then no session may run as the role, then the rest runs. As a
-// line of the plan it is a comment of SQL.
-const pgSessionCheck = "-- commit; then the plugin stops if any session runs as this role, and goes on in a second transaction"
-
 // Errors of exec's lock: another session changes the account now, or the
 // role is not what the plan read.
 var (
@@ -752,50 +738,34 @@ var (
 	errOwnChanged  = errors.New("the role changed since the plan was read")
 )
 
-// errOwnSessions: sessions run as the role, which the plugin did not open.
-// The role is left without LOGIN.
-type errOwnSessions struct{ n int }
-
-func (e errOwnSessions) Error() string { return fmt.Sprintf("%d session(s) run as the role", e.n) }
-
-// errOwnSecondStep: the first transaction of a rotation committed (the role
-// has the new password and no LOGIN) and the second failed.
-type errOwnSecondStep struct{ err error }
-
-func (e errOwnSecondStep) Error() string { return e.err.Error() }
-func (e errOwnSecondStep) Unwrap() error { return e.err }
-
-// exec runs the statements in transactions that first take the lock, then
-// read the role again: what was read before the lock (inspect) must still
-// hold under it. A rotation runs in two (pgSessionCheck): a role made by
-// someone else with the plugin's mark may have a session open already, which
-// a new password does not end and which the grants would reach.
-func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
-	first, rest, split := stmts, []string(nil), false
-	if i := slices.Index(stmts, pgSessionCheck); i >= 0 {
-		first, rest, split = stmts[:i], stmts[i+1:], true
-	}
-	if err := p.execTx(ctx, first, false); err != nil || !split {
-		return err
-	}
-	if err := p.execTx(ctx, rest, true); err != nil {
-		var s errOwnSessions
-		if errors.As(err, &s) {
-			return err
-		}
-		return errOwnSecondStep{err}
-	}
-	return nil
+// errOwnStreaming: the transaction committed, and n replication connections
+// logged in as the role it dropped (of oid) still stream, or err says why the
+// plugin could not look.
+type errOwnStreaming struct {
+	n   int
+	oid uint32
+	err error
 }
 
-// execTx runs stmts in one transaction under the lock. With sessions, no
-// session may run as the role, before the statements and before the commit.
-func (p *pgAdmin) execTx(ctx context.Context, stmts []string, sessions bool) error {
+func (e errOwnStreaming) Error() string {
+	if e.err != nil {
+		return "the replication connections of the dropped role could not be looked for: " + e.err.Error()
+	}
+	return fmt.Sprintf("%d replication connection(s) of the dropped role still stream", e.n)
+}
+
+// exec runs the statements in one transaction that first takes the lock,
+// then reads the role again: what was read before the lock (inspect) must
+// still hold under it. A replication connection may log in as the old role
+// while the transaction runs: it is looked for once the transaction
+// committed, when the old role no longer logs in.
+func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
 	tx, err := pgBegin(ctx, p.pg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	var old pgRole
 	if p.account != "" {
 		var got bool
 		if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtext($1::pg_catalog.text))", lockName(p.account)).Scan(&got); err != nil {
@@ -804,45 +774,37 @@ func (p *pgAdmin) execTx(ctx context.Context, stmts []string, sessions bool) err
 		if !got {
 			return errOwnLockBusy
 		}
-		role, err := pgRoleOf(ctx, tx, p.account)
-		if err != nil {
+		if old, err = pgRoleOf(ctx, tx, p.account); err != nil {
 			return err
 		}
-		if role.key() != p.seen {
+		if old.key() != p.seen {
 			return errOwnChanged
 		}
-	}
-	noSessions := func() error {
-		if !sessions || p.account == "" {
-			return nil
-		}
-		var n int
-		// A transaction keeps one snapshot of the statistics: drop it, for
-		// the second look to see sessions opened since the first.
-		if _, err := tx.Exec(ctx, "SELECT pg_catalog.pg_stat_clear_snapshot()"); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(ctx, `SELECT pg_catalog.count(*) FROM pg_catalog.pg_stat_activity a
-JOIN pg_catalog.pg_roles r ON r.oid = a.usesysid WHERE r.rolname = $1::pg_catalog.text`, p.account).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			return errOwnSessions{n}
-		}
-		return nil
-	}
-	if err := noSessions(); err != nil {
-		return err
 	}
 	for _, q := range stmts {
 		if _, err := tx.Exec(ctx, strings.TrimSuffix(q, ";")); err != nil {
 			return err
 		}
 	}
-	if err := noSessions(); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if !old.exists {
+		return nil
+	}
+	check, err := pgBegin(ctx, p.pg)
+	if err != nil {
+		return errOwnStreaming{oid: old.oid, err: err}
+	}
+	defer func() { _ = check.Rollback(context.WithoutCancel(ctx)) }()
+	n, err := pgStreaming(ctx, check, old.oid)
+	if err != nil {
+		return errOwnStreaming{oid: old.oid, err: err}
+	}
+	if n > 0 {
+		return errOwnStreaming{n: n, oid: old.oid}
+	}
+	return nil
 }
 
 // scramVerifier is what PostgreSQL stores for a SCRAM-SHA-256 password
@@ -1061,4 +1023,26 @@ func verifyPostgres(ctx context.Context, conn *connection, encrypt bool, p ownLo
 		return miss
 	}
 	return nil
+}
+
+// mysqlGalera says whether the server is a Galera node: Percona XtraDB
+// Cluster (pxc_strict_mode exists; ENFORCING, its default, refuses GET_LOCK
+// even with wsrep off) or another one with wsrep_on. GET_LOCK takes a lock of
+// one node only there, so the plugin relies on its own lock of the instance
+// (turnOns), which holds as the chart runs one plugin pod.
+func mysqlGalera(ctx context.Context, c *sql.Conn) (bool, error) {
+	rows, err := c.QueryContext(ctx, "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('wsrep_on', 'pxc_strict_mode')")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	galera := false
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return false, err
+		}
+		galera = galera || strings.EqualFold(name, "pxc_strict_mode") || strings.EqualFold(value, "ON")
+	}
+	return galera, rows.Err()
 }

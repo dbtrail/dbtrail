@@ -205,7 +205,7 @@ func TestOwnLoginExecErrors(t *testing.T) {
 		status         int
 		says           string
 	}{
-		{"PG refused", "provider-cloudnative-pg", &pgconn.PgError{Code: "42501", Message: "permission denied"}, http.StatusBadGateway, "so nothing was created"},
+		{"PG refused", "provider-cloudnative-pg", &pgconn.PgError{Code: "42501", Message: "permission denied"}, http.StatusBadGateway, "the transaction was undone, nothing changed"},
 		{"PG cut", "provider-cloudnative-pg", io.ErrUnexpectedEOF, http.StatusBadGateway, "The role may exist now"},
 		{"PG lock", "provider-cloudnative-pg", errOwnLockBusy, http.StatusConflict, "another session is changing the role dbtrail_db"},
 		{"PG changed", "provider-cloudnative-pg", errOwnChanged, http.StatusConflict, "changed between the plan and this click"},
@@ -243,28 +243,35 @@ func TestOwnLoginAccountStaysNamed(t *testing.T) {
 	}
 }
 
-func TestBuildOwnPlanPostgresRoleNotTheirs(t *testing.T) {
+func TestBuildOwnPlanPostgresRoleRefusals(t *testing.T) {
 	in := pgPlanInput()
 	in.facts.exists, in.facts.owner, in.facts.mayAlter = true, ownerOf(ownRef), true
 	if p := buildOwnPlan(in); p.Action != ownRotate {
 		t.Fatalf("%+v", p)
 	}
-	in.facts.unsafe = []string{"other roles are members of it: mallory (granted by mallory)"}
-	p := buildOwnPlan(in)
-	if p.Action != ownRefused || !strings.Contains(p.Reason, "mallory") || !strings.Contains(p.Reason, "any role with CREATEROLE can write") || len(p.Statements) != 0 {
-		t.Errorf("%+v", p)
+	in.facts.owns = 2
+	if p := buildOwnPlan(in); p.Action != ownRefused || !strings.Contains(p.Reason, "owns 2 object(s)") || !strings.Contains(p.Reason, "'dbtrail_db'::pg_catalog.regrole") || len(p.Statements) != 0 {
+		t.Errorf("owns: %+v", p)
+	}
+	in.facts.owns, in.facts.streaming = 0, 1
+	if p := buildOwnPlan(in); p.Action != ownRefused || !strings.Contains(p.Reason, "1 replication connection(s) are logged in as the role dbtrail_db") ||
+		!strings.Contains(p.Reason, "backend_type = 'walsender'") || len(p.Statements) != 0 {
+		t.Errorf("streaming: %+v", p)
 	}
 }
 
-func TestOwnLoginRotateSessionTexts(t *testing.T) {
+func TestOwnLoginReplaceTexts(t *testing.T) {
 	for _, c := range []struct {
+		name   string
 		err    error
 		status int
 		says   []string
 	}{
-		{errOwnSessions{2}, http.StatusConflict, []string{"2 session(s) are logged in as the role dbtrail_db", "took away its LOGIN, granted nothing",
-			"WHERE usename = 'dbtrail_db';", "pg_terminate_backend", "press the button again"}},
-		{errOwnSecondStep{&pgconn.PgError{Code: "42501", Message: "permission denied"}}, http.StatusBadGateway, []string{"new password and no LOGIN", "permission denied", "finishes the change"}},
+		{"streaming after", errOwnStreaming{n: 1, oid: 16461}, http.StatusConflict, []string{"replaced the role dbtrail_db", "1 replication connection(s) logged in as the old role",
+			"usesysid = 16461 AND backend_type = 'walsender'", "pg_terminate_backend"}},
+		{"could not look", errOwnStreaming{oid: 16461, err: io.ErrUnexpectedEOF}, http.StatusBadGateway, []string{"replaced the role dbtrail_db", "could not look for replication connections"}},
+		{"drop refused", &pgconn.PgError{Code: "2BP01", Message: "role \"dbtrail_db\" cannot be dropped because some objects depend on it"}, http.StatusConflict,
+			[]string{"refused to drop the role dbtrail_db", "nothing changed", "pg_shdepend", "DROP OWNED BY dbtrail_db"}},
 	} {
 		h, oc, fa := ownHarness(t, "provider-cloudnative-pg")
 		fa.facts.exists, fa.facts.owner, fa.facts.mayAlter = true, ownerOf(ownRef), true
@@ -272,15 +279,23 @@ func TestOwnLoginRotateSessionTexts(t *testing.T) {
 		_, p, _ := h.ownPlan(t)
 		code, _, body := h.ownApply(t, planBody(p))
 		if code != c.status || len(oc.logins) != 0 {
-			t.Errorf("%v: %d %s", c.err, code, body)
+			t.Errorf("%s: %d %s", c.name, code, body)
 		}
 		for _, w := range c.says {
 			if !strings.Contains(body, w) {
-				t.Errorf("%v: no %q in %s", c.err, w, body)
+				t.Errorf("%s: no %q in %s", c.name, w, body)
 			}
 		}
-		if strings.Contains(body, "MySQL") {
-			t.Errorf("names MySQL: %s", body)
+		if strings.Contains(body, "MySQL") || strings.Contains(body, "new password") {
+			t.Errorf("%s: %s", c.name, body)
 		}
+	}
+	// A role replaced and then refused by DBTrail: the text says replaced.
+	h, oc, fa := ownHarness(t, "provider-cloudnative-pg")
+	fa.facts.exists, fa.facts.owner, fa.facts.mayAlter = true, ownerOf(ownRef), true
+	oc.status, oc.raw = http.StatusConflict, `{"error":"x","code":"source_login_edited"}`
+	_, p, _ := h.ownPlan(t)
+	if _, _, body := h.ownApply(t, planBody(p)); !strings.Contains(body, "pressing the button again replaces it (drops it and creates it again)") || strings.Contains(body, "new password") {
+		t.Errorf("%s", body)
 	}
 }

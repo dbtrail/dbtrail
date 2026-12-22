@@ -379,11 +379,21 @@ func TestBuildOwnPlanPostgres(t *testing.T) {
 		t.Errorf("CONNECT through PUBLIC: %q %q", p.Statements, p.Notes)
 	}
 	in.facts.exists, in.facts.owner, in.facts.mayAlter = true, "main/ns/db", true
+	// Replaced, never kept: dropped and created again, with the mark.
+	in.facts.dropOwned = true
 	p = buildOwnPlan(in)
-	if p.Statements[0] != `ALTER ROLE "dbtrail_db" WITH NOLOGIN REPLICATION PASSWORD <a generated password, not shown>;` || p.Statements[1] != pgSessionCheck ||
-		p.Statements[len(p.Statements)-1] != `ALTER ROLE "dbtrail_db" WITH LOGIN;` ||
-		slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "COMMENT") }) {
-		t.Errorf("rotate: %q", p.Statements)
+	if p.Action != ownRotate || p.Statements[0] != `DROP OWNED BY "dbtrail_db";` || p.Statements[1] != `DROP ROLE "dbtrail_db";` ||
+		p.Statements[2] != `CREATE ROLE "dbtrail_db" WITH LOGIN REPLICATION PASSWORD <a generated password, not shown>;` ||
+		!strings.HasPrefix(p.Statements[3], `COMMENT ON ROLE "dbtrail_db" IS `) ||
+		slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "ALTER") }) {
+		t.Errorf("replace: %q", p.Statements)
+	}
+	// An admin without the role's privileges revokes what the plugin grants.
+	in.facts.dropOwned = false
+	p2 := buildOwnPlan(in)
+	if p2.Statements[0] != `REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";` || !slices.Contains(p2.Statements, `DROP ROLE "dbtrail_db";`) ||
+		slices.ContainsFunc(p2.Statements, func(s string) bool { return strings.HasPrefix(s, "DROP OWNED") }) || p2.Hash == p.Hash {
+		t.Errorf("replace without DROP OWNED: %q", p2.Statements)
 	}
 }
 
@@ -779,7 +789,6 @@ func TestOwnLoginRefusals(t *testing.T) {
 		raw    string
 		says   string
 	}{
-		{"busy", 409, `{"error":"x","code":"source_login_busy"}`, "changing this server's login already"},
 		{"edited", 409, `{"error":"x","code":"source_login_edited"}`, "edited in DBTrail while DBTrail checked"},
 		{"forwarding is capture", 409, `{"error":"x","code":"source_login_forwarding_is_capture"}`, "remove or change that forwarding account"},
 		{"forwarding user", 400, `{"error":"x","code":"source_login_forwarding_user"}`, "dbtrail_db is the account DBTrail's port forwards"},
@@ -795,8 +804,8 @@ func TestOwnLoginRefusals(t *testing.T) {
 		{"not a service", 403, `{"error":"x","code":"registration_source_refused"}`, "not a service name"},
 		{"fields", 400, `{"error":"x","code":"registration_fields"}`, "do not match"},
 		// An older DBTrail refuses a route outside its token's list.
-		{"old DBTrail", 403, `{"error":"forbidden: the registration token only calls GET /api/servers, POST /api/servers and POST /api/servers/{id}/monitor/start"}`, "too old for this button"},
-		{"no route", 404, "404 page not found\n", "too old for this button"},
+		{"old DBTrail", 403, `{"error":"forbidden: the registration token only calls GET /api/servers, POST /api/servers and POST /api/servers/{id}/monitor/start"}`, "older than this button"},
+		{"no route", 404, "404 page not found\n", "Check dbtrail.url"},
 		{"server gone", 404, `{"error":"unknown server"}`, "no longer has this server"},
 		{"a code of a newer DBTrail", 409, `{"error":"a reason in words","code":"source_login_new_thing"}`, "a reason in words"},
 		{"no code", 400, `{"error":"send user and password"}`, "send user and password"},
@@ -910,7 +919,7 @@ func TestOwnLoginExecFails(t *testing.T) {
 		if code != http.StatusBadGateway || strings.Contains(body, "Gen3rated") || !strings.Contains(body, "[password]") || len(oc.logins) > 0 {
 			t.Errorf("%s: %d %s", family, code, body)
 		}
-		if family == "provider-cloudnative-pg" && !strings.Contains(body, "nothing was created") {
+		if family == "provider-cloudnative-pg" && !strings.Contains(body, "The role may exist now") {
 			t.Errorf("%s: %s", family, body)
 		}
 	}

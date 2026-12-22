@@ -120,6 +120,9 @@ type ownLoginPlan struct {
 	ref              instanceRef
 	published        []pgTable
 	grantConnect     bool
+	// dropOwned: the admin has the role's privileges, so a role replaced
+	// loses its grants by DROP OWNED BY (ownStatements).
+	dropOwned bool
 	// literalDB: the MySQL server reads _ and % in a GRANT's database name
 	// as themselves (partial_revokes on), so mysqlGrantDB leaves them.
 	literalDB bool
@@ -284,18 +287,24 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 		return done(ownRefused, fmt.Sprintf("a %s named %s exists already, created by this plugin for another database (%s), so the plugin does not change it.", word, p.Account, f.owner))
 	case f.exists && pg && !f.mayAlter:
 		return done(ownRefused, fmt.Sprintf("the role %s exists, created by this plugin, and the account OpenEverest publishes (%s) may not change it (it needs ADMIN OPTION on it).", p.Account, f.admin))
-	case f.exists && pg && len(f.unsafe) > 0:
-		return done(ownRefused, fmt.Sprintf("the role %s exists with this plugin's mark, and %s, which the plugin never gives it. "+
-			"The mark is a comment that any role with CREATEROLE can write, so the plugin does not take this role for its own and does not give it REPLICATION or a new password. "+
-			"Check who made it, with SELECT r.rolname, m.member::regrole, m.grantor::regrole FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid WHERE m.roleid = '%s'::regrole OR m.member = '%s'::regrole; "+
-			"drop it if it is not yours (DROP OWNED BY %s; DROP ROLE %s;), then press again.",
-			p.Account, strings.Join(f.unsafe, "; "), p.Account, p.Account, p.Account, p.Account))
+	case f.exists && pg && f.owns > 0:
+		return done(ownRefused, fmt.Sprintf("the role %s exists with this plugin's mark and owns %d object(s), which a role this plugin made never does. "+
+			"The plugin replaces its role (drops it and creates it again) and does not drop what a role owns, so it changed nothing. See what it owns, in each database listed:\n"+
+			"SELECT db.datname, pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_shdepend d LEFT JOIN pg_catalog.pg_database db ON db.oid = d.dbid "+
+			"WHERE d.refobjid = '%s'::pg_catalog.regrole AND d.deptype = 'o';\nGive those objects to another role (REASSIGN OWNED BY %s TO <role>;, in each database) or drop them, then press again.",
+			p.Account, f.owns, p.Account, p.Account))
+	case f.exists && pg && f.streaming > 0:
+		return done(ownRefused, fmt.Sprintf("%d replication connection(s) are logged in as the role %s, and DBTrail does not use that role. Dropping the role would not end them, so the plugin changed nothing. "+
+			"See them, and end them if they are not yours:\nSELECT pid, client_addr, backend_start FROM pg_catalog.pg_stat_activity WHERE usename = '%s' AND backend_type = 'walsender';\n"+
+			"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = '%s' AND backend_type = 'walsender';\nThen press again.",
+			f.streaming, p.Account, p.Account, p.Account))
 	}
 	action := ownCreate
 	if f.exists {
 		action = ownRotate
 	}
 	p.grantConnect = pg && f.grantConnect
+	p.dropOwned = pg && f.dropOwned
 	p.Statements = ownStatements(p, action, "<a generated password, not shown>", "")
 	p.Notes = ownNotes(p, action, f)
 	return done(action, "")
@@ -313,16 +322,24 @@ func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
 			secret = verifier
 		}
 		var out []string
-		switch action {
-		case ownRotate:
-			// Without LOGIN first, committed, then the check that nobody is
-			// logged in as it (pgSessionCheck), then the grants and LOGIN.
-			out = append(out, "ALTER ROLE "+role+" WITH NOLOGIN REPLICATION PASSWORD "+secret+";", pgSessionCheck)
-		default:
-			out = append(out, "CREATE ROLE "+role+" WITH LOGIN REPLICATION PASSWORD "+secret+";")
-			if action == ownCreate {
-				out = append(out, "COMMENT ON ROLE "+role+" IS '"+pgOwnerPrefix+ownerOf(p.ref)+"';")
+		if action == ownRotate {
+			// Never kept: dropped and created again, in one transaction.
+			// DROP OWNED BY needs the role's privileges, which an admin that
+			// administers it alone lacks: that one revokes what the plugin
+			// grants, and DROP ROLE refuses if anything else is left.
+			if p.dropOwned {
+				out = append(out, "DROP OWNED BY "+role+";")
+			} else {
+				out = append(out, "REVOKE CONNECT ON DATABASE "+pgIdent(p.Database)+" FROM "+role+";")
+				for _, s := range pgSchemas(p.published) {
+					out = append(out, "REVOKE SELECT ON ALL TABLES IN SCHEMA "+pgIdent(s)+" FROM "+role+";", "REVOKE USAGE ON SCHEMA "+pgIdent(s)+" FROM "+role+";")
+				}
 			}
+			out = append(out, "DROP ROLE "+role+";")
+		}
+		out = append(out, "CREATE ROLE "+role+" WITH LOGIN REPLICATION PASSWORD "+secret+";")
+		if action != ownManual {
+			out = append(out, "COMMENT ON ROLE "+role+" IS '"+pgOwnerPrefix+ownerOf(p.ref)+"';")
 		}
 		if p.grantConnect || action == ownManual {
 			out = append(out, "GRANT CONNECT ON DATABASE "+pgIdent(p.Database)+" TO "+role+";")
@@ -336,9 +353,6 @@ func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
 				}
 			}
 			out = append(out, "GRANT SELECT ON TABLE "+strings.Join(tables, ", ")+" TO "+role+";")
-		}
-		if action == ownRotate {
-			out = append(out, "ALTER ROLE "+role+" WITH LOGIN;")
 		}
 		return out
 	}
@@ -371,7 +385,7 @@ func ownNotes(p ownLoginPlan, action string, f ownFacts) []string {
 	if p.family == familyPostgres {
 		n = append(n, fmt.Sprintf("DBTrail connects as %s now. That role is not changed.", p.CurrentUser))
 		if action == ownRotate {
-			n = append(n, fmt.Sprintf("The role %s exists already: this plugin created it for this database, and DBTrail does not use it now. Its password is replaced and the grants are given again; a grant it has beyond these stays.", p.Account))
+			n = append(n, fmt.Sprintf("The role %s exists already, with this plugin's mark, and DBTrail does not use it now. The plugin does not keep it: it drops it and creates it again, in one transaction, so nothing given to the old role (a grant, a membership, a session logged in as it) carries over. If the role still has something the plugin did not give, DROP ROLE refuses and nothing changes.", p.Account))
 		}
 		n = append(n,
 			"Its password is generated by the plugin (28 characters) and sent to DBTrail only. The database gets it as a SCRAM-SHA-256 verifier, so no log of the database holds it, and the plugin keeps no copy.",
@@ -709,7 +723,14 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	if plan.family == familyPostgres {
 		word = "role"
 	}
-	stays := fmt.Sprintf(" The %s %s stays in the database, marked as this plugin's: pressing the button again gives it a new password and tries again.", word, plan.Account)
+	again, changed := "gives it a new password", "given a new password"
+	if plan.family == familyPostgres {
+		again, changed = "replaces it (drops it and creates it again)", "replaced (dropped and created again)"
+	}
+	if created {
+		changed = "created"
+	}
+	stays := fmt.Sprintf(" The %s %s stays in the database, marked as this plugin's: pressing the button again %s and tries again.", word, plan.Account, again)
 	if err := admin.exec(ctx, ownStatements(plan, plan.Action, secret, verifier)); err != nil {
 		return plan, none, ownExecError(err, ctx, plan, conn.Password, hide)
 	}
@@ -731,10 +752,6 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 		// whole change still fits in the click.
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < ownLoginCoreBudget+ownLoginBusyPause {
 			s.turnOns.hold(ref, ownLoginHold)
-			changed := "given a new password"
-			if plan.Action == ownCreate {
-				changed = "created"
-			}
 			return fail(http.StatusConflict, "the %s %s was %s in the database, and DBTrail refused it %d time(s) because it was changing this server's login already, maybe for an earlier click. "+
 				"What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show %s.%s",
 				word, plan.Account, changed, tries, plan.Account, stays)
@@ -775,30 +792,37 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 	case errors.Is(err, errOwnChanged):
 		return fail(http.StatusConflict, "the role %s changed between the plan and this click, so nothing was changed. Read the plan again", plan.Account)
 	}
-	var sessions errOwnSessions
-	if errors.As(err, &sessions) {
-		// The first transaction committed: new password, no LOGIN.
-		return fail(http.StatusConflict, "%d session(s) are logged in as the role %s, and this plugin opened none of them: whoever made that role may still be using it. "+
-			"The plugin gave the role a new password and took away its LOGIN, granted nothing, and DBTrail was not told. Review the sessions, and end them if they are not yours:\n"+
-			"SELECT pid, usename, client_addr, backend_start, state FROM pg_catalog.pg_stat_activity WHERE usename = %s;\n"+
-			"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = %s;\n"+
-			"Then press the button again: it finishes the change", sessions.n, plan.Account, "'"+plan.Account+"'", "'"+plan.Account+"'")
-	}
-	var second errOwnSecondStep
-	if errors.As(err, &second) {
-		return fail(http.StatusBadGateway, "the role %s has its new password and no LOGIN: the grants and LOGIN did not go through (%s), and DBTrail was not told. "+
-			"Read the plan again and press the button: it finishes the change", plan.Account, ownDBError(second.err, ctx, adminPassword))
+	var streaming errOwnStreaming
+	if errors.As(err, &streaming) {
+		// Committed: the role is the new one, DBTrail was not told.
+		if streaming.err != nil {
+			return fail(http.StatusBadGateway, "the plugin replaced the role %s (it dropped it and created it again), then could not look for replication connections still logged in as the old one: %s. "+
+				"DBTrail was not told. See them with: SELECT pid, client_addr, backend_start FROM pg_catalog.pg_stat_activity WHERE usesysid = %d AND backend_type = 'walsender'; "+
+				"then press the button again", plan.Account, ownDBError(streaming.err, ctx, adminPassword), streaming.oid)
+		}
+		return fail(http.StatusConflict, "the plugin replaced the role %s (it dropped it and created it again), and %d replication connection(s) logged in as the old role, which opened while it did, still stream: "+
+			"dropping a role does not end them. DBTrail was not told. See them, and end them if they are not yours:\n"+
+			"SELECT pid, client_addr, backend_start FROM pg_catalog.pg_stat_activity WHERE usesysid = %d AND backend_type = 'walsender';\n"+
+			"SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usesysid = %d AND backend_type = 'walsender';\nThen press the button again",
+			plan.Account, streaming.n, streaming.oid, streaming.oid)
 	}
 	var pgErr *pgconn.PgError
 	var myErr *mysql.MySQLError
 	switch {
+	case plan.family == familyPostgres && plan.Action == ownRotate && errors.As(err, &pgErr) && pgErr.Code == "2BP01":
+		// dependent_objects_still_exist: DROP ROLE refused, the transaction
+		// is undone.
+		return fail(http.StatusConflict, "the database refused to drop the role %s, because something still depends on it: %s. The transaction was undone, so nothing changed, and DBTrail was not told. "+
+			"The role may hold grants in another database, which DROP OWNED BY does not reach from this one. See them with:\n"+
+			"SELECT db.datname, d.deptype, pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_shdepend d LEFT JOIN pg_catalog.pg_database db ON db.oid = d.dbid "+
+			"WHERE d.refobjid = '%s'::pg_catalog.regrole;\nIn each database listed, run DROP OWNED BY %s; then press again", plan.Account, msg, plan.Account, plan.Account)
 	case plan.family == familyPostgres && errors.As(err, &pgErr):
 		// The database refused a statement: the transaction is undone.
-		return fail(http.StatusBadGateway, "the database refused the SQL that creates the role %s, so nothing was created and DBTrail was not told: %s", plan.Account, msg)
+		return fail(http.StatusBadGateway, "the database refused the SQL for the role %s, so the transaction was undone, nothing changed, and DBTrail was not told: %s", plan.Account, msg)
 	case plan.family == familyPostgres:
 		// Cut off or out of time, maybe while committing: the plugin cannot
 		// tell whether the transaction was.
-		return fail(http.StatusBadGateway, "the plugin lost its session with the database while it created the role %s, and cannot tell whether the database committed it: %s. "+
+		return fail(http.StatusBadGateway, "the plugin lost its session with the database while it wrote the role %s, and cannot tell whether the database committed it: %s. "+
 			"The role may exist now. DBTrail was not told. Read the plan again: it shows whether the role is there", plan.Account, msg)
 	case plan.Action == ownCreate && errors.As(err, &myErr) && myErr.Number == 1396:
 		// ER_CANNOT_USER: an account of that name appeared since the plan.

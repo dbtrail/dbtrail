@@ -12,11 +12,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // itGalera says whether the MySQL server at conn is a Galera node.
@@ -27,11 +28,11 @@ func itGalera(t *testing.T, conn *connection) bool {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var name, value string
-	if err := db.QueryRow("SHOW GLOBAL VARIABLES LIKE 'wsrep_on'").Scan(&name, &value); err != nil {
-		return false
+	var version string
+	if err := db.QueryRow("SELECT @@version_comment").Scan(&version); err != nil {
+		t.Fatal(err)
 	}
-	return strings.EqualFold(value, "ON")
+	return strings.Contains(version, "XtraDB Cluster")
 }
 
 // itPGHold holds account's change lock in a transaction of its own until
@@ -87,7 +88,7 @@ func itPGRoundTwo(t *testing.T) (*connection, ownPlanInput) {
 	t.Helper()
 	root := itServer(t, "OE_TEST_PG", "postgres", "OE_TEST_PG_PASSWORD", "shop")
 	drop := func() {
-		itPGTry(t, root, `DROP OWNED BY dbtrail_db`, `DROP ROLE IF EXISTS dbtrail_db`, `DROP OWNED BY mallory`, `DROP ROLE IF EXISTS mallory`,
+		itPGTry(t, root, itPGDropRole("dbtrail_db"), itPGDropRole("mallory"),
 			`DROP PUBLICATION IF EXISTS `+itRoundTwoPub)
 	}
 	drop()
@@ -96,48 +97,6 @@ func itPGRoundTwo(t *testing.T) (*connection, ownPlanInput) {
 	srv := dbtrailServer{ID: "srv1", Name: "db.ns", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432",
 		SourceUser: "postgres", SourceDatabase: "shop", SourcePublication: itRoundTwoPub}
 	return root, ownPlanInput{ref: ownRef, family: familyPostgres, srv: srv, servers: []dbtrailServer{srv}, publishedUser: "postgres", publication: itRoundTwoPub}
-}
-
-// A role with CREATEROLE makes dbtrail_db and writes the plugin's mark on it:
-// PostgreSQL 16 then makes it a member of that role, with ADMIN OPTION. The
-// plugin must not take it for its own.
-func TestIntegrationPostgresRoleMadeToLookOurs(t *testing.T) {
-	root, in := itPGRoundTwo(t)
-	ctx := itContext(t)
-	mark := "'" + pgOwnerPrefix + ownerOf(ownRef) + "'"
-	itPG(t, root, `CREATE ROLE mallory LOGIN CREATEROLE PASSWORD 'Mallory-pass-12345'`)
-	mallory := *root
-	mallory.Username, mallory.Password = "mallory", "Mallory-pass-12345"
-	itPG(t, &mallory, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS `+mark)
-
-	admin, err := openAdmin(ctx, root, true, familyPostgres)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admin.close()
-	p, f := itPlan(t, ctx, admin, in, nil)
-	itLogPlan(t, "PostgreSQL plan, a role another CREATEROLE role made with the plugin's mark", p)
-	if f.owner != ownerOf(ownRef) || p.Action != ownRefused || !strings.Contains(p.Reason, "other roles are members of it: mallory (granted by ") {
-		t.Fatalf("%+v %+v", p, f)
-	}
-
-	// The same role as the superuser left it, with one attribute or one
-	// membership more than the plugin gives: refused too.
-	for _, c := range []struct{ change, says string }{
-		{`ALTER ROLE dbtrail_db CREATEDB`, "it has CREATEDB"},
-		{`GRANT pg_read_all_data TO dbtrail_db`, "it is a member of pg_read_all_data"},
-		{`ALTER ROLE dbtrail_db BYPASSRLS`, "it has BYPASSRLS"},
-	} {
-		itPG(t, root, `DROP ROLE dbtrail_db`, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS `+mark, c.change)
-		if p, _ := itPlan(t, ctx, admin, in, nil); p.Action != ownRefused || !strings.Contains(p.Reason, c.says) {
-			t.Errorf("%s: %+v", c.change, p)
-		}
-	}
-	// Made by the superuser alone, as the plugin makes it: its own.
-	itPG(t, root, `DROP ROLE dbtrail_db`, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS `+mark)
-	if p, f := itPlan(t, ctx, admin, in, nil); p.Action != ownRotate || len(f.unsafe) > 0 {
-		t.Errorf("the plugin's own role: %+v %+v", p, f)
-	}
 }
 
 // What inspect read must still hold under the lock.
@@ -221,15 +180,17 @@ func TestIntegrationMySQLFailedGrantThenRotate(t *testing.T) {
 }
 
 // Through a pgBouncer in transaction mode: the click works, and leaves no
-// lock and no setting on the pool's server connections.
+// lock and no setting on the pool's server connections. With the CA
+// (verify-full): with encrypt alone the plugin requires channel binding,
+// which pgBouncer does not offer, and handlers.go says so.
 func TestIntegrationPostgresThroughPgBouncer(t *testing.T) {
 	root, in := itPGRoundTwo(t)
 	bouncer := itServer(t, "OE_TEST_PGBOUNCER", "postgres", "OE_TEST_PG_PASSWORD", "shop")
 	ctx := itContext(t)
-	if _, err := probePostgres(ctx, bouncer, itRoundTwoPub, true); err != nil {
+	if _, err := probePostgres(ctx, bouncer, itRoundTwoPub, false); err != nil {
 		t.Errorf("Turn on's checks through pgBouncer: %v", err)
 	}
-	admin, err := openAdmin(ctx, bouncer, true, familyPostgres)
+	admin, err := openAdmin(ctx, bouncer, false, familyPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +225,7 @@ func TestIntegrationPostgresThroughPgBouncer(t *testing.T) {
 	}
 	// Every server connection of the pool, as the database's own clients
 	// get it.
-	bcfg, _ := pgConfig(bouncer, true)
+	bcfg, _ := pgConfig(bouncer, false)
 	for i := range 3 {
 		c, err := pgx.ConnectConfig(ctx, bcfg)
 		if err != nil {
@@ -278,71 +239,85 @@ func TestIntegrationPostgresThroughPgBouncer(t *testing.T) {
 	}
 }
 
-// A role made with the plugin's mark by someone who still has a session open
-// as it: the rotation takes LOGIN away, finds the session, grants nothing and
-// says so; once the session ends, the button finishes the change.
-func TestIntegrationPostgresRotateWithASessionOpen(t *testing.T) {
+// itPGOID is the oid of role, 0 if there is none.
+func itPGOID(t *testing.T, conn *connection, role string) uint32 {
+	t.Helper()
+	var oid uint32
+	err := itPGConn(t, conn).QueryRow(context.Background(), "SELECT oid FROM pg_roles WHERE rolname = $1", role).Scan(&oid)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatal(err)
+	}
+	return oid
+}
+
+// itPGReplace runs a click's plan and SQL on an existing role of the plugin.
+func itPGReplace(t *testing.T, ctx context.Context, admin adminSession, in ownPlanInput) (ownLoginPlan, ownFacts, string, error) {
+	t.Helper()
+	p, f := itPlan(t, ctx, admin, in, nil)
+	if p.Action != ownRotate {
+		return p, f, "", fmt.Errorf("plan %s: %s", p.Action, p.Reason)
+	}
+	pw, _ := generatePassword()
+	v, _ := scramVerifier(pw)
+	secret, _ := sqlLiteral(pw)
+	v, _ = sqlLiteral(v)
+	_, _ = admin.lock(ctx, p.Account)
+	return p, f, pw, admin.exec(ctx, ownStatements(p, ownRotate, secret, v))
+}
+
+// The whole attack: a role with CREATEROLE makes dbtrail_db with the
+// plugin's mark (PostgreSQL 16 makes it a member, with ADMIN OPTION), gives
+// itself SET on it, and keeps a session logged in as it and one that did SET
+// ROLE to it. The click replaces the role: none of them reads a published
+// table, and the new role has no member but what the plugin gave.
+func TestIntegrationPostgresRoleMadeToLookOurs(t *testing.T) {
 	root, in := itPGRoundTwo(t)
 	ctx := itContext(t)
 	mark := "'" + pgOwnerPrefix + ownerOf(ownRef) + "'"
-	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS `+mark)
+	itPG(t, root, `CREATE ROLE mallory LOGIN CREATEROLE PASSWORD 'Mallory-pass-12345'`)
+	mallory := *root
+	mallory.Username, mallory.Password = "mallory", "Mallory-pass-12345"
+	itPG(t, &mallory, `CREATE ROLE dbtrail_db LOGIN PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS `+mark,
+		`GRANT dbtrail_db TO mallory WITH SET TRUE, INHERIT TRUE`)
 	planted := *root
 	planted.Username, planted.Password = "dbtrail_db", "Planted-pass-12345"
-	cfg, err := pgConfig(&planted, true)
-	if err != nil {
+	spy := itPGConn(t, &planted)
+	asRole := itPGConn(t, &mallory)
+	if _, err := asRole.Exec(ctx, "SET ROLE dbtrail_db"); err != nil {
 		t.Fatal(err)
 	}
-	spy, err := pgx.ConnectConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := itPGOID(t, root, "dbtrail_db")
 
 	admin, err := openAdmin(ctx, root, true, familyPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.close()
-	rotate := func() (ownLoginPlan, ownFacts, string, error) {
-		t.Helper()
-		p, f := itPlan(t, ctx, admin, in, nil)
-		if p.Action != ownRotate {
-			t.Fatalf("%+v %+v", p, f)
-		}
-		pw, _ := generatePassword()
-		v, _ := scramVerifier(pw)
-		secret, _ := sqlLiteral(pw)
-		v, _ = sqlLiteral(v)
-		_, _ = admin.lock(ctx, p.Account)
-		return p, f, pw, admin.exec(ctx, ownStatements(p, ownRotate, secret, v))
-	}
-	p, _, _, err := rotate()
-	var open errOwnSessions
-	if !errors.As(err, &open) || open.n != 1 {
-		t.Fatalf("rotation with a session open: %v", err)
-	}
-	t.Log(ownExecError(err, ctx, p, root.Password, func(s string) string { return s }))
-	var n int
-	if err := spy.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n); err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Errorf("the open session reads a published table: %v", err)
-	}
-	var login bool
-	direct := itPGConn(t, root)
-	if err := direct.QueryRow(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&login); err != nil || login {
-		t.Errorf("LOGIN after the refusal: %t %v", login, err)
-	}
-	if _, err := pgx.ConnectConfig(ctx, cfg); err == nil {
-		t.Error("the old password still logs in")
-	}
-	spy.Close(ctx)
-	waitNoSessions(t, direct, "dbtrail_db")
-
-	// The button again: LOGIN, the grants, the new password.
-	p, f, pw, err := rotate()
+	p, f, pw, err := itPGReplace(t, ctx, admin, in)
+	itLogPlan(t, "PostgreSQL plan, a role another CREATEROLE role made with the plugin's mark", p)
 	if err != nil {
-		t.Fatalf("rotation once the session ended: %v", err)
+		t.Fatalf("replace: %v", err)
 	}
-	if err := direct.QueryRow(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&login); err != nil || !login {
-		t.Errorf("no LOGIN after the rotation: %t %v", login, err)
+	if after := itPGOID(t, root, "dbtrail_db"); after == 0 || after == before {
+		t.Errorf("the role was not created again: oid %d, then %d", before, after)
+	}
+	for name, c := range map[string]*pgx.Conn{"the planted session": spy, "SET ROLE": asRole} {
+		var n int
+		if err := c.QueryRow(ctx, "SELECT count(*) FROM public.orders").Scan(&n); err == nil {
+			t.Errorf("%s reads a published table", name)
+		}
+		if _, err := c.Exec(ctx, "SELECT pg_create_logical_replication_slot('round2_spy', 'pgoutput')"); err == nil {
+			t.Errorf("%s creates a replication slot", name)
+			itPGTry(t, root, "SELECT pg_drop_replication_slot('round2_spy')")
+		}
+	}
+	var members []string
+	if err := itPGConn(t, root).QueryRow(ctx, `SELECT ARRAY(SELECT m.member::regrole::text FROM pg_auth_members m WHERE m.roleid = 'dbtrail_db'::regrole
+UNION ALL SELECT m.roleid::regrole::text FROM pg_auth_members m WHERE m.member = 'dbtrail_db'::regrole)`).Scan(&members); err != nil || len(members) != 0 {
+		t.Errorf("memberships of the new role: %q %v", members, err)
+	}
+	if _, err := pgx.ConnectConfig(ctx, itPGConfig(t, &planted)); err == nil {
+		t.Error("the planted password still logs in")
 	}
 	ok := *root
 	ok.Username, ok.Password = p.Account, pw
@@ -351,43 +326,138 @@ func TestIntegrationPostgresRotateWithASessionOpen(t *testing.T) {
 	}
 }
 
-// The second transaction fails: the role stays without LOGIN, and the
-// button finishes the change later.
-func TestIntegrationPostgresRotateSecondStepFails(t *testing.T) {
+// A replication connection keeps streaming once its role is dropped (seen on
+// PostgreSQL 16), so one logged in as the role refuses the plan.
+func TestIntegrationPostgresRoleStreaming(t *testing.T) {
 	root, in := itPGRoundTwo(t)
 	ctx := itContext(t)
-	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN REPLICATION PASSWORD 'Planted-pass-12345'`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+	planted := *root
+	planted.Username, planted.Password = "dbtrail_db", "Planted-pass-12345"
+	cfg := itPGConfig(t, &planted)
+	cfg.RuntimeParams["replication"] = "database"
+	walsender, err := pgconn.ConnectConfig(ctx, &cfg.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer walsender.Close(ctx)
+	before := itPGOID(t, root, "dbtrail_db")
 	admin, err := openAdmin(ctx, root, true, familyPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.close()
-	p, _ := itPlan(t, ctx, admin, in, nil)
-	stmts := ownStatements(p, ownRotate, "'Unused-pass-12345'", "'Unused-pass-12345'")
-	last := len(stmts) - 1
-	stmts = append(stmts[:last:last], `GRANT SELECT ON TABLE public.no_such_table TO "dbtrail_db";`, stmts[last])
-	_, _ = admin.lock(ctx, p.Account)
-	err = admin.exec(ctx, stmts)
-	var second errOwnSecondStep
-	if !errors.As(err, &second) {
-		t.Fatalf("%v", err)
+	p, f := itPlan(t, ctx, admin, in, nil)
+	if p.Action != ownRefused || f.streaming != 1 || !strings.Contains(p.Reason, "1 replication connection(s) are logged in as the role dbtrail_db") {
+		t.Errorf("%+v %+v", p, f)
 	}
-	if msg := ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error(); !strings.Contains(msg, "no LOGIN") {
-		t.Errorf("%s", msg)
+	if itPGOID(t, root, "dbtrail_db") != before {
+		t.Error("the role changed")
 	}
-	var login bool
-	if err := itPGConn(t, root).QueryRow(ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&login); err != nil || login {
-		t.Errorf("LOGIN after a failed second step: %t %v", login, err)
+}
+
+// A role that owns something is not dropped: refused, nothing changes.
+func TestIntegrationPostgresRoleOwnsATable(t *testing.T) {
+	root, in := itPGRoundTwo(t)
+	ctx := itContext(t)
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`,
+		`CREATE TABLE public.round2_owned (id int)`, `ALTER TABLE public.round2_owned OWNER TO dbtrail_db`)
+	t.Cleanup(func() { itPGTry(t, root, `DROP TABLE IF EXISTS public.round2_owned`) })
+	before := itPGOID(t, root, "dbtrail_db")
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p2, f2 := itPlan(t, ctx, admin, in, nil); p2.Action != ownRotate {
-		t.Errorf("the plan after a failed second step: %+v %+v", p2, f2)
+	defer admin.close()
+	p, f := itPlan(t, ctx, admin, in, nil)
+	if p.Action != ownRefused || f.owns != 1 || !strings.Contains(p.Reason, "owns 1 object(s)") || !strings.Contains(p.Reason, "pg_shdepend") {
+		t.Errorf("%+v %+v", p, f)
 	}
+	var owner string
+	if err := itPGConn(t, root).QueryRow(ctx, "SELECT tableowner FROM pg_tables WHERE tablename = 'round2_owned'").Scan(&owner); err != nil || owner != "dbtrail_db" || itPGOID(t, root, "dbtrail_db") != before {
+		t.Errorf("something changed: owner %q %v", owner, err)
+	}
+}
+
+// A grant in another database: DROP ROLE refuses, the transaction is undone.
+func TestIntegrationPostgresDropRefused(t *testing.T) {
+	root, in := itPGRoundTwo(t)
+	ctx := itContext(t)
+	itPGTry(t, root, `DROP DATABASE IF EXISTS round2_other`)
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`, `CREATE DATABASE round2_other`)
+	other := *root
+	other.Database = "round2_other"
+	itPG(t, &other, `CREATE TABLE t (id int)`, `GRANT SELECT ON t TO dbtrail_db`)
+	t.Cleanup(func() { itPGTry(t, root, `DROP DATABASE IF EXISTS round2_other WITH (FORCE)`) })
+	before := itPGOID(t, root, "dbtrail_db")
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	p, _, _, err := itPGReplace(t, ctx, admin, in)
+	msg := ""
+	if err != nil {
+		msg = ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error()
+	}
+	if !strings.Contains(msg, "refused to drop the role dbtrail_db") || !strings.Contains(msg, "nothing changed") {
+		t.Errorf("%v: %s", err, msg)
+	}
+	var comment *string
+	if err := itPGConn(t, root).QueryRow(ctx, "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = 'dbtrail_db'").Scan(&comment); err != nil ||
+		itPGOID(t, root, "dbtrail_db") != before || comment == nil {
+		t.Errorf("something changed: %v", err)
+	}
+	var grants int
+	if err := itPGConn(t, &other).QueryRow(ctx, "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'dbtrail_db'").Scan(&grants); err != nil || grants != 1 {
+		t.Errorf("the grant in the other database: %d %v", grants, err)
+	}
+}
+
+// The plain case: the plugin's role, no session, replaced with LOGIN and the
+// grants.
+func TestIntegrationPostgresReplaceOwnRole(t *testing.T) {
+	root, in := itPGRoundTwo(t)
+	ctx := itContext(t)
+	itPG(t, root, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+	before := itPGOID(t, root, "dbtrail_db")
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	p, f, pw, err := itPGReplace(t, ctx, admin, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Statements[0] != `DROP OWNED BY "dbtrail_db";` || p.Statements[1] != `DROP ROLE "dbtrail_db";` {
+		t.Errorf("%q", p.Statements)
+	}
+	if after := itPGOID(t, root, "dbtrail_db"); after == before || after == 0 {
+		t.Errorf("oid %d, then %d", before, after)
+	}
+	ok := *root
+	ok.Username, ok.Password = p.Account, pw
+	if err := verifyLogin(ctx, &ok, true, p, f); err != nil {
+		t.Errorf("verify: %v", err)
+	}
+	if p2, _ := itPlan(t, ctx, admin, in, nil); p2.Action != ownRotate {
+		t.Errorf("the plan after: %+v", p2)
+	}
+}
+
+func itPGConfig(t *testing.T, conn *connection) *pgx.ConnConfig {
+	t.Helper()
+	cfg, err := pgConfig(conn, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func itPGConn(t *testing.T, conn *connection) *pgx.Conn {
 	t.Helper()
-	cfg, _ := pgConfig(conn, true)
-	c, err := pgx.ConnectConfig(context.Background(), cfg)
+	c, err := pgx.ConnectConfig(context.Background(), itPGConfig(t, conn))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,15 +465,7 @@ func itPGConn(t *testing.T, conn *connection) *pgx.Conn {
 	return c
 }
 
-func waitNoSessions(t *testing.T, c *pgx.Conn, role string) {
-	t.Helper()
-	for range 50 {
-		var n int
-		_, _ = c.Exec(context.Background(), "SELECT pg_stat_clear_snapshot()")
-		if err := c.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity WHERE usename = $1", role).Scan(&n); err == nil && n == 0 {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatal("the session did not end")
+// itPGDropRole drops role and what it owns here, if there is one.
+func itPGDropRole(role string) string {
+	return `DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = '` + role + `') THEN EXECUTE 'DROP OWNED BY ` + role + `'; EXECUTE 'DROP ROLE ` + role + `'; END IF; END $$`
 }
