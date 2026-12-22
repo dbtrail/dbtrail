@@ -565,7 +565,7 @@ FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER`).Scan(&f.admin, &f.ve
 	}
 	if f.pubExists {
 		rows, err := p.pg.Query(ctx, pgPublishedTables+`, pg_catalog.has_table_privilege(c.oid, 'SELECT WITH GRANT OPTION'),
-       pg_catalog.has_schema_privilege(n.oid, 'USAGE WITH GRANT OPTION'))`+pgPublishedFrom, publication)
+       pg_catalog.has_schema_privilege(n.oid, 'USAGE WITH GRANT OPTION')`+pgPublishedFrom, publication)
 		if err != nil {
 			return f, err
 		}

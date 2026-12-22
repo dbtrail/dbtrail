@@ -84,6 +84,7 @@ func itPlan(t *testing.T, ctx context.Context, admin adminSession, in ownPlanInp
 func TestIntegrationOwnLoginMySQL(t *testing.T) {
 	root := itServer(t, "OE_TEST_MYSQL", "root", "OE_TEST_MYSQL_PASSWORD", "")
 	ctx := itContext(t)
+	t.Cleanup(func() { itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'%', 'dbtrail_db'@'localhost', 'weak'@'%'") })
 	itMySQL(t, root,
 		"DROP USER IF EXISTS 'dbtrail_db'@'%', 'dbtrail_db'@'localhost', 'weak'@'%'",
 		"DROP DATABASE IF EXISTS shop", "DROP DATABASE IF EXISTS empty_db", "DROP DATABASE IF EXISTS a_b", "DROP DATABASE IF EXISTS later_db",
@@ -454,6 +455,7 @@ func TestIntegrationOwnLoginMySQLWildcards(t *testing.T) {
 	root := itServer(t, "OE_TEST_MYSQL", "root", "OE_TEST_MYSQL_PASSWORD", "")
 	ctx := itContext(t)
 	t.Cleanup(func() { itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'%'", "SET GLOBAL partial_revokes = OFF") })
+	itMySQL(t, root, "DROP USER IF EXISTS 'dbtrail_db'@'localhost'")
 	itMySQL(t, root, "SET GLOBAL partial_revokes = OFF",
 		"DROP DATABASE IF EXISTS shop_1", "DROP DATABASE IF EXISTS shopA1",
 		"CREATE DATABASE shop_1", "CREATE TABLE shop_1.t (id INT PRIMARY KEY)",
@@ -563,7 +565,7 @@ func TestIntegrationPostgresPlantedFunctions(t *testing.T) {
 	if _, err := admin.lock(ctx, "dbtrail_planted"); err != nil {
 		t.Errorf("lock: %v", err)
 	}
-	p := ownLoginPlan{Account: "postgres", Publication: "planted_pub"}
+	p := ownLoginPlan{Account: "postgres", Publication: "planted_pub", family: familyPostgres}
 	if err := verifyLogin(ctx, root, true, p, f); err != nil {
 		var miss missingGrants
 		if !errors.As(err, &miss) {
