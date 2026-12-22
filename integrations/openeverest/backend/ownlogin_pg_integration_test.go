@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -187,11 +188,16 @@ func TestIntegrationMySQLFailedGrantThenRotate(t *testing.T) {
 func TestIntegrationPostgresThroughPgBouncer(t *testing.T) {
 	root, in := itPGRoundTwo(t)
 	bouncer := itServer(t, "OE_TEST_PGBOUNCER", "postgres", "OE_TEST_PG_PASSWORD", "shop")
+	ca, err := os.ReadFile(os.Getenv("OE_TEST_CA"))
+	if err != nil {
+		t.Fatalf("OE_TEST_CA: %v", err)
+	}
+	bouncer.CA = string(ca)
 	ctx := itContext(t)
 	if _, err := probePostgres(ctx, bouncer, itRoundTwoPub, false); err != nil {
 		t.Errorf("Turn on's checks through pgBouncer: %v", err)
 	}
-	admin, err := openAdmin(ctx, bouncer, false, familyPostgres)
+	admin, err = openAdmin(ctx, bouncer, false, familyPostgres)
 	if err != nil {
 		t.Fatal(err)
 	}
