@@ -60,10 +60,9 @@ type expectation struct {
 // PostgreSQL source.
 func TestIntegrationPGCompare(t *testing.T) {
 	baseDSN := testutil.SkipIfNoPostgres(t)
-	// Under -race, as CI runs it, the list and the numeric statements again
-	// without a forwarding account take about nine minutes (a statement
-	// takes a second there, and the list holds some 450); CI gives the
-	// package 20 (-timeout, ci.yml), go test's own ten are not enough.
+	// Far more than it takes (under a minute on four cores with -race): it
+	// stops a run that hangs. With a worker process per statement the list
+	// took 14 to 15 minutes and met this limit (#3727).
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
@@ -115,7 +114,7 @@ func TestIntegrationPGCompare(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}})
+	runner := copyRunner(t, exe)
 	cp, err := OpenSnapshotCopy(ctx, runner, snapshot, "public")
 	if err != nil {
 		t.Fatalf("open the copy: %v", err)
@@ -209,6 +208,16 @@ func TestIntegrationPGCompare(t *testing.T) {
 	if err := setup.QueryRow(ctx, "SELECT count(*) FROM "+itOrders).Scan(&left); err != nil || left != 12 {
 		t.Fatalf("orders after the refused write: %d rows, err %v; want 12", left, err)
 	}
+}
+
+// copyRunner runs the copy's statements on workers kept between them, as the
+// PostgreSQL port does; each statement still gets a DuckDB of its own. A
+// process per statement took over a second of each under -race.
+func copyRunner(t *testing.T, exe string) *sqlsandbox.Runner {
+	t.Helper()
+	r := sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}, Standby: true, WorkerStatements: sqlsandbox.DefaultWorkerStatements})
+	t.Cleanup(r.Close)
+	return r
 }
 
 func seedSQL() []string {

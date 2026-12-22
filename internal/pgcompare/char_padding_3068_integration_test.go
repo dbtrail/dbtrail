@@ -18,7 +18,6 @@ import (
 	"github.com/dbtrail/dbtrail/internal/pgshim"
 	"github.com/dbtrail/dbtrail/internal/snapshotdir"
 	"github.com/dbtrail/dbtrail/internal/sqlcompare"
-	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -278,7 +277,7 @@ func TestIntegrationPGCompareCharPadding3068(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := sqlsandbox.New(sqlsandbox.Config{Exe: exe, Args: []string{}})
+	runner := copyRunner(t, exe)
 	cp, err := OpenSnapshotCopy(ctx, runner, snapshot, "public")
 	if err != nil {
 		t.Fatalf("open the copy: %v", err)

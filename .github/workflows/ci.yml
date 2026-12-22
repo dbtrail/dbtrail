@@ -1419,7 +1419,8 @@ jobs:
     # about 23 minutes set the length of the run. Part 1 runs
     # TestIntegrationPGCompare, part 2 every other test; each part fails
     # unless every test of its half passed exactly once
-    # (scripts/pgcompare-split.sh).
+    # (scripts/pgcompare-split.sh). Those minutes are from before #3727: the
+    # copy's worker processes are now kept between statements.
     needs: changes
     runs-on: ubuntu-22.04
     strategy:

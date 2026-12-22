@@ -4,7 +4,9 @@
 # part). The package was one job of about 23 minutes, nearly all of it two
 # tests: TestIntegrationPGCompare (766 s in main's run 46077408304 on
 # PostgreSQL 18) and TestIntegrationPGCharNTrimBattery (449 s). Part 1 runs
-# the first, part 2 every other test (about 580 s).
+# the first, part 2 every other test (about 580 s). Those times are from
+# when each statement on the copy started a process of its own; the workers
+# are kept between statements since #3727.
 #
 #   scripts/pgcompare-split.sh <part> <log>     part is 1 or 2
 #
