@@ -928,9 +928,11 @@ func TableDeltaOnePairNoDeadStateSQL(base, posdel, upserts, replace string) stri
 // answers each from the file's footer.
 //
 // The upserts file's columns are not in the result. TableDeltaPairAddsNothing
-// is what makes that the same result: it refuses a pair whose upserts hold a
-// column the base lacks, or one of another type, either of which the union
-// would have shown.
+// is what makes that the same result for the pair as it was read: it refuses
+// one whose upserts hold a column the base lacks, or one of another type,
+// either of which the union would have shown. The check in the statement
+// counts rows only: a pair replaced by another of no row and other columns
+// is read as the base.
 func TableDeltaOnePairNoRowsStateSQL(base, posdel, upserts, replace string) string {
 	star := "*"
 	if replace != "" {
@@ -942,8 +944,8 @@ func TableDeltaOnePairNoRowsStateSQL(base, posdel, upserts, replace string) stri
 
 // TableDeltaPairAddsNothing says whether the pair whose upserts file is at
 // the local path upserts, known to have an empty posdel, leaves the state of
-// the table file at base exactly the base (#3744): the upserts file holds no
-// row, and every column it has besides the two a delta adds is a column of
+// the table file at base exactly the base (#3744): the base holds a row, the
+// upserts file holds none, and every column it has besides the two a delta adds is a column of
 // the base with the same type. An upserts file with a column the base lacks
 // (a pair written after the source gained one) adds that column to the state
 // through the union even with no row, so such a pair is not one that adds
@@ -967,12 +969,27 @@ func TableDeltaPairAddsNothing(base, upserts string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// A base of no row gains nothing from being read alone, and the check
+	// TableDeltaOnePairNoRowsStateSQL makes in the statement is a filter on
+	// the base's rows: over none of them nothing obliges DuckDB to evaluate
+	// it.
+	if bf.NumRows() == 0 {
+		return false, nil
+	}
+	// A column is the same in both files when it is one value per row (a
+	// repeated leaf reads as a list) of one type.
+	shape := func(f parquet.Field) string {
+		if f.Repeated() {
+			return "repeated " + f.Type().String()
+		}
+		return f.Type().String()
+	}
 	types := map[string]string{}
 	for _, f := range bf.Schema().Fields() {
 		if !f.Leaf() {
 			return false, nil
 		}
-		types[f.Name()] = f.Type().String()
+		types[f.Name()] = shape(f)
 	}
 	for _, f := range uf.Schema().Fields() {
 		name := f.Name()
@@ -982,7 +999,7 @@ func TableDeltaPairAddsNothing(base, upserts string) (bool, error) {
 		if !f.Leaf() {
 			return false, nil
 		}
-		if typ, ok := types[name]; !ok || typ != f.Type().String() {
+		if typ, ok := types[name]; !ok || typ != shape(f) {
 			return false, nil
 		}
 	}

@@ -113,7 +113,7 @@ type BaselineTable struct {
 	DeltaNoDead bool
 
 	// DeltaNoRows is true when that same pair holds no row at all, and no
-	// column the table's file lacks (#3744; set by MarkTableDeltaDeadRows,
+	// column the table's file lacks or holds as another type (#3744; set by MarkTableDeltaDeadRows,
 	// only beside DeltaNoDead). A PINNED view then reads the table's file
 	// alone: the union with an upserts file of no row adds nothing, and keeps
 	// a count(*) from being answered from the file's footer. A following
@@ -380,13 +380,14 @@ func MarkTableDeltaDeadRows(tables []BaselineTable) {
 		if foot.Rows == 0 {
 			t.DeltaNoDead = true
 			// The pair removes nothing; whether it adds nothing either
-			// (#3744). An upserts footer that cannot be read keeps the
+			// (#3744). A footer that cannot be read, the upserts' or the
+			// base's, keeps the
 			// union the view has always had, as an unreadable posdel
 			// keeps its join.
 			nothing, err := baseline.TableDeltaPairAddsNothing(t.Path, pair.Upserts)
 			if err != nil {
-				slog.Warn("views: could not read a table delta's changed rows; the view keeps reading them beside the table",
-					"table", t.Schema+"."+t.Table, "path", pair.Upserts, "error", err)
+				slog.Warn("views: could not tell whether a table delta holds no row; the view keeps reading it beside the table",
+					"table", t.Schema+"."+t.Table, "base", t.Path, "upserts", pair.Upserts, "error", err)
 			}
 			t.DeltaNoRows = err == nil && nothing
 			continue

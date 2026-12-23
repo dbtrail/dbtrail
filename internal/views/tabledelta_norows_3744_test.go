@@ -188,6 +188,29 @@ func TestStateView_posdelAloneReplacedAfterTheNoRowsMarkFailsTheStatement(t *tes
 	failsAsReplaced(t, sqlText, `SELECT count(*) FROM shop.orders`)
 }
 
+// TestStateView_emptyTableKeepsTheUnion: the check the view makes in the
+// statement is a filter on the table file's rows, and a file of no row gives
+// DuckDB none to filter. Such a table keeps the union, which always reads
+// the upserts: a pair that gains a row under the view is then shown.
+func TestStateView_emptyTableKeepsTheUnion(t *testing.T) {
+	const stamp = "2026-04-30T03-00-00Z"
+	root := t.TempDir()
+	base := writeSnapshot(t, root, stamp, true)
+	writeDeltaPair(t, base, 0, nil, nil)
+	tables := onePairTables(base)
+	sqlText := generatePinnedMarked(t, root, tables, true)
+	if !tables[0].DeltaNoDead || tables[0].DeltaNoRows || !strings.Contains(sqlText, unionMark) {
+		t.Fatalf("NoDead=%v NoRows=%v\n%s", tables[0].DeltaNoDead, tables[0].DeltaNoRows, sqlText)
+	}
+	if got := stateRows(t, sqlText); len(got) != 0 {
+		t.Fatalf("an empty table reads %v", got)
+	}
+	writeDeltaPair(t, base, 0, nil, [][3]string{{"9", "new", "u"}})
+	if got, want := stateRows(t, sqlText), []string{"9=new"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("after the pair gained a row: state view = %v, want %v", got, want)
+	}
+}
+
 // TestMarkTableDeltaDeadRows_unreadableUpsertsKeepTheUnion: an upserts file
 // that is not Parquet is not taken for empty.
 func TestMarkTableDeltaDeadRows_unreadableUpsertsKeepTheUnion(t *testing.T) {
@@ -319,5 +342,197 @@ func TestStateView_tailOverAPairWithoutRows(t *testing.T) {
 	got := stateRows(t, generateMarked(root, FollowNone, tables))
 	if want := []string{"1=changed", "3=c", "9=new"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("state view under a tail = %v, want %v", got, want)
+	}
+}
+
+// TestStateView_resolvedPairDecidesTheUnion: with a resolved pair beside the
+// snapshots the pair the view reads is that one, not the chain's, so it is
+// that one's rows that decide.
+func TestStateView_resolvedPairDecidesTheUnion(t *testing.T) {
+	const stamp = "2026-04-30T03-00-00Z"
+	for _, c := range []struct {
+		name      string
+		chain     [2][][3]string
+		resolved  [][3]string
+		wantUnion bool
+		want      []string
+	}{
+		{"the chain holds rows, the pair none (an insert and its delete)",
+			[2][][3]string{{{"8", "first", "u"}}, {{"8", "", "d"}}}, nil, false, []string{"1=a", "2=b", "3=c"}},
+		{"the chain holds none, the pair one", [2][][3]string{}, [][3]string{{"9", "resolved", "u"}}, true,
+			[]string{"1=a", "2=b", "3=c", "9=resolved"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			base := writeSnapshot(t, root, stamp, true, "a", "b", "c")
+			writeDeltaPair(t, base, 0, nil, c.chain[0])
+			writeDeltaPair(t, base, 1, nil, c.chain[1])
+			tables := onePairTables(base)
+			if err := MarkTableDeltas(context.Background(), tables); err != nil {
+				t.Fatal(err)
+			}
+			want, ok := baseline.ResolvedTableDeltaPaths(base, tables[0].DeltaFiles)
+			if !ok {
+				t.Fatal("a chain of two pairs has no place for a resolved pair")
+			}
+			stage := filepath.Join(filepath.Dir(want.Upserts), "orders.parquet")
+			writeDeltaPairAt(t, stage, 7, nil, c.resolved)
+			posdel, upserts := baseline.TableDeltaPaths(stage, 7)
+			for _, mv := range [][2]string{{posdel, want.Posdel}, {upserts, want.Upserts}} {
+				if err := os.Rename(mv[0], mv[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sqlText := generatePinnedMarked(t, root, tables, true)
+			if tables[0].DeltaResolved == nil {
+				t.Fatal("the resolved pair was not marked")
+			}
+			if tables[0].DeltaNoRows == c.wantUnion {
+				t.Fatalf("DeltaNoRows = %v", tables[0].DeltaNoRows)
+			}
+			if got := strings.Contains(sqlText, unionMark); got != c.wantUnion {
+				t.Fatalf("the view reads through the union = %v, want %v\n%s", got, c.wantUnion, sqlText)
+			}
+			if got := stateRows(t, sqlText); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("state view = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestStateView_pairWithoutRowsKeepsTheCastsAndTheOrder: the table's file
+// read alone still goes through what the view lays over its columns, as a
+// REPLACE list when the table's column order is not known and as the select
+// list when it is, and fails in both once the pair gains a row. The file
+// holds the amounts as text in its status column.
+func TestStateView_pairWithoutRowsKeepsTheCastsAndTheOrder(t *testing.T) {
+	const stamp = "2026-04-30T03-00-00Z"
+	for _, c := range []struct {
+		name    string
+		columns []string
+	}{
+		{"a REPLACE list", nil},
+		{"the table's column order", []string{"status", "id"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			base := writeSnapshot(t, root, stamp, true, "1.50", "2.25")
+			writeDeltaPair(t, base, 0, nil, nil)
+			tables := onePairTables(base)
+			tables[0].Decimals = []DecimalColumn{{Name: "status", Precision: 10, Scale: 2}}
+			tables[0].Columns = c.columns
+			sqlText := generatePinnedMarked(t, root, tables, true)
+			if !tables[0].DeltaNoRows || strings.Contains(sqlText, unionMark) {
+				t.Fatalf("the case needs a view generated without the union\n%s", sqlText)
+			}
+			if got := strings.Contains(sqlText, "REPLACE ("); got != (c.columns == nil) {
+				t.Fatalf("the view carries a REPLACE list = %v\n%s", got, sqlText)
+			}
+			db := execViews(t, sqlText)
+			var typ, sum string
+			if err := db.QueryRow(`SELECT typeof(any_value(status)), sum(status)::VARCHAR FROM shop.orders`).Scan(&typ, &sum); err != nil {
+				t.Fatalf("%v\n%s", err, sqlText)
+			}
+			if typ != "DECIMAL(10,2)" || sum != "3.75" {
+				t.Fatalf("status reads as %s summing %s, want DECIMAL(10,2) summing 3.75\n%s", typ, sum, sqlText)
+			}
+			if c.columns != nil {
+				cols, err := db.Query(`SELECT * FROM shop.orders LIMIT 0`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				names, _ := cols.Columns()
+				cols.Close()
+				if !reflect.DeepEqual(names, c.columns) {
+					t.Fatalf("SELECT * returns %v, want %v", names, c.columns)
+				}
+			}
+			writeDeltaPair(t, base, 0, nil, [][3]string{{"9", "4.00", "u"}})
+			failsAsReplaced(t, sqlText, `SELECT count(*) FROM shop.orders`)
+			failsAsReplaced(t, sqlText, `SELECT sum(status) FROM shop.orders`)
+		})
+	}
+}
+
+// TestMarkTableDeltaDeadRows_dropsTheNoRowsMarkOnEveryWayOut: a table marked
+// before keeps no mark when the pair now has dead rows, or a posdel that
+// cannot be read: the two ways out that never reach the upserts.
+func TestMarkTableDeltaDeadRows_dropsTheNoRowsMarkOnEveryWayOut(t *testing.T) {
+	const stamp = "2026-04-30T03-00-00Z"
+	for _, c := range []struct {
+		name  string
+		after func(t *testing.T, base string)
+	}{
+		{"the pair gained a dead row", func(t *testing.T, base string) {
+			writeDeltaPair(t, base, 0, []int64{1}, [][3]string{{"2", "", "d"}})
+		}},
+		{"the posdel is not Parquet", func(t *testing.T, base string) {
+			posdel, _ := baseline.TableDeltaPaths(base, 0)
+			if err := os.WriteFile(posdel, []byte("not parquet"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			base := writeSnapshot(t, root, stamp, true, "a", "b", "c")
+			writeDeltaPair(t, base, 0, nil, nil)
+			tables := onePairTables(base)
+			generatePinnedMarked(t, root, tables, true)
+			if !tables[0].DeltaNoRows {
+				t.Fatal("the case needs a marked table")
+			}
+			c.after(t, base)
+			MarkTableDeltaDeadRows(tables)
+			if tables[0].DeltaNoRows || tables[0].DeltaNoDead {
+				t.Fatalf("NoDead=%v NoRows=%v", tables[0].DeltaNoDead, tables[0].DeltaNoRows)
+			}
+		})
+	}
+}
+
+// TestTableDeltaPairAddsNothing_tellsColumnTypesApart: two columns of one
+// name are the same column only when the two files hold them as one type.
+// The base and the pair are written from two CREATE TABLEs that differ in
+// one column's type.
+func TestTableDeltaPairAddsNothing_tellsColumnTypesApart(t *testing.T) {
+	create := func(typ string) string {
+		return "CREATE TABLE `orders` (\n  `id` int NOT NULL,\n  `v` " + typ + " DEFAULT NULL,\n  PRIMARY KEY (`id`)\n);\n"
+	}
+	for _, c := range []struct {
+		name, base, pair string
+		want             bool
+	}{
+		{"the same type", "bigint", "bigint", true},
+		{"another width", "int", "bigint", false},
+		{"signed and unsigned", "bigint", "bigint unsigned", false},
+		{"a number and a text", "int", "varchar(32)", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "orders.parquet")
+			cols, err := baseline.ParseSchemaText(create(c.base))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err := baseline.NewWriter(base, cols, baseline.WriterConfig{Compression: "none", RowGroupSize: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.WriteRow([]string{"1", ""}, []bool{false, true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			writePairOf(t, base, create(c.pair))
+			_, upserts := baseline.TableDeltaPaths(base, 0)
+			got, err := baseline.TableDeltaPairAddsNothing(base, upserts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("TableDeltaPairAddsNothing = %v, want %v", got, c.want)
+			}
+		})
 	}
 }
