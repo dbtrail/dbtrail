@@ -2,11 +2,13 @@ package consoleapp
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/query"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
 
 func addRow(id int64, file string, pos uint64, q string) mysqlDDLRow {
@@ -197,5 +199,73 @@ func forgetMySQLShape(t *testing.T) {
 	t.Helper()
 	mysqlShapeSeenMu.Lock()
 	mysqlShapeSeen = map[string]int64{}
+	mysqlShapeWarned = map[string]bool{}
 	mysqlShapeSeenMu.Unlock()
+}
+
+// An early update that fails is not answered with a read of the source
+// (#3750, #3533): no full read, no fallback recorded. The table waits for
+// its slot. The same refusal from an ordinary slot falls back
+// (TestBackupScheduler_refusedRebuildFallsBackToAFullBackup).
+func TestWatchScheduled_earlyUpdateFailsWithoutReadingTheSource_3750(t *testing.T) {
+	holdFold(t, func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+		return nil, nil, errors.New("schema changed since the baseline: a MODIFY COLUMN is recorded in the window")
+	})
+	b, reg, sup := newScheduleFixture(t, true)
+	e := addScheduled(t, reg, true)
+	e.SourceDSN = "not a dsn" // a fallback full read would fail fast too
+	if err := reg.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.BackupSchedule.Parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2026, 8, 28, 9, 30, 5, 0, time.UTC).Format(time.RFC3339)
+	if err := b.startEarlyRebuild(e, p, stamp, "capture recorded an ALTER TABLE that adds columns"); err != nil {
+		t.Fatal(err)
+	}
+	b.watch(e, stamp, console.BackupMethodRefresh)
+	st := waitTerminal(t, b, e.ID)
+	if st.Last == nil || st.Last.State != "failed" {
+		t.Fatalf("the early update did not fail as held: %+v", st)
+	}
+	if st.LastFallbackAt != "" || st.LastMethod == console.BackupMethodFull {
+		t.Fatalf("a failed early update fell back: %+v", st)
+	}
+	if got := sup.Status(e.ID); got.State != "idle" {
+		t.Fatalf("a read of the source ran after the early update failed: %+v", got)
+	}
+}
+
+// A look that keeps failing is said at Warn once, then at Debug, and said
+// again after a look that reads.
+func TestMySQLShapeEarly_failingLookWarnsOnce_3750(t *testing.T) {
+	old := mysqlShapeReadFn
+	fail := true
+	mysqlShapeReadFn = func(context.Context, string, int64, bool) (mysqlShapeLook, bool, error) {
+		if fail {
+			return mysqlShapeLook{}, false, errors.New("Error 1054: Unknown column 'flavor'")
+		}
+		return mysqlShapeLook{}, false, nil
+	}
+	t.Cleanup(func() { mysqlShapeReadFn = old })
+	forgetMySQLShape(t)
+	b := &backupScheduler{}
+	e := console.ServerEntry{ID: "w", Flavor: console.FlavorMySQL}
+	every := console.ParsedBackupSchedule{Every: time.Hour}
+	warned := func() bool {
+		mysqlShapeSeenMu.Lock()
+		defer mysqlShapeSeenMu.Unlock()
+		return mysqlShapeWarned["w"]
+	}
+	b.mysqlShapeEarly(context.Background(), e, every, time.Now())
+	if !warned() {
+		t.Fatal("a failing look was not recorded as said")
+	}
+	fail = false
+	b.mysqlShapeEarly(context.Background(), e, every, time.Now())
+	if warned() {
+		t.Fatal("a look that read did not clear the warning")
+	}
 }

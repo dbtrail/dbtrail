@@ -40,8 +40,14 @@ import (
 // end) and refuses an ADD past the cut, and it refuses a cut capture has not
 // saved its position up to (captureForFill). So a statement is passed when
 // statement <= newest indexed event <= capture's saved position; until a
-// write comes after it, the look waits, where an update would refuse the
-// table and read it again from the source.
+// write comes after it, the look waits.
+//
+// The rule does not try to foresee every refusal of the fill (another DDL of
+// the table earlier in the window, a text cut short, an anchor in another
+// binlog numbering). It does not need to: the update is started as an early
+// one (scheduledStart.early), and when an early update fails nothing reads
+// the source in its place. A refusal costs that local work, and the table
+// waits for its slot.
 //
 // The same limits as #3533: only an update (startRebuild), only for an idle
 // server with a schedule that CheckBackupSchedule accepts, and the first look
@@ -76,6 +82,9 @@ var (
 	// mysqlShapeSeen is each server's mark, by server ID: every statement
 	// at or before it was either acted on or passed over.
 	mysqlShapeSeen = map[string]int64{}
+	// mysqlShapeWarned: servers whose look failed and was said at Warn
+	// once; cleared by a look that reads.
+	mysqlShapeWarned = map[string]bool{}
 )
 
 // mysqlShapeReadFn reads a look; a variable so tests can stand in for the
@@ -185,10 +194,25 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 	prev, looked := mysqlShapeSeen[e.ID]
 	mysqlShapeSeenMu.Unlock()
 	l, ok, err := mysqlShapeReadFn(ctx, e.DSN, prev, !looked)
-	if err != nil || !ok {
-		if err != nil {
-			slog.Debug("snapshot schedule: could not look for an added column", "server", e.Name, "error", err)
+	mysqlShapeSeenMu.Lock()
+	first := err != nil && !mysqlShapeWarned[e.ID]
+	if err != nil {
+		mysqlShapeWarned[e.ID] = true
+	} else {
+		delete(mysqlShapeWarned, e.ID)
+	}
+	mysqlShapeSeenMu.Unlock()
+	if err != nil {
+		// Said once at Warn: a look that fails every minute would otherwise
+		// never start an update, with nothing in the default log.
+		level := slog.LevelDebug
+		if first && ctx.Err() == nil {
+			level = slog.LevelWarn
 		}
+		slog.Log(ctx, level, "snapshot schedule: could not look for an added column; the copy gets it at the next slot", "server", e.Name, "error", err)
+		return false
+	}
+	if !ok {
 		return false
 	}
 	setMark := func(v int64) {
@@ -216,7 +240,7 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 		return false
 	}
 	why := "capture recorded an ALTER TABLE that adds columns; the copy is updated now instead of at the next slot"
-	if err := b.startRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
+	if err := b.startEarlyRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
 		if !errors.Is(err, console.ErrBaselineRunning) {
 			slog.Warn("snapshot schedule: could not start the update for an added column", "server", e.Name, "error", err)
 		}

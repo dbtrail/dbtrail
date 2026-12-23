@@ -195,6 +195,12 @@ type scheduledStart struct {
 	rereadFor *console.BaselineStatus
 	// rereadTables are the tables it reads again, for the log.
 	rereadTables []string
+	// early: an update a look started between slots, for a change of a
+	// table's columns (#3533, #3750). When it fails nothing stands in for
+	// it, neither a read of some tables nor a full read: those read the
+	// source, which is what starting early must never do. The table waits
+	// for the slot, where the ordinary rules apply.
+	early bool
 }
 
 type scheduledSkip struct {
@@ -1304,6 +1310,16 @@ func (b *backupScheduler) rebuildRequest(e console.ServerEntry, p console.Parsed
 // startRebuild triggers the fold and records the job as the schedule's.
 // updateWhy is console.BackupScheduleState.LastUpdateWhy for this job.
 func (b *backupScheduler) startRebuild(e console.ServerEntry, p console.ParsedBackupSchedule, stamp, updateWhy string) error {
+	return b.startRebuildAs(e, p, stamp, updateWhy, false)
+}
+
+// startEarlyRebuild is startRebuild for an update a look started between
+// slots (scheduledStart.early).
+func (b *backupScheduler) startEarlyRebuild(e console.ServerEntry, p console.ParsedBackupSchedule, stamp, updateWhy string) error {
+	return b.startRebuildAs(e, p, stamp, updateWhy, true)
+}
+
+func (b *backupScheduler) startRebuildAs(e console.ServerEntry, p console.ParsedBackupSchedule, stamp, updateWhy string, early bool) error {
 	req := b.rebuildRequest(e, p)
 	req.UpdateWhy = updateWhy
 	// The interval is what the overrun warning measures against and names;
@@ -1317,7 +1333,7 @@ func (b *backupScheduler) startRebuild(e console.ServerEntry, p console.ParsedBa
 	if err != nil {
 		return err
 	}
-	b.recordStart(e, scheduledStart{method: console.BackupMethodRefresh, at: stamp, since: since, updateWhy: updateWhy})
+	b.recordStart(e, scheduledStart{method: console.BackupMethodRefresh, at: stamp, since: since, updateWhy: updateWhy, early: early})
 	return nil
 }
 
@@ -1522,6 +1538,11 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 				return
 			}
 			b.standInNewTables(e, *st.Last)
+			return
+		}
+		if method == console.BackupMethodRefresh && own.early && st.Last.State == "failed" {
+			slog.Info("snapshot schedule: the update started for a change of a table's columns did not go through; nothing reads the source in its place, and the next slot runs as usual",
+				"server", e.Name, "id", e.ID, "error", st.Last.LastError)
 			return
 		}
 		if method == console.BackupMethodRefresh && own.rereadFor != nil {

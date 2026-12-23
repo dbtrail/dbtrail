@@ -130,6 +130,8 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 An online schema change tool (`pt-online-schema-change`, `gh-ost`) ends with a `RENAME TABLE`, which still refuses. A full-table `reconstruct` to a dump refuses as before.
 
+**The update comes right away** ([#3750](https://github.com/dbtrail/dbtrail/issues/3750)). A scheduled MySQL server does not wait for its next slot: once a minute the schedule looks at the statements capture recorded since its last look. For an `ALTER TABLE` that only adds columns, it starts an update as soon as a row change after the statement is indexed and capture has saved its position up to it, which is what the update needs to fill the column in. Only an update, never a full read, and only when no other snapshot job is running for the server. Any other `ALTER TABLE` does not start one, because the update would refuse the table and read it again from the source; it waits for the slot as before. On a source with no writes after the `ALTER TABLE`, nothing starts until one comes. A MariaDB server is not looked at.
+
 ### On a PostgreSQL source
 
 A scheduled update of a PostgreSQL copy whose table got a column with `ALTER TABLE ... ADD COLUMN` fills the column in the same way, instead of refusing the table and reading it from the source again ([#3533](https://github.com/dbtrail/dbtrail/issues/3533)). PostgreSQL's stream carries no statement text, so what proves the value is the source's own catalog, which the update reads anyway:
