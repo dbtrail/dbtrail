@@ -166,15 +166,23 @@ func (t *turnOns) beginFor(ref instanceRef, button string) bool {
 
 // busyText is the refusal of a click while ref is taken.
 func (t *turnOns) busyText(ref instanceRef) string {
+	text, _ := t.busy(ref)
+	return text
+}
+
+// busy is busyText, and whether the refusal is the hold of a click that
+// ended without DBTrail's answer: which login DBTrail uses is then not
+// known.
+func (t *turnOns) busy(ref instanceRef) (text string, held bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch t.running[ref] {
 	case "":
-		return heldText
+		return heldText, true
 	case clickOwnLogin:
-		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses"
+		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses", false
 	}
-	return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded"
+	return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded", false
 }
 
 func (t *turnOns) end(ref instanceRef) {

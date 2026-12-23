@@ -65,6 +65,9 @@ export interface StatusResponse {
     primary_other_databases?: string[];
     registered: boolean;
     server?: ServerState;
+    // The account DBTrail connects to the database with now. An older
+    // plugin does not send it.
+    source_user?: string;
     ambiguous?: boolean;
     candidates?: string[];
     port_line?: string;
@@ -707,18 +710,26 @@ export interface OwnLoginResult {
 }
 
 // OwnLoginError is a request that did not end in a plan or a result. status
-// is the HTTP status when there was an answer; lost, a click whose outcome is
-// not known.
+// is the HTTP status when there was an answer; lost, a click whose answer
+// did not arrive.
 export class OwnLoginError extends Error {
   status?: number;
   lost: boolean;
   // The text is the plugin's own answer, not something in front of it.
   own: boolean;
-  constructor(message: string, status?: number, lost = false, own = false) {
+  // The plugin answered, and marked its answer: it cannot say what the click
+  // left behind ("outcome_unknown").
+  unknown: boolean;
+  constructor(message: string, status?: number, lost = false, own = false, unknown = false) {
     super(message);
     this.status = status;
     this.lost = lost;
     this.own = own;
+    this.unknown = unknown;
+  }
+  // uncertain: how the click ended is not known, whoever says so.
+  get uncertain(): boolean {
+    return this.lost || this.unknown;
   }
 }
 
@@ -750,6 +761,10 @@ const pluginError = (body: unknown): string => {
   const e = (body as { error?: unknown } | null)?.error;
   return typeof e === 'string' ? e : '';
 };
+
+// outcomeUnknown reads the plugin's mark on a refusal of a click: only the
+// field counts, never the words next to it.
+const outcomeUnknown = (body: unknown): boolean => (body as { outcome_unknown?: unknown } | null)?.outcome_unknown === true;
 
 export const ownLoginPlanNoAnswerText = 'the request for it got no answer. Nothing was changed.';
 
@@ -801,8 +816,8 @@ export const getOwnLoginPlan = async (pluginFetch: PluginFetch, ref: InstanceRef
 // may have done all of it, part of it, or nothing.
 export const ownLoginLostText =
   'The answer to the click did not arrive, so how it ended is not known: the login may have been created and ' +
-  'DBTrail may be using it, or not. Wait a minute, then reload this page: this section then says which account ' +
-  'DBTrail connects with. Do not confirm again before that.';
+  'DBTrail may be using it, or not. Wait a minute: this section then says which account DBTrail connects with. ' +
+  'Do not confirm again before that.';
 
 // applyOwnLogin runs the plan of that hash. It is sent once: an answer that
 // does not arrive is not asked for again.
@@ -830,7 +845,7 @@ export const applyOwnLogin = async (pluginFetch: PluginFetch, ref: InstanceRef, 
     throw new OwnLoginError(ownLoginLostText, response.status, true);
   }
   const own = pluginError(body);
-  if (own) throw new OwnLoginError(own, response.status, false, true);
+  if (own) throw new OwnLoginError(own, response.status, false, true, outcomeUnknown(body));
   // Not the plugin's own answer: something in front of it.
   if (response.status === 401 || response.status === 403) {
     throw new OwnLoginError(ownLoginDeniedText(response.status), response.status);
@@ -848,8 +863,13 @@ export const ownLoginOffered = (status: StatusResponse): boolean => {
 // ownLoginCanRun: the plans a confirmation runs.
 export const ownLoginCanRun = (plan: OwnLoginPlan): boolean => plan.action === 'create' || plan.action === 'rotate';
 
-export const ownLoginAccountText = (plan: OwnLoginPlan): string =>
-  plan.current_user ? `DBTrail connects to this database as ${plan.current_user}.` : '';
+// ownLoginAccountText says the account DBTrail connects with, as the status
+// has it (it is read again every 30 seconds). Nothing when the status does
+// not say.
+export const ownLoginAccountText = (status: StatusResponse | undefined): string => {
+  const user = status?.dbtrail.source_user;
+  return typeof user === 'string' && user.trim() ? `DBTrail connects to this database as ${user}.` : '';
+};
 
 export const ownLoginIntroText =
   'DBTrail can have a login of its own on this database, with only what it reads. The button reads what creating ' +
@@ -892,7 +912,9 @@ export const ownLoginConfirmLabel = (plan: OwnLoginPlan): string =>
   plan.action === 'rotate' ? 'Confirm and replace the login' : 'Confirm and create the login';
 
 export const ownLoginRunningText =
-  'The plugin is changing the login and DBTrail is checking it. This can take up to two minutes: keep this page open.';
+  'The plugin is changing the login and DBTrail is checking it. This can take up to two minutes: keep this page open. ' +
+  'If you open another database before it ends, its result is not shown: when you come back, this section says ' +
+  'which account DBTrail connects with.';
 
 export const ownLoginReadingText = 'Reading from the database and from DBTrail what this would do.';
 
@@ -918,7 +940,7 @@ export const ownLoginSeverity = (r: OwnLoginResult): Severity => {
 // ownLoginFailureSeverity: a click the plugin refused because something else
 // holds the database or the plan changed (409), or whose outcome is not
 // known, is a warning; any other failure an error.
-export const ownLoginFailureSeverity = (e: OwnLoginError): Severity => (e.lost || e.status === 409 ? 'warning' : 'error');
+export const ownLoginFailureSeverity = (e: OwnLoginError): Severity => (e.uncertain || e.status === 409 ? 'warning' : 'error');
 
 // ownLoginPlanErrorSeverity: the plugin's refusals to plan at all (no
 // permission, a database it does not do this for, no token) are information;

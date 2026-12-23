@@ -1,18 +1,24 @@
-// The plugin's real answers to GET and POST /api/own-login, as the tab's
-// tests replay them. Captured on 2026-12-22 from the plugin backend at commit
-// e387ff61, through its HTTP handlers.
+// The plugin's real answers to GET /api/status and to GET and POST
+// /api/own-login, as the tab's tests replay them, captured through the
+// plugin backend's HTTP handlers.
 //
-// From a real bintrail-console watch of that commit, capturing MySQL 8.4.13
-// and PostgreSQL 16.16 over TLS: the plans (create, rotate, already, the
-// refusal of a server that records every database), the results (the new
-// login in use, DBTrail's checks failing after a grant was taken away,
-// DBTrail going back after the capture's start was refused), planChanged and
-// noAccountToCreate.
+// On 2026-12-22, from the backend at commit e387ff61 and a real
+// bintrail-console watch of that commit, capturing MySQL 8.4.13 and
+// PostgreSQL 16.16 over TLS: the plans (create, rotate, already, the refusal
+// of a server that records every database), the results (the new login in
+// use, DBTrail's checks failing after a grant was taken away, DBTrail going
+// back after the capture's start was refused), planChanged and
+// noAccountToCreate. From the same databases and MariaDB 11.4.14, with the
+// backend tests' stand-in for DBTrail: mariadbManual, mysqlRefusedNoTLS,
+// notAllowed, proxy, cannotLogIn, busy and noTimeLeft.
 //
-// From the same databases and MariaDB 11.4.14, with the backend tests'
-// stand-in for DBTrail: mariadbManual, mysqlRefusedNoTLS, notAllowed, proxy,
-// cannotLogIn, busy, held, noTimeLeft and maybeDone.
-import type { OwnLoginPlan, OwnLoginResult } from './api';
+// On 2026-12-23, the same way, from the backend of this change (the status
+// carries dbtrail.source_user, and a refusal whose outcome is not known
+// carries outcome_unknown): the statuses before and after the click
+// (mysqlStatus, mysqlStatusOwn, pgStatus, pgStatusOwn) from the real
+// bintrail-console watch, and held, maybeDone and busyTimedOut with the
+// stand-in for DBTrail.
+import type { OwnLoginPlan, OwnLoginResult, StatusResponse } from './api';
 
 export const mysqlRefused: OwnLoginPlan = {
   "action": "refused",
@@ -272,7 +278,8 @@ export const busy = {
 
 export const held = {
   "status": 409,
-  "error": "a change of the login DBTrail uses for this database ended a moment ago without DBTrail's answer, and may still be running in DBTrail. Wait a minute: the tab then shows which login DBTrail uses"
+  "error": "a change of the login DBTrail uses for this database ended a moment ago without DBTrail's answer, and may still be running in DBTrail. Wait a minute: the tab then shows which login DBTrail uses",
+  "outcome_unknown": true
 };
 
 export const noTimeLeft = {
@@ -282,7 +289,8 @@ export const noTimeLeft = {
 
 export const maybeDone = {
   "status": 502,
-  "error": "The account dbtrail_db is ready and was sent to DBTrail, and DBTrail's answer does not say how it ended: DBTrail answered HTTP 500 with an error that does not say whether it changed the login: DBTrail's web interface answered 500 to POST /api/servers/srv1/source-login: write console-servers.yaml: no space left on device. DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows root."
+  "error": "The account dbtrail_db is ready and was sent to DBTrail, and DBTrail's answer does not say how it ended: DBTrail answered HTTP 500 with an error that does not say whether it changed the login: DBTrail's web interface answered 500 to POST /api/servers/srv1/source-login: write console-servers.yaml: no space left on device. DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows root.",
+  "outcome_unknown": true
 };
 
 export const mariadbManual: OwnLoginPlan = {
@@ -306,3 +314,339 @@ export const mariadbManual: OwnLoginPlan = {
   "hash": "3f1cdc09b54e8d1c7d8dbf62f6dcb9e1"
 };
 
+
+export const mysqlStatus = {
+  "provider": "percona-xtradb-cluster",
+  "family": "mysql",
+  "supported": true,
+  "capture": {
+    "checked": true,
+    "ready": true,
+    "checks": [
+      {
+        "name": "log_bin",
+        "have": "ON",
+        "want": "ON",
+        "level": "required",
+        "ok": true,
+        "fix": "log_bin = ON"
+      },
+      {
+        "name": "binlog_format",
+        "have": "ROW",
+        "want": "ROW",
+        "level": "required",
+        "ok": true,
+        "fix": "binlog_format = ROW"
+      },
+      {
+        "name": "binlog_row_image",
+        "have": "FULL",
+        "want": "FULL",
+        "level": "required",
+        "ok": true,
+        "fix": "binlog_row_image = FULL"
+      },
+      {
+        "name": "gtid_mode",
+        "have": "ON",
+        "want": "ON",
+        "level": "required",
+        "ok": true,
+        "fix": "gtid_mode = ON"
+      },
+      {
+        "name": "enforce_gtid_consistency",
+        "have": "ON",
+        "want": "ON",
+        "level": "required",
+        "ok": true,
+        "fix": "enforce_gtid_consistency = ON"
+      },
+      {
+        "name": "binlog_expire_logs_seconds",
+        "have": "2592000",
+        "want": "0 (never) or 172800 or more",
+        "level": "recommended",
+        "ok": true,
+        "fix": "binlog_expire_logs_seconds = 172800"
+      }
+    ]
+  },
+  "dbtrail": {
+    "configured": true,
+    "family": "mysql",
+    "address": "db-haproxy.ns.svc.cluster.local:3306",
+    "registered": true,
+    "server": {
+      "id": "ac8a8b85d8e9fcd4",
+      "name": "db.ns",
+      "state": "running",
+      "since": "2026-12-23T02:27:45Z"
+    },
+    "source_user": "root",
+    "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u db.ns -p"
+  },
+  "history": {
+    "configured": true
+  },
+  "turn_on": {
+    "configured": true,
+    "account": "root",
+    "address": "db-haproxy.ns.svc:3306"
+  }
+} as StatusResponse;
+
+export const mysqlStatusOwn = {
+  "provider": "percona-xtradb-cluster",
+  "family": "mysql",
+  "supported": true,
+  "capture": {
+    "checked": true,
+    "ready": true,
+    "checks": [
+      {
+        "name": "log_bin",
+        "have": "ON",
+        "want": "ON",
+        "level": "required",
+        "ok": true,
+        "fix": "log_bin = ON"
+      },
+      {
+        "name": "binlog_format",
+        "have": "ROW",
+        "want": "ROW",
+        "level": "required",
+        "ok": true,
+        "fix": "binlog_format = ROW"
+      },
+      {
+        "name": "binlog_row_image",
+        "have": "FULL",
+        "want": "FULL",
+        "level": "required",
+        "ok": true,
+        "fix": "binlog_row_image = FULL"
+      },
+      {
+        "name": "gtid_mode",
+        "have": "ON",
+        "want": "ON",
+        "level": "required",
+        "ok": true,
+        "fix": "gtid_mode = ON"
+      },
+      {
+        "name": "enforce_gtid_consistency",
+        "have": "ON",
+        "want": "ON",
+        "level": "required",
+        "ok": true,
+        "fix": "enforce_gtid_consistency = ON"
+      },
+      {
+        "name": "binlog_expire_logs_seconds",
+        "have": "2592000",
+        "want": "0 (never) or 172800 or more",
+        "level": "recommended",
+        "ok": true,
+        "fix": "binlog_expire_logs_seconds = 172800"
+      }
+    ]
+  },
+  "dbtrail": {
+    "configured": true,
+    "family": "mysql",
+    "address": "db-haproxy.ns.svc.cluster.local:3306",
+    "registered": true,
+    "server": {
+      "id": "ac8a8b85d8e9fcd4",
+      "name": "db.ns",
+      "state": "running",
+      "since": "2026-12-23T02:27:56Z"
+    },
+    "source_user": "dbtrail_db",
+    "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u db.ns -p"
+  },
+  "history": {
+    "configured": true
+  },
+  "turn_on": {
+    "configured": true,
+    "account": "root",
+    "address": "db-haproxy.ns.svc:3306"
+  }
+} as StatusResponse;
+
+export const pgStatus = {
+  "provider": "provider-cloudnative-pg",
+  "family": "postgres",
+  "supported": true,
+  "capture": {
+    "checked": true,
+    "database": "shop",
+    "ready": true,
+    "checks": [
+      {
+        "name": "wal_level",
+        "have": "logical",
+        "want": "logical",
+        "level": "required",
+        "ok": true,
+        "fix": "wal_level = logical"
+      },
+      {
+        "name": "max_replication_slots",
+        "have": "10",
+        "want": "1 or more",
+        "level": "required",
+        "ok": true,
+        "fix": "max_replication_slots = 10"
+      },
+      {
+        "name": "max_wal_senders",
+        "have": "10",
+        "want": "1 or more",
+        "level": "required",
+        "ok": true,
+        "fix": "max_wal_senders = 10"
+      },
+      {
+        "name": "max_slot_wal_keep_size",
+        "have": "10240",
+        "want": "a limit, not -1",
+        "level": "recommended",
+        "ok": true,
+        "fix": "max_slot_wal_keep_size = 10GB"
+      },
+      {
+        "name": "publication bintrail_pub",
+        "have": "exists, 1 table(s)",
+        "want": "exists, with the tables to record",
+        "level": "required",
+        "ok": true
+      },
+      {
+        "name": "REPLICA IDENTITY FULL",
+        "have": "every table",
+        "want": "every table in bintrail_pub",
+        "level": "required",
+        "ok": true
+      }
+    ]
+  },
+  "dbtrail": {
+    "configured": true,
+    "family": "postgres",
+    "address": "db-rw:5432",
+    "registered": true,
+    "server": {
+      "id": "501833c0848de46c",
+      "name": "db.ns",
+      "state": "running",
+      "since": "2026-12-23T02:29:07Z"
+    },
+    "source_user": "postgres",
+    "port_refused": "the PostgreSQL port does not serve server \"db.ns\": it has no forwarding user, and forwarding as the account DBTrail captures with is turned off for it. It serves a server only when it can send what the copy does not answer to the server's PostgreSQL. Either let it send that as the account DBTrail captures with, read-only and only for statements whose every table is a table of the copy: run `dbtrail server forward-user db.ns --capture-account`, or tick the box about the source user in the server's form in the web interface (Servers, Edit). Or give it a forwarding user of its own, a role on that PostgreSQL that can log in and only read: run `dbtrail server forward-user db.ns -u <user> -p`. Then reconnect."
+  },
+  "history": {
+    "configured": true
+  },
+  "turn_on": {
+    "configured": true,
+    "account": "postgres",
+    "address": "db-rw.ns.svc:5432",
+    "slot": "bintrail_shop",
+    "publication": "bintrail_pub"
+  }
+} as StatusResponse;
+
+export const pgStatusOwn = {
+  "provider": "provider-cloudnative-pg",
+  "family": "postgres",
+  "supported": true,
+  "capture": {
+    "checked": true,
+    "database": "shop",
+    "ready": true,
+    "checks": [
+      {
+        "name": "wal_level",
+        "have": "logical",
+        "want": "logical",
+        "level": "required",
+        "ok": true,
+        "fix": "wal_level = logical"
+      },
+      {
+        "name": "max_replication_slots",
+        "have": "10",
+        "want": "1 or more",
+        "level": "required",
+        "ok": true,
+        "fix": "max_replication_slots = 10"
+      },
+      {
+        "name": "max_wal_senders",
+        "have": "10",
+        "want": "1 or more",
+        "level": "required",
+        "ok": true,
+        "fix": "max_wal_senders = 10"
+      },
+      {
+        "name": "max_slot_wal_keep_size",
+        "have": "10240",
+        "want": "a limit, not -1",
+        "level": "recommended",
+        "ok": true,
+        "fix": "max_slot_wal_keep_size = 10GB"
+      },
+      {
+        "name": "publication bintrail_pub",
+        "have": "exists, 1 table(s)",
+        "want": "exists, with the tables to record",
+        "level": "required",
+        "ok": true
+      },
+      {
+        "name": "REPLICA IDENTITY FULL",
+        "have": "every table",
+        "want": "every table in bintrail_pub",
+        "level": "required",
+        "ok": true
+      }
+    ]
+  },
+  "dbtrail": {
+    "configured": true,
+    "family": "postgres",
+    "address": "db-rw:5432",
+    "registered": true,
+    "server": {
+      "id": "501833c0848de46c",
+      "name": "db.ns",
+      "state": "running",
+      "since": "2026-12-23T02:29:18Z"
+    },
+    "source_user": "dbtrail_db",
+    "port_refused": "the PostgreSQL port does not serve server \"db.ns\": it has no forwarding user, and forwarding as the account DBTrail captures with is turned off for it. It serves a server only when it can send what the copy does not answer to the server's PostgreSQL. Either let it send that as the account DBTrail captures with, read-only and only for statements whose every table is a table of the copy: run `dbtrail server forward-user db.ns --capture-account`, or tick the box about the source user in the server's form in the web interface (Servers, Edit). Or give it a forwarding user of its own, a role on that PostgreSQL that can log in and only read: run `dbtrail server forward-user db.ns -u <user> -p`. Then reconnect."
+  },
+  "history": {
+    "configured": true
+  },
+  "turn_on": {
+    "configured": true,
+    "account": "postgres",
+    "address": "db-rw.ns.svc:5432",
+    "slot": "bintrail_shop",
+    "publication": "bintrail_pub"
+  }
+} as StatusResponse;
+
+export const busyTimedOut = {
+  "status": 409,
+  "error": "the account dbtrail_db was created in the database, and DBTrail refused it 8 time(s) because it was changing this server's login already, maybe for an earlier click. What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show dbtrail_db. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit --user=root -p db.ns (it asks for that account's password), then press the button again. The account dbtrail_db stays in the database, marked as this plugin's: pressing the button again gives it a new password and tries again.",
+  "outcome_unknown": true
+};

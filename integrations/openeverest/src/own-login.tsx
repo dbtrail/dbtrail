@@ -4,7 +4,6 @@ import {
   applyOwnLogin,
   getOwnLoginPlan,
   InstanceRef,
-  ownLoginAccountText,
   ownLoginCanRun,
   ownLoginConfirmLabel,
   OwnLoginError,
@@ -31,12 +30,11 @@ type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
 interface Said {
   text: string;
   severity: 'success' | 'info' | 'warning' | 'error';
-  // A click whose outcome is not known: it stays on screen until a click ends.
-  lost?: boolean;
 }
 
 interface State {
-  // The last plan read, and why the last read gave none.
+  // The last plan read, and why the last read gave none. A plan is read only
+  // when it is asked for.
   plan?: OwnLoginPlan;
   planError?: Said;
   reading: boolean;
@@ -45,7 +43,8 @@ interface State {
   // The plan on screen was read again after a click that failed.
   reread: boolean;
   running: boolean;
-  // How the last click ended: the plugin's result, or why there is none.
+  // How the last click ended: the plugin's result, or why there is none. It
+  // stays on screen until another click ends.
   result?: OwnLoginResult;
   failure?: Said;
 }
@@ -100,16 +99,16 @@ export const useOwnLogin = (pluginFetch: PluginFetch, ref: InstanceRef, offered:
     [pluginFetch, k8sCluster, namespace, instance]
   );
 
+  // Nothing is asked of the plugin here: reading a plan logs in to the
+  // database as its administrator, so it waits for the button.
   useEffect(() => {
-    if (!offered || on) return;
-    setOn(true);
-    // The account DBTrail uses now is part of the plan: read once, not shown.
-    void read({});
-  }, [offered, on, read]);
+    if (offered) setOn(true);
+  }, [offered]);
 
+  // How the last click ended stays where it is: only a click that ends
+  // replaces it.
   const show = () => {
     if (busy.current) return;
-    setState((s) => ({ ...s, result: undefined, failure: s.failure?.lost ? s.failure : undefined }));
     void read({ open: true, reread: false });
   };
 
@@ -117,26 +116,37 @@ export const useOwnLogin = (pluginFetch: PluginFetch, ref: InstanceRef, offered:
 
   const confirm = () => {
     const now = shown.current;
-    if (busy.current || !now.open || now.reading || !now.plan || !ownLoginCanRun(now.plan)) return;
+    if (busy.current || now.running || !now.open || now.reading || !now.plan || !ownLoginCanRun(now.plan)) return;
     busy.current = true;
     // The hash of the plan on screen, and of no other.
     const hash = now.plan.hash;
-    setState((s) => ({ ...s, running: true, result: undefined, failure: undefined }));
+    setState((s) => ({ ...s, running: true }));
     void (async () => {
       try {
         const result = await applyOwnLogin(pluginFetch, { k8sCluster, namespace, instance }, hash);
-        setState((s) => ({ ...s, running: false, open: false, reread: false, result }));
-        // The account DBTrail uses now, said by the plugin.
-        void read({});
+        // The plan is done with: it names the account from before the click.
+        setState((s) => ({ ...s, running: false, open: false, reread: false, plan: undefined, planError: undefined, result, failure: undefined }));
       } catch (e) {
         const err = asError(e);
-        const failure = { text: err.message, severity: ownLoginFailureSeverity(err), lost: err.lost };
-        if (err.lost) {
-          // Nothing is known: no plan is shown, and none is asked for.
+        const failure = { text: err.message, severity: ownLoginFailureSeverity(err) };
+        if (err.uncertain) {
+          // How it ended is not known, whether the answer did not arrive or
+          // the plugin says so itself: no plan is shown, and none is asked
+          // for until the button is pressed again.
           reads.current++;
-          setState((s) => ({ ...s, running: false, reading: false, open: false, reread: false, plan: undefined, planError: undefined, failure }));
+          setState((s) => ({
+            ...s,
+            running: false,
+            reading: false,
+            open: false,
+            reread: false,
+            plan: undefined,
+            planError: undefined,
+            result: undefined,
+            failure,
+          }));
         } else {
-          setState((s) => ({ ...s, running: false, failure }));
+          setState((s) => ({ ...s, running: false, result: undefined, failure }));
           // The plugin's answer: the plan is read again and shown again, and
           // only a new confirmation runs it.
           void read({ open: true, reread: true });
@@ -210,7 +220,9 @@ export const OwnLoginResultView = ({ result }: { result: OwnLoginResult }) => {
   );
 };
 
-export const OwnLogin = ({ login }: { login: OwnLoginHandle }) => {
+// account is the line about the account DBTrail connects with, from the
+// status ('' when the status does not say).
+export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: string }) => {
   const { plan, planError, reading, open, reread, running, result, failure } = login;
   const outcome = useRef<HTMLDivElement>(null);
   const planBox = useRef<HTMLDivElement>(null);
@@ -233,7 +245,6 @@ export const OwnLogin = ({ login }: { login: OwnLoginHandle }) => {
   }, [planOnScreen, reread]);
 
   if (!login.offered) return null;
-  const account = plan ? ownLoginAccountText(plan) : '';
   const progress = running ? ownLoginRunningText : reading ? ownLoginReadingText : '';
   return (
     <Card variant="outlined">
@@ -254,11 +265,15 @@ export const OwnLogin = ({ login }: { login: OwnLoginHandle }) => {
               </Alert>
             ) : null}
           </Box>
-          {planError && !reading ? (
-            <Alert severity={planError.severity} role="status" sx={pre}>
-              {planError.text}
-            </Alert>
-          ) : null}
+          {/* Always there, like the line below it: a region that comes with
+              its text already in it is not announced by every screen reader. */}
+          <Box role="status" aria-live="polite" aria-label="Reading of the plan">
+            {planError && !reading ? (
+              <Alert severity={planError.severity} role="presentation" sx={pre}>
+                {planError.text}
+              </Alert>
+            ) : null}
+          </Box>
           {/* Always there, so a screen reader hears it change. */}
           <Typography variant="body2" role="status" aria-live="polite">
             {progress}

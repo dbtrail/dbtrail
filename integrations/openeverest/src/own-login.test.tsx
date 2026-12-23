@@ -7,6 +7,8 @@ import {
   applyOwnLogin,
   getOwnLoginPlan,
   OWN_LOGIN_APPLY_TIMEOUT_MS,
+  OWN_LOGIN_PLAN_TIMEOUT_MS,
+  ownLoginAccountText,
   ownLoginDeniedText,
   OwnLoginError,
   ownLoginIntroText,
@@ -21,6 +23,7 @@ import {
   ownLoginSeverity,
 } from './api';
 import { DBTrailTab } from './dbtrail-tab';
+import { OwnLoginHandle, useOwnLogin } from './own-login';
 import * as fx from './own-login.fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -36,13 +39,18 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-const recorded = (family: 'mysql' | 'postgres' = 'mysql', state = 'running'): StatusResponse => ({
+const recorded = (family: 'mysql' | 'postgres' = 'mysql', state = 'running', user?: string): StatusResponse => ({
   provider: family === 'mysql' ? 'percona-xtradb-cluster' : 'provider-cloudnative-pg',
   family,
   supported: true,
   capture: { checked: true, ready: true, checks: [] },
   history: { configured: false },
-  dbtrail: { configured: true, registered: true, server: { id: '1', name: 'db.ns', state } },
+  dbtrail: {
+    configured: true,
+    registered: true,
+    server: { id: '1', name: 'db.ns', state },
+    source_user: user ?? (family === 'mysql' ? 'root' : 'postgres'),
+  },
   turn_on: { configured: true },
 });
 
@@ -51,6 +59,8 @@ const absent = (): StatusResponse => ({
   dbtrail: { configured: true, registered: false, address: 'db-haproxy.ns.svc:3306' },
   turn_on: { configured: true, account: 'root', address: 'db-haproxy.ns.svc:3306' },
 });
+
+const AS = 'DBTrail connects to this database as';
 
 const settle = async () => {
   for (let i = 0; i < 8; i++) {
@@ -64,30 +74,52 @@ const settle = async () => {
 // as it likes, or throws.
 type Reply = { status: number; body: unknown } | (() => Response | Promise<Response>);
 const ok = (body: unknown): Reply => ({ status: 200, body });
-const refuse = (e: { status: number; error: string }): Reply => ({ status: e.status, body: { error: e.error } });
+// refuse answers a refusal as the plugin wrote it: its words, and its mark
+// when it has one.
+const refuse = ({ status, ...body }: { status: number; error: string; outcome_unknown?: boolean }): Reply => ({ status, body });
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const answer = (r: Reply): Response | Promise<Response> => (typeof r === 'function' ? r() : json(r.status, r.body));
 
-// open renders the tab on a plugin that answers the status, the plans in
-// order (the last one from then on) and the clicks in order.
-const open = async (o: { status?: StatusResponse; plans?: Reply[]; applies?: Reply[] }) => {
+// One database as the plugin answers for it: the statuses in order (the last
+// one from then on), the plans in order and the clicks in order.
+interface Scripted {
+  status?: StatusResponse;
+  statuses?: StatusResponse[];
+  plans?: Reply[];
+  applies?: Reply[];
+}
+
+// open renders the tab of the database db on a plugin that answers as o
+// says, and as o.db2 says for the database db2 (not added to DBTrail when
+// left out).
+const open = async (o: Scripted & { db2?: Scripted }) => {
   const calls: { path: string; method: string; body: unknown }[] = [];
-  const plans = o.plans ?? [];
-  const applies = o.applies ?? [];
-  let planned = 0;
-  let applied = 0;
+  const scripts: Record<string, Scripted> = { db: o, db2: o.db2 ?? { status: absent() } };
+  const used: Record<string, { statuses: number; plans: number; applies: number }> = {
+    db: { statuses: 0, plans: 0, applies: 0 },
+    db2: { statuses: 0, plans: 0, applies: 0 },
+  };
   const pluginFetch = async (path: string, init?: RequestInit): Promise<Response> => {
     const method = init?.method ?? 'GET';
     calls.push({ path, method, body: init?.body });
-    if (path.startsWith('/api/status')) return json(200, path.includes('instance=db2') ? absent() : (o.status ?? recorded()));
+    const name = new URLSearchParams(path.split('?')[1] ?? '').get('instance') ?? '';
+    const s = scripts[name];
+    const n = used[name];
+    if (!s) return json(404, { error: `not in this test: ${path}` });
+    if (path.startsWith('/api/status')) {
+      const statuses = s.statuses ?? [s.status ?? recorded()];
+      return json(200, statuses[Math.min(n.statuses++, statuses.length - 1)]);
+    }
+    const plans = s.plans ?? [];
+    const applies = s.applies ?? [];
     if (path.startsWith('/api/own-login') && method === 'GET') {
       if (plans.length === 0) throw new Error('no plan was expected');
-      return answer(plans[Math.min(planned++, plans.length - 1)]);
+      return answer(plans[Math.min(n.plans++, plans.length - 1)]);
     }
     if (path.startsWith('/api/own-login') && method === 'POST') {
       if (applies.length === 0) throw new Error('no click was expected');
-      return answer(applies[Math.min(applied++, applies.length - 1)]);
+      return answer(applies[Math.min(n.applies++, applies.length - 1)]);
     }
     return json(404, { error: `not in this test: ${path}` });
   };
@@ -125,7 +157,11 @@ const open = async (o: { status?: StatusResponse; plans?: Reply[]; applies?: Rep
     [...el.querySelectorAll(`.MuiAlert-standard${severity}`)].map((a) => a.textContent ?? '');
   const sql = () => el.querySelector('pre[aria-label="SQL of the plan"]')?.textContent ?? null;
   const confirmButtons = () => [...el.querySelectorAll('button')].filter((b) => (b.textContent ?? '').startsWith('Confirm'));
-  return { el, text, button, click, tab, calls, gets, posts, alert, sql, confirmButtons, show };
+  // The two places a screen reader listens to: the progress of a read or a
+  // click, and a plan that was not read.
+  const progress = () => el.querySelector('[role="status"][aria-live="polite"]:not([aria-label])');
+  const planNotice = () => el.querySelector('[role="status"][aria-live="polite"][aria-label="Reading of the plan"]');
+  return { el, text, button, click, tab, calls, gets, posts, alert, sql, confirmButtons, show, progress, planNotice };
 };
 
 const SHOW = 'Show what it would do';
@@ -172,16 +208,60 @@ describe("DBTrail's own login", () => {
     expect(t.gets()).toEqual([]);
   });
 
-  it('says which account DBTrail connects with, from one read of the plan, and sends no click', async () => {
-    const t = await open({ plans: [ok(fx.mysqlCreate)] });
+  it('says which account DBTrail connects with from the status, and asks for no plan until the button is pressed', async () => {
+    // No plan is scripted: asking for one fails the test.
+    const t = await open({ status: fx.mysqlStatus });
+    expect(fx.mysqlStatus.dbtrail.source_user).toBe('root');
     expect(t.text()).toContain("DBTrail's own login");
-    expect(t.text()).toContain(`DBTrail connects to this database as ${fx.mysqlCreate.current_user}.`);
+    expect(t.text()).toContain(`${AS} root.`);
     expect(t.text()).toContain(ownLoginIntroText);
-    expect(t.gets()).toEqual([{ path, method: 'GET', body: undefined }]);
+    expect(t.gets()).toEqual([]);
     expect(t.posts()).toEqual([]);
-    // The plan itself waits for the button.
+    expect(t.alert('Warning')).toEqual([]);
+    expect(t.alert('Info')).toEqual([]);
     expect(t.sql()).toBeNull();
     expect(t.confirmButtons()).toEqual([]);
+    // Nor on a visit to the History view and back.
+    await t.tab('History');
+    await t.tab('Status');
+    expect(t.gets()).toEqual([]);
+  });
+
+  it('a status without the account (an older plugin) shows no line about it, and no guess', async () => {
+    const old = recorded();
+    delete old.dbtrail.source_user;
+    const t = await open({ status: old, plans: [ok(fx.mysqlCreate)] });
+    expect(t.text()).toContain("DBTrail's own login");
+    expect(t.text()).not.toContain(AS);
+    // The plan names an account: it is not taken for the one in use.
+    await t.click(SHOW);
+    expect(fx.mysqlCreate.current_user).toBe('root');
+    expect(t.text()).not.toContain(AS);
+    for (const user of ['', '  ', 7, null]) {
+      expect(ownLoginAccountText({ ...old, dbtrail: { ...old.dbtrail, source_user: user as string } })).toBe('');
+    }
+    expect(ownLoginAccountText(undefined)).toBe('');
+  });
+
+  it('the account line follows the status as it is read again every 30 seconds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const t = await open({ statuses: [recorded(), recorded('mysql', 'running', 'dbtrail_db')] });
+      expect(t.text()).toContain(`${AS} root.`);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(29_000);
+      });
+      expect(t.text()).toContain(`${AS} root.`);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      await settle();
+      expect(t.text()).toContain(`${AS} dbtrail_db.`);
+      expect(t.text()).not.toContain(`${AS} root.`);
+      expect(t.gets()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows the plan before anything is done: the account, every statement, every note', async () => {
@@ -193,7 +273,7 @@ describe("DBTrail's own login", () => {
     expect(t.sql()).toBe(fx.mysqlCreate.statements?.join('\n'));
     for (const note of fx.mysqlCreate.notes ?? []) expect(text).toContain(note);
     expect(text).toContain('with the password left out. None of it was run yet.');
-    expect(t.gets().length).toBe(2);
+    expect(t.gets()).toEqual([{ path, method: 'GET', body: undefined }]);
     expect(t.posts()).toEqual([]);
     expect(t.button(CREATE)?.disabled).toBe(false);
     console.log(`mysql plan: ${text}`);
@@ -224,7 +304,7 @@ describe("DBTrail's own login", () => {
 
   it('confirming sends the hash of the plan on screen, once, and shows what the plugin answered', async () => {
     const confirm = vi.spyOn(window, 'confirm');
-    const t = await open({ plans: [ok(fx.mysqlCreate), ok(fx.mysqlCreate), ok(fx.mysqlAlready)], applies: [ok(fx.mysqlApplied)] });
+    const t = await open({ statuses: [fx.mysqlStatus, fx.mysqlStatusOwn], plans: [ok(fx.mysqlCreate)], applies: [ok(fx.mysqlApplied)] });
     await t.click(SHOW);
     await t.click(CREATE);
     expect(confirm).not.toHaveBeenCalled();
@@ -232,13 +312,31 @@ describe("DBTrail's own login", () => {
     expect(t.alert('Success')).toEqual([fx.mysqlApplied.message]);
     expect(t.alert('Error')).toEqual([]);
     expect(t.alert('Warning')).toEqual([]);
-    // The status and the account were read again; the plan is closed.
+    // The status was read again, and the account line is the status's: the
+    // account from before the click is not said next to the result.
     expect(t.calls.filter((c) => c.path.startsWith('/api/status')).length).toBe(2);
-    expect(t.gets().length).toBe(3);
-    expect(t.text()).toContain(`DBTrail connects to this database as ${fx.mysqlAlready.current_user}.`);
+    expect(fx.mysqlStatusOwn.dbtrail.source_user).toBe(fx.mysqlApplied.account);
+    expect(t.text()).toContain(`${AS} ${fx.mysqlApplied.account}.`);
+    expect(t.text()).not.toContain(`${AS} root.`);
+    // The plan is closed, and was not read again.
+    expect(t.gets().length).toBe(1);
     expect(t.sql()).toBeNull();
     expect(t.confirmButtons()).toEqual([]);
     console.log(`mysql result: ${t.text()}`);
+  });
+
+  it('after a click that went well, the plan from before it is gone: asking again reads a new one', async () => {
+    const t = await open({ plans: [ok(fx.mysqlCreate), ok(fx.mysqlAlready)], applies: [ok(fx.mysqlApplied)] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.gets().length).toBe(1);
+    await t.click(SHOW);
+    expect(t.gets().length).toBe(2);
+    expect(t.text()).toContain(fx.mysqlAlready.reason);
+    expect(t.text()).not.toContain(ownLoginPlanText(fx.mysqlCreate));
+    expect(t.confirmButtons()).toEqual([]);
+    // How the click ended stays above the new plan.
+    expect(t.alert('Success')).toEqual([fx.mysqlApplied.message]);
   });
 
   it('a plan that replaces a login says so, and its button too', async () => {
@@ -299,7 +397,7 @@ describe("DBTrail's own login", () => {
 
   it('a plan that changed since it was shown is read again and shown again, and never run unseen', async () => {
     const t = await open({
-      plans: [ok(fx.mysqlCreate), ok(fx.mysqlCreate), ok(fx.mysqlRotate)],
+      plans: [ok(fx.mysqlCreate), ok(fx.mysqlRotate)],
       applies: [refuse(fx.planChanged), ok(fx.mysqlRotated)],
     });
     await t.click(SHOW);
@@ -308,7 +406,7 @@ describe("DBTrail's own login", () => {
     expect(t.alert('Warning')).toEqual([fx.planChanged.error]);
     expect(t.alert('Info')).toEqual([ownLoginRereadText]);
     expect(t.posts().length).toBe(1);
-    expect(t.gets().length).toBe(3);
+    expect(t.gets().length).toBe(2);
     expect(t.sql()).toBe(fx.mysqlRotate.statements?.join('\n'));
     expect(t.button(CREATE)).toBeUndefined();
     expect(t.alert('Success')).toEqual([]);
@@ -323,7 +421,7 @@ describe("DBTrail's own login", () => {
   it('while the plan is read again, the old one cannot be confirmed', async () => {
     const again = held(fx.mysqlRotate);
     const t = await open({
-      plans: [ok(fx.mysqlCreate), ok(fx.mysqlCreate), again.reply],
+      plans: [ok(fx.mysqlCreate), again.reply],
       applies: [refuse(fx.planChanged)],
     });
     await t.click(SHOW);
@@ -340,7 +438,7 @@ describe("DBTrail's own login", () => {
 
   it('a plan that cannot be read again after a refusal shows both, and nothing to confirm', async () => {
     const t = await open({
-      plans: [ok(fx.mysqlCreate), ok(fx.mysqlCreate), refuse(fx.cannotLogIn)],
+      plans: [ok(fx.mysqlCreate), refuse(fx.cannotLogIn)],
       applies: [refuse(fx.planChanged)],
     });
     await t.click(SHOW);
@@ -367,9 +465,11 @@ describe("DBTrail's own login", () => {
     expect(t.button('Cancel')?.disabled).toBe(true);
     await act(async () => working?.click());
     expect(t.posts().length).toBe(1);
-    const live = [...t.el.querySelectorAll('[role="status"][aria-live="polite"]')].map((e) => e.textContent);
-    expect(live).toEqual([ownLoginRunningText]);
+    expect(t.progress()?.textContent).toBe(ownLoginRunningText);
     expect(ownLoginRunningText).toContain('up to two minutes');
+    // What a visit to another database costs is said before it is made.
+    expect(ownLoginRunningText).toContain('If you open another database before it ends, its result is not shown');
+    expect(ownLoginRunningText).toContain('when you come back, this section says which account DBTrail connects with');
     // The plan it runs stays on screen.
     expect(t.sql()).toBe(fx.mysqlCreate.statements?.join('\n'));
     expect(t.alert('Success')).toEqual([]);
@@ -410,6 +510,53 @@ describe("DBTrail's own login", () => {
     expect(t.text()).not.toContain(fx.mysqlApplied.message);
   });
 
+  it('with a click of one database still running, another database has its own plan, path and hash, and nothing of the first to confirm', async () => {
+    const first = { ...fx.mysqlApplied, message: "The first database: its click ended well." };
+    const click = held(first);
+    const t = await open({
+      plans: [ok(fx.mysqlCreate)],
+      applies: [click.reply],
+      db2: { status: recorded('mysql', 'running', 'admin2'), plans: [ok(fx.mysqlRotate)], applies: [ok(fx.mysqlRotated)] },
+    });
+    const path2 = '/api/own-login?k8sCluster=main&namespace=ns&instance=db2';
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.posts()).toEqual([{ path, method: 'POST', body: JSON.stringify({ plan: fx.mysqlCreate.hash }) }]);
+
+    // The other database, while that click runs.
+    await t.show('db2');
+    await settle();
+    expect(t.text()).toContain("DBTrail's own login");
+    expect(t.text()).toContain(`${AS} admin2.`);
+    // Nothing of the first one: no plan, no button to confirm, no click
+    // said to run, and its plan was not asked for here.
+    expect(t.sql()).toBeNull();
+    expect(t.confirmButtons()).toEqual([]);
+    expect(t.button('Working on it')).toBeUndefined();
+    expect(t.progress()?.textContent).toBe('');
+    expect(t.button(SHOW)?.disabled).toBe(false);
+    expect(t.gets().map((c) => c.path)).toEqual([path]);
+
+    await t.click(SHOW);
+    expect(t.gets().map((c) => c.path)).toEqual([path, path2]);
+    expect(t.sql()).toBe(fx.mysqlRotate.statements?.join('\n'));
+    expect(t.button(CREATE)).toBeUndefined();
+    await t.click(REPLACE);
+    expect(fx.mysqlRotate.hash).not.toBe(fx.mysqlCreate.hash);
+    expect(t.posts()).toEqual([
+      { path, method: 'POST', body: JSON.stringify({ plan: fx.mysqlCreate.hash }) },
+      { path: path2, method: 'POST', body: JSON.stringify({ plan: fx.mysqlRotate.hash }) },
+    ]);
+    expect(t.alert('Success')).toEqual([fx.mysqlRotated.message]);
+
+    // The first click ends: its result is not this database's.
+    await act(async () => click.release());
+    await settle();
+    expect(t.alert('Success')).toEqual([fx.mysqlRotated.message]);
+    expect(t.text()).not.toContain(first.message);
+    expect(t.posts().length).toBe(2);
+  });
+
   it.each<[string, () => Response]>([
     ['the request fails', () => { throw new TypeError('Failed to fetch'); }],
     ['a 200 cut short', () => new Response('{"login":"ne', { status: 200 })],
@@ -423,28 +570,89 @@ describe("DBTrail's own login", () => {
     await t.click(CREATE);
     expect(t.alert('Warning')).toEqual([ownLoginLostText]);
     expect(t.alert('Success')).toEqual([]);
-    for (const want of ['is not known', 'Wait a minute', 'reload this page', 'Do not confirm again']) {
+    for (const want of ['is not known', 'Wait a minute', 'this section then says which account', 'Do not confirm again']) {
       expect(ownLoginLostText).toContain(want);
     }
-    // Sent once; the plan is neither read again nor left to confirm, and the
-    // account from before the click is not shown as today's.
+    // Sent once; the plan is neither read again nor left to confirm.
     expect(t.posts().length).toBe(1);
-    expect(t.gets().length).toBe(2);
+    expect(t.gets().length).toBe(1);
     expect(t.confirmButtons()).toEqual([]);
     expect(t.sql()).toBeNull();
-    expect(t.text()).not.toContain('DBTrail connects to this database as');
+    expect(t.alert('Info')).toEqual([]);
     expect(t.calls.filter((c) => c.path.startsWith('/api/status')).length).toBe(2);
   });
 
-  it.each<[string, { status: number; error: string }, 'Warning' | 'Error']>([
+  it.each<[string, { status: number; error: string; outcome_unknown?: boolean }]>([
+    ['409, an answer was lost a moment ago', fx.held],
+    ['502, DBTrail did not say how it ended', fx.maybeDone],
+    ['409, DBTrail was busy until the click ran out of time', fx.busyTimedOut],
+  ])('an answer the plugin marks as not known is kept like one that did not arrive: %s', async (_, refusal) => {
+    expect(refusal.outcome_unknown).toBe(true);
+    const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [refuse(refusal)] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    // The plugin's words, as a warning.
+    expect(t.alert('Warning')).toEqual([refusal.error]);
+    expect(t.alert('Error')).toEqual([]);
+    // No plan read again, none on screen, nothing to confirm next to words
+    // that say to wait.
+    expect(t.posts().length).toBe(1);
+    expect(t.gets().length).toBe(1);
+    expect(t.alert('Info')).toEqual([]);
+    expect(t.sql()).toBeNull();
+    expect(t.confirmButtons()).toEqual([]);
+    // Until the plan is asked for again: the warning stays above it.
+    await t.click(SHOW);
+    expect(t.gets().length).toBe(2);
+    expect(t.alert('Warning')).toEqual([refusal.error]);
+    expect(t.button(CREATE)?.disabled).toBe(false);
+    expect(t.posts().length).toBe(1);
+    console.log(`not known: ${t.text()}`);
+  });
+
+  it('the mark decides, not the words', async () => {
+    // The words of an answer that is not known, without the mark: a refusal
+    // like any other.
+    const words = { status: fx.maybeDone.status, error: fx.maybeDone.error };
+    let t = await open({ plans: [ok(fx.mysqlCreate)], applies: [refuse(words)] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.alert('Error')).toEqual([words.error]);
+    expect(t.gets().length).toBe(2);
+    expect(t.button(CREATE)?.disabled).toBe(false);
+    await act(async () => root?.unmount());
+    host?.remove();
+
+    // Plain words with the mark: not known.
+    t = await open({ plans: [ok(fx.mysqlCreate)], applies: [refuse({ status: 502, error: 'something went wrong', outcome_unknown: true })] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.alert('Warning')).toEqual(['something went wrong']);
+    expect(t.gets().length).toBe(1);
+    expect(t.confirmButtons()).toEqual([]);
+    await act(async () => root?.unmount());
+    host?.remove();
+
+    // Only true is the mark.
+    for (const mark of ['true', 1, false, null]) {
+      t = await open({ plans: [ok(fx.mysqlCreate)], applies: [{ status: 502, body: { error: 'no', outcome_unknown: mark } }] });
+      await t.click(SHOW);
+      await t.click(CREATE);
+      expect(t.alert('Error'), String(mark)).toEqual(['no']);
+      expect(t.button(CREATE)?.disabled).toBe(false);
+      await act(async () => root?.unmount());
+      host?.remove();
+    }
+  });
+
+  it.each<[string, { status: number; error: string; outcome_unknown?: boolean }, 'Warning' | 'Error']>([
     ['403, no permission', fx.notAllowed, 'Error'],
     ['409, another click runs', fx.busy, 'Warning'],
-    ['409, an answer was lost a moment ago', fx.held, 'Warning'],
     ['502, the new login cannot log in', fx.cannotLogIn, 'Error'],
     ['504, no time left for DBTrail', fx.noTimeLeft, 'Error'],
-    ['502, DBTrail did not say how it ended', fx.maybeDone, 'Error'],
     ['409, the plan creates nothing', fx.noAccountToCreate, 'Warning'],
   ])("the plugin's own refusal keeps its words: %s", async (_, refusal, severity) => {
+    expect(refusal.outcome_unknown).toBeUndefined();
     const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [refuse(refusal)] });
     await t.click(SHOW);
     await t.click(CREATE);
@@ -452,7 +660,7 @@ describe("DBTrail's own login", () => {
     expect(t.alert('Success')).toEqual([]);
     expect(t.posts().length).toBe(1);
     // The plan was read again, and waits for a new confirmation.
-    expect(t.gets().length).toBe(3);
+    expect(t.gets().length).toBe(2);
     expect(t.alert('Info')).toEqual([ownLoginRereadText]);
     expect(t.button(CREATE)?.disabled).toBe(false);
   });
@@ -468,7 +676,7 @@ describe("DBTrail's own login", () => {
     await t.click(CREATE);
     expect(t.alert('Warning')).toEqual([`${ownLoginLostText} (HTTP ${status})`]);
     expect(t.posts().length).toBe(1);
-    expect(t.gets().length).toBe(2);
+    expect(t.gets().length).toBe(1);
     expect(t.confirmButtons()).toEqual([]);
   });
 
@@ -536,14 +744,18 @@ describe("DBTrail's own login", () => {
     ['no permission to update the database', fx.notAllowed, 'Info'],
     ['an address behind a proxy', fx.proxy, 'Info'],
     ['the database does not let the plugin in', fx.cannotLogIn, 'Warning'],
-  ])('when the plugin answers no plan, its reason shows from the start, with nothing to confirm: %s', async (_, refusal, severity) => {
+  ])('when the plugin answers no plan, its reason shows once the plan is asked for, with nothing to confirm: %s', async (_, refusal, severity) => {
     const t = await open({ plans: [refuse(refusal)] });
+    // Not before: the tab asked for nothing.
+    expect(t.alert(severity)).toEqual([]);
+    expect(t.gets()).toEqual([]);
+    await t.click(SHOW);
     expect(t.alert(severity)).toEqual([ownLoginPlanErrorText(refusal.error)]);
     expect(ownLoginPlanErrorText(refusal.error)).toContain(refusal.error);
-    expect(t.text()).not.toContain('DBTrail connects to this database as');
     expect(t.confirmButtons()).toEqual([]);
     // Asking again shows it again, and sends no click.
     await t.click(SHOW);
+    expect(t.gets().length).toBe(2);
     expect(t.alert(severity)).toEqual([ownLoginPlanErrorText(refusal.error)]);
     expect(t.sql()).toBeNull();
     expect(t.posts()).toEqual([]);
@@ -556,12 +768,32 @@ describe("DBTrail's own login", () => {
     ['a 502 of something else', () => new Response('<html>', { status: 502 }), "The plan was not read: the answer was not the plugin's (HTTP 502). Nothing was changed."],
     ['a 403 of something else', () => new Response('<html>', { status: 403 }), ownLoginPlanErrorText(ownLoginDeniedText(403))],
   ])('a plan that did not arrive is said, and nothing is offered to confirm: %s', async (_, reply, want) => {
-    const t = await open({ plans: [ok(fx.mysqlCreate), reply] });
+    const t = await open({ plans: [reply] });
     await t.click(SHOW);
     expect([...t.alert('Warning'), ...t.alert('Info')]).toEqual([want]);
     expect(t.sql()).toBeNull();
     expect(t.confirmButtons()).toEqual([]);
     expect(t.posts()).toEqual([]);
+  });
+
+  it('a plan that was not read is announced: its place is there before its words', async () => {
+    const t = await open({ plans: [refuse(fx.cannotLogIn), ok(fx.mysqlCreate)] });
+    const before = t.planNotice();
+    expect(before, 'the region is on screen before there is anything to say').toBeTruthy();
+    expect(before?.getAttribute('aria-live')).toBe('polite');
+    expect(before?.textContent).toBe('');
+    await t.click(SHOW);
+    // The same element, now with the words: a change a screen reader hears.
+    expect(t.planNotice()).toBe(before);
+    expect(before?.textContent).toBe(ownLoginPlanErrorText(fx.cannotLogIn.error));
+    // The words are in that region only, not in one that came with them.
+    const notice = before?.querySelector('.MuiAlert-root');
+    expect(notice?.getAttribute('role')).toBe('presentation');
+    expect(t.el.querySelectorAll('.MuiAlert-root[role="status"]').length).toBe(0);
+    // A plan that is read empties it.
+    await t.click(SHOW);
+    expect(t.planNotice()).toBe(before);
+    expect(before?.textContent).toBe('');
   });
 
   it('a click whose result is not known stays said when the plan is asked for again', async () => {
@@ -579,8 +811,55 @@ describe("DBTrail's own login", () => {
     expect(t.alert('Success')).toEqual([fx.mysqlApplied.message]);
   });
 
+  it.each<[string, Reply, 'Success' | 'Error' | 'Warning', string]>([
+    ['a result', ok(fx.mysqlApplied), 'Success', fx.mysqlApplied.message],
+    ['a result DBTrail did not take', ok(fx.mysqlChecksFailed), 'Error', fx.mysqlChecksFailed.message],
+    ['a refusal', refuse(fx.cannotLogIn), 'Error', fx.cannotLogIn.error],
+    ['an answer that is not known', refuse(fx.maybeDone), 'Warning', fx.maybeDone.error],
+  ])('how a click ended stays on screen until another click ends: %s', async (_, first, severity, words) => {
+    const ended = { ...fx.mysqlRotated, message: 'The second click ended well.' };
+    const second = held(ended);
+    const t = await open({ plans: [ok(fx.mysqlCreate), ok(fx.mysqlRotate)], applies: [first, second.reply] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.alert(severity)).toEqual([words]);
+    // Closing the plan and asking for it again does not take it away.
+    if (t.button('Cancel')) await t.click('Cancel');
+    expect(t.alert(severity)).toEqual([words]);
+    if (t.button(SHOW)) await t.click(SHOW);
+    expect(t.alert(severity)).toEqual([words]);
+    expect(t.sql()).toBe(fx.mysqlRotate.statements?.join('\n'));
+    // Nor does the start of another click: it is there while that one runs.
+    await t.click(REPLACE);
+    expect(t.button('Working on it')?.disabled).toBe(true);
+    expect(t.alert(severity)).toEqual([words]);
+    // The end of that click replaces it.
+    await act(async () => second.release());
+    await settle();
+    expect(t.alert("Success")).toEqual([ended.message]);
+    if (severity !== 'Success') expect(t.alert(severity)).toEqual([]);
+    expect(t.text()).not.toContain(words);
+    expect(t.posts().length).toBe(2);
+  });
+
+  it.each<[string, { status: number; error: string; outcome_unknown?: boolean }, 'Warning' | 'Error']>([
+    ['one that says how it ended', fx.cannotLogIn, 'Error'],
+    ['one that cannot say', fx.maybeDone, 'Warning'],
+  ])('a refusal replaces the result of the click before it: %s', async (_, refusal, severity) => {
+    const t = await open({ plans: [ok(fx.mysqlCreate), ok(fx.mysqlRotate)], applies: [ok(fx.mysqlApplied), refuse(refusal)] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.alert('Success')).toEqual([fx.mysqlApplied.message]);
+    await t.click(SHOW);
+    await t.click(REPLACE);
+    expect(t.alert('Success')).toEqual([]);
+    expect(t.alert(severity)).toEqual([refusal.error]);
+    expect(t.text()).not.toContain(fx.mysqlApplied.message);
+  });
+
   it.each([403, 404, 503])("a refusal to plan that is not the plugin's is a warning, not information: %s", async (status) => {
     const t = await open({ plans: [() => new Response('<html>', { status })] });
+    await t.click(SHOW);
     expect(t.alert('Info')).toEqual([]);
     expect(t.alert('Warning').length).toBe(1);
   });
@@ -598,8 +877,9 @@ describe("DBTrail's own login", () => {
   });
 
   it('PostgreSQL: the whole way, in the words of PostgreSQL only', async () => {
-    const t = await open({ status: recorded('postgres'), plans: [ok(fx.pgCreate), ok(fx.pgCreate), ok(fx.pgAlready)], applies: [ok(fx.pgApplied)] });
+    const t = await open({ statuses: [fx.pgStatus, fx.pgStatusOwn], plans: [ok(fx.pgCreate), ok(fx.pgAlready)], applies: [ok(fx.pgApplied)] });
     let seen = t.text();
+    expect(t.text()).toContain(`${AS} postgres.`);
     await t.click(SHOW);
     seen += t.text();
     expect(t.sql()).toBe(fx.pgCreate.statements?.join('\n'));
@@ -608,6 +888,7 @@ describe("DBTrail's own login", () => {
     await t.click(CREATE);
     seen += t.text();
     expect(t.alert('Success')).toEqual([fx.pgApplied.message]);
+    expect(t.text()).toContain(`${AS} ${fx.pgApplied.account}.`);
     await t.click(SHOW);
     seen += t.text();
     expect(t.text()).toContain(fx.pgAlready.reason);
@@ -626,6 +907,7 @@ describe("DBTrail's own login", () => {
       ownLoginRereadText,
       ownLoginDeniedText(403),
       ownLoginPlanErrorText(ownLoginPlanNoAnswerText),
+      ownLoginAccountText(recorded('mysql', 'running', 'u')),
       ...['create', 'rotate', 'manual', 'already', 'refused', 'other'].map((action) =>
         ownLoginPlanText({ action, engine: '', server: 's', current_user: 'u', account: 'a', hash: 'h', reason: 'r.' })
       ),
@@ -644,13 +926,18 @@ describe("DBTrail's own login", () => {
       notes: [`note ${evil}`],
     };
     const result: OwnLoginResult = { ...fx.mysqlChecksFailed, message: `message ${evil}`, checks: [{ name: evil, detail: evil, remediation: evil }] };
-    const t = await open({ plans: [ok(plan), ok(plan), refuse({ status: 502, error: `error ${evil}` })], applies: [ok(result)] });
-    expect(t.text()).toContain(`DBTrail connects to this database as ${evil}.`);
+    const t = await open({
+      status: recorded('mysql', 'running', evil),
+      plans: [ok(plan), refuse({ status: 502, error: `error ${evil}` })],
+      applies: [ok(result)],
+    });
+    expect(t.text()).toContain(`${AS} ${evil}.`);
     await t.click(SHOW);
     expect(t.sql()).toBe(`CREATE USER ${evil};`);
     expect(t.text()).toContain(`note ${evil}`);
     await t.click(CREATE);
     expect(t.alert('Error')).toEqual([`message ${evil}`]);
+    await t.click(SHOW);
     expect(t.text()).toContain(ownLoginPlanErrorText(`error ${evil}`));
     expect(t.el.querySelectorAll('img, script').length).toBe(0);
     expect((window as { pwned?: number }).pwned).toBeUndefined();
@@ -683,19 +970,20 @@ describe("DBTrail's own login", () => {
     const click = held(fx.mysqlApplied);
     const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [click.reply] });
     for (const b of t.el.querySelectorAll('button')) expect((b.textContent ?? '').trim(), b.outerHTML).not.toBe('');
-    const live = () => t.el.querySelector('[role="status"][aria-live="polite"]');
-    expect(live()).toBeTruthy();
-    expect(live()?.textContent).toBe('');
+    const live = t.progress();
+    expect(live).toBeTruthy();
+    expect(live?.textContent).toBe('');
     await t.click(SHOW);
     const plan = t.el.querySelector('[role="group"][aria-label="Plan for DBTrail\'s own login"]') as HTMLElement;
     expect(plan).toBeTruthy();
     expect(document.activeElement).toBe(plan);
     expect(plan.querySelector('ul[aria-label="What the plan does"]')?.querySelectorAll('li').length).toBe(fx.mysqlCreate.notes?.length);
     await t.click(CREATE);
-    expect(live()?.textContent).toBe(ownLoginRunningText);
+    expect(t.progress()).toBe(live);
+    expect(live?.textContent).toBe(ownLoginRunningText);
     await act(async () => click.release());
     await settle();
-    expect(live()?.textContent).toBe('');
+    expect(live?.textContent).toBe('');
     const result = t.el.querySelector('.MuiAlert-standardSuccess') as HTMLElement;
     expect(result.getAttribute('role')).toBe('alert');
     // Not by colour alone: the alert carries an icon and the plugin's words.
@@ -715,17 +1003,130 @@ describe("DBTrail's own login", () => {
   });
 });
 
+describe('the section, apart from its buttons', () => {
+  // probe runs the section's state without its card, and gives its latest
+  // draw.
+  const probe = async (pluginFetch: (path: string, init?: RequestInit) => Promise<Response>, onClick: () => void = () => undefined) => {
+    const drawn: { handle?: OwnLoginHandle } = {};
+    const Probe = () => {
+      drawn.handle = useOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, true, onClick);
+      return null;
+    };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<Probe />));
+    await settle();
+    return drawn;
+  };
+
+  // The button is disabled while a click runs, so a press cannot reach
+  // confirm through it. This one calls confirm as a press would that landed
+  // after the plugin's refusal and before the tab drew it.
+  it('a press that lands between a refusal and the next draw sends nothing', async () => {
+    const posts: unknown[] = [];
+    const first = held({ error: fx.planChanged.error }, fx.planChanged.status);
+    let ended = false;
+    const pluginFetch = async (_: string, init?: RequestInit): Promise<Response> => {
+      if (init?.method !== 'POST') return json(200, fx.mysqlCreate);
+      posts.push(init.body);
+      return posts.length === 1 ? answer(first.reply) : json(200, fx.mysqlApplied);
+    };
+    const drawn = await probe(pluginFetch, () => (ended = true));
+    await act(async () => drawn.handle?.show());
+    await settle();
+    expect(drawn.handle?.plan?.hash).toBe(fx.mysqlCreate.hash);
+    await act(async () => drawn.handle?.confirm());
+    await settle();
+    expect(posts.length).toBe(1);
+    expect(drawn.handle?.running).toBe(true);
+    const before = drawn.handle;
+    await act(async () => {
+      first.release();
+      for (let i = 0; i < 50 && !ended; i++) await new Promise((r) => setTimeout(r, 0));
+      // The refusal arrived and the click is over; the tab has not drawn it.
+      expect(ended).toBe(true);
+      expect(drawn.handle).toBe(before);
+      drawn.handle?.confirm();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await settle();
+    expect(posts.length).toBe(1);
+    expect(drawn.handle?.failure?.text).toBe(fx.planChanged.error);
+  });
+
+  it('a plan that is not on screen is not run: closed, or being read', async () => {
+    const posts: unknown[] = [];
+    const second = held(fx.mysqlRotate);
+    let reads = 0;
+    const pluginFetch = async (_: string, init?: RequestInit): Promise<Response> => {
+      if (init?.method === 'POST') {
+        posts.push(init.body);
+        return json(200, fx.mysqlApplied);
+      }
+      return ++reads === 1 ? json(200, fx.mysqlCreate) : answer(second.reply);
+    };
+    const drawn = await probe(pluginFetch);
+    await act(async () => drawn.handle?.show());
+    await settle();
+    // Read, then closed: the plan is still held, and is not on screen.
+    await act(async () => drawn.handle?.close());
+    await settle();
+    expect(drawn.handle?.plan?.hash).toBe(fx.mysqlCreate.hash);
+    expect(drawn.handle?.open).toBe(false);
+    await act(async () => drawn.handle?.confirm());
+    await settle();
+    expect(posts).toEqual([]);
+    // Asked for again, and not answered yet: the one from before is not run.
+    await act(async () => drawn.handle?.show());
+    await settle();
+    expect(drawn.handle?.reading).toBe(true);
+    await act(async () => drawn.handle?.confirm());
+    await settle();
+    expect(posts).toEqual([]);
+    // Once it is on screen, it is the one that runs.
+    await act(async () => second.release());
+    await settle();
+    await act(async () => drawn.handle?.confirm());
+    await settle();
+    expect(posts).toEqual([JSON.stringify({ plan: fx.mysqlRotate.hash })]);
+  });
+
+  it('after a click that went well, the plan from before it is not kept', async () => {
+    const pluginFetch = async (_: string, init?: RequestInit): Promise<Response> =>
+      init?.method === 'POST' ? json(200, fx.mysqlApplied) : json(200, fx.mysqlCreate);
+    const drawn = await probe(pluginFetch);
+    // Nothing was read to begin with.
+    expect(drawn.handle?.plan).toBeUndefined();
+    expect(drawn.handle?.reading).toBe(false);
+    await act(async () => drawn.handle?.show());
+    await settle();
+    expect(drawn.handle?.plan?.current_user).toBe('root');
+    await act(async () => drawn.handle?.confirm());
+    await settle();
+    expect(drawn.handle?.result?.message).toBe(fx.mysqlApplied.message);
+    expect(drawn.handle?.plan).toBeUndefined();
+    expect(drawn.handle?.open).toBe(false);
+  });
+});
+
 describe('the requests', () => {
   const ref = { k8sCluster: 'main', namespace: 'ns', instance: 'db' };
 
-  it('a click is not given up on before the plugin can have answered it', async () => {
+  // hangs is a plugin that never answers; it says whether it was told to stop.
+  const hangs = () => {
+    const state = { aborted: false };
+    const pluginFetch = (_: string, init?: RequestInit) =>
+      new Promise<Response>(() => {
+        init?.signal?.addEventListener('abort', () => (state.aborted = true));
+      });
+    return { state, pluginFetch };
+  };
+
+  it('a click is given up on at 120 seconds, not before the plugin can have answered it', async () => {
     vi.useFakeTimers();
     try {
-      let aborted = false;
-      const pluginFetch = (_: string, init?: RequestInit) =>
-        new Promise<Response>(() => {
-          init?.signal?.addEventListener('abort', () => (aborted = true));
-        });
+      const { state, pluginFetch } = hangs();
       let ended: unknown = 'pending';
       applyOwnLogin(pluginFetch, ref, 'h').then(
         (r) => (ended = r),
@@ -734,13 +1135,17 @@ describe('the requests', () => {
       // The plugin's click ends within 100 seconds, its answer within 105.
       await vi.advanceTimersByTimeAsync(105_000);
       expect(ended).toBe('pending');
-      expect(aborted).toBe(false);
-      expect(OWN_LOGIN_APPLY_TIMEOUT_MS).toBeGreaterThan(105_000);
-      await vi.advanceTimersByTimeAsync(OWN_LOGIN_APPLY_TIMEOUT_MS - 105_000 + 1);
+      expect(state.aborted).toBe(false);
+      expect(OWN_LOGIN_APPLY_TIMEOUT_MS).toBe(120_000);
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(ended).toBe('pending');
+      expect(state.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
       expect(ended).toBeInstanceOf(OwnLoginError);
       expect((ended as OwnLoginError).message).toBe(ownLoginLostText);
       expect((ended as OwnLoginError).lost).toBe(true);
-      expect(aborted).toBe(true);
+      expect((ended as OwnLoginError).uncertain).toBe(true);
+      expect(state.aborted).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -754,6 +1159,67 @@ describe('the requests', () => {
       const got = applyOwnLogin(pluginFetch, ref, 'h');
       await vi.advanceTimersByTimeAsync(104_000);
       expect(await got).toEqual(fx.mysqlApplied);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the read of a plan is given up on at 40 seconds: nothing was changed, and nothing is said to be unknown', async () => {
+    vi.useFakeTimers();
+    try {
+      const { state, pluginFetch } = hangs();
+      let ended: unknown = 'pending';
+      getOwnLoginPlan(pluginFetch, ref).then(
+        (r) => (ended = r),
+        (e) => (ended = e)
+      );
+      expect(OWN_LOGIN_PLAN_TIMEOUT_MS).toBe(40_000);
+      // The plugin reads a plan within 20 seconds.
+      await vi.advanceTimersByTimeAsync(39_999);
+      expect(ended).toBe('pending');
+      expect(state.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ended).toBeInstanceOf(OwnLoginError);
+      expect((ended as OwnLoginError).message).toBe(ownLoginPlanNoAnswerText);
+      expect((ended as OwnLoginError).uncertain).toBe(false);
+      expect(state.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a plan that comes just before that is taken, and its timer is put away', async () => {
+    vi.useFakeTimers();
+    try {
+      const pluginFetch = () =>
+        new Promise<Response>((resolve) => setTimeout(() => resolve(json(200, fx.mysqlCreate)), 39_000));
+      const got = getOwnLoginPlan(pluginFetch, ref);
+      await vi.advanceTimersByTimeAsync(39_000);
+      expect(await got).toEqual(fx.mysqlCreate);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('in the tab, a plan that never comes ends in words after 40 seconds, with the button back', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { pluginFetch } = hangs();
+      const t = await open({ plans: [() => pluginFetch('')] });
+      await t.click(SHOW);
+      expect(t.button('Reading the plan')?.disabled).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(39_000);
+      });
+      expect(t.button('Reading the plan')?.disabled).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      await settle();
+      expect(t.alert('Warning')).toEqual([ownLoginPlanErrorText(ownLoginPlanNoAnswerText)]);
+      expect(t.button(SHOW)?.disabled).toBe(false);
+      expect(t.confirmButtons()).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
@@ -774,5 +1240,17 @@ describe('the requests', () => {
     expect(calls[1].init?.method).toBe('POST');
     expect(calls[1].init?.body).toBe('{"plan":"abc"}');
     expect((calls[1].init?.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+  });
+
+  it('the mark of an answer that is not known is read from its field', async () => {
+    const answers = (body: unknown) => () => Promise.resolve(json(502, body));
+    const failed = async (body: unknown) => applyOwnLogin(answers(body), ref, 'h').then(() => undefined, (e: OwnLoginError) => e);
+    const marked = await failed({ error: fx.maybeDone.error, outcome_unknown: true });
+    expect([marked?.message, marked?.unknown, marked?.lost, marked?.uncertain, marked?.own]).toEqual([fx.maybeDone.error, true, false, true, true]);
+    const plain = await failed({ error: fx.maybeDone.error });
+    expect([plain?.unknown, plain?.uncertain]).toEqual([false, false]);
+    // A plan is no click: the mark means nothing on it.
+    const plan = await getOwnLoginPlan(answers({ error: 'no', outcome_unknown: true }), ref).then(() => undefined, (e: OwnLoginError) => e);
+    expect([plan?.message, plan?.uncertain]).toEqual(['no', false]);
   });
 });
