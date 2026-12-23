@@ -1057,7 +1057,7 @@ func pgSendersText(account string, s pgSenders, admin string, exists, committed 
 		parts = append(parts, fmt.Sprintf("%d replication connection(s) are logged in as %s", s.n, as))
 	}
 	if s.unseen > 0 {
-		parts = append(parts, fmt.Sprintf("%d session(s) logged in as %s could not be checked: %s may not read what kind of session they are (that needs pg_read_all_stats), "+
+		parts = append(parts, fmt.Sprintf("%d session(s) logged in as %s, could not be checked: %s may not read what kind of session they are (that needs pg_read_all_stats), "+
 			"so the plugin takes them for replication connections", s.unseen, as, admin))
 	}
 	why := ". A replication connection keeps streaming after its role is dropped"

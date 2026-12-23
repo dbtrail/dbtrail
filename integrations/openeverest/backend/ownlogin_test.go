@@ -382,10 +382,10 @@ func TestBuildOwnPlanPostgres(t *testing.T) {
 	// Replaced, never kept: what the plugin grants is revoked, the role
 	// dropped and created again, with the mark. Never DROP OWNED BY.
 	p = buildOwnPlan(in)
-	want = []string{`REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";`, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "dbtrail_db";`,
+	want = []string{`REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";`, `REVOKE SELECT ON ALL TABLES IN SCHEMA "Odd" FROM "dbtrail_db";`, `REVOKE USAGE ON SCHEMA "Odd" FROM "dbtrail_db";`, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "dbtrail_db";`,
 		`REVOKE USAGE ON SCHEMA "public" FROM "dbtrail_db";`, `DROP ROLE "dbtrail_db";`,
 		`CREATE ROLE "dbtrail_db" WITH LOGIN REPLICATION PASSWORD <a generated password, not shown>;`}
-	if p.Action != ownRotate || len(p.Statements) < 6 || !slices.Equal(p.Statements[:5], want) || !strings.HasPrefix(p.Statements[5], `COMMENT ON ROLE "dbtrail_db" IS `) ||
+	if p.Action != ownRotate || len(p.Statements) < 8 || !slices.Equal(p.Statements[:7], want) || !strings.HasPrefix(p.Statements[7], `COMMENT ON ROLE "dbtrail_db" IS `) ||
 		slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "ALTER") || strings.HasPrefix(s, "DROP OWNED") }) {
 		t.Errorf("replace: %q", p.Statements)
 	}
