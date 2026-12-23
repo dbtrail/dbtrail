@@ -1006,6 +1006,25 @@ func EnsureSchema(db *sql.DB) error {
 		// same reasons; the snapshot writer retries it.
 		metadata.MigrateFKConstraintsNamesBestEffort(context.Background(), db)
 	}
+	// The definition capture reads at an ALTER TABLE or a RENAME TABLE (#3757): a snapshot
+	// update stores it, so a copy's CREATE TABLE follows an ALTER that
+	// changes no column (an index, a default, a foreign key). NULL on every
+	// row written before, and on rows of statements it is not read for.
+	hasChanges, err := tableExists(db, "schema_changes")
+	if err != nil {
+		return err
+	}
+	if hasChanges {
+		for _, c := range []struct{ name, ddl string }{
+			{"table_definition", `ALTER TABLE schema_changes ADD COLUMN table_definition MEDIUMTEXT DEFAULT NULL COMMENT 'SHOW CREATE TABLE read when capture read this ALTER TABLE or RENAME TABLE (#3757); NULL when not read' AFTER snapshot_id`},
+			{"definition_read_file", `ALTER TABLE schema_changes ADD COLUMN definition_read_file VARCHAR(255) DEFAULT NULL COMMENT 'source binlog file current right after table_definition was read' AFTER table_definition`},
+			{"definition_read_pos", `ALTER TABLE schema_changes ADD COLUMN definition_read_pos BIGINT UNSIGNED DEFAULT NULL COMMENT 'source binlog position current right after table_definition was read' AFTER definition_read_file`},
+		} {
+			if err := ensureColumn(db, "schema_changes", c.name, c.ddl); err != nil {
+				return err
+			}
+		}
+	}
 	// snapshot_id_seq post-dates the original schema (#844): a dedicated
 	// AUTO_INCREMENT counter table that lets metadata.TakeSnapshot/
 	// WritePGSnapshot allocate snapshot_id values without the deadlock-prone
@@ -1357,6 +1376,42 @@ func capDDLQuery(s string) string {
 		cut--
 	}
 	return s[:cut] + event.QueryTextTruncationMarker
+}
+
+// RecordTableDefinition stores, on the schema_changes row of schema.table
+// for the DDL ev, the table's definition as capture read it and the source's
+// binlog position right after that read (#3757). The text can be ahead of the
+// statement when capture was behind the source, so a reader uses it only
+// where its columns are the table's at the copy's cut, and the position says
+// how far ahead it can be: a definition without one is not stored. A row capture
+// recorded twice (the same statement read again after a restart) gets the
+// later read on both, which is the more cautious of the two.
+//
+// No row to write on is an error: the definition would be lost unsaid.
+func RecordTableDefinition(db *sql.DB, ev event.Event, schema, table, definition, readFile string, readPos uint64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
+	defer cancel()
+	where := `binlog_file = ? AND binlog_pos = ? AND schema_name = ? AND table_name = ? AND ddl_type = ?`
+	args := []any{ev.BinlogFile, ev.EndPos, schema, table, ev.DDLType}
+	res, err := db.ExecContext(ctx, `UPDATE schema_changes
+		SET table_definition = ?, definition_read_file = ?, definition_read_pos = ? WHERE `+where,
+		append([]any{definition, readFile, readPos}, args...)...)
+	if err != nil {
+		return fmt.Errorf("record the definition of %s.%s read after the %s at %s:%d: %w", schema, table, ev.DDLType, ev.BinlogFile, ev.EndPos, err)
+	}
+	// Affected counts rows CHANGED: a row already holding these values
+	// counts zero, so zero is checked against the row's presence.
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		var one int
+		err := db.QueryRowContext(ctx, `SELECT 1 FROM schema_changes WHERE `+where+` LIMIT 1`, args...).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("record the definition of %s.%s read after the %s at %s:%d: no schema_changes row for it", schema, table, ev.DDLType, ev.BinlogFile, ev.EndPos)
+		}
+		if err != nil {
+			return fmt.Errorf("check the schema_changes row of %s.%s at %s:%d: %w", schema, table, ev.BinlogFile, ev.EndPos, err)
+		}
+	}
+	return nil
 }
 
 // schemaChangeTables is the tables a DDL event's schema_changes rows name: its

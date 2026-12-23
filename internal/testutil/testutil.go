@@ -521,6 +521,9 @@ func InitIndexTables(t *testing.T, db *sql.DB) {
 		ddl_type        VARCHAR(50) NOT NULL,
 		ddl_query       TEXT NOT NULL,
 		snapshot_id     INT UNSIGNED DEFAULT NULL,
+		table_definition      MEDIUMTEXT DEFAULT NULL,
+		definition_read_file  VARCHAR(255) DEFAULT NULL,
+		definition_read_pos   BIGINT UNSIGNED DEFAULT NULL,
 		INDEX idx_detected_at (detected_at)
 	) ENGINE=InnoDB`)
 }
