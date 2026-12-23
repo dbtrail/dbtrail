@@ -796,5 +796,11 @@ count "$rel" 'CHART=deploy/helm/dbtrail-postgres/Chart.yaml bash deploy/helm/che
 # The chart is the newest release, as the other chart.
 CHART="$PWD/$chart/Chart.yaml" bash check-version.sh || fail "$chart/Chart.yaml is not the newest release of docs/CHANGELOG.md"
 
+# DuckDB's spatial extension is for the other chart only (#3714).
+for r in "$all" "$ext" "$(helm template t "$chart" --set port.replicas=2)"; do
+  for w in spatial dbtrail-duckdb extensions.duckdb.org; do hasnot "$r" "$w"; done
+done
+refused "duckdbSpatial" --set duckdbSpatial.download=true
+
 [ "$bad" = 0 ] && echo "chart OK"
 exit "$bad"

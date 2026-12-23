@@ -457,6 +457,74 @@ other node in its disk's zone), the drain waits until it can, or until you
 stop the drain. There is no `minAvailable`: with one pod each, a budget that
 kept one always up would stop every drain.
 
+<a id="duckdbs-spatial-extension"></a>
+**DuckDB's spatial extension.** The web interface's SQL page and the MCP `sql`
+tool need DuckDB's `spatial` extension for a statement that calls one of its
+`ST_` functions ([Map functions](console.md#map-functions-on-the-sql-page)).
+The image does not carry it. When `dbtrail-0` starts and the file is not on
+the state volume, its `duckdb-spatial` step downloads it from DuckDB's own
+repository, `https://extensions.duckdb.org` (27 to 29 MB, 73 to 81 MB once
+unpacked), for the DuckDB version of the image, and keeps it only when its
+SHA-256 is the one the chart has. A restart finds it there and downloads
+nothing; an upgrade to an image with another DuckDB downloads that one and
+removes the old one. How it ended:
+
+```bash
+kubectl -n dbtrail logs dbtrail-0 -c duckdb-spatial
+```
+
+When the download fails, the pod starts without the extension and the next
+start tries again. A statement that needs it then fails with an error that says
+the extension could not be loaded, and the web interface's log
+(`kubectl -n dbtrail logs dbtrail-0 -c console`) says why, once an hour.
+
+Everything in `dbtrail-0` waits for the step: capture, the web interface and,
+with `port.replicas: 0`, the MySQL port. It took 15 seconds to give up where
+nothing answered, and it stops a slow download after 120. The router pods of
+`port.replicas` do not have this step: a restart of `dbtrail-0` that waits for
+it leaves their port open. In a cluster with no way out to that address, turn
+it off:
+
+```yaml
+duckdbSpatial:
+  download: false
+```
+
+and put the file there by hand if you want those functions. The chart's own
+lines name the DuckDB version and the platform: `v1_5_6_linux_amd64` is
+`v1.5.6` for x86 nodes, `linux_arm64` is for ARM ones. Take the newest version.
+On a machine with internet:
+
+```bash
+grep ^SPATIAL_SHA_ "dbtrail-$tag/deploy/helm/dbtrail/files/duckdb-spatial.sh"
+curl -fsSLO https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz
+gzip -dc spatial.duckdb_extension.gz | sha256sum
+```
+
+The sum has to be the one the chart has for that version and platform: with
+`download: false` nothing else checks it. Then, where `kubectl` reaches the
+cluster:
+
+```bash
+kubectl -n dbtrail exec -i dbtrail-0 -- sh -c '
+  d=/var/lib/bintrail/dbtrail-duckdb/v1.5.6/linux_amd64
+  mkdir -p "$d" && gzip -dc > "$d/.spatial.new" && mv "$d/.spatial.new" "$d/spatial.duckdb_extension"
+' < spatial.duckdb_extension.gz
+```
+
+DBTrail finds it with no restart. Do it again when an upgrade brings another
+DuckDB version.
+
+With the download on, the folder belongs to the step. At each start of the pod
+it checks the file's SHA-256 and removes what is not the build for the image's
+DuckDB, a file put there by hand for the next version included: put that one
+after the upgrade. When the SHA-256 cannot be computed, it renames the file to
+`spatial.duckdb_extension.unchecked`, which nothing loads, and checks it again
+at the next start. The step is what checks the file, not the folder's
+permissions: the web interface mounts it read-only at `/var/lib/dbtrail-duckdb`,
+but runs as the same user and can write it through `/var/lib/bintrail`, the
+volume that also holds its logins.
+
 **A history store of your own** (MySQL 8.0 or newer). Nothing is then started
 for it. Make the Secret before the install:
 

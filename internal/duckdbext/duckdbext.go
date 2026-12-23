@@ -502,8 +502,8 @@ func missingReason(path string, l location) string {
 		return "it is a link to " + target + ", which does not exist"
 	}
 	if strings.HasPrefix(l.from, FromSystem+" ") {
-		// Two things fill this folder, and this process cannot tell which
-		// one it runs under, so the sentence names both. Without Docker,
+		// Three things fill this folder, and this process cannot tell which
+		// one it runs under, so the sentence names them all. Without Docker,
 		// install-server.sh adds the file only for the programs its packages
 		// put in /usr/bin, and only for a DuckDB version it has the SHA-256
 		// of, so "run the installer again" is said only where its step said
@@ -512,8 +512,9 @@ func missingReason(path string, l location) string {
 		// service fills for its image (docker-compose.yml), and its log says
 		// how its last run ended; it runs on every start, so a file it is
 		// still downloading reads as missing. DBTRAIL_SKIP_SPATIAL=1 stops
-		// both.
-		return fmt.Sprintf("DBTrail puts the build for DuckDB %s on %s in this folder only when it knows that DuckDB version, and not with DBTRAIL_SKIP_SPATIAL=1. Without Docker, its installer does, for the programs of its packages, in /usr/bin; if its step \"Adding DuckDB's spatial extension\" said to run the installer again (no network, a full disk), doing that adds the file. With Docker Compose, the stack's duckdb-spatial service does, for its image, each time the stack starts, and it may still be downloading: docker compose logs duckdb-spatial says how its last run ended, and docker compose up duckdb-spatial runs it again", l.engine.Version, l.engine.Platform)
+		// both. With the Helm chart it is a folder of the state volume, which
+		// an init container fills before the console starts (#3714).
+		return fmt.Sprintf("DBTrail puts the build for DuckDB %s on %s in this folder only when it knows that DuckDB version, and not with DBTRAIL_SKIP_SPATIAL=1. Without Docker, its installer does, for the programs of its packages, in /usr/bin; if its step \"Adding DuckDB's spatial extension\" said to run the installer again (no network, a full disk), doing that adds the file. With Docker Compose, the stack's duckdb-spatial service does, for its image, each time the stack starts, and it may still be downloading: docker compose logs duckdb-spatial says how its last run ended, and docker compose up duckdb-spatial runs it again. On Kubernetes, the Helm chart's duckdb-spatial step does, each time the pod with the web interface starts: kubectl logs dbtrail-0 -c duckdb-spatial says how it ended (dbtrail is the release's name; add -n and its namespace). With duckdbSpatial.download set to false that step does not exist, and the file is put there by hand: docs/kubernetes.md, DuckDB's spatial extension, has the commands", l.engine.Version, l.engine.Platform)
 	}
 	if l.from == FromHome {
 		return sharedIgnored()

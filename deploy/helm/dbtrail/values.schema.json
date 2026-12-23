@@ -49,6 +49,11 @@
         "storageClass": {"type": "string"}
       }
     },
+    "duckdbSpatial": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"download": {"type": "boolean"}}
+    },
     "historyStore": {
       "type": "object",
       "additionalProperties": false,
