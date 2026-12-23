@@ -1086,6 +1086,7 @@ jobs:
             TestBuild_MariaDBVersionRow \
             TestBuild_MariaDBMinimalPrivilegeUser \
             TestBuild_MariaDBGrantRemediationWorks \
+            TestBuild_MariaDBFixesWithoutSetPersist_3764 \
             TestQuery_MariaDBUUIDKeyEitherSpelling \
             TestQuery_MariaDBUUIDKeyWithoutSnapshotRefuses \
             TestRecover_MariaDBUUIDKeyTextSpelling \
