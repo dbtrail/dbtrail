@@ -65,6 +65,14 @@ type backupScheduler struct {
 	// fallback when the console has not saved an override; a scheduled
 	// rebuild honours the same setting the refresh loop and a restore do.
 	carryDefault bool
+	// earlyChanges is the number of changes indexed since a server's last
+	// update at which the next one starts without waiting for its slot
+	// (#3737, changesEarly): earlyUpdateChanges in the daemon; 0, never, in
+	// the scheduler tests, whose slots are what they are about.
+	earlyChanges uint64
+	// earlyChangesPG is earlyChanges for a PostgreSQL server:
+	// earlyUpdateChangesPG in the daemon.
+	earlyChangesPG uint64
 
 	mu sync.Mutex
 	// seen is the latest slot observed per server, together with the
@@ -200,7 +208,8 @@ type scheduledStart struct {
 	// rereadTables are the tables it reads again, for the log.
 	rereadTables []string
 	// early: an update a look started between slots, for a change of a
-	// table's columns (#3533, #3750). When it fails nothing stands in for
+	// table's columns (#3533, #3750) or for the changes recorded since the
+	// last update (#3737). When it fails nothing stands in for
 	// it, neither a read of some tables nor a full read: those read the
 	// source, which is what starting early must never do. The table waits
 	// for the slot, where the ordinary rules apply.
@@ -251,6 +260,7 @@ func newBackupScheduler(sup *baselineSupervisor, reg *console.Registry, fullBack
 		warned:           make(map[string]bool),
 	}
 	b.window = b.measureWindow
+	b.earlyChanges, b.earlyChangesPG = earlyUpdateChanges, earlyUpdateChangesPG
 	return b
 }
 
@@ -967,9 +977,10 @@ func (b *backupScheduler) tick(ctx context.Context, now time.Time) {
 		if !regular && !full {
 			// No slot this minute; a PostgreSQL table whose columns
 			// changed (#3533), or a MySQL table with an added column
-			// (#3750), is updated now anyway.
-			if !b.pgShapeEarly(ctx, e, p, now) {
-				b.mysqlShapeEarly(ctx, e, p, now)
+			// (#3750), is updated now anyway, and so is a server with many
+			// changes indexed since its last update (#3737).
+			if !b.pgShapeEarly(ctx, e, p, now) && !b.mysqlShapeEarly(ctx, e, p, now) {
+				b.changesEarly(ctx, e, p, now)
 			}
 			continue
 		}
@@ -1567,7 +1578,7 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 			if strings.HasPrefix(st.Last.LastError, "internal error") || st.Last.DiskRefused {
 				level = slog.LevelWarn
 			}
-			slog.Log(context.Background(), level, "snapshot schedule: the update started for a change of a table's columns did not go through; nothing reads the source in its place, and the next slot runs as usual",
+			slog.Log(context.Background(), level, "snapshot schedule: the update started before its slot did not go through; nothing reads the source in its place, and the next slot runs as usual",
 				"server", e.Name, "id", e.ID, "error", st.Last.LastError)
 			return
 		}
