@@ -50,6 +50,8 @@ cross the pod network in clear text. */ -}}
 {{- $_ := set $console "BINTRAIL_CONSOLE_ROUTER_URL" (printf "dns+http://%s-port-routers:9091" $name) }}
 {{- $_ := unset $router "BINTRAIL_ROUTER_CONSOLE_URL" }}
 {{- $_ := set $router "BINTRAIL_ROUTER_DRAIN_TIMEOUT" (printf "%ds" $drain) }}
+{{- /* Not a mount of its own: dbtrail.spatialMount says why. */ -}}
+{{- $_ := set $router "BINTRAIL_DUCKDB_EXTENSION_DIR" "/var/lib/bintrail/dbtrail-duckdb" }}
 {{- end }}
 apiVersion: apps/v1
 kind: StatefulSet

@@ -84,7 +84,9 @@ wait before the stop. (dict "root" $ "env" <its settings> ["pod" true]) */}}
     {{- toYaml $root.Values.router.resources | nindent 4 }}
   volumeMounts:
     - {name: state, mountPath: /var/lib/bintrail, readOnly: true}
+    {{- if not .pod }}
     {{- include "dbtrail.spatialMount" true | nindent 4 }}
+    {{- end }}
 {{- end }}
 
 {{/* A router pod's readiness and its wait before the stop, on the named port
@@ -122,7 +124,12 @@ is deleted, and is no more secret than the logins beside it. */}}
 {{- end }}
 
 {{/* The init container that makes the status token when it is not there:
-48 random hex characters, one line, readable by the image's user only. */}}
+48 random hex characters, one line, readable by the image's user only.
+Before that it makes the folder of DuckDB's spatial extension, which later
+containers of this pod mount by itself (dbtrail.spatialMount). Kubernetes would
+make a missing one as root: where fsGroup does nothing (a hostPath volume) user
+999 could not write there, and where root may not write (NFS with root_squash)
+no container that mounts it would start. */}}
 {{- define "dbtrail.statusTokenInit" -}}
 # The router's status token, once (dbtrail.statusTokenFile).
 - name: status-token
@@ -130,6 +137,7 @@ is deleted, and is no more secret than the logins beside it. */}}
   command: ["/bin/sh", "-c"]
   args:
     - |
+      mkdir -p /var/lib/bintrail/dbtrail-duckdb || echo "the folder for DuckDB's spatial extension could not be made on the state volume" >&2
       f={{ include "dbtrail.statusTokenFile" . }}
       [ -n "$(tr -d ' \t\r\n' < "$f" 2>/dev/null)" ] && exit 0
       umask 077
@@ -141,10 +149,13 @@ is deleted, and is no more secret than the logins beside it. */}}
 {{- end }}
 
 {{/* The folder DBTrail's programs look for DuckDB's spatial extension in, a
-folder of the state volume: it stays through a pod restart, and the router
-pods, which mount that volume too, see the same file. Only the duckdb-spatial
-step mounts it to write; true makes it read-only. Mounted with
-duckdbSpatial.download false too, for a file put there by hand. */}}
+folder of the state volume: it stays through a pod restart. Only the
+duckdb-spatial step mounts it to write; true makes it read-only. Mounted with
+duckdbSpatial.download false too, for a file put there by hand. For dbtrail-0
+only, whose status-token step makes the folder first: a router pod can start
+before it, and Kubernetes would then make the folder as root. The router pods
+are given the same folder by its path on the state volume
+(BINTRAIL_DUCKDB_EXTENSION_DIR in server.yaml). */}}
 {{- define "dbtrail.spatialMount" -}}
 - {name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: dbtrail-duckdb{{ if . }}, readOnly: true{{ end }}}
 {{- end }}

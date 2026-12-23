@@ -318,7 +318,7 @@ helm template t "$chart" --set port.replicas=2,server.affinity=null,server.nodeS
 # or on this list.
 r=$(helm template t "$chart" --set port.replicas=2)
 for v in $(sed -n 's/^ *- name: \([A-Z][A-Z0-9_]*\)$/\1/p' <<<"$r" | sort -u); do
-  grep -q "^      $v: " "$compose" || [[ "$only_here BINTRAIL_ROUTER_DRAIN_TIMEOUT " == *" $v "* ]] || fail "$v is not in $compose"
+  grep -q "^      $v: " "$compose" || [[ "$only_here BINTRAIL_ROUTER_DRAIN_TIMEOUT BINTRAIL_DUCKDB_EXTENSION_DIR " == *" $v "* ]] || fail "$v is not in $compose"
 done
 helm lint --strict "$chart" --set port.replicas=2 >/dev/null || fail "port.replicas=2 does not lint"
 for f in small medium large; do
@@ -397,21 +397,36 @@ sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"; [ "$(cat "$tmp/vol/router-status
 printf '\n' > "$tmp/vol/router-status-token"; sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"
 [ "$(wc -c < "$tmp/vol/router-status-token" | tr -d ' ')" = 48 ] || fail "a status token file holding only a newline was kept: the router would refuse every reader forever"
 # DuckDB's spatial extension (#3714): one step of dbtrail-0 downloads it into a
-# folder of the state volume, which stays through a restart, and everything
-# that reads the copy sees that folder read-only, the router pods too. The step
-# mounts nothing else: not the logins, not the Secret. What its script does is
-# test/installer's (helm_spatial_3714_test.go).
+# folder of the state volume, which stays through a restart. dbtrail-0's web
+# interface and router see that folder read-only; the router pods are given its
+# path on the state volume and do not mount it, since they can start before
+# the step that makes it. The step mounts nothing else: not the logins, not the
+# Secret. What its script does is test/installer's (helm_spatial_3714_test.go).
 sprw="- {name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: dbtrail-duckdb}"
 spro="- {name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: dbtrail-duckdb, readOnly: true}"
 spatial() { # spatial <label> <steps wanted> <helm arguments...>
-  local label=$1 steps=$2 r sts c reader
+  local label=$1 steps=$2 r sts dep c first
   shift 2
   r=$(helm template t "$chart" "$@") || { fail "$label does not render"; return; }
   sts=$(doc "$r" StatefulSet t)
   count "$r" "- name: duckdb-spatial" "$steps"
   count "$r" "$sprw" "$steps"
-  count "$r" "$spro" 2
+  dep=$(doc "$r" Deployment t-router)
+  has "$(ctr "$sts" console)" "$spro"
+  if [ -n "$dep" ]; then
+    count "$r" "$spro" 1
+    hasnot "$dep" "subPath"
+    grep -A1 'name: BINTRAIL_DUCKDB_EXTENSION_DIR$' <<<"$(ctr "$dep" router)" | grep -qF 'value: "/var/lib/bintrail/dbtrail-duckdb"' || fail "$label: the router pods are not told where the spatial extension is"
+  else
+    count "$r" "$spro" 2
+    has "$(ctr "$sts" router)" "$spro"
+    hasnot "$r" "BINTRAIL_DUCKDB_EXTENSION_DIR"
+  fi
   count "$sts" "claimName: t-state" 1
+  # The first step makes the folder, before any container mounts it.
+  first=$(awk '/^      initContainers:$/ { on = 1; next } on && /^        - name: / { print $3; exit }' <<<"$sts")
+  [ "$first" = status-token ] || fail "$label: the first step is $first, not status-token, which makes the folder of the spatial extension"
+  has "$(ctr "$sts" status-token)" "mkdir -p /var/lib/bintrail/dbtrail-duckdb ||"
   c=$(ctr "$sts" duckdb-spatial)
   if [ "$steps" = 1 ]; then
     count "$c" "mountPath:" 1
@@ -424,14 +439,22 @@ spatial() { # spatial <label> <steps wanted> <helm arguments...>
     hasnot "$r" "SPATIAL_SHA_"
     hasnot "$r" "extensions.duckdb.org"
   fi
-  for reader in "$(ctr "$sts" console)" "$(ctr "$sts" router)$(ctr "$(doc "$r" Deployment t-router)" router)"; do
-    has "$reader" "$spro"
-  done
 }
 spatial default 1
 spatial replicas 1 --set port.replicas=2
 spatial "download false" 0 --set duckdbSpatial.download=false
 spatial "download false, replicas" 0 --set duckdbSpatial.download=false,port.replicas=1
+# status-token, run: it makes the folder with a token already there too, and one
+# that cannot be made (a file has its name) does not stop the pod.
+foldvol=$tmp/foldvol; mkdir -p "$foldvol"
+foldrun() { sh -c "${init//\/var\/lib\/bintrail/$foldvol}" 2>/dev/null; }
+foldrun || fail "the status-token step fails"
+[ -d "$foldvol/dbtrail-duckdb" ] || fail "the status-token step does not make the folder of the spatial extension"
+rmdir "$foldvol/dbtrail-duckdb"; foldrun || fail "the status-token step fails with a token there"
+[ -d "$foldvol/dbtrail-duckdb" ] || fail "with a token there, the status-token step does not make the folder of the spatial extension"
+rmdir "$foldvol/dbtrail-duckdb"; rm -f "$foldvol/router-status-token"; : > "$foldvol/dbtrail-duckdb"
+foldrun || fail "a folder that cannot be made stops the pod"
+[ -s "$foldvol/router-status-token" ] || fail "a folder that cannot be made leaves the pod without its status token"
 # The script reaches the pod as the file has it.
 got=$(ctr "$(doc "$all" StatefulSet t)" duckdb-spatial | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')
 [ "$got" = "$(cat "$chart/files/duckdb-spatial.sh")" ] || fail "the duckdb-spatial step does not run files/duckdb-spatial.sh as it is"

@@ -458,9 +458,9 @@ stop the drain. There is no `minAvailable`: with one pod each, a budget that
 kept one always up would stop every drain.
 
 <a id="duckdbs-spatial-extension"></a>
-**DuckDB's spatial extension.** The web interface's SQL page needs DuckDB's
-`spatial` extension for a statement that calls one of its `ST_` functions
-([Map functions](console.md#map-functions-on-the-sql-page)); nothing else does.
+**DuckDB's spatial extension.** The web interface's SQL page and the MCP `sql`
+tool need DuckDB's `spatial` extension for a statement that calls one of its
+`ST_` functions ([Map functions](console.md#map-functions-on-the-sql-page)).
 The image does not carry it. When `dbtrail-0` starts and the file is not on
 the state volume, its `duckdb-spatial` step downloads it from DuckDB's own
 repository, `https://extensions.duckdb.org` (27 to 29 MB, 73 to 81 MB once
@@ -474,9 +474,15 @@ kubectl -n dbtrail logs dbtrail-0 -c duckdb-spatial
 ```
 
 When the download fails, the pod starts without the extension and the next
-start tries again. Capture and the MySQL port wait for the step meanwhile: it
-took 15 seconds to give up where nothing answered, and it stops a slow
-download after 120. In a cluster with no way out to that address, turn it off:
+start tries again. A statement that needs it then fails with an error that says
+the extension could not be loaded, and the web interface's log
+(`kubectl -n dbtrail logs dbtrail-0 -c console`) says why, once an hour.
+
+Everything in `dbtrail-0` waits for the step: capture, the web interface and,
+with `port.replicas: 0`, the MySQL port. It took 15 seconds to give up where
+nothing answered, and it stops a slow download after 120. The router pods of
+`port.replicas` do not have this step, and keep the port open meanwhile. In a
+cluster with no way out to that address, turn it off:
 
 ```yaml
 duckdbSpatial:
@@ -507,6 +513,14 @@ kubectl -n dbtrail exec -i dbtrail-0 -- sh -c '
 
 DBTrail finds it with no restart. Do it again when an upgrade brings another
 DuckDB version.
+
+With the download on, the folder belongs to the step. At each start of the pod
+it checks the file's SHA-256 and removes what is not the build for the image's
+DuckDB, a file put there by hand for the next version included: put that one
+after the upgrade. The step is what checks the file, not the folder's
+permissions: the web interface mounts it read-only at `/var/lib/dbtrail-duckdb`,
+but runs as the same user and can write it through `/var/lib/bintrail`, the
+volume that also holds its logins.
 
 **A history store of your own** (MySQL 8.0 or newer). Nothing is then started
 for it. Make the Secret before the install:

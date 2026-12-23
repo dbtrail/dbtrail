@@ -93,7 +93,7 @@ state:
   storageClass: ""
 
 # DuckDB's spatial extension, for statements that call its ST_ functions on
-# the web interface's SQL page. It is not in the image: when dbtrail-0 starts
+# the web interface's SQL page or in the MCP sql tool. It is not in the image: when dbtrail-0 starts
 # and the file is not on the state volume, a step downloads it from DuckDB's
 # own repository, https://extensions.duckdb.org (about 28 MB, 80 MB unpacked),
 # and keeps it only when its SHA-256 is the one this chart has. A restart finds

@@ -115,6 +115,9 @@ type spatialEnv struct {
 	// chart's cap on the download, when not its own.
 	chart            bool
 	wgetSleep, limit string
+	missing          []string // programs the image does not have
+	base             string   // the chart's script asks this server, with the machine's own wget
+	stop             bool     // the script is sent TERM once wget was started
 	prep             func(vol string)
 }
 
@@ -215,9 +218,17 @@ exec ` + real + ` "$@"
 `
 	}
 	path := bin + ":/usr/bin:/bin"
-	if e.noWget {
+	if e.base != "" {
 		delete(stubs, "wget")
-		// The machine's own programs, all but wget.
+	}
+	if e.noWget {
+		e.missing = append(e.missing, "wget")
+	}
+	if len(e.missing) > 0 {
+		for _, m := range e.missing {
+			delete(stubs, m)
+		}
+		// The machine's own programs, all but those.
 		sys := filepath.Join(tmp, "sys")
 		mustDo(t, os.Mkdir(sys, 0o755))
 		for _, d := range []string{"/usr/bin", "/bin"} {
@@ -226,7 +237,7 @@ exec ` + real + ` "$@"
 				t.Fatal(err)
 			}
 			for _, en := range ents {
-				if en.Name() == "wget" {
+				if slices.Contains(e.missing, en.Name()) {
 					continue
 				}
 				if _, err := os.Lstat(filepath.Join(sys, en.Name())); err == nil {
@@ -258,6 +269,9 @@ exec ` + real + ` "$@"
 	if e.limit != "" {
 		script = replaceOnce(t, script, "limit=120", "limit="+e.limit)
 	}
+	if e.base != "" {
+		script = replaceOnce(t, script, "base=https://extensions.duckdb.org", "base="+e.base)
+	}
 	arch := e.arch
 	if arch == "" {
 		arch = "x86_64"
@@ -281,6 +295,9 @@ exec ` + real + ` "$@"
 	}
 	if e.chownBad {
 		cmd.Env = append(cmd.Env, "CHOWN_FAIL=1")
+	}
+	if e.stop {
+		return stopSpatial(t, cmd, vol, wgetLog)
 	}
 	out, err := cmd.CombinedOutput()
 	r := spatialRun{out: string(out), vol: vol, wgetLog: wgetLog}

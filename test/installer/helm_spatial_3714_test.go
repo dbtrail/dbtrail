@@ -3,11 +3,18 @@ package installer
 import (
 	"bytes"
 	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -21,6 +28,11 @@ import (
 const chartSpatialFile = "deploy/helm/dbtrail/files/duckdb-spatial.sh"
 
 const chartAgain = "It is tried again each time this pod starts. By hand, or with no internet: docs/kubernetes.md, DuckDB's spatial extension."
+
+const (
+	chartImage = "Run the image this chart comes with (image.repository and image.tag in your values change it)."
+	chartEmpty = "To empty it: kubectl exec dbtrail-0 -- sh -c 'rm -rf /var/lib/bintrail/dbtrail-duckdb/v*' (add -n and the namespace), then delete the pod so that it starts again."
+)
 
 func chartSpatialScript(t *testing.T) string {
 	t.Helper()
@@ -132,7 +144,7 @@ func TestChartSpatial_failuresNeverStopThePod(t *testing.T) {
 		{"no fingerprint for the version", spatialEnv{bindings: "v0.90910.0", body: gz, prep: put(t, "v9.9.10", raw)},
 			"this image's DBTrail links DuckDB v9.9.10, and this chart has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The chart of the release you run has it. What was there for v9.9.10 was removed, since it could not be checked. " + spatialRuns},
 		{"no DuckDB version", spatialEnv{noBind: true, body: gz},
-			`could not tell which DuckDB this image's DBTrail links (read: "")` + notAdded},
+			`could not tell which DuckDB this image's DBTrail links (read: "")` + notAdded + " " + chartImage},
 		{"no internet", spatialEnv{wgetExit: "4"},
 			"could not download " + url + " (wget's words are above; no way out of the cluster, or a connection cut short)" + notAdded + " " + chartAgain},
 		{"an HTTP error", spatialEnv{wgetExit: "8"},
@@ -145,8 +157,8 @@ func TestChartSpatial_failuresNeverStopThePod(t *testing.T) {
 			"the file at " + url + " is larger than 0 MB, which is not DuckDB's spatial extension, so it was not added. " + spatialRuns},
 		{"another machine", spatialEnv{arch: "riscv64", body: gz},
 			"DuckDB publishes no build of DuckDB's spatial extension for this machine (riscv64), so it was not added. " + spatialRuns},
-		{"no wget", spatialEnv{noWget: true, body: gz},
-			"this image has no wget, so DuckDB's spatial extension was not downloaded. " + spatialRuns},
+		{"too large once unpacked", spatialEnv{body: gzipped(t, make([]byte, 4<<20)), max: "1048576"},
+			url + " unpacks to more than 1 MB, which is not DuckDB's spatial extension, so it was not added. " + spatialRuns},
 		{"a folder it cannot write", spatialEnv{body: gz, failCmd: "mktemp"},
 			"could not write in %VOL%/v9.9.9/linux_amd64 (is the state volume full?)" + notAdded + " " + chartAgain},
 		{"the SHA-256 cannot be computed", spatialEnv{body: gz, failCmd: "sha256sum"},
@@ -175,8 +187,265 @@ func TestChartSpatial_failuresNeverStopThePod(t *testing.T) {
 func TestChartSpatial_aFileItCannotRemove(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, failCmd: "rm", failArg: "spatial.duckdb_extension", prep: put(t, fakeEngine, []byte("another"))})
-	if got, want := r.lastLine(t), spatialLast+"warning: could not remove the file in "+filepath.Join(r.vol, fakeEngine, "linux_amd64")+", which is not the build this chart has the SHA-256 of (the words are above). What "+r.vol+" already holds was left there unchecked, and the web interface could load it."; got != want || r.exit != 0 {
+	if got, want := r.lastLine(t), spatialLast+"warning: could not remove the file in "+filepath.Join(r.vol, fakeEngine, "linux_amd64")+", which is not the build this chart has the SHA-256 of (the words are above). What "+r.vol+" already holds was left there unchecked, and the web interface could load it. "+chartEmpty; got != want || r.exit != 0 {
 		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+	}
+}
+
+// The file is there and its SHA-256 cannot be computed: nothing says it is the
+// wrong one, so it stays, and the line does not say it is wrong.
+func TestChartSpatial_aFileItCannotCheckStays(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, failCmd: "sha256sum", prep: put(t, fakeEngine, raw)})
+	if got, want := r.lastLine(t), spatialLast+"warning: could not compute the SHA-256 of the file in "+filepath.Join(r.vol, fakeEngine, "linux_amd64")+" (the words are above), so it was left as it was. What "+r.vol+" already holds was left there unchecked, and the web interface could load it. "+chartEmpty; got != want || r.exit != 0 {
+		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+	}
+	if b, _ := os.ReadFile(extPath(r.vol, fakeEngine, "linux_amd64")); !bytes.Equal(b, raw) {
+		t.Error("the good file is gone")
+	}
+	if len(r.wgetCalls(t)) != 0 {
+		t.Error("it was downloaded again")
+	}
+}
+
+// An image without one of the programs the script needs is said as such, not
+// as a damaged download or a proxy's page.
+func TestChartSpatial_aProgramTheImageLacks(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	for _, prog := range []string{"wget", "timeout", "sha256sum", "gzip", "od", "find", "mktemp"} {
+		r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, missing: []string{prog}})
+		if got, want := r.lastLine(t), spatialLast+"warning: this image has no "+prog+", so DuckDB's spatial extension was not downloaded. "+spatialRuns+" "+chartImage; got != want || r.exit != 0 {
+			t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+		}
+	}
+	// With a file there, the line says so, without find too.
+	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, missing: []string{"find"}, prep: put(t, fakeEngine, raw)})
+	if got := r.lastLine(t); !strings.HasSuffix(got, " could load it. "+chartEmpty) {
+		t.Errorf("last line: %s", got)
+	}
+}
+
+// A folder user 999 cannot write in, for real: nothing in it, and a folder of
+// another DuckDB version in it.
+func TestChartSpatial_aReadOnlyFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	raw, gz := fakeExtension(t)
+	for name, prep := range map[string]func(string){"empty": func(string) {}, "another version": put(t, "v1.0.0", raw)} {
+		t.Run(name, func(t *testing.T) {
+			r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, prep: func(vol string) {
+				prep(vol)
+				mustDo(t, os.Chmod(vol, 0o555))
+				t.Cleanup(func() { os.Chmod(vol, 0o755) })
+			}})
+			if got, want := r.lastLine(t), spatialLast+"warning: could not make the folder "+r.vol+"/v9.9.9 (the words are above), so DuckDB's spatial extension was not added. "+spatialRuns+" "+chartAgain; got != want || r.exit != 0 {
+				t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+			}
+		})
+	}
+}
+
+// The script's own wget command, run by the machine's wget against a server
+// here: the other tests' wget is a stand-in that takes any option.
+func TestChartSpatial_aRealWget(t *testing.T) {
+	if _, err := exec.LookPath("wget"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("no wget here: this test must not be skipped in CI")
+		}
+		t.Skip("no wget here")
+	}
+	raw, gz := fakeExtension(t)
+	const path = "/v9.9.9/linux_amd64/spatial.duckdb_extension.gz"
+	cut := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+		w.Write(gz[:len(gz)/2])
+		panic(http.ErrAbortHandler)
+	}
+	for _, tc := range []struct {
+		name     string
+		serve    func(w http.ResponseWriter, r *http.Request, n int32)
+		want     string // %URL% is the file's
+		requests int32
+	}{
+		{"served", func(w http.ResponseWriter, _ *http.Request, _ int32) { w.Write(gz) }, "", 1},
+		{"redirected", func(w http.ResponseWriter, r *http.Request, _ int32) {
+			if r.URL.Path == path {
+				http.Redirect(w, r, "/elsewhere.gz", http.StatusFound)
+				return
+			}
+			w.Write(gz)
+		}, "", 2},
+		{"cut once", func(w http.ResponseWriter, _ *http.Request, n int32) {
+			if n == 1 {
+				cut(w)
+			}
+			w.Write(gz)
+		}, "", 2},
+		{"404", func(w http.ResponseWriter, r *http.Request, _ int32) { http.NotFound(w, r) },
+			"warning: DuckDB's extension repository answered %URL% with an error (wget's words are above), so DuckDB's spatial extension was not added. " + spatialRuns + " " + chartAgain, 1},
+		{"always cut", func(w http.ResponseWriter, _ *http.Request, _ int32) { cut(w) },
+			"warning: could not download %URL% (wget's words are above; no way out of the cluster, or a connection cut short), so DuckDB's spatial extension was not added. " + spatialRuns + " " + chartAgain, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tc.serve(w, r, n.Add(1)) }))
+			defer srv.Close()
+			r := runSpatial(t, sha(raw), spatialEnv{chart: true, base: srv.URL})
+			want := tc.want
+			if want == "" {
+				want = "DuckDB v9.9.9's build for linux_amd64 added, from " + srv.URL + ", checked against its SHA-256."
+			}
+			want = spatialLast + strings.ReplaceAll(want, "%URL%", srv.URL+path)
+			if got := r.lastLine(t); got != want || r.exit != 0 {
+				t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+			}
+			if b, _ := os.ReadFile(extPath(r.vol, fakeEngine, "linux_amd64")); bytes.Equal(b, raw) != (tc.want == "") {
+				t.Errorf("the extension in place: %d bytes", len(b))
+			}
+			if got := n.Load(); got != tc.requests {
+				t.Errorf("%d requests, want %d", got, tc.requests)
+			}
+			if l := volumeLeftovers(t, r.vol); len(l) != 0 {
+				t.Errorf("left behind: %v", l)
+			}
+		})
+	}
+	// A server that takes the connection and never answers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var taken atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			taken.Add(1)
+			defer c.Close()
+		}
+	}()
+	base := "http://" + ln.Addr().String()
+	r := runSpatial(t, sha(raw), spatialEnv{chart: true, base: base, limit: "3"})
+	if got, want := r.lastLine(t), spatialLast+"warning: the download of "+base+path+" was not done in 3 seconds, so DuckDB's spatial extension was not added. "+spatialRuns+" "+chartAgain; got != want || r.exit != 0 {
+		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+	}
+	if taken.Load() != 1 {
+		t.Errorf("%d connections, want 1", taken.Load())
+	}
+}
+
+// stopSpatial runs cmd, sends it TERM once wget was started, and returns how
+// it ended. The output goes to a file: what the script leaves running, which
+// in a container ends with it, would hold a pipe open.
+func stopSpatial(t *testing.T, cmd *exec.Cmd, vol, wgetLog string) spatialRun {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd.Stdout, cmd.Stderr = f, f
+	mustDo(t, cmd.Start())
+	for i := 0; ; i++ {
+		if _, err := os.Stat(wgetLog); err == nil {
+			break
+		}
+		if i == 200 {
+			cmd.Process.Kill()
+			t.Fatal("wget was not started in 10 seconds")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mustDo(t, cmd.Process.Signal(syscall.SIGTERM))
+	cmd.Wait()
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the step printed:\n%s", b)
+	return spatialRun{out: string(b), vol: vol, wgetLog: wgetLog, exit: cmd.ProcessState.ExitCode()}
+}
+
+// A pod deleted during the download does not wait for its end.
+func TestChartSpatial_aStoppedPodDoesNotWait(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	start := time.Now()
+	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, wgetSleep: "20", stop: true})
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("it took %s to stop", d)
+	}
+	if got, want := r.lastLine(t), spatialLast+"warning: this pod was stopped before the step was done. "+chartAgain; got != want || r.exit != 0 {
+		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+	}
+	if l := volumeLeftovers(t, r.vol); len(l) != 0 {
+		t.Errorf("left behind: %v", l)
+	}
+}
+
+// docs/kubernetes.md's commands for a file put there by hand name the newest
+// DuckDB the chart has a SHA-256 for, and the folder the chart mounts.
+func TestChartSpatial_theDocsCommands(t *testing.T) {
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(p)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	_, section, ok := strings.Cut(read("docs/kubernetes.md"), `<a id="duckdbs-spatial-extension"></a>`)
+	section, _, ok2 := strings.Cut(section, "\n**A history store of your own**")
+	if !ok || !ok2 {
+		t.Fatal("docs/kubernetes.md: the section on DuckDB's spatial extension is not where this test looks")
+	}
+	version := func(v string) []int {
+		var n []int
+		for _, p := range strings.Split(strings.TrimPrefix(v, "v"), ".") {
+			i, err := strconv.Atoi(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n = append(n, i)
+		}
+		return n
+	}
+	newest := "v0.0.0"
+	for k := range scriptFingerprints(t, chartSpatialScript(t), chartSpatialFile) {
+		if v, _, _ := strings.Cut(k, " "); slices.Compare(version(v), version(newest)) > 0 {
+			newest = v
+		}
+	}
+	found := regexp.MustCompile(`v\d+[._]\d+[._]\d+`).FindAllString(section, -1)
+	if len(found) < 4 {
+		t.Errorf("only %d DuckDB versions in the section: %v", len(found), found)
+	}
+	for _, v := range found {
+		if strings.ReplaceAll(v, "_", ".") != newest {
+			t.Errorf("docs/kubernetes.md says %s, and the newest DuckDB the chart has a SHA-256 for is %s", v, newest)
+		}
+	}
+	helpers := read("deploy/helm/dbtrail/templates/_helpers.tpl")
+	m := regexp.MustCompile(`- \{name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: ([a-z-]+)`).FindStringSubmatch(helpers)
+	state := regexp.MustCompile(`- \{name: state, mountPath: (/[a-z/]+)\}`).FindStringSubmatch(helpers)
+	if m == nil || state == nil {
+		t.Fatal("_helpers.tpl: no mount of the state volume, or none of the extension's folder")
+	}
+	folder := state[1] + "/" + m[1]
+	if want := "d=" + folder + "/" + newest + "/linux_amd64\n"; !strings.Contains(section, want) {
+		t.Errorf("docs/kubernetes.md does not write to %s", want)
+	}
+	// The same folder everywhere else it is written out.
+	for p, want := range map[string]string{
+		"deploy/helm/dbtrail/templates/_helpers.tpl": "mkdir -p " + folder + " ||",
+		"deploy/helm/dbtrail/templates/server.yaml":  `"BINTRAIL_DUCKDB_EXTENSION_DIR" "` + folder + `"`,
+		chartSpatialFile: "'rm -rf " + folder + "/v*'",
+	} {
+		if !strings.Contains(read(p), want) {
+			t.Errorf("%s does not have %s", p, want)
+		}
 	}
 }
 
