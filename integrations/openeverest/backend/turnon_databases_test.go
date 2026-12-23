@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -282,7 +285,7 @@ func TestTurnOnMySQLDatabases(t *testing.T) {
 	}
 	reads = withDatabases(h, "app", "Shop", "shop", "we`ird_%")
 	code, resp, body := h.turnOn(t, instanceQuery, "tok", pick("we`ird_%", "shop", "app", "shop"))
-	if code != 200 || !resp.Added || !resp.Started || reads.Load() != 1 {
+	if code != 200 || !resp.Added || !resp.Started || resp.ChoiceUnused || reads.Load() != 1 {
 		t.Fatalf("%d %s (%d reads)", code, body, reads.Load())
 	}
 	if got := c.bodies[0]["schemas"]; got != "app,shop,we`ird_%" {
@@ -399,5 +402,41 @@ func TestTurnOnPostgresPublishedName(t *testing.T) {
 func TestSlotNameFolds(t *testing.T) {
 	if slotName("Shop") != slotName("shop") || slotName("a-b") != slotName("a_b") {
 		t.Errorf("%s %s %s %s", slotName("Shop"), slotName("shop"), slotName("a-b"), slotName("a_b"))
+	}
+}
+
+// A saved list with a name the plugin cannot read, or only names it leaves
+// out: the card names it, gives no command, and the plugin logs one line.
+func TestStatusSavedSchemasUnread(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	for _, tc := range []struct{ saved, want string }{
+		{"app,a\x01b", `"a\x01b"`},
+		{"app," + strings.Repeat("s", 65), `"` + strings.Repeat("s", 65) + `"`},
+		{" information_schema , performance_schema", `"information_schema , performance_schema"`},
+		{"app, my shop", ""},
+		{" , ", ""},
+	} {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		c.servers = []map[string]any{{"id": "1", "name": "db.ns", "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc",
+			"source_port": "3306", "schemas": tc.saved}}
+		logged.Reset()
+		_, st, _ := h.status(t, instanceQuery, "tok")
+		sv := st.DBTrail.Server
+		if sv == nil || sv.SchemasUnread != tc.want {
+			t.Errorf("%q: %+v", tc.saved, sv)
+			continue
+		}
+		lines := strings.Count(logged.String(), "its saved list of databases holds")
+		if tc.want == "" {
+			if lines != 0 {
+				t.Errorf("%q: logged %s", tc.saved, logged.String())
+			}
+			continue
+		}
+		if sv.Schemas != nil || sv.SchemasCommand != "" || lines != 1 || !strings.Contains(logged.String(), "dbtrail server db.ns: its saved list of databases holds "+tc.want) {
+			t.Errorf("%q: %+v, logged %q", tc.saved, sv, logged.String())
+		}
 	}
 }

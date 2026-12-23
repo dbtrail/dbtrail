@@ -117,6 +117,10 @@ func TestRecordedSchemas(t *testing.T) {
 		{"we`ird,a b", []string{"we`ird", "a b"}, ""},
 		{"a\x01b", nil, "a\x01b"},
 		{strings.Repeat("s", 65), nil, strings.Repeat("s", 65)},
+		// 64 characters, 128 bytes: MySQL counts characters.
+		{strings.Repeat("é", 64), []string{strings.Repeat("é", 64)}, ""},
+		{strings.Repeat("é", 65), nil, strings.Repeat("é", 65)},
+		{"shop,a\xffb", nil, "a\xffb"},
 	} {
 		got, bad := recordedSchemas(c.in)
 		if !slices.Equal(got, c.want) || bad != c.bad {

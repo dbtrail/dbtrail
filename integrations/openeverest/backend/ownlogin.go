@@ -675,9 +675,18 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 		if err != nil {
 			return fail(http.StatusBadGateway, "%s", err.Error())
 		}
-		if saved, err := s.findSavedIn(servers, ref, t.provider, t.family, t.in, conn); err == nil && saved != nil && saved.SourceDatabase != "" {
-			db.Database = saved.SourceDatabase
+		saved, err := s.findSavedIn(servers, ref, t.provider, t.family, t.in, conn)
+		switch {
+		case err != nil:
+			return ownLoginPlan{}, none, err
+		case saved == nil:
+			return fail(http.StatusConflict, "DBTrail does not record this database yet: press Turn on DBTrail first")
+		case saved.SourceDatabase == "":
+			// Without it the session would go to postgres, and so would
+			// the grants, whatever DBTrail connects to.
+			return fail(http.StatusConflict, "DBTrail's server %s does not say which database it records, and OpenEverest publishes no database name, so the plugin does not know where to grant and changed nothing. Check the server in DBTrail, or upgrade DBTrail", saved.Name)
 		}
+		db.Database = saved.SourceDatabase
 	}
 	admin, err := s.openAdmin(ctx, db, encrypt, t.family)
 	if err != nil {

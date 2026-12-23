@@ -299,7 +299,11 @@ is added.
   list and gives the command that saves it with one more,
   `dbtrail server edit --schemas='<the list>,<database>' <server>`, to run in
   the DBTrail pod with the new name in place of `<database>` (the command
-  replaces the saved list). The list is also what DBTrail's own login gets its
+  replaces the saved list). When the saved list holds a name the plugin cannot
+  read as a database (a control character, longer than 64 characters, or only
+  `information_schema` and `performance_schema`), the tab names it, gives no
+  command, and says to look at the server in DBTrail. The list is also what
+  DBTrail's own login gets its
   grants on (see
   [DBTrail's login on a database](#dbtrails-login-on-a-database)). An instance
   with no database of its own yet gets no button: create one, and the tab
@@ -313,7 +317,8 @@ is added.
   then shows the server of that database as the one that records the
   instance, and reads its settings in that database; when DBTrail also has a
   server of `postgres` there, that one is. DBTrail's own login gets its
-  grants in that database and is checked there.
+  grants in that database and is checked there; when DBTrail's server does
+  not say which database it records, the button refuses and grants nothing.
 - A database is not offered, and the tab names it and says why, when DBTrail's
   list of databases cannot hold its name as it is: a comma, a line break, a
   control character such as a tab, or a space at the start or the end; a name

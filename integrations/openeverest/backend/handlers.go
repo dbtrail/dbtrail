@@ -119,6 +119,11 @@ type serverView struct {
 	RecordsEvery   bool     `json:"records_every,omitempty"`
 	Schemas        []string `json:"schemas,omitempty"`
 	SchemasCommand string   `json:"schemas_command,omitempty"`
+
+	// SchemasUnread is the name in the saved list the plugin cannot read as
+	// a database to record (or, when every name is one it leaves out, the
+	// list), quoted, so the card says so instead of nothing.
+	SchemasUnread string `json:"schemas_unread,omitempty"`
 }
 
 type dbtrailView struct {
@@ -581,7 +586,15 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	v.sourceDatabase = only.SourceDatabase
 	if family == familyMySQL {
 		v.Server.RecordsEvery = strings.TrimSpace(only.Schemas) == ""
-		v.Server.Schemas, _ = recordedSchemas(only.Schemas)
+		schemas, bad := recordedSchemas(only.Schemas)
+		v.Server.Schemas = schemas
+		if bad == "" && len(schemas) == 0 && strings.Trim(only.Schemas, " ,\r\n\t") != "" {
+			bad = strings.TrimSpace(only.Schemas)
+		}
+		if bad != "" {
+			v.Server.SchemasUnread = fmt.Sprintf("%q", bad)
+			log.Printf("dbtrail server %s: its saved list of databases holds %s, which the plugin cannot read as a database", only.Name, v.Server.SchemasUnread)
+		}
 		if len(v.Server.Schemas) > 0 {
 			v.Server.SchemasCommand = serverEdit(only.Name, "--schemas="+shellWord(strings.Join(v.Server.Schemas, ",")+",<database>"))
 		}

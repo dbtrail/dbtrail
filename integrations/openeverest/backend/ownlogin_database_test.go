@@ -117,3 +117,41 @@ func TestOwnLoginPostgresPrimaryChosenDatabase(t *testing.T) {
 		})
 	}
 }
+
+// No published database name: the first read of DBTrail's server decides
+// whether a session opens at all. A refusal there opens none, for the plan
+// and for the click.
+func TestOwnLoginPostgresNoSavedDatabase(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(oc *ownCore)
+		says  string
+	}{
+		{"two servers may record it", func(oc *ownCore) {
+			two := map[string]any{}
+			for k, v := range oc.servers[0] {
+				two[k] = v
+			}
+			two["id"], two["name"] = "srv2", "db2.ns"
+			oc.servers = append(oc.servers, two)
+		}, "more than one DBTrail server may record this database (db.ns, db2.ns), so the plugin changed nothing"},
+		{"not recorded", func(oc *ownCore) { oc.servers = nil }, "DBTrail does not record this database yet: press Turn on DBTrail first"},
+		{"no database saved", func(oc *ownCore) { oc.servers[0]["source_database"] = "" },
+			"DBTrail's server db.ns does not say which database it records, and OpenEverest publishes no database name, so the plugin does not know where to grant and changed nothing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, oc, fa := ownHarness(t, ownPercona)
+			delete(h.ev.conn, "database")
+			tc.setup(oc)
+			if code, _, body := h.ownPlan(t); code != http.StatusConflict || !strings.Contains(body, tc.says) {
+				t.Errorf("plan: %d %s", code, body)
+			}
+			if code, _, body := h.ownApply(t, `{"plan":"any"}`); code != http.StatusConflict || !strings.Contains(body, tc.says) {
+				t.Errorf("click: %d %s", code, body)
+			}
+			if seen := fa.seen(); len(seen) != 0 || len(fa.executed) != 0 || len(oc.logins) != 0 {
+				t.Errorf("a session was opened or something changed: %v, %d statements, %d logins", seen, len(fa.executed), len(oc.logins))
+			}
+		})
+	}
+}

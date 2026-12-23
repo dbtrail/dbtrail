@@ -28,6 +28,8 @@ export interface ServerState {
   records_every?: boolean;
   schemas?: string[];
   schemas_command?: string;
+  // The name in the saved list the plugin cannot read, quoted.
+  schemas_unread?: string;
 }
 
 export interface StatusResponse {
@@ -677,12 +679,18 @@ export const turnOnSent = (status: StatusResponse, chosen: string[]): string[] =
 };
 
 // recordedDatabasesText says which databases DBTrail records on a MySQL or
-// MariaDB server, and how one created later is added. null on PostgreSQL,
-// and when the plugin could not read the list.
+// MariaDB server, and how one created later is added, or that the saved
+// list holds a name the plugin cannot read. null on PostgreSQL.
 export const recordedDatabasesText = (family: string, server: ServerState): string | null => {
   if (family === 'postgres') return null;
   if (server.records_every) {
     return 'DBTrail records every database of this server, those created later too.';
+  }
+  if (server.schemas_unread) {
+    return (
+      `DBTrail's saved list of databases for this server holds a name the plugin cannot read as a database: ${server.schemas_unread}. ` +
+      'So this tab does not say which databases DBTrail records: look at the server in DBTrail.'
+    );
   }
   if (!server.schemas?.length) return null;
   return (

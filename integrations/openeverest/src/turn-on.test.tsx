@@ -642,6 +642,15 @@ describe('DBTrail card: the databases a MySQL server records', () => {
     expect(text).toContain("dbtrail server edit --schemas='app,my shop,<database>' db.ns");
   });
 
+  it('a saved name the plugin cannot read: named, and where to look', async () => {
+    const text = await card(with_({ schemas_unread: '"a\\x01b"' }));
+    console.log(`card, unread name: ${text}`);
+    expect(text).toContain(
+      'DBTrail\'s saved list of databases for this server holds a name the plugin cannot read as a database: "a\\x01b". So this tab does not say which databases DBTrail records: look at the server in DBTrail.',
+    );
+    expect(text).not.toContain('dbtrail server edit');
+  });
+
   it('no list: every database, those created later too', async () => {
     expect(await card(with_({ records_every: true }))).toContain('DBTrail records every database of this server, those created later too.');
   });
