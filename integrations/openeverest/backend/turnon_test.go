@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -863,10 +865,14 @@ func TestRegistrationClientRoutes(t *testing.T) {
 		t.Errorf("redirect: %v", err)
 	}
 	_, _ = c.start(context.Background(), "../a b/c", "")
-	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start"}; !slices.Equal(got, want) {
+	_, _ = c.sourceLogin(context.Background(), "../a b/c", "u", "pw-long-enough")
+	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start", "POST /api/servers/..%2Fa%20b%2Fc/source-login"}; !slices.Equal(got, want) {
 		t.Errorf("sent %v, want %v", got, want)
 	}
-	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 2 {
+	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 3 {
+		t.Errorf("an empty id was sent: %v", got)
+	}
+	if _, err := c.sourceLogin(context.Background(), "", "u", "pw-long-enough"); err == nil || len(got) != 3 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
 }
@@ -957,11 +963,30 @@ func TestStatusPortRefused(t *testing.T) {
 	}
 }
 
-// The deadline fits the server's WriteTimeout and the shutdown grace covers
-// it, inside Kubernetes' 30 seconds.
+// The deadline fits the server's WriteTimeout.
 func TestTurnOnDeadlineFits(t *testing.T) {
-	if turnOnDeadline >= writeTimeout || shutdownGrace <= turnOnDeadline || shutdownGrace >= 30*time.Second {
-		t.Errorf("deadline %s, write timeout %s, shutdown grace %s", turnOnDeadline, writeTimeout, shutdownGrace)
+	if turnOnDeadline >= writeTimeout {
+		t.Errorf("deadline %s, write timeout %s", turnOnDeadline, writeTimeout)
+	}
+}
+
+// The shutdown grace covers the longest click, and the chart's
+// terminationGracePeriodSeconds covers the shutdown grace.
+func TestShutdownGraceFits(t *testing.T) {
+	if shutdownGrace <= turnOnDeadline || shutdownGrace <= ownLoginDeadline {
+		t.Errorf("shutdown grace %s, turn on %s, own login %s", shutdownGrace, turnOnDeadline, ownLoginDeadline)
+	}
+	b, err := os.ReadFile("../chart/plugin-dbtrail/templates/deployment.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*terminationGracePeriodSeconds:\s*(\d+)\s*$`).FindAllSubmatch(b, -1)
+	if len(m) != 1 {
+		t.Fatalf("terminationGracePeriodSeconds set %d times in the chart", len(m))
+	}
+	n, _ := strconv.Atoi(string(m[0][1]))
+	if time.Duration(n)*time.Second <= shutdownGrace {
+		t.Errorf("terminationGracePeriodSeconds %d does not outlast the shutdown grace %s", n, shutdownGrace)
 	}
 }
 

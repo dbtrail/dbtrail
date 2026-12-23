@@ -53,6 +53,10 @@ spec:
       # token and calls DBTrail with the monitoring token (and, when set, the
       # history and registration tokens), nothing else.
       automountServiceAccountToken: false
+      # Longer than the plugin's own shutdown grace (shutdownGrace, 110s),
+      # which outlasts one click of "Create DBTrail's own login" (100s): a
+      # pod stopped mid-click lets it finish and give its answer.
+      terminationGracePeriodSeconds: 120
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

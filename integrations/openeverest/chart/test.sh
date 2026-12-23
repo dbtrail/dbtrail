@@ -60,6 +60,8 @@ for r in "$plain" "$all" "$own"; do
     if grep -qx "kind: $k" <<<"$r"; then fail "renders a $k"; fi
   done
   count "$r" "replicas: 1" 1
+  # Above the backend's shutdownGrace (110s; TestShutdownGraceFits reads it).
+  count "$r" "terminationGracePeriodSeconds: 120" 1
   # The Plugin object asks OpenEverest for reads only.
   verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$r" | sort -u | tr '\n' ' ')
   [ "$verbs" = "read read-connection " ] || fail "the Plugin's permissions are not read-only: $verbs"

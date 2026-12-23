@@ -413,6 +413,37 @@ func pgConfig(conn *connection, encrypt bool) (*pgx.ConnConfig, error) {
 	return cfg, nil
 }
 
+// pgSearchPath is the search_path of every session the plugin opens: the
+// system catalog, and temporary objects last. Nothing a user of the database
+// creates in a schema of its own can then stand in for a function, operator
+// or table the plugin's queries name, in a session that may be a
+// superuser's.
+const pgSearchPath = "pg_catalog, pg_temp"
+
+// pgConnect connects. Every PostgreSQL session of the plugin opens through
+// here, and every query of the plugin runs inside pgBegin's transaction.
+func pgConnect(ctx context.Context, cfg *pgx.ConnConfig) (*pgx.Conn, error) {
+	return pgx.ConnectConfig(ctx, cfg)
+}
+
+// pgBegin begins a transaction whose first statement pins search_path for
+// that transaction only. Not for the session: behind a pgBouncer in
+// transaction mode the session is a pool's, and a session setting would
+// stay on a server connection that the database's own clients use next. Not
+// as a startup parameter either, which a pgBouncer refuses unless it is told
+// to ignore it.
+func pgBegin(ctx context.Context, pg *pgx.Conn) (pgx.Tx, error) {
+	tx, err := pg.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, "SELECT pg_catalog.set_config('search_path', $1::pg_catalog.text, true)", pgSearchPath); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return nil, err
+	}
+	return tx, nil
+}
+
 // probePostgres reads the settings, whether the publication exists and how
 // many tables it has, and the tables in it without REPLICA IDENTITY FULL.
 // Read only.
@@ -424,7 +455,7 @@ func probePostgres(ctx context.Context, conn *connection, publication string, en
 	if err != nil {
 		return p, err
 	}
-	pg, err := pgx.ConnectConfig(ctx, cfg)
+	pg, err := pgConnect(ctx, cfg)
 	if err != nil {
 		return p, err
 	}
@@ -434,8 +465,14 @@ func probePostgres(ctx context.Context, conn *connection, publication string, en
 		_ = pg.Close(cctx)
 	}()
 
+	tx, err := pgBegin(ctx, pg)
+	if err != nil {
+		return p, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
+
 	p.vars = map[string]string{}
-	rows, err := pg.Query(ctx, "SELECT name, setting FROM pg_settings WHERE name = ANY($1)", pgSettings)
+	rows, err := tx.Query(ctx, "SELECT name, setting FROM pg_catalog.pg_settings WHERE name = ANY($1::pg_catalog.text[])", pgSettings)
 	if err != nil {
 		return p, err
 	}
@@ -452,22 +489,22 @@ func probePostgres(ctx context.Context, conn *connection, publication string, en
 		return p, err
 	}
 
-	if err := pg.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", publication).Scan(&p.pubExists); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = $1::pg_catalog.text)", publication).Scan(&p.pubExists); err != nil {
 		return p, err
 	}
 	if !p.pubExists {
 		return p, nil
 	}
-	if err := pg.QueryRow(ctx, "SELECT count(*) FROM pg_publication_tables WHERE pubname = $1", publication).Scan(&p.pubTables); err != nil {
+	if err := tx.QueryRow(ctx, "SELECT pg_catalog.count(*) FROM pg_catalog.pg_publication_tables WHERE pubname = $1::pg_catalog.text", publication).Scan(&p.pubTables); err != nil {
 		return p, err
 	}
 
-	rows, err = pg.Query(ctx, `
-SELECT format('%I.%I', pt.schemaname, pt.tablename)
-FROM pg_publication_tables pt
-JOIN pg_namespace n ON n.nspname = pt.schemaname
-JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
-WHERE pt.pubname = $1 AND c.relreplident <> 'f'
+	rows, err = tx.Query(ctx, `
+SELECT pg_catalog.format('%I.%I', pt.schemaname, pt.tablename)
+FROM pg_catalog.pg_publication_tables pt
+JOIN pg_catalog.pg_namespace n ON n.nspname = pt.schemaname
+JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
+WHERE pt.pubname = $1::pg_catalog.text AND c.relreplident <> 'f'
 ORDER BY 1`, publication)
 	if err != nil {
 		return p, err
