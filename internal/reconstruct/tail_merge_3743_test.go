@@ -203,7 +203,14 @@ func TestTailChain_mergedReadsAsTheWholeTail_3743(t *testing.T) {
 		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			c := newMergeChain(t, base)
-			id, merges := uint64(10), 0
+			id, merges := uint64(15), 0
+			// A first file with keys in it, some of which nothing changes
+			// again.
+			c.apply(t, []query.ResultRow{
+				tailEvent(11, event.EventUpdate, "1", "f1", 110), tailEvent(12, event.EventDelete, "2", "", 120),
+				tailEvent(13, event.EventInsert, "11", "f11", 130), tailEvent(14, event.EventInsert, "12", "f12", 140),
+				tailEvent(15, event.EventUpdate, "3", "f3", 150),
+			})
 			c.full(t)
 			for step := range 45 {
 				var page []query.ResultRow

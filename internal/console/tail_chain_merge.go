@@ -51,7 +51,7 @@ func (k *tailKeeper) noteSegment(e *tailEntry, path string, rows int64) {
 	}
 	kept := make(map[string]chainSegment, len(e.segs))
 	for _, p := range e.segs {
-		if s, ok := e.segHigh[p]; ok {
+		if s, ok := e.segInfo[p]; ok {
 			kept[p] = s
 		}
 	}
@@ -66,7 +66,7 @@ func (k *tailKeeper) noteSegment(e *tailEntry, path string, rows int64) {
 		}
 	}
 	kept[path] = chainSegment{high: high, rows: rows, lastID: tail.LastEventID()}
-	e.segHigh = kept
+	e.segInfo = kept
 	if len(e.segs) == 1 {
 		// A whole file: nothing is left from before a prune.
 		e.pgPruned = 0
@@ -94,19 +94,19 @@ func (k *tailKeeper) mergeNewest(e *tailEntry, path string) (bool, error) {
 		return false, nil
 	}
 	for _, p := range e.segs[e.pgPruned:] {
-		if _, known := e.segHigh[p]; !known {
+		if _, known := e.segInfo[p]; !known {
 			return false, nil
 		}
 	}
 	sizes := make([]int64, len(e.segs)-e.pgPruned)
 	for i, p := range e.segs[e.pgPruned:] {
-		sizes[i] = e.segHigh[p].rows
+		sizes[i] = e.segInfo[p].rows
 	}
 	first, rows := cheapestMerge(sizes)
 	from := e.pgPruned + first
 	var after uint64
 	if from > 0 {
-		s, known := e.segHigh[e.segs[from-1]]
+		s, known := e.segInfo[e.segs[from-1]]
 		if !known {
 			return false, nil
 		}
@@ -119,7 +119,7 @@ func (k *tailKeeper) mergeNewest(e *tailEntry, path string) (bool, error) {
 	k.rowsWritten += n
 	for _, p := range e.segs[from:] {
 		e.old = append(e.old, tailOldFile{p, k.now()})
-		delete(e.segHigh, p)
+		delete(e.segInfo, p)
 	}
 	// A new slice: the version a statement was handed keeps its own.
 	e.segs = append(slices.Clone(e.segs[:from]), path)

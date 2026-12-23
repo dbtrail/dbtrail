@@ -210,7 +210,8 @@ type tailEntry struct {
 	dirty     bool
 	used      time.Time
 	// segs is the newest version written, a chain of files oldest first: a
-	// whole tail, then the keys changed in each later write (#2495). None
+	// whole tail, then the keys changed in each later write (#2495) or in
+	// several of them, once merged (#3743). None
 	// before the first, or while the tail holds nothing. through is the
 	// instant it is indexed through, and throughID the id of the index's
 	// event it holds every event through (#2556; 0 = unknown).
@@ -226,9 +227,9 @@ type tailEntry struct {
 	// goes on only over that copy (a prune drops keys an older file still
 	// carries, reconstruct.Tail.WriteDelta).
 	fileCut string
-	// segHigh is what is remembered of each file of segs, for a tail that
+	// segInfo is what is remembered of each file of segs, for a tail that
 	// can merge its files (tail_chain_merge.go); nil for any other.
-	segHigh map[string]chainSegment
+	segInfo map[string]chainSegment
 	// pgFile is, for a PostgreSQL tail only, the identity (baseFileID) of the
 	// file it was built over; "" for any other tail, or when it could not be
 	// read (pg_run_cut.go, pgSameFloorStands). Not moved by a prune: a newer

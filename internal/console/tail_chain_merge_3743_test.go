@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -104,7 +105,7 @@ func TestTailKeeper_chainMergesItsNewestFiles_3743(t *testing.T) {
 		}
 		var sum int64
 		for _, p := range e.segs {
-			s, ok := e.segHigh[p]
+			s, ok := e.segInfo[p]
 			if !ok {
 				t.Fatalf("%s: nothing remembered of file %s", when, p)
 			}
@@ -153,6 +154,9 @@ func TestTailKeeper_chainMergesItsNewestFiles_3743(t *testing.T) {
 		got := settled(t, ctx, k, orders)
 		if err := statChain(t, got[ko], false); err != nil {
 			t.Error(err)
+		}
+		if names, _ := filepath.Glob(filepath.Join(k.dir, "*.parquet")); len(names) != len(got[ko].Paths) {
+			t.Errorf("%d files on disk for a chain of %d: %v", len(names), len(got[ko].Paths), names)
 		}
 	})
 
@@ -246,7 +250,16 @@ func TestTailKeeper_chainMergesItsNewestFiles_3743(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.writeErr = nil
+		was := chain(before[ko])
 		got := settled(t, ctx, k, orders)
+		// The version a statement was handed before the merge is still the
+		// files it was, and they are still there.
+		if chain(before[ko]) != was {
+			t.Fatalf("the merge changed a version handed out before it:\n%s\nwas\n%s", chain(before[ko]), was)
+		}
+		if err := statChain(t, before[ko], false); err != nil {
+			t.Fatal(err)
+		}
 		if len(got[ko].Paths) >= tailMaxSegments {
 			t.Fatalf("a chain of %d files after the merge", len(got[ko].Paths))
 		}

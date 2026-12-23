@@ -85,13 +85,13 @@ func (k *tailKeeper) pgPruneKeepingChain(e *tailEntry, t views.BaselineTable, cu
 	}
 	highs := make([]uint64, len(e.segs))
 	for i, p := range e.segs {
-		highs[i] = e.segHigh[p].high
+		highs[i] = e.segInfo[p].high
 	}
 	gone := reconstruct.PGChainFilesToRetire(highs, to.anchor.Pos)
 	for _, p := range e.segs[:gone] {
 		e.old = append(e.old, tailOldFile{p, k.now()})
-		e.segRows -= e.segHigh[p].rows
-		delete(e.segHigh, p)
+		e.segRows -= e.segInfo[p].rows
+		delete(e.segInfo, p)
 	}
 	// A new slice: the version a statement was handed keeps its own.
 	e.segs = append([]string(nil), e.segs[gone:]...)

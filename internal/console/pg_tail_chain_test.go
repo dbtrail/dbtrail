@@ -223,7 +223,7 @@ func TestPGTailChain_anEmptyFileDoesNotHoldTheChain(t *testing.T) {
 	e := k.tables[tailKey("public", "orders")]
 	e.segs = append(slices.Clip(e.segs), "empty.parquet")
 	k.noteSegment(e, "empty.parquet", 0)
-	if got := e.segHigh["empty.parquet"]; got.high == 0 || reconstruct.PGChainFilesToRetire([]uint64{got.high}, 0x500) != 1 {
+	if got := e.segInfo["empty.parquet"]; got.high == 0 || reconstruct.PGChainFilesToRetire([]uint64{got.high}, 0x500) != 1 {
 		t.Fatalf("an empty file is recorded as %+v over %s", got, cut.Path)
 	}
 }
@@ -283,7 +283,7 @@ func TestPGTailChain_eightFilesMergeTheNewest(t *testing.T) {
 	e := k.tables[key]
 	var sum int64
 	for _, p := range e.segs {
-		sum += e.segHigh[p].rows
+		sum += e.segInfo[p].rows
 	}
 	if sum != e.segRows {
 		t.Fatalf("the chain's rows are %d by file and %d in all", sum, e.segRows)
