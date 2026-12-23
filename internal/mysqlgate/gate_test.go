@@ -140,7 +140,7 @@ var sessions = []struct {
 	only []string // nil for the whole list
 }{
 	{"sql card", sqlsandbox.Session{}, nil},
-	{"mysql port", sqlsandbox.Session{MySQLClock: true}, nil},
+	{"mysql port", sqlsandbox.Session{MySQLClock: true, MySQLText: true}, nil},
 	{"select limit 2", sqlsandbox.Session{MySQLClock: true, SelectLimit: 2}, []string{
 		"SELECT * FROM items ORDER BY id",
 		"SELECT id FROM items ORDER BY id LIMIT 4",

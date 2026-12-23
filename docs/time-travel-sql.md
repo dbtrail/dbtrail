@@ -579,9 +579,13 @@ What to know before relying on it:
   listing (`SHOW TABLES`, `DESCRIBE`) takes neither a `LIMIT` nor the select
   limit, so its error points at `information_schema`, which does. (Under
   Engine Routing a result past the cap is not an error: MySQL answers that
-  statement instead.) A cell longer than the cell cap (1 MiB) is cut and
+  statement instead.) A text cell longer than the cell cap (1 MiB) is cut and
   marked, and raises a warning the client counts; `SHOW WARNINGS` reports
-  it. The console's SQL card keeps its own behaviour: it returns the first
+  it. A binary value longer than the cap is not returned cut, since nothing
+  in its bytes could say so: the statement fails with error 1104, which says
+  how many values were too long. (Under Engine Routing MySQL answers either
+  statement instead, unless the statement asks for the copy with a hint.) A binary value counts for a third more than its bytes
+  toward the size of a result. The console's SQL card keeps its own behaviour: it returns the first
   rows up to the cap and says on the page that there were more.
 - **The copy has to be on local disk**, as for the SQL card. A server whose
   snapshots `watch` writes keeps them in its local folder. For a server whose
@@ -608,7 +612,15 @@ What to know before relying on it:
   `DECIMAL(p,s)` as `DECIMAL`, `HUGEINT` (what `SUM` of whole numbers
   returns) as a `DECIMAL` with no fraction, as MySQL types that `SUM`,
   `TIMESTAMP` as `DATETIME`, `BOOLEAN` as 1/0, a `LIST`/`STRUCT` as JSON
-  text, `MAP`/`UUID`/`INTERVAL` as text). A date and time is declared with
+  text, `MAP`/`UUID`/`INTERVAL` as text). A table's `BLOB`, `BINARY`,
+  `VARBINARY`, `BIT` or spatial column, which the copy holds as bytes,
+  arrives as a `LONGBLOB` in the binary character set and each value is its
+  bytes, so a connector returns `bytes` (or `byte[]`) in every row (#3733).
+  MySQL declares such a column by its own type (`GEOMETRY`, `BIT`,
+  `VARBINARY`) and sends the same bytes for a `BLOB`, a `VARBINARY` and a
+  spatial column. Inside a list or a struct, which the port sends as JSON
+  text, a binary value is still its text when the bytes are valid UTF-8 and
+  `0x` and hexadecimal when they are not. A date and time is declared with
   the fractional seconds MySQL declares and printed with exactly that many
   (a `DATETIME` with none, `12:00:00.120` in a `DATETIME(3)`), and a
   `TIMESTAMP` column as a `TIMESTAMP`, wherever the copy can tell them from
