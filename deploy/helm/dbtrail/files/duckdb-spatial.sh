@@ -97,7 +97,7 @@ file=$dir/spatial.duckdb_extension
 for d in "$top/$v" "$dir"; do
   [ -d "$d" ] || { rm -f "${d:?}" && mkdir "$d"; } || {
     [ -w "${d%/*}" ] ||
-      no "user 999, which this step runs as, cannot write in the folder ${d%/*} (the words are above), so DuckDB's spatial extension was not added." "Every start ends the same way until it can: on the state volume that is the folder dbtrail-duckdb; give it to user 999 (chown -R 999), then delete the pod."
+      no "user 999, which this step runs as, cannot write in the folder ${d%/*} (the words are above), so DuckDB's spatial extension was not added." "Every start ends the same way until it can: on the state volume that is the folder dbtrail-duckdb; give it to user 999, then delete the pod."
     no "could not make the folder $d (the words are above), so DuckDB's spatial extension was not added." "$again"
   }
 done

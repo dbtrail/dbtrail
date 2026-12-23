@@ -308,7 +308,7 @@ func TestChartSpatial_aReadOnlyFolder(t *testing.T) {
 				mustDo(t, os.Chmod(vol, 0o555))
 				t.Cleanup(func() { os.Chmod(vol, 0o755) })
 			}})
-			if got, want := r.lastLine(t), spatialLast+"warning: user 999, which this step runs as, cannot write in the folder "+r.vol+" (the words are above), so DuckDB's spatial extension was not added. "+spatialRuns+" Every start ends the same way until it can: on the state volume that is the folder dbtrail-duckdb; give it to user 999 (chown -R 999), then delete the pod."; got != want || r.exit != 0 {
+			if got, want := r.lastLine(t), spatialLast+"warning: user 999, which this step runs as, cannot write in the folder "+r.vol+" (the words are above), so DuckDB's spatial extension was not added. "+spatialRuns+" Every start ends the same way until it can: on the state volume that is the folder dbtrail-duckdb; give it to user 999, then delete the pod."; got != want || r.exit != 0 {
 				t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
 			}
 		})
@@ -536,7 +536,7 @@ func TestChartSpatial_theDocsCommands(t *testing.T) {
 	// The same folder everywhere else it is written out.
 	for p, want := range map[string]string{
 		// A change to one of these files alone runs this test.
-		".github/workflows/ci.yml": "              - 'deploy/helm/dbtrail/templates/**'\n              - 'docs/kubernetes.md'\n",
+		".github/workflows/ci.yml":                   "              - 'deploy/helm/dbtrail/templates/**'\n              - 'docs/kubernetes.md'\n",
 		"deploy/helm/dbtrail/templates/_helpers.tpl": "mkdir -p " + folder + " ||",
 		"deploy/helm/dbtrail/templates/server.yaml":  `"BINTRAIL_DUCKDB_EXTENSION_DIR" "` + folder + `"`,
 		chartSpatialFile: "'rm -rf " + folder + "/v*'",
