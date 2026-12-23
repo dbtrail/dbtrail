@@ -10663,6 +10663,14 @@ function newTablesNote(run, snap) {
           actions = [Object.assign({ primary: true }, READ), { label: "Later", run: "dismiss" }];
           break;
         }
+        // An update the schedule started between runs for a change of a
+        // table's columns (#3750): nothing to fix, the next run decides.
+        if (/the next scheduled run decides/.test(why)) {
+          next = "This update was started between scheduled runs for a change of a table's columns, so it took no full snapshot. The next scheduled run takes one that includes " +
+            (one ? "it" : "them") + ". To include " + (one ? "it" : "them") + " sooner, read the database now.";
+          actions = [Object.assign({ primary: true }, READ), { label: "Later", run: "dismiss" }];
+          break;
+        }
         next = "A full snapshot cannot start from here" + (why ? ": " + why.replace(/[.\s]+$/, "") : "") + ". Until that is fixed, " +
           they.toLowerCase() + " will not join the copy on " + (one ? "its" : "their") + " own. Fix it, or take a full snapshot with the bintrail command line.";
         actions = [{ label: "OK", primary: true, run: "dismiss" }];
