@@ -2754,10 +2754,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 		if !errors.Is(err, metadata.ErrFKCascadesFound) {
 			return err // genuine query/connection failure: abort as before
 		}
-		slog.Warn("source has foreign keys that cascade; streaming proceeds. The server changes "+
-			"their child rows itself, and MariaDB and MySQL before 9.6 do not write those "+
-			"changes to the binary log, so plain `bintrail recover` does not fix the child "+
-			"rows. Undo a parent delete or key change with `bintrail recover-cascade`.",
+		slog.Warn("source has foreign keys that cascade; streaming proceeds. "+fkCascadeConsequence,
 			"detail", err.Error())
 	} else {
 		fmt.Println("Source: no FK cascades \u2713")
@@ -3667,6 +3664,9 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// unreachable, index write error, nothing valid left to capture) still
 	// abort exactly as described above.
 	schemas := cfg.Deps.ParseSchemaList(cfg.Schemas)
+	// The cascading foreign keys capture last recorded, so a DDL that adds
+	// one is said when it is captured, not only at the next start (#3757).
+	cascades := newCascadeWatch(indexDB, schemas, metadata.CascadeConstraintsInIndex)
 	sp.SetSyncDDLHook(func(ev parser.Event) error {
 		if ev.DDLType == parser.DDLTruncateTable {
 			slog.Info("DDL detected (no snapshot needed)",
@@ -3710,6 +3710,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 			"snapshot_id", stats.SnapshotID,
 			"tables", stats.TableCount,
 			"columns", stats.ColumnCount)
+		cascades.check(ev)
 
 		if err := cfg.Deps.InsertSchemaChange(indexDB, ev, snapID); err != nil {
 			slog.Warn("failed to record schema change", "error", err)

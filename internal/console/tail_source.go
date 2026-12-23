@@ -156,14 +156,6 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 	if _, why := x.startCut(t); why != "" {
 		return nil, why, nil
 	}
-	// A cascading key the footer read below may not hold (#3757).
-	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
-	if err != nil {
-		return nil, "", err
-	}
-	if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
-		return nil, why, nil
-	}
 	md, err := x.s.copyCuts.footer(t.Path)
 	if err != nil {
 		return nil, fmt.Sprintf("the snapshot file of %s could not be read: %v", name, err), nil
@@ -187,6 +179,15 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 			return nil, r.Reason, nil
 		}
 		return nil, "", err
+	}
+	// A cascading key the footer may not hold (#3757): capture's record of
+	// the source's foreign keys. Last, once every other rule passed.
+	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
+	if err != nil {
+		return nil, "", err
+	}
+	if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
+		return nil, why, nil
 	}
 	// Of two changes of one key the tail keeps the one indexed last, also
 	// when Fill reads its window by position (a full read's file, an older
