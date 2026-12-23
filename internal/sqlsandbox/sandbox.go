@@ -259,6 +259,12 @@ type Session struct {
 	// does, a routed statement is declined (StrictStar) and one on the port
 	// without routing is answered with a warning that says so. The SQL card
 	// shows the copy's own values and leaves it off.
+	//
+	// It also asks for the bytes of a binary column (BinaryType) in one
+	// form, base64 in every row, which the port turns back into the bytes
+	// MySQL sends (#3733). Without it such a cell is its text when the
+	// bytes are valid UTF-8 and "0x" and hexadecimal otherwise, which reads
+	// well on a page and cannot be told apart by a program.
 	MySQLText bool
 	// SelectLimit is MySQL's sql_select_limit: the most rows a SELECT with no
 	// LIMIT of its own returns. Zero is no limit. It never raises the cap:
@@ -553,7 +559,8 @@ type DateScale struct {
 // a LIST and map[string]any for a STRUCT or JSON. Dates are "2006-01-02",
 // timestamps RFC 3339 in UTC, HUGEINT and DECIMAL are text (a DECIMAL with
 // exactly its scale: "10.00" for a DECIMAL(10,2)), a BLOB is its
-// text when valid UTF-8 and "0x.." otherwise, NaN and infinities are text.
+// text when valid UTF-8 and "0x.." otherwise (always base64 under
+// Session.MySQLText), NaN and infinities are text.
 // A text cell longer than MaxCellBytes is cut and ends with a marker;
 // TruncatedCells counts them.
 type Result struct {
@@ -561,6 +568,11 @@ type Result struct {
 	Rows           [][]any  `json:"rows"`
 	Truncated      bool     `json:"truncated"`
 	TruncatedCells int      `json:"truncated_cells"`
+	// TruncatedBinary is how many of the TruncatedCells are binary cells
+	// sent as base64 (Session.MySQLText): each is its first MaxCellBytes
+	// bytes with no marker, which reads as a whole value, so the caller
+	// must not return the answer as it is.
+	TruncatedBinary int `json:"truncated_binary,omitempty"`
 	// CutByCells: Truncated at Session.MaxCells, not at MaxRows.
 	CutByCells bool          `json:"cut_by_cells,omitempty"`
 	Elapsed    time.Duration `json:"elapsed_ns"`
@@ -1998,7 +2010,7 @@ func marshalJob(job Job, limits Limits, spill spillSpec, spool string, more bool
 	}
 	return json.Marshal(wireJob{
 		CopyDirs: allowedDirs(job.CopyDirs), ViewsSQL: viewsSQL, AskViews: asking, SQL: job.SQL, NoFileReaders: job.NoFileReaders, Schema: job.Schema,
-		TimeZone: job.Session.TimeZone, MySQLClock: job.Session.MySQLClock, SelectLimit: job.Session.SelectLimit, KeepJoinOrder: job.Session.KeepJoinOrder, PostgresRules: job.Session.PostgresRules, PostgresNames: job.Session.PostgresNames,
+		TimeZone: job.Session.TimeZone, MySQLClock: job.Session.MySQLClock, BinaryBase64: job.Session.MySQLText, SelectLimit: job.Session.SelectLimit, KeepJoinOrder: job.Session.KeepJoinOrder, PostgresRules: job.Session.PostgresRules, PostgresNames: job.Session.PostgresNames,
 		MaxCells: job.Session.MaxCells, CellsFloorRows: job.Session.CellsFloorRows,
 		JoinNDV: job.Session.joinNDV(), SkipCommonSubplan: job.Session.SkipCommonSubplan, TryConnectedJoinOrder: job.Session.TryConnectedJoinOrder, JoinOrderByShape: job.Session.JoinOrderByShape,
 		ImpliedInFilters: job.Session.ImpliedInFilters, Threads: limits.Threads, MemoryLimit: limits.MemoryLimit, MaxRows: limits.MaxRows,
@@ -2339,7 +2351,7 @@ func (r *Runner) run(ctx context.Context, w *worker, began time.Time, in []byte,
 		}
 	}
 	res := Result{Columns: out.Columns, Rows: out.Rows, Truncated: out.Truncated, CutByCells: out.CutByCells,
-		TruncatedCells: out.TruncatedCells, Elapsed: time.Duration(out.ElapsedNS),
+		TruncatedCells: out.TruncatedCells, TruncatedBinary: out.TruncatedBinary, Elapsed: time.Duration(out.ElapsedNS),
 		JoinOrderWritten: out.JoinOrder == joinOrderWritten, JoinCheckSkipped: out.JoinCheckSkipped,
 		Phases: Phases{
 			Open: time.Duration(out.OpenNS), Lockdown: time.Duration(out.LockdownNS),
