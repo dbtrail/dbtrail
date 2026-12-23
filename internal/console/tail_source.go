@@ -153,7 +153,8 @@ func (x *indexTailSource) snapshotUnanchored(t views.BaselineTable) bool {
 // published rows by a part of it).
 func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tailTable, string, error) {
 	name := t.Schema + "." + t.Table
-	if _, why := x.startCut(t); why != "" {
+	cut, why := x.startCut(t)
+	if why != "" {
 		return nil, why, nil
 	}
 	md, err := x.s.copyCuts.footer(t.Path)
@@ -179,6 +180,15 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 			return nil, r.Reason, nil
 		}
 		return nil, "", err
+	}
+	// A cascading key the footer may not hold (#3757): capture's record of
+	// the source's foreign keys. Last, once every other rule passed.
+	cascades, cascadesKnown, err := cascadeRecord(ctx, x.b.db, cut.sourceRead)
+	if err != nil {
+		return nil, "", err
+	}
+	if why := cascadeRefusal(cascades, cascadesKnown, t.Schema, t.Table, cut.sourceRead); why != "" {
+		return nil, why, nil
 	}
 	// Of two changes of one key the tail keeps the one indexed last, also
 	// when Fill reads its window by position (a full read's file, an older
@@ -564,12 +574,31 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err != nil {
 		return nil, fmt.Errorf("read the schema changes: %w", err)
 	}
+	// One read of capture's foreign keys for every table followed (#3757):
+	// this runs under the keeper's lock, so never one read per table.
+	reads := make([]time.Time, 0, len(cuts))
+	for i := range cuts {
+		if cuts[i].refusal == "" {
+			reads = append(reads, cuts[i].sourceRead)
+		}
+	}
+	cascades, cascadesKnown, err := cascadeRecord(ctx, x.b.db, reads...)
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]string{}
 	for i, t := range tables {
 		if cuts[i].refusal != "" {
 			continue
 		}
 		key := tailKey(t.Schema, t.Table)
+		// The check Start makes (#3757), again here: a schema change since
+		// the cut already breaks a tail below, and this one holds for a key
+		// recorded before the cut and after the copy's last read.
+		if why := cascadeRefusal(cascades, cascadesKnown, t.Schema, t.Table, cuts[i].sourceRead); why != "" {
+			out[key] = why
+			continue
+		}
 		switch {
 		case !complete:
 			out[key] = "too many schema changes since the snapshot to check each one"
