@@ -474,9 +474,9 @@ kubectl -n dbtrail logs dbtrail-0 -c duckdb-spatial
 ```
 
 When the download fails, the pod starts without the extension and the next
-start tries again. The step gives up after 120 seconds, or a few seconds after
-a connection that gets no answer; capture and the MySQL port wait for it
-meanwhile. In a cluster with no way out to that address, turn it off:
+start tries again. Capture and the MySQL port wait for the step meanwhile: it
+took 15 seconds to give up where nothing answered, and it stops a slow
+download after 120. In a cluster with no way out to that address, turn it off:
 
 ```yaml
 duckdbSpatial:
