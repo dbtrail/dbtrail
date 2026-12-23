@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,13 +38,14 @@ func TestEarlyUpdateDue_3737(t *testing.T) {
 }
 
 // swapIndexMark stands in for the index: every read answers events and is
-// counted.
-func swapIndexMark(t *testing.T, events uint64, err error) *int {
+// counted. An update that starts reads the index too, from its own
+// goroutine, so the count says something only where none starts.
+func swapIndexMark(t *testing.T, events uint64, err error) *atomic.Int64 {
 	t.Helper()
-	reads := new(int)
+	reads := new(atomic.Int64)
 	old := readIndexMark
 	readIndexMark = func(context.Context, string) (indexMark, error) {
-		*reads++
+		reads.Add(1)
 		return indexMark{events: events}, err
 	}
 	t.Cleanup(func() { readIndexMark = old })
@@ -74,8 +76,8 @@ func TestChangesEarly_notLookedAt_3737(t *testing.T) {
 	if (console.ServerEntry{SQLMode: "fast"}).SQLFreshOn() {
 		t.Fatal(`SQLMode "fast" is not what the registry saves for Fast: the case above tests nothing`)
 	}
-	if *reads != 0 {
-		t.Fatalf("the index was read %d times for servers that are not looked at", *reads)
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("the index was read %d times for servers that are not looked at", n)
 	}
 }
 
@@ -101,23 +103,17 @@ func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.
 // snapshot starts nothing, whatever became of the first.
 func TestChangesEarly_startsOncePerSnapshot_3737(t *testing.T) {
 	b, _, e, now := earlyFixture(t)
-	reads := swapIndexMark(t, 100+earlyUpdateChanges, nil)
+	swapIndexMark(t, 100+earlyUpdateChanges, nil)
 	b.tick(context.Background(), now)
 	st := b.ScheduleState(e.ID)
 	if st.LastMethod != console.BackupMethodRefresh || !strings.Contains(st.LastUpdateWhy, "many changes were recorded") {
 		t.Fatalf("no early update started: method %q, why %q", st.LastMethod, st.LastUpdateWhy)
-	}
-	if *reads != 1 {
-		t.Fatalf("the index was read %d times, want 1", *reads)
 	}
 	first := waitTerminal(t, b, e.ID).LastStartedAt
 	b.tick(context.Background(), now.Add(30*time.Second))
 	b.watchers.Wait()
 	if got := b.ScheduleState(e.ID).LastStartedAt; got != first {
 		t.Fatalf("a second early update started over the same snapshot: %q after %q", got, first)
-	}
-	if *reads != 1 {
-		t.Fatalf("the index was read again (%d) for a snapshot already updated early", *reads)
 	}
 }
 
@@ -138,8 +134,8 @@ func TestChangesEarly_notEnoughOrUnreadable_3737(t *testing.T) {
 			if st := b.ScheduleState(e.ID); st.LastStartedAt != "" {
 				t.Fatalf("an update started: %+v", st)
 			}
-			if *reads != 1 {
-				t.Fatalf("the index was read %d times, want 1", *reads)
+			if n := reads.Load(); n != 1 {
+				t.Fatalf("the index was read %d times, want 1", n)
 			}
 		})
 	}
@@ -174,8 +170,8 @@ func TestChangesEarly_leftToTheSlot_3737(t *testing.T) {
 			if st := b.ScheduleState(e.ID); st.LastStartedAt != "" {
 				t.Fatalf("an update started: %+v", st)
 			}
-			if *reads != 0 {
-				t.Fatalf("the index was read %d times", *reads)
+			if n := reads.Load(); n != 0 {
+				t.Fatalf("the index was read %d times", n)
 			}
 		})
 	}
