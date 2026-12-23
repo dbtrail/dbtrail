@@ -2314,9 +2314,6 @@ func binaryCellBytes(v any) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBinaryCell, err)
 	}
-	if b == nil {
-		b = []byte{}
-	}
 	return b, nil
 }
 

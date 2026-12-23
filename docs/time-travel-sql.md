@@ -584,7 +584,7 @@ What to know before relying on it:
   it. A binary value longer than the cap is not returned cut, since nothing
   in its bytes could say so: the statement fails with error 1104, which says
   how many values were too long. (Under Engine Routing MySQL answers either
-  statement instead.) A binary value counts for a third more than its bytes
+  statement instead, unless the statement asks for the copy with a hint.) A binary value counts for a third more than its bytes
   toward the size of a result. The console's SQL card keeps its own behaviour: it returns the first
   rows up to the cap and says on the page that there were more.
 - **The copy has to be on local disk**, as for the SQL card. A server whose

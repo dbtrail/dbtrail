@@ -26,7 +26,7 @@ func TestBinaryType(t *testing.T) {
 // each back into the bytes. Before, a cell of valid UTF-8 was that text and
 // the next one hexadecimal, which no reader can tell apart. Text, a UUID and a nested value stay as they were, and so does
 // every cell without the session.
-func TestRun_binaryColumnsAreHexForTheMySQLPort(t *testing.T) {
+func TestRun_binaryColumnsAreBase64ForTheMySQLPort(t *testing.T) {
 	f := newCopyFixture(t)
 	r := newTestRunner(t, testLimits())
 	const stmt = `SELECT 'abc'::BLOB AS text_bytes, '\xFF\x00\x01'::BLOB AS raw, ''::BLOB AS empty, NULL::BLOB AS missing,
@@ -68,9 +68,10 @@ func TestRun_binaryColumnsAreHexForTheMySQLPort(t *testing.T) {
 	}
 }
 
-// The cap of a cell counts the bytes, not their hexadecimal, so a binary
-// value is cut at the same size as a text one; the cut is counted and no
-// marker is added, which would read as bytes of the value.
+// The cap of a cell counts the bytes, not their base64, so a binary value
+// is cut at the same size as a text one; the cut is counted, apart from a
+// text cell's, and no marker is added, which would read as bytes of the
+// value.
 func TestRenderer_binaryCellCap(t *testing.T) {
 	rd := renderer{base64Binary: true}
 	size := base64.StdEncoding.EncodedLen(MaxCellBytes)
@@ -88,8 +89,8 @@ func TestRenderer_binaryCellCap(t *testing.T) {
 	if got := rd.column("abc", "BLOB"); got != "YWJj" {
 		t.Errorf("a BLOB handed over as text = %#v, want its bytes in base64", got)
 	}
-	if got := rd.column(int64(1), "BLOB"); got != int64(1) {
-		t.Errorf("a BLOB handed over as a number = %#v, want it as it is, for the port to refuse", got)
+	if got := rd.column(int64(1), "BLOB"); got != false {
+		t.Errorf("a BLOB handed over as a number = %#v, want a cell that is no text, for the port to refuse", got)
 	}
 	if got := rd.column([]byte("abc"), "VARCHAR"); got != "abc" {
 		t.Errorf("bytes of a text column = %#v, want the text", got)

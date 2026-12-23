@@ -1561,8 +1561,9 @@ func (r *renderer) column(v any, typ string) any {
 		b = []byte(x)
 	default:
 		// The driver hands a BLOB and a GEOMETRY over as bytes. Anything
-		// else is rendered as before, and the port refuses the cell.
-		return r.cell(v, typ)
+		// else has no bytes to send: the cell is one the port refuses
+		// (no text, which could read as base64).
+		return false
 	}
 	if len(b) > MaxCellBytes {
 		b = b[:MaxCellBytes]
