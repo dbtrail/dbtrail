@@ -1006,7 +1006,7 @@ func EnsureSchema(db *sql.DB) error {
 		// same reasons; the snapshot writer retries it.
 		metadata.MigrateFKConstraintsNamesBestEffort(context.Background(), db)
 	}
-	// The definition capture reads at an ALTER TABLE (#3757): a snapshot
+	// The definition capture reads at an ALTER TABLE or a RENAME TABLE (#3757): a snapshot
 	// update stores it, so a copy's CREATE TABLE follows an ALTER that
 	// changes no column (an index, a default, a foreign key). NULL on every
 	// row written before, and on rows of statements it is not read for.
@@ -1016,7 +1016,7 @@ func EnsureSchema(db *sql.DB) error {
 	}
 	if hasChanges {
 		for _, c := range []struct{ name, ddl string }{
-			{"table_definition", `ALTER TABLE schema_changes ADD COLUMN table_definition MEDIUMTEXT DEFAULT NULL COMMENT 'SHOW CREATE TABLE read when capture read this ALTER TABLE (#3757); NULL when not read' AFTER snapshot_id`},
+			{"table_definition", `ALTER TABLE schema_changes ADD COLUMN table_definition MEDIUMTEXT DEFAULT NULL COMMENT 'SHOW CREATE TABLE read when capture read this ALTER TABLE or RENAME TABLE (#3757); NULL when not read' AFTER snapshot_id`},
 			{"definition_read_file", `ALTER TABLE schema_changes ADD COLUMN definition_read_file VARCHAR(255) DEFAULT NULL COMMENT 'source binlog file current right after table_definition was read' AFTER table_definition`},
 			{"definition_read_pos", `ALTER TABLE schema_changes ADD COLUMN definition_read_pos BIGINT UNSIGNED DEFAULT NULL COMMENT 'source binlog position current right after table_definition was read' AFTER definition_read_file`},
 		} {
@@ -1380,10 +1380,10 @@ func capDDLQuery(s string) string {
 
 // RecordTableDefinition stores, on the schema_changes row of schema.table
 // for the DDL ev, the table's definition as capture read it and the source's
-// binlog position right after that read (#3757). Its reader trusts the text
-// for the state right after the statement only when no other change of the
-// table falls between the statement and the read position, so the position
-// is not optional: a definition without one is not stored. A row capture
+// binlog position right after that read (#3757). The text can be ahead of the
+// statement when capture was behind the source, so a reader uses it only
+// where its columns are the table's at the copy's cut, and the position says
+// how far ahead it can be: a definition without one is not stored. A row capture
 // recorded twice (the same statement read again after a restart) gets the
 // later read on both, which is the more cautious of the two.
 //
@@ -1401,7 +1401,7 @@ func RecordTableDefinition(db *sql.DB, ev event.Event, schema, table, definition
 	}
 	// Affected counts rows CHANGED: a row already holding these values
 	// counts zero, so zero is checked against the row's presence.
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		var one int
 		err := db.QueryRowContext(ctx, `SELECT 1 FROM schema_changes WHERE `+where+` LIMIT 1`, args...).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {

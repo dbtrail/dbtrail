@@ -350,7 +350,7 @@ const ddlSchemaChanges = `CREATE TABLE IF NOT EXISTS schema_changes (
     ddl_type        VARCHAR(50) NOT NULL,
     ddl_query       TEXT NOT NULL,
     snapshot_id     INT UNSIGNED DEFAULT NULL COMMENT 'auto-snapshot after DDL; NULL when not taken (file mode or snapshot failure)',
-    table_definition      MEDIUMTEXT DEFAULT NULL COMMENT 'SHOW CREATE TABLE read when capture read this ALTER TABLE (#3757); NULL when not read',
+    table_definition      MEDIUMTEXT DEFAULT NULL COMMENT 'SHOW CREATE TABLE read when capture read this ALTER TABLE or RENAME TABLE (#3757); NULL when not read',
     definition_read_file  VARCHAR(255) DEFAULT NULL COMMENT 'source binlog file current right after table_definition was read',
     definition_read_pos   BIGINT UNSIGNED DEFAULT NULL COMMENT 'source binlog position current right after table_definition was read',
     INDEX idx_detected_at (detected_at),

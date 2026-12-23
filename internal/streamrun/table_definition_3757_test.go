@@ -141,14 +141,14 @@ func TestDefinitionRecorder_3757(t *testing.T) {
 			return tableDefinition{schema: schema, table: table, text: createItems, file: "binlog.000001", pos: 9}, "", nil
 		},
 	}
-	all := func(string, string) bool { return true }
-	none := func(string, string) bool { return false }
+	all := func(string, string) (bool, string) { return true, "" }
+	none := func(string, string) (bool, string) { return false, "" }
 	ctx := context.Background()
 	alter := parser.Event{DDLType: parser.DDLAlterTable, Schema: "shop", Table: "items", EndPos: 5}
 	for _, c := range []struct {
 		name     string
 		ev       parser.Event
-		followed func(string, string) bool
+		followed func(string, string) (bool, string)
 	}{
 		{"CREATE TABLE", parser.Event{DDLType: parser.DDLCreateTable, Schema: "shop", Table: "items"}, all},
 		{"DROP TABLE", parser.Event{DDLType: parser.DDLDropTable, Schema: "shop", Table: "items", DDLTables: []event.DDLTable{{Schema: "shop", Table: "items"}}}, all},
@@ -174,7 +174,7 @@ func TestDefinitionRecorder_3757(t *testing.T) {
 		{Schema: "shop", Table: "items"}, {Schema: "shop", Table: "_items_del"},
 		{Schema: "shop", Table: "_items_gho"}, {Schema: "shop", Table: "items"},
 	}}
-	got := r.readFor(ctx, swap, func(_, table string) bool { return !strings.HasPrefix(table, "_") })
+	got := r.readFor(ctx, swap, func(_, table string) (bool, string) { return !strings.HasPrefix(table, "_"), "" })
 	if len(got) != 1 || got[0].table != "items" || strings.Join(reads, ",") != "shop.items" {
 		t.Fatalf("RENAME swap: read %v, got %+v; want shop.items alone", reads, got)
 	}
@@ -185,6 +185,14 @@ func TestDefinitionRecorder_3757(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "could not read the table's definition") {
 		t.Fatalf("a failed read was not said:\n%s", buf.String())
+	}
+	// A table in the filters that the snapshot after the statement lacks:
+	// the reason is said, nothing is read.
+	buf.Reset()
+	reads = nil
+	if got := r.readFor(ctx, alter, func(string, string) (bool, string) { return false, "renamed by it" }); len(got) != 0 || len(reads) != 0 ||
+		!strings.Contains(buf.String(), "reason=\"renamed by it\"") {
+		t.Fatalf("not followed with a reason: %+v, %v, said:\n%s", got, reads, buf.String())
 	}
 	readErr, skip = nil, "the name is a view now"
 	buf.Reset()
@@ -221,10 +229,29 @@ func TestDefinitionRecorder_oneDeadline_3757(t *testing.T) {
 		{Schema: "shop", Table: "b"}, {Schema: "shop", Table: "b2"},
 		{Schema: "shop", Table: "c"}, {Schema: "shop", Table: "c2"},
 	}}
-	if got := r.readFor(ctx, ev, func(string, string) bool { return true }); len(got) != 0 || reads != 1 {
+	if got := r.readFor(ctx, ev, all3757); len(got) != 0 || reads != 1 {
 		t.Fatalf("got %+v after %d reads; want none after one", got, reads)
 	}
 	if !strings.Contains(buf.String(), "shop.b2, shop.c2") {
 		t.Fatalf("the tables left unread were not named:\n%s", buf.String())
+	}
+}
+
+func all3757(string, string) (bool, string) { return true, "" }
+
+// The server's lock wait is what is left of the statement's deadline.
+func TestLockWaitSeconds_3757(t *testing.T) {
+	if got := lockWaitSeconds(context.Background()); got != 10 {
+		t.Errorf("no deadline: %d, want 10", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	if got := lockWaitSeconds(ctx); got != 3 {
+		t.Errorf("2.5 s left: %d, want 3", got)
+	}
+	past, cancel2 := context.WithTimeout(context.Background(), -time.Second)
+	defer cancel2()
+	if got := lockWaitSeconds(past); got != 1 {
+		t.Errorf("none left: %d, want 1", got)
 	}
 }

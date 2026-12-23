@@ -32,11 +32,12 @@ import (
 // columns are the table's at the copy's cut, so what can be ahead is an
 // index, a default or a key, never the rows' shape.
 
-// tableDefinitionTimeout bounds the two reads: they run inside the DDL hook,
-// which holds the parser, and SHOW CREATE TABLE waits behind a metadata lock
-// another ALTER of the table holds. The same bound goes to the server as
-// lock_wait_timeout, so a read the client gave up on does not stay queued
-// there: the driver cancels by closing the socket, without KILL QUERY.
+// tableDefinitionTimeout bounds every read of one statement: they run inside
+// the DDL hook, which holds the parser, and SHOW CREATE TABLE waits behind a
+// metadata lock another ALTER of the table holds. What is left of it goes to
+// the server as lock_wait_timeout (whole seconds, rounded up), so a read the
+// client gave up on does not stay queued there for long: the driver cancels
+// by closing the socket, without KILL QUERY.
 const tableDefinitionTimeout = 10 * time.Second
 
 // tableDefinition is one read: which table, the text and the position after.
@@ -65,7 +66,7 @@ func readTableDefinition(ctx context.Context, db *sql.DB, schema, table string) 
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		conn.Close()
 	}()
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", int(tableDefinitionTimeout/time.Second))); err != nil {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", lockWaitSeconds(ctx))); err != nil {
 		return tableDefinition{}, "", fmt.Errorf("bound the read of %s.%s: %w", schema, table, err)
 	}
 	rows, err := conn.QueryContext(ctx, "SHOW CREATE TABLE "+quoteName(schema)+"."+quoteName(table))
@@ -111,6 +112,16 @@ func readTableDefinition(ctx context.Context, db *sql.DB, schema, table string) 
 	return d, "", nil
 }
 
+// lockWaitSeconds is what is left of ctx's deadline in whole seconds,
+// rounded up, at least 1 and at most tableDefinitionTimeout.
+func lockWaitSeconds(ctx context.Context) int {
+	left := tableDefinitionTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		left = min(left, time.Until(dl))
+	}
+	return max(1, int((left+time.Second-1)/time.Second))
+}
+
 func quoteName(name string) string {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 }
@@ -151,16 +162,25 @@ func definedBy(ev parser.Event) [][2]string {
 
 // readFor reads, before ev's schema_changes rows are written, the definition
 // of each table ev leaves defined that capture follows (followed: in its
-// filters and in the snapshot the DDL just took). One deadline covers every
+// filters and in the snapshot the DDL just took; why is said when a table
+// in the filters is not followed, which is how an ALTER TABLE ... RENAME TO
+// shows: the snapshot after it has the new name only). One deadline covers every
 // read of the statement, so a RENAME of many tables holds the parser for
 // tableDefinitionTimeout at most; the tables left when it passes are said.
-func (r definitionRecorder) readFor(ctx context.Context, ev parser.Event, followed func(schema, table string) bool) []tableDefinition {
+func (r definitionRecorder) readFor(ctx context.Context, ev parser.Event, followed func(schema, table string) (ok bool, why string)) []tableDefinition {
 	ctx, cancel := context.WithTimeout(ctx, tableDefinitionTimeout)
 	defer cancel()
 	var out []tableDefinition
 	var left []string
 	for _, n := range definedBy(ev) {
-		if n[0] == "" || n[1] == "" || !followed(n[0], n[1]) {
+		if n[0] == "" || n[1] == "" {
+			continue
+		}
+		if ok, why := followed(n[0], n[1]); !ok {
+			if why != "" {
+				slog.Info("no table definition recorded for a schema change",
+					"schema", n[0], "table", n[1], "ddl_type", ev.DDLType, "pos", ev.EndPos, "reason", why)
+			}
 			continue
 		}
 		if ctx.Err() != nil {
@@ -180,8 +200,8 @@ func (r definitionRecorder) readFor(ctx context.Context, ev parser.Event, follow
 		}
 	}
 	if len(left) > 0 {
-		slog.Warn("no time left to read the definitions of these tables after a schema change; a snapshot update keeps the definitions it has until the next full read of each",
-			"tables", strings.Join(left, ", "), "ddl_type", ev.DDLType, "pos", ev.EndPos)
+		slog.Warn("did not read the definitions of these tables after a schema change; a snapshot update keeps the definitions it has until the next full read of each",
+			"tables", strings.Join(left, ", "), "ddl_type", ev.DDLType, "pos", ev.EndPos, "why", ctx.Err())
 	}
 	return out
 }

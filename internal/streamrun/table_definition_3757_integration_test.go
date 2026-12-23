@@ -3,6 +3,7 @@
 package streamrun
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"testing"
@@ -27,6 +28,8 @@ func TestIntegrationAlterRecordsTheDefinition_3757(t *testing.T) {
 	testutil.MustExec(t, sourceDB, `CREATE TABLE items (id INT PRIMARY KEY, n INT)`)
 	testutil.MustExec(t, sourceDB, `CREATE TABLE orders (id INT PRIMARY KEY, n INT)`)
 	testutil.MustExec(t, sourceDB, `CREATE TABLE gone (id INT PRIMARY KEY)`)
+	// In a followed schema, left out by --tables.
+	testutil.MustExec(t, sourceDB, `CREATE TABLE skipped (id INT PRIMARY KEY, n INT)`)
 	// A schema capture does not follow: its ALTER is recorded, its
 	// definition is not read.
 	otherDB, otherName := testutil.CreateTestDB(t)
@@ -38,6 +41,7 @@ func TestIntegrationAlterRecordsTheDefinition_3757(t *testing.T) {
 		ServerID:   93757,
 		BatchSize:  1,
 		Schemas:    sourceName,
+		Tables:     sourceName + ".items," + sourceName + ".orders," + sourceName + ".gone",
 		Checkpoint: 1,
 		GapTimeout: 30,
 		Format:     "text",
@@ -73,6 +77,7 @@ func TestIntegrationAlterRecordsTheDefinition_3757(t *testing.T) {
 		testutil.MustExec(t, sourceDB, `ALTER TABLE items ALTER COLUMN n SET DEFAULT 7`)
 		testutil.MustExec(t, sourceDB, `TRUNCATE TABLE items`)
 		testutil.MustExec(t, otherDB, `ALTER TABLE elsewhere ADD INDEX ix_n (n)`)
+		testutil.MustExec(t, sourceDB, `ALTER TABLE skipped ADD INDEX ix_n (n)`)
 		// An online schema change tool's swap: the new table, built under
 		// another name with the index, takes the name.
 		testutil.MustExec(t, sourceDB, `CREATE TABLE _orders_gho (id INT PRIMARY KEY, n INT, KEY ix_gho (n))`)
@@ -108,6 +113,9 @@ func TestIntegrationAlterRecordsTheDefinition_3757(t *testing.T) {
 	if rows := readOf(otherName, "elsewhere"); len(rows) > 0 && rows[0].def.Valid {
 		t.Errorf("a schema capture does not follow got a definition: %+v", rows[0])
 	}
+	if rows := readOf(sourceName, "skipped"); len(rows) == 0 || rows[0].def.Valid {
+		t.Errorf("a table --tables leaves out: %+v, want its row with no definition", rows)
+	}
 	swap := readOf(sourceName, "orders")
 	if len(swap) == 0 {
 		t.Fatal("no schema_changes row for the renamed orders")
@@ -135,13 +143,15 @@ func TestIntegrationRecordTableDefinition_3757(t *testing.T) {
 	ins("binlog.000001", 200, "shop", "items", "ALTER TABLE")
 	ins("binlog.000002", 100, "shop", "items", "ALTER TABLE")
 	ins("binlog.000001", 100, "shop", "items", "TRUNCATE TABLE")
+	// The same statement recorded twice (read again after a restart).
+	ins("binlog.000001", 100, "shop", "items", "ALTER TABLE")
 	ev := parser.Event{BinlogFile: "binlog.000001", EndPos: 100, DDLType: parser.DDLAlterTable, Schema: "shop", Table: "items"}
 	if err := indexer.RecordTableDefinition(indexDB, ev, "shop", "items", "CREATE TABLE `items` (...)", "binlog.000001", 150); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	if err := indexDB.QueryRow(`SELECT COUNT(*) FROM schema_changes WHERE table_definition IS NOT NULL`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("%d rows written (err %v), want 1", n, err)
+	if err := indexDB.QueryRow(`SELECT COUNT(*) FROM schema_changes WHERE table_definition IS NOT NULL`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("%d rows written (err %v), want the statement's 2", n, err)
 	}
 	// The same values again change nothing and are not an error.
 	if err := indexer.RecordTableDefinition(indexDB, ev, "shop", "items", "CREATE TABLE `items` (...)", "binlog.000001", 150); err != nil {
@@ -167,5 +177,30 @@ func TestIntegrationEnsureSchemaAddsDefinitionColumns_3757(t *testing.T) {
 	}
 	if n != 3 {
 		t.Fatalf("%d of 3 columns after EnsureSchema", n)
+	}
+}
+
+// The connection the read bounded is never handed back: the pool's next
+// session has the server's own lock_wait_timeout.
+func TestIntegrationReadTableDefinitionDiscardsItsConnection_3757(t *testing.T) {
+	sourceDB, sourceName := testutil.CreateTestDB(t)
+	sourceDB.SetMaxOpenConns(1)
+	testutil.MustExec(t, sourceDB, `CREATE TABLE items (id INT PRIMARY KEY)`)
+	var before int
+	if err := sourceDB.QueryRow(`SELECT @@SESSION.lock_wait_timeout`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before == 10 {
+		t.Skip("the server's own lock_wait_timeout is 10: the check cannot tell")
+	}
+	if _, skip, err := readTableDefinition(context.Background(), sourceDB, sourceName, "items"); err != nil || skip != "" {
+		t.Fatalf("read: %q, %v", skip, err)
+	}
+	var after int
+	if err := sourceDB.QueryRow(`SELECT @@SESSION.lock_wait_timeout`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("the pool's session has lock_wait_timeout %d after the read, %d before", after, before)
 	}
 }

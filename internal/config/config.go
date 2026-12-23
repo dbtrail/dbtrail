@@ -38,15 +38,10 @@ import (
 // ACCESS_DENIED_ERROR), not ErrNoRows, so false-positive risk is essentially
 // nil.
 func CurrentBinlogPosition(db *sql.DB) (file string, pos uint32, err error) {
-	return CurrentBinlogPositionContext(context.Background(), db)
+	return currentBinlogPosition(context.Background(), db)
 }
 
-// CurrentBinlogPositionContext is CurrentBinlogPosition bounded by ctx.
-func CurrentBinlogPositionContext(ctx context.Context, db *sql.DB) (file string, pos uint32, err error) {
-	return currentBinlogPosition(ctx, db)
-}
-
-// CurrentBinlogPositionConn is CurrentBinlogPositionContext on one
+// CurrentBinlogPositionConn is CurrentBinlogPosition bounded by ctx, on one
 // connection: the position of the server a read just before it was made on.
 func CurrentBinlogPositionConn(ctx context.Context, conn *sql.Conn) (file string, pos uint32, err error) {
 	return currentBinlogPosition(ctx, conn)
