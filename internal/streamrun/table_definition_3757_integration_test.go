@@ -97,7 +97,7 @@ func TestIntegrationAlterRecordsTheDefinition_3757(t *testing.T) {
 func TestIntegrationEnsureSchemaAddsDefinitionColumns_3757(t *testing.T) {
 	indexDB, _ := testutil.CreateTestDB(t)
 	testutil.InitIndexTables(t, indexDB)
-	testutil.MustExec(t, indexDB, `ALTER TABLE schema_changes DROP COLUMN table_definition, DROP COLUMN definition_read_file, DROP COLUMN definition_read_pos`)
+	// testutil's schema_changes predates the columns: an older index.
 	if err := indexer.EnsureSchema(indexDB); err != nil {
 		t.Fatal(err)
 	}
