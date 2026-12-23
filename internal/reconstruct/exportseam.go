@@ -81,3 +81,9 @@ func (e *EventDecoder) DecodePage(page []query.ResultRow) {
 // the stored text, and an ENUM/SET ordinal was mapped by the latest
 // definition or not at all.
 func (e *EventDecoder) Typed() bool { return e.d.typed }
+
+// SameBinlogSequence reports whether two binlog file names belong to one
+// sequence (the same name before the numeric suffix), so their positions
+// can be compared. Exported for the schedule loop's look for an added
+// column (#3750).
+func SameBinlogSequence(a, b string) bool { return sameBinlogSequence(a, b) }
