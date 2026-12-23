@@ -39,8 +39,10 @@ import (
 //     so a source that writes faster than updates can follow gets them no
 //     closer together than the shortest schedule would, and the server
 //     stays free for a restore or an export in between;
-//   - not while the schedule's last job is still to be looked at by its
-//     watcher, which may owe that job a full read;
+//   - not while the schedule's last job has ended and its watcher has not
+//     looked at it, which may owe that job a full read;
+//   - not for a server pointed at another index since its last update, nor
+//     while the schedule is refused (console.CheckBackupSchedule);
 //   - only from a base this daemon recorded itself for the newest snapshot
 //     (its last update's mark): after a restart, and after a full read, whose
 //     snapshot has no mark, the slot's update comes first.
@@ -103,8 +105,13 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	memo, seen := b.sup.foldedMarks[e.ID]
 	busy := b.sup.busyLocked(e.ID)
 	var ended time.Time
+	var updateSince, fullSince string
 	if st := b.sup.refreshes[e.ID]; st != nil {
 		ended, _ = time.Parse(time.RFC3339, st.FinishedAt)
+		updateSince = st.Since
+	}
+	if st := b.sup.jobs[e.ID]; st != nil {
+		fullSince = st.Since
 	}
 	b.sup.mu.Unlock()
 	if !seen || busy || memo.indexDSN != e.DSN {
@@ -112,11 +119,14 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	}
 	// The schedule's last job ended and its watcher has not looked yet (it
 	// looks once a second): a failed one may be owed a full read, and a
-	// start here would take the watcher off it.
+	// start here would take the watcher off it. Only while the server still
+	// shows that job: one whose cycle was skipped (nothing indexed at its
+	// slot) or whose place another job took is never looked at as ended,
+	// and is owed nothing.
 	b.mu.Lock()
 	last, started := b.started[e.ID]
 	b.mu.Unlock()
-	if started && last.last == nil {
+	if started && last.last == nil && last.since != "" && (last.since == updateSince || last.since == fullSince) {
 		return false
 	}
 	earlyUpdateMu.Lock()
@@ -127,6 +137,11 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	// since the update (cur == base) the answer is the clock's alone.
 	l.cur += l.atLeast
 	if !earlyUpdateDue(l) {
+		return false
+	}
+	gates := b.gates()
+	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, gates); err != nil {
+		// The slot says why, where the page shows it.
 		return false
 	}
 	// The mark counts from the snapshot the last update published. A full
@@ -152,10 +167,6 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	}
 	l.cur = cur.events
 	if !earlyUpdateDue(l) {
-		return false
-	}
-	gates := b.gates()
-	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, gates); err != nil {
 		return false
 	}
 	// Recorded before the choice and the start: neither a choice that is not

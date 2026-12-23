@@ -114,7 +114,7 @@ func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.
 // slot did not call for, its why is kept, and a second look over the same
 // snapshot starts nothing, whatever became of the first.
 func TestChangesEarly_startsOncePerSnapshot_3737(t *testing.T) {
-	b, _, e, now := earlyFixture(t)
+	b, sup, e, now := earlyFixture(t)
 	reads := swapIndexMark(t, 100+earlyUpdateChanges, nil)
 	b.tick(context.Background(), now)
 	st := b.ScheduleState(e.ID)
@@ -123,6 +123,11 @@ func TestChangesEarly_startsOncePerSnapshot_3737(t *testing.T) {
 	}
 	first := waitTerminal(t, b, e.ID).LastStartedAt
 	n := reads.Load()
+	// The failed update ended on the real clock, after the fixture's now:
+	// put its end back, so the snapshot is all that stops a second one.
+	sup.mu.Lock()
+	sup.refreshes[e.ID].FinishedAt = now.Add(-time.Hour).Format(time.RFC3339)
+	sup.mu.Unlock()
 	b.tick(context.Background(), now.Add(30*time.Second))
 	b.watchers.Wait()
 	if got := b.ScheduleState(e.ID).LastStartedAt; got != first {
@@ -165,8 +170,8 @@ func TestChangesEarly_leftToTheSlot_3737(t *testing.T) {
 		name string
 		prep func(*baselineSupervisor, console.ServerEntry)
 	}{
-		{"a job is running", func(s *baselineSupervisor, e console.ServerEntry) {
-			s.refreshes[e.ID] = &console.BaselineStatus{State: "running"}
+		{"a job of another kind is running", func(s *baselineSupervisor, e console.ServerEntry) {
+			s.jobs[e.ID] = &console.BaselineStatus{State: "running"}
 		}},
 		{"no update recorded by this daemon", func(s *baselineSupervisor, e console.ServerEntry) { delete(s.foldedMarks, e.ID) }},
 		{"the last update ended a minute ago", func(s *baselineSupervisor, e console.ServerEntry) {
@@ -298,16 +303,35 @@ func TestChangesEarly_s3OnlyWithAnUploadInterval_3737(t *testing.T) {
 }
 
 // The schedule's last job has ended and its watcher has not looked at it
-// yet: nothing starts, so the watcher still finds its own job.
+// yet: nothing starts, so the watcher still finds its own job. A job the
+// server no longer shows (its cycle was skipped because nothing was indexed
+// at the slot, and the status before it was put back) is never looked at as
+// ended: it must not keep the early update off until the next slot.
 func TestChangesEarly_notBeforeTheWatcherLooked_3737(t *testing.T) {
-	b, _, e, now := earlyFixture(t)
+	const slot = "2026-12-22T09:00:00Z"
+	b, sup, e, now := earlyFixture(t)
 	reads := swapIndexMark(t, 9_000_000, nil)
 	b.mu.Lock()
-	b.started[e.ID] = scheduledStart{method: console.BackupMethodRefresh, at: "2026-12-22T09:00:00Z", since: "2026-12-22T09:00:00Z"}
+	b.started[e.ID] = scheduledStart{method: console.BackupMethodRefresh, at: slot, since: slot}
 	b.mu.Unlock()
+	sup.mu.Lock()
+	sup.refreshes[e.ID].Since = slot // the server shows that job, ended
+	sup.mu.Unlock()
 	b.tick(context.Background(), now)
 	b.watchers.Wait()
-	if got := b.ScheduleState(e.ID).LastStartedAt; got != "2026-12-22T09:00:00Z" || reads.Load() != 0 {
+	b.mu.Lock()
+	got := b.started[e.ID].at
+	b.mu.Unlock()
+	if got != slot || reads.Load() != 0 {
 		t.Fatalf("an update started over a job its watcher had not looked at: last start %q, reads %d", got, reads.Load())
 	}
+
+	sup.mu.Lock()
+	sup.refreshes[e.ID].Since = "2026-12-22T08:00:00Z" // the skipped cycle put the status before it back
+	sup.mu.Unlock()
+	b.tick(context.Background(), now)
+	if got := b.ScheduleState(e.ID).LastStartedAt; got != now.Format(time.RFC3339) {
+		t.Fatalf("no early update after a slot whose cycle was skipped: last start %q", got)
+	}
+	waitTerminal(t, b, e.ID)
 }
