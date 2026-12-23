@@ -38,12 +38,17 @@ import (
 // ACCESS_DENIED_ERROR), not ErrNoRows, so false-positive risk is essentially
 // nil.
 func CurrentBinlogPosition(db *sql.DB) (file string, pos uint32, err error) {
-	file, pos, err = scanBinlogStatus(db, "SHOW BINARY LOG STATUS")
+	return CurrentBinlogPositionContext(context.Background(), db)
+}
+
+// CurrentBinlogPositionContext is CurrentBinlogPosition bounded by ctx.
+func CurrentBinlogPositionContext(ctx context.Context, db *sql.DB) (file string, pos uint32, err error) {
+	file, pos, err = scanBinlogStatus(ctx, db, "SHOW BINARY LOG STATUS")
 	if err == nil {
 		return file, pos, nil
 	}
 	firstErr := err
-	file, pos, err = scanBinlogStatus(db, "SHOW MASTER STATUS")
+	file, pos, err = scanBinlogStatus(ctx, db, "SHOW MASTER STATUS")
 	if err != nil {
 		if errors.Is(firstErr, sql.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
 			return "", 0, fmt.Errorf("current binlog position empty — log_bin appears to be OFF on the source server (run \"SHOW VARIABLES LIKE 'log_bin'\" to confirm)")
@@ -62,8 +67,8 @@ func CurrentBinlogPosition(db *sql.DB) (file string, pos uint32, err error) {
 // An empty resultset (log_bin=OFF) surfaces as sql.ErrNoRows so the caller's
 // OFF-detection keeps working unchanged; statement-not-found surfaces as the
 // driver's syntax error (1064).
-func scanBinlogStatus(db *sql.DB, stmt string) (file string, pos uint32, err error) {
-	rows, err := db.Query(stmt)
+func scanBinlogStatus(ctx context.Context, db *sql.DB, stmt string) (file string, pos uint32, err error) {
+	rows, err := db.QueryContext(ctx, stmt)
 	if err != nil {
 		return "", 0, err
 	}
