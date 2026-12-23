@@ -31,6 +31,9 @@ READERS=(
   # Lists a snapshot's folder (ReadDir) and names docs/postgres.md in a
   # failure message only; reads no .md file. Nothing to run at release.
   "internal/pgcompare/announced_types_3073_integration_test.go|-"
+  # Reads docs/kubernetes.md by path for its commands; its one WalkDir is over
+  # a temporary folder that stands for the volume. Nothing to run at release.
+  "test/installer/helm_spatial_3714_test.go|-"
 )
 
 found="$(
