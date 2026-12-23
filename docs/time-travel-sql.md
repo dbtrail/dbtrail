@@ -1846,14 +1846,15 @@ Two budgets bound the tails, because they live in the router's memory:
   last update, and at 250,000 (half of the default) it starts the next
   update right away. The count is of every table of the server and every
   change of a row, so the update can come before any one tail is half
-  full. It starts at most one such update per snapshot and none within a
-  minute of the last, and only for a server whose newest snapshot this
-  `watch` made itself with an update: after a restart, and after a full
-  read, the slot's update comes first. It is always an update, and one that
-  fails is not followed by a full read: the slot decides. A server saved as Fast is not counted, and
-  neither is one whose every update is sent to S3, where an update before
-  its slot would be one more upload; with an upload interval set, it is
-  counted.
+  full. It starts at most one such update per snapshot, and none within
+  five minutes of the end of the server's last update, so the server is
+  free in between for a restore or an export. It counts only for a server
+  whose newest snapshot this `watch` made itself with an update: after a
+  restart, and after a full read, the slot's update comes first. What it
+  starts is an update, and one that fails is not followed by a full read:
+  the slot decides. A server saved as Fast is not counted, and neither is
+  one whose every update is sent to S3, where an update before its slot
+  would be one more upload; with an upload interval set, it is counted.
 - `BINTRAIL_SQL_TAIL_MAX_BYTES` is the most memory every tail of one
   server together may hold, by the router's own estimate: one fifth of the
   memory the process plans with when unset (the machine's, or the share of

@@ -12,25 +12,32 @@ import (
 )
 
 func TestEarlyUpdateDue_3737(t *testing.T) {
-	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
-	pub := now.Add(-2 * time.Minute)
+	now := time.Date(2026, 12, 22, 10, 10, 0, 0, time.UTC)
+	pub := now.Add(-20 * time.Minute)
+	ended := now.Add(-19 * time.Minute)
+	ok := earlyUpdateLook{base: 100, cur: 5_000_000, published: pub, ended: ended, now: now, atLeast: earlyUpdateChanges}
+	with := func(f func(*earlyUpdateLook)) earlyUpdateLook { l := ok; f(&l); return l }
 	for _, tc := range []struct {
 		name string
 		l    earlyUpdateLook
 		want bool
 	}{
-		{"no update recorded by this daemon", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 0, cur: 900_000, now: now}, false},
-		{"one change short", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 100 + earlyUpdateChanges - 1, published: pub, now: now}, false},
-		{"exactly enough", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 100 + earlyUpdateChanges, published: pub, now: now}, true},
-		{"more than enough", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: pub, now: now}, true},
-		{"nothing indexed since", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 100, published: pub, now: now}, false},
-		{"counter below the base (index rebuilt)", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 900_000, cur: 10, published: pub, now: now}, false},
-		{"an early update already started over this snapshot", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: pub, over: pub, now: now}, false},
-		{"an early update started over an older snapshot", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: pub, over: pub.Add(-time.Hour), now: now}, true},
-		{"one second short of the gap", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: now.Add(-earlyUpdateMinGap + time.Second), now: now}, false},
-		{"exactly the gap", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: now.Add(-earlyUpdateMinGap), now: now}, true},
-		{"turned off", earlyUpdateLook{base: 100, cur: 5_000_000, published: pub, now: now}, false},
-		{"a snapshot dated after now", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: now.Add(time.Hour), now: now}, false},
+		{"more than enough", ok, true},
+		{"exactly enough", with(func(l *earlyUpdateLook) { l.cur = 100 + earlyUpdateChanges }), true},
+		{"one change short", with(func(l *earlyUpdateLook) { l.cur = 100 + earlyUpdateChanges - 1 }), false},
+		{"nothing indexed since", with(func(l *earlyUpdateLook) { l.cur = 100 }), false},
+		{"counter below the base (index rebuilt)", with(func(l *earlyUpdateLook) { l.base, l.cur = 900_000, 10 }), false},
+		{"no update recorded by this daemon", with(func(l *earlyUpdateLook) { l.published = time.Time{} }), false},
+		{"an early update already started over this snapshot", with(func(l *earlyUpdateLook) { l.over = pub }), false},
+		{"an early update started over an older snapshot", with(func(l *earlyUpdateLook) { l.over = pub.Add(-time.Hour) }), true},
+		{"the end of the last update is unknown", with(func(l *earlyUpdateLook) { l.ended = time.Time{} }), false},
+		{"one second short of the gap since the last update ended", with(func(l *earlyUpdateLook) { l.ended = now.Add(-earlyUpdateMinGap + time.Second) }), false},
+		{"exactly the gap", with(func(l *earlyUpdateLook) { l.ended = now.Add(-earlyUpdateMinGap) }), true},
+		// The snapshot's instant is when the update STARTED: a long update
+		// leaves it far behind, and the gap is not counted from it.
+		{"a long update that ended a minute ago", with(func(l *earlyUpdateLook) { l.published, l.ended = now.Add(-time.Hour), now.Add(-time.Minute) }), false},
+		{"an update that ended after now", with(func(l *earlyUpdateLook) { l.ended = now.Add(time.Hour) }), false},
+		{"turned off", with(func(l *earlyUpdateLook) { l.atLeast = 0 }), false},
 	} {
 		if got := earlyUpdateDue(tc.l); got != tc.want {
 			t.Errorf("%s: due=%v, want %v", tc.name, got, tc.want)
@@ -83,7 +90,9 @@ func TestChangesEarly_notLookedAt_3737(t *testing.T) {
 }
 
 // earlyFixture is a scheduled server whose newest snapshot (the fixture's,
-// at snapshotAnchor) this daemon's last update published, at event 100.
+// at snapshotAnchor) this daemon's last update published, at event 100, and
+// ended an hour before now. now is fixed, away from the hourly schedule's
+// slots: a tick a few seconds later must not cross one.
 func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.ServerEntry, time.Time) {
 	t.Helper()
 	b, reg, sup := newScheduleFixture(t, false)
@@ -92,8 +101,9 @@ func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.
 	old := fallbackPoll
 	fallbackPoll = time.Millisecond
 	t.Cleanup(func() { fallbackPoll = old })
-	now := time.Now().UTC()
+	now := time.Date(2026, 12, 22, 10, 10, 0, 0, time.UTC)
 	sup.mu.Lock()
+	sup.refreshes[e.ID] = &console.BaselineStatus{State: "succeeded", FinishedAt: now.Add(-time.Hour).Format(time.RFC3339)}
 	sup.foldedMarks[e.ID] = foldMemo{mark: indexMark{events: 100}, publishedAt: snapshotAnchor, indexDSN: e.DSN}
 	sup.mu.Unlock()
 	// The first tick only observes the slot; the early look runs on it too.
@@ -105,17 +115,21 @@ func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.
 // snapshot starts nothing, whatever became of the first.
 func TestChangesEarly_startsOncePerSnapshot_3737(t *testing.T) {
 	b, _, e, now := earlyFixture(t)
-	swapIndexMark(t, 100+earlyUpdateChanges, nil)
+	reads := swapIndexMark(t, 100+earlyUpdateChanges, nil)
 	b.tick(context.Background(), now)
 	st := b.ScheduleState(e.ID)
 	if st.LastMethod != console.BackupMethodRefresh || !strings.Contains(st.LastUpdateWhy, "many changes were recorded") {
 		t.Fatalf("no early update started: method %q, why %q", st.LastMethod, st.LastUpdateWhy)
 	}
 	first := waitTerminal(t, b, e.ID).LastStartedAt
+	n := reads.Load()
 	b.tick(context.Background(), now.Add(30*time.Second))
 	b.watchers.Wait()
 	if got := b.ScheduleState(e.ID).LastStartedAt; got != first {
 		t.Fatalf("a second early update started over the same snapshot: %q after %q", got, first)
+	}
+	if got := reads.Load(); got != n {
+		t.Fatalf("the index was read again (%d after %d) for a snapshot already updated early", got, n)
 	}
 }
 
@@ -155,6 +169,10 @@ func TestChangesEarly_leftToTheSlot_3737(t *testing.T) {
 			s.refreshes[e.ID] = &console.BaselineStatus{State: "running"}
 		}},
 		{"no update recorded by this daemon", func(s *baselineSupervisor, e console.ServerEntry) { delete(s.foldedMarks, e.ID) }},
+		{"the last update ended a minute ago", func(s *baselineSupervisor, e console.ServerEntry) {
+			s.refreshes[e.ID].FinishedAt = time.Date(2026, 12, 22, 10, 9, 0, 0, time.UTC).Format(time.RFC3339)
+		}},
+		{"the end of the last update is not on record", func(s *baselineSupervisor, e console.ServerEntry) { delete(s.refreshes, e.ID) }},
 		{"another index since", func(s *baselineSupervisor, e console.ServerEntry) {
 			m := s.foldedMarks[e.ID]
 			m.indexDSN = "other:pw@tcp(127.0.0.1:3306)/other"
@@ -227,7 +245,7 @@ func TestChangesEarly_notWhereTheSlotWouldReadInFull_3737(t *testing.T) {
 // update starts for it.
 func TestChangesEarly_notAfterAFullRead_3737(t *testing.T) {
 	b, sup, e, now := earlyFixture(t)
-	swapIndexMark(t, 9_000_000, nil)
+	reads := swapIndexMark(t, 9_000_000, nil)
 	sup.mu.Lock()
 	m := sup.foldedMarks[e.ID]
 	m.publishedAt = snapshotAnchor.Add(-time.Hour) // the update before the snapshot on disk
@@ -238,6 +256,9 @@ func TestChangesEarly_notAfterAFullRead_3737(t *testing.T) {
 	if st := b.ScheduleState(e.ID); st.LastStartedAt != "" {
 		t.Fatalf("an update started for changes a newer snapshot already holds: %+v", st)
 	}
+	if n := reads.Load(); n != 0 {
+		t.Fatalf("the index was read %d times for a count that is not taken", n)
+	}
 }
 
 // An early update that fails starts no full read of the source in its
@@ -245,16 +266,48 @@ func TestChangesEarly_notAfterAFullRead_3737(t *testing.T) {
 func TestChangesEarly_failedStartsNoFullRead_3737(t *testing.T) {
 	b, _, e, now := earlyFixture(t)
 	b.fullBackups = true
+	if err := console.FullBackupPossible(e, b.gates()); err != nil {
+		t.Fatalf("this daemon could not take a full read anyway; the test proves nothing: %v", err)
+	}
 	swapIndexMark(t, 9_000_000, nil)
 	b.tick(context.Background(), now)
 	st := waitTerminal(t, b, e.ID)
 	if st.Last == nil || st.Last.State != "failed" {
 		t.Fatalf("the fixture's update did not fail (no index answers here): %+v", st.Last)
 	}
-	if !fullReadStandsIn(*st.Last) {
+	if !fullReadStandsIn(*st.Last) || st.Last.ForeignSource {
 		t.Fatalf("this failure is not one a slot's update would answer with a full read; the test proves nothing: %+v", st.Last)
 	}
 	if got := b.ScheduleState(e.ID); got.LastMethod != console.BackupMethodRefresh || got.LastFallbackAt != "" {
 		t.Fatalf("a full read was started for a failed early update: method %q, fallback at %q", got.LastMethod, got.LastFallbackAt)
+	}
+}
+
+// A server whose updates go to S3 on an upload interval is counted; one
+// whose every update is sent is not.
+func TestChangesEarly_s3OnlyWithAnUploadInterval_3737(t *testing.T) {
+	b, _, e, now := earlyFixture(t)
+	reads := swapIndexMark(t, 100+earlyUpdateChanges-1, nil) // one short: counted, nothing starts
+	e.BaselineS3 = "s3://bucket/x"
+	if b.changesEarly(context.Background(), e, console.ParsedBackupSchedule{Every: time.Hour}, now) || reads.Load() != 0 {
+		t.Fatalf("a server that sends every update was counted (reads %d)", reads.Load())
+	}
+	if b.changesEarly(context.Background(), e, console.ParsedBackupSchedule{Every: time.Hour, UploadEvery: 6 * time.Hour}, now) || reads.Load() != 1 {
+		t.Fatalf("a server with an upload interval was not counted (reads %d)", reads.Load())
+	}
+}
+
+// The schedule's last job has ended and its watcher has not looked at it
+// yet: nothing starts, so the watcher still finds its own job.
+func TestChangesEarly_notBeforeTheWatcherLooked_3737(t *testing.T) {
+	b, _, e, now := earlyFixture(t)
+	reads := swapIndexMark(t, 9_000_000, nil)
+	b.mu.Lock()
+	b.started[e.ID] = scheduledStart{method: console.BackupMethodRefresh, at: "2026-12-22T09:00:00Z", since: "2026-12-22T09:00:00Z"}
+	b.mu.Unlock()
+	b.tick(context.Background(), now)
+	b.watchers.Wait()
+	if got := b.ScheduleState(e.ID).LastStartedAt; got != "2026-12-22T09:00:00Z" || reads.Load() != 0 {
+		t.Fatalf("an update started over a job its watcher had not looked at: last start %q, reads %d", got, reads.Load())
 	}
 }

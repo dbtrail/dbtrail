@@ -2,6 +2,7 @@ package consoleapp
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -26,14 +27,20 @@ import (
 // update a tail did not need yet, never miss one that did. What it costs is
 // bounded by what follows:
 //
-//   - only an update, only when the server is idle, and only where the
+//   - an update (which, like any update that goes through, may be followed
+//     by the read of tables created since), only when the server is idle, and only where the
 //     slot's own choice (console.ChooseBackupMethod) would be an update: so
 //     many changes that a full read is cheaper are the slot's;
 //   - no full read in its place when it fails (scheduledStart.early): the
 //     snapshot stays as it was and the slot's update is next, with the slot's
 //     own handling of a failure;
 //   - one per published snapshot, not another try every minute;
-//   - not within earlyUpdateMinGap of the snapshot's instant;
+//   - not within earlyUpdateMinGap of the end of the server's last update,
+//     so a source that writes faster than updates can follow gets them no
+//     closer together than the shortest schedule would, and the server
+//     stays free for a restore or an export in between;
+//   - not while the schedule's last job is still to be looked at by its
+//     watcher, which may owe that job a full read;
 //   - only from a base this daemon recorded itself for the newest snapshot
 //     (its last update's mark): after a restart, and after a full read, whose
 //     snapshot has no mark, the slot's update comes first.
@@ -49,9 +56,9 @@ import (
 // The daemon's value of backupScheduler.earlyChanges.
 const earlyUpdateChanges = 250_000
 
-// earlyUpdateMinGap is the least time between a snapshot's instant and an
-// early update over it.
-const earlyUpdateMinGap = time.Minute
+// earlyUpdateMinGap is the least time between the end of a server's last
+// update and an early one: the shortest interval a schedule may have.
+const earlyUpdateMinGap = console.BackupScheduleMinEvery
 
 var (
 	earlyUpdateMu sync.Mutex
@@ -67,14 +74,17 @@ type earlyUpdateLook struct {
 	// published is the instant of the snapshot the last update published;
 	// over, of the one the last early update was started over.
 	published, over time.Time
-	now             time.Time
+	// ended is when the server's last update ended; zero when unknown.
+	ended time.Time
+	now   time.Time
 	// atLeast is the number of changes that calls for an update; 0 for none.
 	atLeast uint64
 }
 
 // earlyUpdateDue says whether l calls for an update now.
 func earlyUpdateDue(l earlyUpdateLook) bool {
-	if l.atLeast == 0 || l.published.IsZero() || l.published.Equal(l.over) || l.now.Sub(l.published) < earlyUpdateMinGap {
+	if l.atLeast == 0 || l.published.IsZero() || l.published.Equal(l.over) ||
+		l.ended.IsZero() || l.now.Sub(l.ended) < earlyUpdateMinGap {
 		return false
 	}
 	// A counter below the base is an index rebuilt or replaced since: the
@@ -92,18 +102,45 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	b.sup.mu.Lock()
 	memo, seen := b.sup.foldedMarks[e.ID]
 	busy := b.sup.busyLocked(e.ID)
+	var ended time.Time
+	if st := b.sup.refreshes[e.ID]; st != nil {
+		ended, _ = time.Parse(time.RFC3339, st.FinishedAt)
+	}
 	b.sup.mu.Unlock()
 	if !seen || busy || memo.indexDSN != e.DSN {
+		return false
+	}
+	// The schedule's last job ended and its watcher has not looked yet (it
+	// looks once a second): a failed one may be owed a full read, and a
+	// start here would take the watcher off it.
+	b.mu.Lock()
+	last, started := b.started[e.ID]
+	b.mu.Unlock()
+	if started && last.last == nil {
 		return false
 	}
 	earlyUpdateMu.Lock()
 	over := earlyUpdateOver[e.ID]
 	earlyUpdateMu.Unlock()
-	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, now: now, atLeast: b.earlyChanges}
+	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, ended: ended, now: now, atLeast: b.earlyChanges}
 	// What needs no read of the index is asked first: with nothing indexed
 	// since the update (cur == base) the answer is the clock's alone.
 	l.cur += l.atLeast
 	if !earlyUpdateDue(l) {
+		return false
+	}
+	// The mark counts from the snapshot the last update published. A full
+	// read since published a newer one and left the mark as it was: what the
+	// count holds is then in that snapshot already. Before the index is
+	// read: after a full read this is the answer every minute until the slot.
+	newest, _, err := newestSnapshotTables(ctx, e.BaselineDir)
+	if err != nil {
+		slog.Debug("snapshot schedule: the snapshots of this server could not be listed; the changes since the last update are not counted", "server", e.Name, "error", err)
+		return false
+	}
+	if reconstruct.SnapshotDirName(newest) != reconstruct.SnapshotDirName(memo.publishedAt) {
+		slog.Debug("snapshot schedule: the newest snapshot is not the one the last update made here; the changes since it are not counted",
+			"server", e.Name, "newest", newest, "last_update", memo.publishedAt)
 		return false
 	}
 	rctx, cancel := context.WithTimeout(ctx, windowProbeTimeout)
@@ -119,15 +156,6 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	}
 	gates := b.gates()
 	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, gates); err != nil {
-		return false
-	}
-	// The mark counts from the snapshot the last update published. A full
-	// read since published a newer one and left the mark as it was: what the
-	// count holds is then in that snapshot already.
-	newest, _, err := newestSnapshotTables(ctx, e.BaselineDir)
-	if err != nil || reconstruct.SnapshotDirName(newest) != reconstruct.SnapshotDirName(memo.publishedAt) {
-		slog.Debug("snapshot schedule: the newest snapshot is not the one the last update made here; the changes since it are not counted",
-			"server", e.Name, "newest", newest, "last_update", memo.publishedAt, "error", err)
 		return false
 	}
 	// Recorded before the choice and the start: neither a choice that is not
@@ -147,16 +175,26 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 		return false
 	}
 	why := "many changes were recorded since the last update; the copy is updated now instead of at the next slot, so the SQL port keeps showing the newest ones"
-	if err := b.startRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
+	stamp := now.Format(time.RFC3339)
+	if err := b.startRebuild(e, p, stamp, why); err != nil {
+		if errors.Is(err, console.ErrBaselineRunning) {
+			// Another job took the server since the look: asked again
+			// once it is free.
+			earlyUpdateMu.Lock()
+			earlyUpdateOver[e.ID] = over
+			earlyUpdateMu.Unlock()
+			return false
+		}
 		slog.Warn("snapshot schedule: could not start the update for the changes recorded since the last one; it waits for the slot", "server", e.Name, "error", err)
 		return false
 	}
 	b.mu.Lock()
-	st := b.started[e.ID]
-	st.early = true
-	b.started[e.ID] = st
+	if st, ok := b.started[e.ID]; ok && st.at == stamp {
+		st.early = true
+		b.started[e.ID] = st
+	}
 	b.mu.Unlock()
-	b.watch(e, now.Format(time.RFC3339), console.BackupMethodRefresh)
+	b.watch(e, stamp, console.BackupMethodRefresh)
 	slog.Info("snapshot schedule: "+why, "server", e.Name, "id", e.ID, "changes", l.cur-l.base, "at_least", l.atLeast)
 	return true
 }
