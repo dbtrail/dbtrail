@@ -53,7 +53,7 @@ func expectNoCascadeRecord(mock sqlmock.Sqlmock) {
 }
 
 const (
-	cascadeChangesRE = `SELECT DISTINCT snapshot_id FROM schema_changes`
+	cascadeChangesRE = `SELECT snapshot_id FROM schema_changes`
 	cascadeFKRE      = `SELECT 1 FROM fk_constraints`
 )
 

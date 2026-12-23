@@ -23,15 +23,22 @@ import (
 // its parent changes. InnoDB rejects SET DEFAULT, so it is not listed.
 const cascadeRules = `(delete_rule IN ('CASCADE', 'SET NULL') OR update_rule IN ('CASCADE', 'SET NULL'))`
 
-// CascadeRecordedSince reports whether a DDL of schema.table detected at or
-// after since took a schema snapshot that records a cascading foreign key of
-// that table: a key the table had at some point after since, kept even if a
-// later DDL dropped it, because the rows it changed meanwhile stay changed.
+// CascadeRecordedSince reports whether a schema snapshot taken at a DDL of
+// schema.table records a cascading foreign key of that table, for either of:
+//
+//   - a DDL detected at or after since: a key the table had at some point
+//     after since, kept even if a later DDL dropped it, because the rows it
+//     changed meanwhile stay changed;
+//   - the table's newest DDL that took a snapshot, whenever it was detected:
+//     a key the table has now. detected_at is when the statement STARTED on
+//     the source, so an ALTER that ran for hours across since is detected
+//     before it; the newest snapshot still holds its key.
 //
 // What it cannot see, said so a caller does not lean on more: capture's DDL
 // snapshot reads the source as it is when capture reads the statement, so a
 // key added and dropped again before capture got there (capture behind, or
-// stopped) is not recorded.
+// stopped) is not recorded; nor is a key added by a statement that started
+// before since and was dropped by a later one.
 //
 // known is false when the index cannot say: no schema_changes or
 // fk_constraints table (1146), or an fk_constraints older than its rule
@@ -41,9 +48,13 @@ func CascadeRecordedSince(ctx context.Context, db *sql.DB, schema, table string,
 	// A statement recorded with no schema (an unqualified name the parser
 	// could not place) may be this table's. The columns compare without
 	// case, as MySQL names do on most servers.
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT snapshot_id FROM schema_changes
-		WHERE (schema_name = ? OR schema_name = '') AND table_name = ? AND detected_at >= ? AND snapshot_id IS NOT NULL`,
-		schema, table, since.UTC())
+	rows, err := db.QueryContext(ctx, `SELECT snapshot_id FROM schema_changes
+		WHERE (schema_name = ? OR schema_name = '') AND table_name = ? AND detected_at >= ? AND snapshot_id IS NOT NULL
+		UNION
+		SELECT snapshot_id FROM (SELECT snapshot_id FROM schema_changes
+			WHERE (schema_name = ? OR schema_name = '') AND table_name = ? AND snapshot_id IS NOT NULL
+			ORDER BY id DESC LIMIT 1) newest`,
+		schema, table, since.UTC(), schema, table)
 	if indexCannotSay(err) {
 		return false, false, nil
 	}

@@ -81,13 +81,22 @@ func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T
 		ddlFK(t, r, 2, "shop", tb.Table, "", "", after(r).Add(time.Hour))
 		r.wantNot(cascadeWords, tb)
 	})
-	t.Run("a key recorded only well before the read", func(t *testing.T) {
-		// Then the copy's own definition holds it, or the key was gone when
-		// the rows were read.
+	t.Run("a key dropped well before the read", func(t *testing.T) {
+		// The copy's rows were read with no key on the source.
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", r.stamp.Add(-cascadeReadSlack-2*time.Hour))
+		ddlFK(t, r, 2, "shop", tb.Table, "", "", r.stamp.Add(-cascadeReadSlack-time.Hour))
+		r.wantUnchanged(tb)
+	})
+	t.Run("an ALTER that started well before the read and is the table's newest", func(t *testing.T) {
+		// A long ALTER ... ADD FOREIGN KEY started before the read and
+		// committed after it: detected_at is its start. The key is the
+		// table's now, so it refuses.
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
 		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", r.stamp.Add(-cascadeReadSlack-time.Hour))
-		r.wantUnchanged(tb)
+		r.wantNot(cascadeWords, tb)
 	})
 	t.Run("a key recorded just before the read: inside the clock slack", func(t *testing.T) {
 		r := newUnchangedRig(t)
