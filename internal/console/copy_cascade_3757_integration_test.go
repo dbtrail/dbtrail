@@ -199,7 +199,9 @@ func TestIntegrationNewestCascadeEdges_3757(t *testing.T) {
 	// A table of the size it reaches: 300 snapshots of 100 columns. On a
 	// handful of rows the optimizer scans whatever index is smaller.
 	testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
-		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+		WITH d(x) AS (SELECT 0 UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+			UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9),
+		n(i) AS (SELECT a.x + 10*b.x + 100*c.x + 1000*e.x + 10000*f.x FROM d a, d b, d c, d e, d f WHERE f.x < 3)
 		SELECT 10 + i DIV 100, UTC_TIMESTAMP(), 'big', CONCAT('t', i MOD 10), CONCAT('c', i MOD 100), i MOD 100, '', 'int', 'YES' FROM n`)
 	testutil.MustExec(t, r.db, "ANALYZE TABLE schema_snapshots")
 	var id, selType, table, partitions, typ, keys, key, keyLen, ref, rowsN, filtered, extra sql.NullString
