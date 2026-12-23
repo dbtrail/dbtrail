@@ -13,159 +13,144 @@ import (
 	"github.com/dbtrail/dbtrail/internal/views"
 )
 
-// #3757 against a real index: a copy whose footer holds no foreign key, while
-// capture's record of the source (schema_snapshots + fk_constraints, written
-// at every DDL) names the table as the child of a cascading key. The copy
-// must not answer for it: the source changes its rows with no event of their
-// own.
+// #3757 against a real index: a copy whose footer holds no foreign key, last
+// read from the source at r.stamp, and a DDL capture read after that read and
+// before the copy's cut (an update moved the cut past it), whose schema
+// snapshot records a cascading key of the table. The copy must not answer for
+// it: the source changed its rows with no event of their own.
 
-// snapshotFK records schema snapshot id, holding table schema.table, and its
-// foreign key with the given delete rule ("" leaves no key: the snapshot
-// still exists, with no foreign key of the table).
-func snapshotFK(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule string) {
+// ddlFK records a DDL of schema.table detected at at, before the copy's cut,
+// with schema snapshot id holding the table's foreign key with the given
+// rules ("" delete rule: no key in that snapshot; id 0: no snapshot taken).
+func ddlFK(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule, updateRule string, at time.Time) {
 	t.Helper()
-	snapshotFKRules(t, r, id, schema, table, deleteRule, "RESTRICT")
-}
-
-// snapshotFKRules is snapshotFK with the update rule too.
-func snapshotFKRules(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule, updateRule string) {
-	t.Helper()
-	testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
-		VALUES (?, UTC_TIMESTAMP(), ?, ?, 'id', 1, 'PRI', 'int', 'NO')`, id, schema, table)
-	if deleteRule == "" {
-		return
+	var snap any
+	if id > 0 {
+		snap = id
+		testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
+			VALUES (?, ?, ?, ?, 'id', 1, 'PRI', 'int', 'NO')`, id, at.UTC(), schema, table)
+		if deleteRule != "" {
+			testutil.MustExec(t, r.db, `INSERT INTO fk_constraints (snapshot_id, constraint_name, schema_name, table_name, column_name, ordinal_position,
+				referenced_schema_name, referenced_table_name, referenced_column_name, delete_rule, update_rule)
+				VALUES (?, 'fk_parent', ?, ?, 'id', 1, 'shop', 'parent', 'id', ?, ?)`, id, schema, table, deleteRule, updateRule)
+		}
 	}
-	testutil.MustExec(t, r.db, `INSERT INTO fk_constraints (snapshot_id, constraint_name, schema_name, table_name, column_name, ordinal_position,
-		referenced_schema_name, referenced_table_name, referenced_column_name, delete_rule, update_rule)
-		VALUES (?, 'fk_parent', ?, ?, 'id', 1, 'shop', 'parent', 'id', ?, ?)`, id, schema, table, deleteRule, updateRule)
+	testutil.MustExec(t, r.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query, snapshot_id)
+		VALUES (?, 'binlog.000006', ?, ?, ?, 'ALTER TABLE', 'ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES parent (id)', ?)`,
+		at.UTC(), 100+id, schema, table, snap)
 }
 
 const cascadeWords = "has a foreign key that changes its rows when another table changes"
 
 func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
-	t.Run("the newest record names the table as a cascading child", func(t *testing.T) {
+	after := func(r *unchangedRig) time.Time { return r.stamp.Add(2 * time.Hour) }
+	for _, c := range []struct {
+		name     string
+		del, upd string
+		refuses  bool
+	}{
+		{"ON DELETE CASCADE", "CASCADE", "RESTRICT", true},
+		{"ON DELETE SET NULL", "SET NULL", "RESTRICT", true},
+		{"ON UPDATE CASCADE alone", "RESTRICT", "CASCADE", true},
+		{"ON UPDATE SET NULL alone", "RESTRICT", "SET NULL", true},
+		{"a key that restricts", "RESTRICT", "RESTRICT", false},
+		{"rules an older build left empty", "", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newUnchangedRig(t)
+			tb := r.table(nil)
+			r.wantUnchanged(tb)
+			if c.del == "" {
+				ddlFK(t, r, 1, "shop", tb.Table, "RESTRICT", "RESTRICT", after(r))
+				testutil.MustExec(t, r.db, "UPDATE fk_constraints SET delete_rule = '', update_rule = ''")
+			} else {
+				ddlFK(t, r, 1, "shop", tb.Table, c.del, c.upd, after(r))
+			}
+			if c.refuses {
+				r.wantNot("shop."+tb.Table+" "+cascadeWords, tb)
+				r.wantNot(cascadeWords, r.table(nil), tb) // whichever table comes first
+			} else {
+				r.wantUnchanged(tb)
+			}
+		})
+	}
+	t.Run("added and dropped again after the read: the rows it changed stay changed", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		r.wantUnchanged(tb)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
-		r.wantNot("shop."+tb.Table+" "+cascadeWords, tb)
-		// Also among other tables, whichever comes first.
-		other := r.table(nil)
-		r.wantNot(cascadeWords, other, tb)
-	})
-	t.Run("SET NULL changes the child's rows too", func(t *testing.T) {
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "SET NULL")
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
+		ddlFK(t, r, 2, "shop", tb.Table, "", "", after(r).Add(time.Hour))
 		r.wantNot(cascadeWords, tb)
 	})
-	t.Run("a key dropped since: the newest record decides", func(t *testing.T) {
+	t.Run("a key recorded only well before the read", func(t *testing.T) {
+		// Then the copy's own definition holds it, or the key was gone when
+		// the rows were read.
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", r.stamp.Add(-cascadeReadSlack-time.Hour))
+		r.wantUnchanged(tb)
+	})
+	t.Run("a key recorded just before the read: inside the clock slack", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", r.stamp.Add(-cascadeReadSlack/2))
 		r.wantNot(cascadeWords, tb)
-		snapshotFK(t, r, 2, "shop", tb.Table, "")
-		r.wantUnchanged(tb)
 	})
-	t.Run("ON UPDATE CASCADE alone changes the child's rows too", func(t *testing.T) {
+	t.Run("a DDL that took no snapshot", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		snapshotFKRules(t, r, 1, "shop", tb.Table, "RESTRICT", "CASCADE")
+		ddlFK(t, r, 0, "shop", tb.Table, "", "", after(r))
+		r.wantUnchanged(tb)
+	})
+	t.Run("the key of another table in the same snapshot", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		ddlFK(t, r, 1, "shop", tb.Table+"_child", "CASCADE", "RESTRICT", after(r))
+		ddlFK(t, r, 1, "other", tb.Table, "CASCADE", "RESTRICT", after(r))
+		// tb's own DDL in that snapshot records no key of tb.
+		testutil.MustExec(t, r.db, `INSERT INTO schema_changes (detected_at, binlog_file, binlog_pos, schema_name, table_name, ddl_type, ddl_query, snapshot_id)
+			VALUES (?, 'binlog.000006', 200, 'shop', ?, 'ALTER TABLE', 'ALTER TABLE t ADD INDEX (id)', 1)`, after(r).UTC(), tb.Table)
+		r.wantUnchanged(tb)
+	})
+	t.Run("the index wrote the names in another case", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		ddlFK(t, r, 1, "SHOP", strings.ToUpper(tb.Table), "CASCADE", "RESTRICT", after(r))
 		r.wantNot(cascadeWords, tb)
 	})
-	t.Run("a stale key of a schema in a snapshot newest for another one", func(t *testing.T) {
-		// Snapshot 1 read both schemas and shop.t had the key; snapshot 2
-		// read shop again after the key was dropped. Snapshot 1 is still
-		// other's newest, so it is read, and its shop row must not count.
+	t.Run("a statement recorded with no schema", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
-		snapshotFK(t, r, 1, "other", "x", "")
-		snapshotFK(t, r, 2, "shop", tb.Table, "")
-		r.wantUnchanged(tb)
-	})
-	t.Run("a key that restricts changes nothing in the child", func(t *testing.T) {
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "RESTRICT")
-		r.wantUnchanged(tb)
-	})
-	t.Run("rules left empty by an older snapshot", func(t *testing.T) {
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
-		testutil.MustExec(t, r.db, "UPDATE fk_constraints SET delete_rule = '', update_rule = ''")
-		r.wantUnchanged(tb)
-	})
-	t.Run("the key of another table", func(t *testing.T) {
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table+"_child", "CASCADE")
-		snapshotFK(t, r, 1, "other", tb.Table, "CASCADE")
-		r.wantUnchanged(tb)
-	})
-	t.Run("the index wrote the name in another case", func(t *testing.T) {
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "SHOP", strings.ToUpper(tb.Table), "CASCADE")
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
+		testutil.MustExec(t, r.db, "UPDATE schema_changes SET schema_name = ''")
 		r.wantNot(cascadeWords, tb)
 	})
 	t.Run("an index older than fk_constraints", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "")
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
 		testutil.MustExec(t, r.db, "DROP TABLE fk_constraints")
-		r.wantUnchanged(tb)
-	})
-	t.Run("a newer snapshot of another schema only does not hide the key", func(t *testing.T) {
-		// bintrail snapshot --schemas other, after capture's own.
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
-		snapshotFK(t, r, 2, "other", "x", "")
-		r.wantNot(cascadeWords, tb)
-	})
-	t.Run("every key dropped: a snapshot with no foreign key row decides", func(t *testing.T) {
-		r := newUnchangedRig(t)
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
-		snapshotFK(t, r, 2, "shop", tb.Table+"_other", "")
 		r.wantUnchanged(tb)
 	})
 	t.Run("an fk_constraints older than its rule columns", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
 		testutil.MustExec(t, r.db, "ALTER TABLE fk_constraints DROP COLUMN delete_rule, DROP COLUMN update_rule")
 		r.wantUnchanged(tb)
 	})
-	t.Run("a snapshot that commits after a higher id is read within the memo's lifetime", func(t *testing.T) {
-		// Ids can commit out of order: 3 (another schema) first, then 2,
-		// which read shop after the key was added.
-		r := newUnchangedRig(t)
-		now := time.Now()
-		r.s.copyCascades.now = func() time.Time { return now }
-		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "")
-		snapshotFK(t, r, 3, "other", "x", "")
-		r.wantUnchanged(tb)
-		snapshotFK(t, r, 2, "shop", tb.Table, "CASCADE")
-		r.wantUnchanged(tb) // remembered under 3: the newest id did not move
-		now = now.Add(cascadeMemoTTL)
-		r.wantNot(cascadeWords, tb)
-	})
-	t.Run("a newer snapshot after the remembered one is read again", func(t *testing.T) {
+	t.Run("a record that cannot be read refuses", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
-		snapshotFK(t, r, 1, "shop", tb.Table, "")
-		r.wantUnchanged(tb)
-		snapshotFK(t, r, 2, "shop", tb.Table, "CASCADE")
-		r.wantNot(cascadeWords, tb)
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
+		// A value the reader cannot scan: neither 1146 nor 1054.
+		testutil.MustExec(t, r.db, "ALTER TABLE schema_changes MODIFY snapshot_id VARCHAR(16) NULL")
+		testutil.MustExec(t, r.db, "UPDATE schema_changes SET snapshot_id = 'x'")
+		r.wantNot("could not be read", tb)
 	})
 }
 
-// The tail: Start refuses a table capture's record names as a cascading
-// child, and Broken breaks a tail built before the key appeared.
+// The tail: Start refuses such a table, and Broken breaks a tail built
+// before the key was recorded.
 func TestIntegrationTailSource_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
 	ctx := context.Background()
 	r, _ := newTailRig(t)
@@ -175,15 +160,12 @@ func TestIntegrationTailSource_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
 	if _, why, err := x.Start(ctx, tb); err != nil || why != "" {
 		t.Fatalf("Start before the key = %q, %v; want a tail", why, err)
 	}
-	if broken, err := x.Broken(ctx, nil); err != nil || len(broken) != 0 {
-		t.Fatalf("Broken with no table = %v, %v", broken, err)
-	}
 	broken, err := x.Broken(ctx, []views.BaselineTable{tb})
 	if err != nil || broken[tailKey(tb.Schema, tb.Table)] != "" {
 		t.Fatalf("Broken before the key = %v, %v; want unbroken", broken, err)
 	}
 
-	snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+	ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", r.stamp.Add(2*time.Hour))
 	if _, why, err := x.Start(ctx, tb); err != nil || !strings.Contains(why, cascadeWords) {
 		t.Errorf("Start after the key = %q, %v; want a refusal saying %q", why, err, cascadeWords)
 	}
@@ -193,20 +175,26 @@ func TestIntegrationTailSource_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
 	}
 }
 
-// The reader itself: its schemas filter and its "cannot say".
-func TestIntegrationNewestCascadeEdges_3757(t *testing.T) {
+// The readers themselves.
+func TestIntegrationCascadeRecord_3757(t *testing.T) {
 	ctx := context.Background()
 	r := newUnchangedRig(t)
-	snapshotFK(t, r, 1, "shop", "items", "CASCADE")
-	snapshotFK(t, r, 1, "other", "lines", "CASCADE")
-	edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, []string{"SHOP"})
-	if err != nil || !known || len(edges) != 1 || edges[0].Schema != "shop" || edges[0].Table != "items" {
-		t.Fatalf("schemas [SHOP] = %+v, %v, %v; want only shop.items, known", edges, known, err)
+	if _, ok, err := metadata.NewestSnapshotID(ctx, r.db); err != nil || ok {
+		t.Fatalf("NewestSnapshotID on an index with no snapshot = %v, %v; want none", ok, err)
 	}
-	if edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, nil); err != nil || !known || len(edges) != 2 {
-		t.Fatalf("every schema = %+v, %v, %v; want both keys", edges, known, err)
+	ddlFK(t, r, 4, "shop", "items", "CASCADE", "RESTRICT", r.stamp)
+	ddlFK(t, r, 4, "other", "lines", "CASCADE", "RESTRICT", r.stamp)
+	if id, ok, err := metadata.NewestSnapshotID(ctx, r.db); err != nil || !ok || id != 4 {
+		t.Fatalf("NewestSnapshotID = %d, %v, %v; want 4", id, ok, err)
 	}
-	if edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, []string{"absent"}); err != nil || known || len(edges) != 0 {
-		t.Fatalf("a schema no snapshot holds = %+v, %v, %v; want unknown", edges, known, err)
+	edges, known, err := metadata.CascadeEdgesOfSnapshot(ctx, r.db, 4, []string{"SHOP"})
+	if err != nil || !known || len(edges) != 1 || edges[0].Table != "items" {
+		t.Fatalf("CascadeEdgesOfSnapshot(4, [SHOP]) = %+v, %v, %v; want only shop.items", edges, known, err)
+	}
+	if edges, known, err := metadata.CascadeEdgesOfSnapshot(ctx, r.db, 4, nil); err != nil || !known || len(edges) != 2 {
+		t.Fatalf("CascadeEdgesOfSnapshot(4, nil) = %+v, %v, %v; want both", edges, known, err)
+	}
+	if edges, known, err := metadata.CascadeEdgesOfSnapshot(ctx, r.db, 5, nil); err != nil || !known || len(edges) != 0 {
+		t.Fatalf("CascadeEdgesOfSnapshot(5) = %+v, %v, %v; want none, known", edges, known, err)
 	}
 }

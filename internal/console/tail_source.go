@@ -153,7 +153,8 @@ func (x *indexTailSource) snapshotUnanchored(t views.BaselineTable) bool {
 // published rows by a part of it).
 func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tailTable, string, error) {
 	name := t.Schema + "." + t.Table
-	if _, why := x.startCut(t); why != "" {
+	cut, why := x.startCut(t)
+	if why != "" {
 		return nil, why, nil
 	}
 	md, err := x.s.copyCuts.footer(t.Path)
@@ -182,11 +183,11 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 	}
 	// A cascading key the footer may not hold (#3757): capture's record of
 	// the source's foreign keys. Last, once every other rule passed.
-	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
+	why, err = cascadeRefusal(ctx, x.b.db, t.Schema, t.Table, cut.sourceRead)
 	if err != nil {
 		return nil, "", err
 	}
-	if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
+	if why != "" {
 		return nil, why, nil
 	}
 	// Of two changes of one key the tail keeps the one indexed last, also
@@ -573,20 +574,20 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err != nil {
 		return nil, fmt.Errorf("read the schema changes: %w", err)
 	}
-	// The check Start makes (#3757), again here: a schema change since the
-	// cut already breaks a tail below, and this one holds should a key appear
-	// without one the cut can see.
-	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
-	if err != nil {
-		return nil, err
-	}
 	out := map[string]string{}
 	for i, t := range tables {
 		if cuts[i].refusal != "" {
 			continue
 		}
 		key := tailKey(t.Schema, t.Table)
-		if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
+		// The check Start makes (#3757), again here: a schema change since
+		// the cut already breaks a tail below, and this one holds for a key
+		// recorded before the cut and after the copy's last read.
+		why, err := cascadeRefusal(ctx, x.b.db, t.Schema, t.Table, cuts[i].sourceRead)
+		if err != nil {
+			return nil, err
+		}
+		if why != "" {
 			out[key] = why
 			continue
 		}

@@ -768,16 +768,16 @@ func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tabl
 	if !complete {
 		return "too many schema changes since the snapshot to check each one"
 	}
-	// A cascading key the copy's footer may not hold (#3757).
-	cascades, err := s.copyCascades.children(ctx, b.db)
-	if err != nil {
-		return unreadable("the foreign keys capture recorded", err)
-	}
 	backfilled := indexBackfilled(ctx, b.db)
 	var floor, oldestSince time.Time
 	sinces := make([]time.Time, len(tables))
 	for i, t := range tables {
-		if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
+		// A cascading key the copy's footer may not hold (#3757).
+		why, err := cascadeRefusal(ctx, b.db, t.Schema, t.Table, cuts[i].sourceRead)
+		if err != nil {
+			return unreadable("the foreign keys capture recorded for "+t.Schema+"."+t.Table, err)
+		}
+		if why != "" {
 			return why
 		}
 		for _, r := range ddl {

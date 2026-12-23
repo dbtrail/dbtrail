@@ -3666,7 +3666,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 	schemas := cfg.Deps.ParseSchemaList(cfg.Schemas)
 	// The cascading foreign keys capture last recorded, so a DDL that adds
 	// one is said when it is captured, not only at the next start (#3757).
-	cascades := newCascadeWatch(indexDB, schemas, metadata.NewestCascadeEdges)
+	cascades := newCascadeWatch(indexDB, schemas, metadata.CascadeEdgesOfSnapshot, metadata.NewestSnapshotID)
 	sp.SetSyncDDLHook(func(ev parser.Event) error {
 		if ev.DDLType == parser.DDLTruncateTable {
 			slog.Info("DDL detected (no snapshot needed)",
@@ -3716,7 +3716,7 @@ func oneRun(ctx context.Context, cfg Config) error {
 		}
 		// After the schema change is recorded: a warning must not delay what
 		// the copy's checks read.
-		cascades.check(ev)
+		cascades.check(ev, int64(stats.SnapshotID))
 		return nil
 	})
 
