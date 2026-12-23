@@ -815,12 +815,16 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 			"It may be a grant in another database, a row security policy naming the role, or a privilege the role passed on to another role. See them with this, in each database listed:\n"+
 			"SELECT db.datname, d.deptype, pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_shdepend d LEFT JOIN pg_catalog.pg_database db ON db.oid = d.dbid "+
 			"WHERE d.refobjid = '%s'::pg_catalog.regrole;\nDecide what to keep, take the rest from the role, then press again", plan.Account, msg, plan.Account)
-	case plan.family == familyPostgres && errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014"):
-		// lock_not_available, query_canceled: the limits exec sets.
+	case plan.family == familyPostgres && errors.As(err, &pgErr) && pgErr.Code == "55P03":
+		// lock_not_available: the lock_timeout exec sets.
 		return fail(http.StatusConflict, "the database waited %s for a lock another transaction holds (on the role %s, a table or the catalog), and the plugin stopped there: "+
 			"the transaction was undone, nothing changed, and DBTrail was not told. Find the transaction that holds it with: "+
 			"SELECT pid, usename, xact_start, state, query FROM pg_catalog.pg_stat_activity WHERE xact_start < now() - interval '5 seconds' ORDER BY xact_start; then press again",
-			ownLoginDBTimeout-pgServerMargin, plan.Account)
+			pgLockWait, plan.Account)
+	case plan.family == familyPostgres && errors.As(err, &pgErr) && pgErr.Code == "57014":
+		// query_canceled: the statement_timeout exec sets.
+		return fail(http.StatusConflict, "a statement of the change for the role %s ran %s, and the database stopped it there: the transaction was undone, nothing changed, and DBTrail was not told. "+
+			"The database may be overloaded; press again once it answers as usual", plan.Account, ownLoginDBTimeout-pgServerMargin)
 	case plan.family == familyPostgres && errors.As(err, &pgErr):
 		// The database refused a statement: the transaction is undone.
 		return fail(http.StatusBadGateway, "the database refused the SQL for the role %s, so the transaction was undone, nothing changed, and DBTrail was not told: %s", plan.Account, msg)

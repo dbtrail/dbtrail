@@ -375,7 +375,7 @@ in the plan changed since it was read.
   role is dropped, and one may be DBTrail's own capture from an earlier
   click). When the account OpenEverest publishes may not read what kind of
   session another role has (it lacks `pg_read_all_stats`), such a session
-  counts as one. The change waits 8 seconds at most for a lock another
+  counts as one. The change waits 5 seconds at most for a lock another
   transaction holds, then stops with nothing changed.
 - **When the plugin cannot do it**, the plan shows the SQL to run by hand
   instead: on MariaDB and MySQL before 8.0.21 (no place for the mark), and

@@ -665,7 +665,7 @@ func TestIntegrationPostgresChangeWaitsBounded(t *testing.T) {
 				msg = ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error()
 			}
 			t.Logf("after %s: %s", took.Round(time.Millisecond), msg)
-			if err == nil || !strings.Contains(msg, "waited 8s for a lock") || took > ownLoginDBTimeout {
+			if err == nil || !strings.Contains(msg, "waited 5s for a lock") || took > pgLockWait+time.Second {
 				t.Errorf("%v (%s)", err, took)
 			}
 			if itPGOID(t, root, "dbtrail_db") != before {

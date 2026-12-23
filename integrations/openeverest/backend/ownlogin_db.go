@@ -40,6 +40,10 @@ const ownLoginDBTimeout = 10 * time.Second
 // up waiting in the change's transaction.
 const pgServerMargin = 2 * time.Second
 
+// pgLockWait is how long the change's transaction waits for a lock another
+// transaction holds.
+const pgLockWait = 5 * time.Second
+
 // The password's alphabet: the one of the web interface's generator, with no
 // quote, backslash, @, colon or slash, so it is the same text in SQL, a DSN
 // and a URL. Letters that read alike (l, I, O) and the digits 0 and 1 are out.
@@ -785,11 +789,13 @@ func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
-	// The server stops first, with its own error (55P03, 57014), before the
-	// context cuts the session and leaves the outcome unknown.
-	limit := strconv.Itoa(int((ownLoginDBTimeout-pgServerMargin)/time.Millisecond)) + "ms"
+	// The server stops first, with its own error, before the context cuts
+	// the session and leaves the outcome unknown: a wait for a lock at
+	// pgLockWait (55P03), any statement at ownLoginDBTimeout-pgServerMargin
+	// (57014).
+	ms := func(d time.Duration) string { return strconv.Itoa(int(d/time.Millisecond)) + "ms" }
 	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1::pg_catalog.text, true),
-       pg_catalog.set_config('statement_timeout', $1::pg_catalog.text, true)`, limit); err != nil {
+       pg_catalog.set_config('statement_timeout', $2::pg_catalog.text, true)`, ms(pgLockWait), ms(ownLoginDBTimeout-pgServerMargin)); err != nil {
 		return err
 	}
 	var old pgRole

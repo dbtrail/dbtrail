@@ -217,8 +217,8 @@ func TestOwnLoginExecErrors(t *testing.T) {
 		{"PG cut", "provider-cloudnative-pg", io.ErrUnexpectedEOF, http.StatusBadGateway, "The role may exist now"},
 		{"PG lock", "provider-cloudnative-pg", errOwnLockBusy, http.StatusConflict, "another session is changing the role dbtrail_db"},
 		{"PG changed", "provider-cloudnative-pg", errOwnChanged, http.StatusConflict, "changed between the plan and this click"},
-		{"PG lock wait", "provider-cloudnative-pg", &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}, http.StatusConflict, "waited 8s for a lock another transaction holds"},
-		{"PG statement cut", "provider-cloudnative-pg", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}, http.StatusConflict, "the transaction was undone, nothing changed"},
+		{"PG lock wait", "provider-cloudnative-pg", &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}, http.StatusConflict, "waited 5s for a lock another transaction holds"},
+		{"PG statement cut", "provider-cloudnative-pg", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}, http.StatusConflict, "ran 8s, and the database stopped it there"},
 		{"MySQL lost the race", "percona-xtradb-cluster", &mysql.MySQLError{Number: 1396, Message: "Operation CREATE USER failed"}, http.StatusConflict, "was created in the database after the plan was read"},
 		{"MySQL grant refused", "percona-xtradb-cluster", &mysql.MySQLError{Number: 1045, Message: "denied"}, http.StatusBadGateway, "The account may exist now"},
 	} {
