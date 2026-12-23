@@ -1543,7 +1543,7 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 		if method == console.BackupMethodRefresh && fullReadStandsIn(*st.Last) {
 			if own.early {
 				slog.Warn("snapshot schedule: the update started before its slot failed; no full read is taken in its place, and the slot's update is next",
-					"server", e.Name, "id", e.ID, "error", st.Last.Error)
+					"server", e.Name, "id", e.ID, "error", st.Last.LastError)
 			} else if !b.fullReadCannotCure(e, *st.Last) {
 				b.fallBack(e, *st.Last, false)
 			}
