@@ -576,6 +576,38 @@ func (t *Tail) WriteDelta(path string) (rows int64, retErr error) {
 	return t.write(path, keys)
 }
 
+// WriteSince writes every key whose last change has an id above afterID, and
+// every key changed since the last file (#3743): the file that replaces the
+// files of a chain written after the one whose LastEventID was afterID, so a
+// chain grown long is shortened without writing the whole tail again.
+//
+// Only for a tail ordered by id (OrderByID) that, once written, is handed
+// events in id order past everything it has folded, as the keeper's cursor
+// hands them: a key those files hold was changed after that file, so its
+// last change has such an id. Any other tail refuses. So does one pruned
+// since its last whole file, like WriteDelta: a key the prune dropped is in
+// memory no more, and would be lost with the files replaced.
+func (t *Tail) WriteSince(path string, afterID uint64) (int64, error) {
+	if !t.byID {
+		return 0, fmt.Errorf("internal: the tail of %s.%s is ordered by binary log position, so the keys changed after an event id cannot be told", t.schema, t.table)
+	}
+	if t.needFull {
+		return 0, fmt.Errorf("internal: the tail of %s.%s was pruned to a newer cut, so its next file must be whole", t.schema, t.table)
+	}
+	for k := range t.dirty {
+		if _, ok := t.fold.Changes[k]; !ok {
+			return 0, fmt.Errorf("internal: key %q of %s.%s changed but the tail no longer holds it", k, t.schema, t.table)
+		}
+	}
+	keys := make([]string, 0, len(t.dirty))
+	for k, ev := range t.fold.Changes {
+		if _, dirty := t.dirty[k]; dirty || ev.EventID > afterID {
+			keys = append(keys, k)
+		}
+	}
+	return t.write(path, keys)
+}
+
 // write writes keys' rows to path (WriteFile) and, once the file is in
 // place, counts no key as changed.
 func (t *Tail) write(path string, keys []string) (rows int64, retErr error) {

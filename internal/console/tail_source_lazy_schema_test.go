@@ -45,6 +45,62 @@ func expectSnapshotLoad(mock sqlmock.Sqlmock, id int, tables ...string) {
 	mock.ExpectQuery(exclusionsRE).WillReturnRows(sqlmock.NewRows([]string{"e"}).AddRow(false))
 }
 
+// expectNoCascadeRecord expects the cascade check of a Start that passed
+// every other rule (#3757): no cascading key in capture's record.
+func expectNoCascadeRecord(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "at"}))
+}
+
+const (
+	cascadeNowRE   = `SELECT schema_name, table_name FROM fk_constraints`
+	cascadeSinceRE = `SELECT f.schema_name, f.table_name, MAX\(c.detected_at\)`
+)
+
+// A read of capture's foreign keys that fails is an error, never "no
+// cascade" (#3757): Start gives no tail, and the next ask reads again.
+func TestIndexTailSource_cascadeReadFails_3757(t *testing.T) {
+	ctx := context.Background()
+	x, mock, table := lazyTailRig(t)
+	tb := table("sbtest", "sbtest1")
+	start := func(want string) {
+		t.Helper()
+		tail, why, err := x.Start(ctx, tb)
+		switch want {
+		case "error":
+			if err == nil || why != "" || tail != nil {
+				t.Fatalf("Start = %v, %q, %v; want an error and no tail", tail, why, err)
+			}
+		default:
+			if err != nil || !strings.Contains(why, want) {
+				t.Fatalf("Start = %q, %v; want a refusal saying %q", why, err, want)
+			}
+		}
+	}
+	expectLatest(mock, 12)
+	expectSnapshotLoad(mock, 12, "sbtest.sbtest1")
+	mock.ExpectQuery(cascadeNowRE).WillReturnError(errors.New("connection reset"))
+	start("error")
+
+	expectLatest(mock, 12)
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnError(errors.New("connection reset"))
+	start("error")
+
+	expectLatest(mock, 12)
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "at"}).AddRow("SBTEST", "sbtest1", time.Now()))
+	start("has a foreign key that changes its rows")
+
+	expectLatest(mock, 12)
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}).AddRow("sbtest", "sbtest1"))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "at"}))
+	start("has a foreign key that changes its rows")
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
+	}
+}
+
 func expectLatest(mock sqlmock.Sqlmock, id int) {
 	mock.ExpectQuery(latestSnapshotRE).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(id))
 }
@@ -83,6 +139,7 @@ func TestIndexTailSource_lazyIndexLoadsTheSchemaSnapshot(t *testing.T) {
 		x, mock, table := lazyTailRig(t)
 		expectLatest(mock, 12)
 		expectSnapshotLoad(mock, 12, "sbtest.sbtest1", "demo.customers")
+		expectNoCascadeRecord(mock)
 		tail, why, err := x.Start(ctx, table("sbtest", "sbtest1"))
 		if err != nil || why != "" || tail == nil {
 			t.Fatalf("Start = %v, %q, %v; want a tail", tail, why, err)
@@ -93,6 +150,7 @@ func TestIndexTailSource_lazyIndexLoadsTheSchemaSnapshot(t *testing.T) {
 		// The second table of the same snapshot: asked which snapshot is the
 		// newest, and not read again.
 		expectLatest(mock, 12)
+		expectNoCascadeRecord(mock)
 		if tail, why, err := x.Start(ctx, table("demo", "customers")); err != nil || why != "" || tail == nil {
 			t.Fatalf("second table: %v, %q, %v", tail, why, err)
 		}
@@ -110,6 +168,7 @@ func TestIndexTailSource_lazyIndexLoadsTheSchemaSnapshot(t *testing.T) {
 		}
 		expectLatest(mock, 13)
 		expectSnapshotLoad(mock, 13, "sbtest.sbtest1", "demo.orders2")
+		expectNoCascadeRecord(mock)
 		if tail, why, err := x.Start(ctx, table("demo", "orders2")); err != nil || why != "" || tail == nil {
 			t.Fatalf("after snapshot 13: %v, %q, %v", tail, why, err)
 		}
@@ -140,6 +199,7 @@ func TestIndexTailSource_lazyIndexLoadsTheSchemaSnapshot(t *testing.T) {
 		}
 		expectLatest(mock, 12)
 		expectSnapshotLoad(mock, 12, "sbtest.sbtest1")
+		expectNoCascadeRecord(mock)
 		if tail, why, err := x.Start(ctx, table("sbtest", "sbtest1")); err != nil || why != "" || tail == nil {
 			t.Fatalf("after the index answers: %v, %q, %v", tail, why, err)
 		}
@@ -152,6 +212,7 @@ func TestIndexTailSource_lazyIndexLoadsTheSchemaSnapshot(t *testing.T) {
 		x, mock, table := lazyTailRig(t)
 		expectLatest(mock, 12)
 		expectSnapshotLoad(mock, 12, "sbtest.sbtest1")
+		expectNoCascadeRecord(mock)
 		if tail, why, err := x.Start(ctx, table("sbtest", "sbtest1")); err != nil || why != "" || tail == nil {
 			t.Fatalf("snapshot 12: %v, %q, %v", tail, why, err)
 		}
@@ -163,6 +224,7 @@ func TestIndexTailSource_lazyIndexLoadsTheSchemaSnapshot(t *testing.T) {
 		// 13 is not taken as loaded: the next Start reads it.
 		expectLatest(mock, 13)
 		expectSnapshotLoad(mock, 13, "sbtest.sbtest1")
+		expectNoCascadeRecord(mock)
 		if tail, why, err := x.Start(ctx, table("sbtest", "sbtest1")); err != nil || why != "" || tail == nil {
 			t.Fatalf("13 read again: %v, %q, %v", tail, why, err)
 		}
@@ -180,6 +242,7 @@ func TestIndexTailSource_eagerBundleKeepsItsResolver(t *testing.T) {
 	x.b.resolver = metadata.NewResolverFromTables(3, map[string]*metadata.TableMeta{
 		"sbtest.sbtest1": {Schema: "sbtest", Table: "sbtest1", Columns: []metadata.ColumnMeta{{Name: "id", OrdinalPosition: 1, IsPK: true, DataType: "int"}}},
 	})
+	expectNoCascadeRecord(mock)
 	if tail, why, err := x.Start(context.Background(), table("sbtest", "sbtest1")); err != nil || why != "" || tail == nil {
 		t.Fatalf("an eager bundle's own resolver: %v, %q, %v", tail, why, err)
 	}
@@ -195,6 +258,7 @@ func TestIndexTailSource_eagerBundleWithNoSnapshotYetReadsOne(t *testing.T) {
 	x.b.resolverUnavailable = false
 	expectLatest(mock, 1)
 	expectSnapshotLoad(mock, 1, "sbtest.sbtest1")
+	expectNoCascadeRecord(mock)
 	if tail, why, err := x.Start(context.Background(), table("sbtest", "sbtest1")); err != nil || why != "" || tail == nil {
 		t.Fatalf("a snapshot taken after the bundle opened: %v, %q, %v", tail, why, err)
 	}

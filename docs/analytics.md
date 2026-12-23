@@ -342,7 +342,7 @@ edges you know.
   (or `ON UPDATE CASCADE`) itself and writes nothing for them to the binary
   log. The copy keeps those rows as they were until its next full read, so a
   count over a child table can include rows the source no longer has. Capture
-  warns at startup when the source has such keys. On that source, give the
+  warns at startup when the source has such keys, and when a DDL adds one. On that source, give the
   schedule a full read (**Full read every** on the Snapshots page), and the
   copy is exact again after each one. Every other case in which DBTrail reads
   the whole database again is in [When DBTrail reads your whole database](full-reads.md).
