@@ -481,8 +481,9 @@ the extension could not be loaded, and the web interface's log
 Everything in `dbtrail-0` waits for the step: capture, the web interface and,
 with `port.replicas: 0`, the MySQL port. It took 15 seconds to give up where
 nothing answered, and it stops a slow download after 120. The router pods of
-`port.replicas` do not have this step, and keep the port open meanwhile. In a
-cluster with no way out to that address, turn it off:
+`port.replicas` do not have this step: a restart of `dbtrail-0` that waits for
+it leaves their port open. In a cluster with no way out to that address, turn
+it off:
 
 ```yaml
 duckdbSpatial:
