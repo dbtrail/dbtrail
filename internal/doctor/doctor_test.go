@@ -802,7 +802,7 @@ func TestCheckRowMetadata(t *testing.T) {
 			exp := mock.ExpectQuery("SELECT @@binlog_row_metadata")
 			tt.probe.apply(exp, "@@binlog_row_metadata")
 
-			got := checkRowMetadata(t.Context(), db)
+			got := checkRowMetadata(t.Context(), db, false)
 			if got.Status != tt.wantStatus {
 				t.Errorf("Status = %q, want %q (detail=%q)", got.Status, tt.wantStatus, got.Detail)
 			}

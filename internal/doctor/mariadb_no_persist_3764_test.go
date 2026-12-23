@@ -122,6 +122,24 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 				"If you keep sync_binlog at a weaker setting for throughput reasons, be aware that a source crash can " +
 				"silently lose committed data bintrail never had a chance to capture.",
 		},
+		{
+			// MariaDB's default is NO_LOG.
+			name: "binlog_row_metadata", fn: checkRowMetadata,
+			setup: func(m sqlmock.Sqlmock) {
+				row("NO_LOG").apply(m.ExpectQuery("SELECT @@binlog_row_metadata"), "@@binlog_row_metadata")
+			},
+			wantMySQL: "Notice if someone renames a column. Without it, the column can keep its old name\n" +
+				"in saved changes, with no error. To turn it on:\n\n" +
+				"  SET PERSIST binlog_row_metadata = 'FULL';\n\n" +
+				"On MariaDB 10.5+, which has no SET PERSIST, run this and add it under [mysqld] in my.cnf:\n\n" +
+				"  SET GLOBAL binlog_row_metadata = 'FULL';",
+			wantMariaDB: "Notice if someone renames a column. Without it, the column can keep its old name\n" +
+				"in saved changes, with no error. To turn it on:\n\n" +
+				"  SET GLOBAL binlog_row_metadata = 'FULL';\n\n" +
+				"MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n" +
+				"  [mysqld]\n" +
+				"  binlog_row_metadata = FULL",
+		},
 	}
 	for _, c := range cases {
 		for _, flavor := range []struct {
@@ -167,13 +185,13 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 // version keeps the MySQL text, as before #3764.
 func TestSetPersistFixes_flavorFromVersion_3764(t *testing.T) {
 	for version, want := range map[string]bool{
-		"10.11.8-MariaDB-log":                 true,
+		"10.11.8-MariaDB-log":                   true,
 		"5.5.5-10.11.6-MariaDB-1:10.11.6+maria": true,
-		"12.3.4-MARIADB":                      true,
-		"8.0.36-28":                           false, // Percona Server
-		"8.4.8-8.1":                           false, // Percona XtraDB Cluster
-		"8.0.40":                              false,
-		"":                                    false,
+		"12.3.4-MARIADB":                        true,
+		"8.0.36-28":                             false, // Percona Server
+		"8.4.8-8.1":                             false, // Percona XtraDB Cluster
+		"8.0.40":                                false,
+		"":                                      false,
 	} {
 		if got := metadata.ClassifyVersion(version) == metadata.FlavorMariaDB; got != want {
 			t.Errorf("%q: MariaDB = %v, want %v", version, got, want)

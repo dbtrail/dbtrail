@@ -131,7 +131,7 @@ func TestOptionalCheckTexts(t *testing.T) {
 			if strings.Contains(q, "binlog_rows_query_log_events") {
 				return checkStatementCapture(t.Context(), db)
 			}
-			return checkRowMetadata(t.Context(), db)
+			return checkRowMetadata(t.Context(), db, false)
 		}
 	}
 	mariaStmt := func(t *testing.T) CheckResult {

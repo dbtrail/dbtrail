@@ -357,7 +357,7 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 		report.add(c)
 	}
 	report.add(checkStatementCapture(ctx, sourceDB))
-	report.add(checkRowMetadata(ctx, sourceDB))
+	report.add(checkRowMetadata(ctx, sourceDB, mariadb))
 	report.add(checkBinlogRowValueOptions(ctx, sourceDB))
 	report.add(checkReplicationGrants(ctx, sourceDB))
 	report.add(cfg.fullReadLockGrants(ctx, sourceDB, config.DSNHost(sourceDSN), schemas))
@@ -1021,7 +1021,7 @@ func checkStatementCapture(ctx context.Context, db *sql.DB) CheckResult {
 // wrong column names. The setting is OPTIONAL, so this check never FAILs:
 // FULL → PASS, MINIMAL → WARN marked Optional with an enable suggestion (validate, never
 // set), variable absent → SKIP.
-func checkRowMetadata(ctx context.Context, db *sql.DB) CheckResult {
+func checkRowMetadata(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	const name = "Schema-drift detection (binlog_row_metadata)"
 	var val string
 	if err := db.QueryRowContext(ctx, "SELECT @@binlog_row_metadata").Scan(&val); err != nil {
@@ -1048,16 +1048,22 @@ func checkRowMetadata(ctx context.Context, db *sql.DB) CheckResult {
 	if strings.EqualFold(val, "FULL") {
 		return CheckResult{Name: name, Status: StatusPass, Detail: "binlog_row_metadata=FULL"}
 	}
+	const why = "Notice if someone renames a column. Without it, the column can keep its old name\n" +
+		"in saved changes, with no error. To turn it on:\n\n"
+	// On MySQL, or with no version read, both ways stay named, as before #3764.
+	fix := why +
+		"  SET PERSIST binlog_row_metadata = 'FULL';\n\n" +
+		"On MariaDB 10.5+, which has no SET PERSIST, run this and add it under [mysqld] in my.cnf:\n\n" +
+		"  SET GLOBAL binlog_row_metadata = 'FULL';"
+	if mariadb {
+		fix = why + mariadbSetting("binlog_row_metadata", "'FULL'", "FULL")
+	}
 	return CheckResult{
-		Name:     name,
-		Status:   StatusWarn,
-		Optional: true,
-		Detail:   "binlog_row_metadata=" + val,
-		Remediation: "Notice if someone renames a column. Without it, the column can keep its old name\n" +
-			"in saved changes, with no error. To turn it on:\n\n" +
-			"  SET PERSIST binlog_row_metadata = 'FULL';\n\n" +
-			"On MariaDB 10.5+, which has no SET PERSIST, run this and add it under [mysqld] in my.cnf:\n\n" +
-			"  SET GLOBAL binlog_row_metadata = 'FULL';",
+		Name:        name,
+		Status:      StatusWarn,
+		Optional:    true,
+		Detail:      "binlog_row_metadata=" + val,
+		Remediation: fix,
 	}
 }
 
