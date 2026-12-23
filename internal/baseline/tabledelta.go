@@ -911,6 +911,84 @@ func TableDeltaOnePairNoDeadStateSQL(base, posdel, upserts, replace string) stri
 		TableDeltaPKColumn, TableDeltaOpColumn, upserts, TableDeltaOpColumn, TableDeltaOpUpsert)
 }
 
+// TableDeltaOnePairNoRowsStateSQL is TableDeltaOnePairNoDeadStateSQL for a
+// pair that held no row at all when the views were generated (#3744,
+// TableDeltaPairAddsNothing): the base as it is. With nothing to remove and
+// nothing to add the state is the base's rows, and the UNION ALL with an
+// upserts file of no row is what keeps DuckDB from answering a count(*) from
+// the base's footer: over a file of 20 M rows (DuckDB 1.5.6, 2 threads) a
+// count took 94 ms through the union, 12 ms like this and 2 ms over the file
+// alone. The 10 ms left is the check below: a filter, even one that is the
+// same for every row, sends the count through a scan of no column.
+//
+// Both files are still read, for their row counts only, and for the reason
+// TableDeltaOnePairNoDeadStateSQL gives: a pair replaced under the same name
+// since its footers were read can bring rows, and the base alone would then
+// be the table as it was. Either count fails the statement instead. DuckDB
+// answers each from the file's footer.
+//
+// The upserts file's columns are not in the result. TableDeltaPairAddsNothing
+// is what makes that the same result: it refuses a pair whose upserts hold a
+// column the base lacks, or one of another type, either of which the union
+// would have shown.
+func TableDeltaOnePairNoRowsStateSQL(base, posdel, upserts, replace string) string {
+	star := "*"
+	if replace != "" {
+		star = "* REPLACE (" + replace + ")"
+	}
+	check := "(SELECT CASE WHEN count(*) = 0 THEN true ELSE error('" + TableDeltaPosdelChangedError + "') END FROM read_parquet(%s))"
+	return fmt.Sprintf("SELECT %s FROM read_parquet(%s) WHERE "+check+" AND "+check, star, base, posdel, upserts)
+}
+
+// TableDeltaPairAddsNothing says whether the pair whose upserts file is at
+// the local path upserts, known to have an empty posdel, leaves the state of
+// the table file at base exactly the base (#3744): the upserts file holds no
+// row, and every column it has besides the two a delta adds is a column of
+// the base with the same type. An upserts file with a column the base lacks
+// (a pair written after the source gained one) adds that column to the state
+// through the union even with no row, so such a pair is not one that adds
+// nothing. Only the two footers are read.
+func TableDeltaPairAddsNothing(base, upserts string) (bool, error) {
+	uf, err := openParquetFooter(upserts)
+	if err != nil {
+		return false, err
+	}
+	if uf.NumRows() != 0 {
+		return false, nil
+	}
+	// As ReadTableDeltaPosdelFooter: the file's count and its row groups'
+	// must agree before the file is taken for empty.
+	for _, rg := range uf.Metadata().RowGroups {
+		if rg.NumRows != 0 {
+			return false, nil
+		}
+	}
+	bf, err := openParquetFooter(base)
+	if err != nil {
+		return false, err
+	}
+	types := map[string]string{}
+	for _, f := range bf.Schema().Fields() {
+		if !f.Leaf() {
+			return false, nil
+		}
+		types[f.Name()] = f.Type().String()
+	}
+	for _, f := range uf.Schema().Fields() {
+		name := f.Name()
+		if name == TableDeltaPKColumn || name == TableDeltaOpColumn {
+			continue
+		}
+		if !f.Leaf() {
+			return false, nil
+		}
+		if typ, ok := types[name]; !ok || typ != f.Type().String() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // TableDeltaDeadRange bounds every dead row number of a posdel: Lo is the
 // smallest, Hi the largest, both included.
 type TableDeltaDeadRange struct{ Lo, Hi int64 }

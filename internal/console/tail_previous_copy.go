@@ -195,7 +195,7 @@ func (pc *previousCopy) filesGone() bool {
 func sameShape(a, b views.BaselineTable) bool {
 	for _, t := range []*views.BaselineTable{&a, &b} {
 		t.Path, t.Rel, t.DeltaFiles, t.DeltaResolved = "", "", nil, nil
-		t.Delta, t.DeltaLegacy, t.DeltaNoDead, t.DeltaDeadRange, t.Tail = false, false, false, nil, nil
+		t.Delta, t.DeltaLegacy, t.DeltaNoDead, t.DeltaNoRows, t.DeltaDeadRange, t.Tail = false, false, false, false, nil, nil
 	}
 	return reflect.DeepEqual(a, b)
 }

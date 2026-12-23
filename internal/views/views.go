@@ -112,6 +112,14 @@ type BaselineTable struct {
 	// later pair can hold some.
 	DeltaNoDead bool
 
+	// DeltaNoRows is true when that same pair holds no row at all, and no
+	// column the table's file lacks (#3744; set by MarkTableDeltaDeadRows,
+	// only beside DeltaNoDead). A PINNED view then reads the table's file
+	// alone: the union with an upserts file of no row adds nothing, and keeps
+	// a count(*) from being answered from the file's footer. A following
+	// view ignores it, as it ignores DeltaNoDead.
+	DeltaNoRows bool
+
 	// DeltaDeadRange, when set, bounds every dead row number of that same
 	// pair, from its footer's statistics, and spans at most half the base
 	// (#2478; set by MarkTableDeltaDeadRows). A PINNED view then reads the
@@ -308,6 +316,7 @@ func MarkTableDeltas(ctx context.Context, tables []BaselineTable) error {
 		// The pair of the chain as it was listed before, if any.
 		tables[i].DeltaResolved = nil
 		tables[i].DeltaNoDead = false
+		tables[i].DeltaNoRows = false
 		tables[i].DeltaDeadRange = nil
 		if c != nil && !c.Legacy {
 			tables[i].DeltaFiles = c.Files
@@ -327,6 +336,7 @@ func MarkResolvedTableDeltas(tables []BaselineTable) {
 		tables[i].DeltaResolved = nil
 		// The marks were made for the pair read before this lookup.
 		tables[i].DeltaNoDead = false
+		tables[i].DeltaNoRows = false
 		tables[i].DeltaDeadRange = nil
 		if f, ok := baseline.FindResolvedTableDelta(tables[i].Path, tables[i].DeltaFiles); ok {
 			tables[i].DeltaResolved = &f
@@ -337,7 +347,8 @@ func MarkResolvedTableDeltas(tables []BaselineTable) {
 // MarkTableDeltaDeadRows marks, for every table read through one pair (the
 // one a pinned view reads it through), where that pair's dead rows are
 // (#2478): DeltaNoDead when its posdel is empty (a table unchanged since its
-// chain started, or one that only gains rows), DeltaDeadRange when they all
+// chain started, or one that only gains rows), DeltaNoRows beside it when
+// the pair's upserts are empty too (#3744), DeltaDeadRange when they all
 // lie in a stretch of at most half the base (a table whose recent rows
 // change). Call it after MarkResolvedTableDeltas, which decides which pair
 // that is, and only for views generated per statement, like that one: the
@@ -351,6 +362,7 @@ func MarkTableDeltaDeadRows(tables []BaselineTable) {
 	for i := range tables {
 		t := &tables[i]
 		t.DeltaNoDead = false
+		t.DeltaNoRows = false
 		t.DeltaDeadRange = nil
 		pair := t.DeltaResolved
 		if pair == nil && !t.DeltaLegacy && len(t.DeltaFiles) == 1 {
@@ -367,6 +379,16 @@ func MarkTableDeltaDeadRows(tables []BaselineTable) {
 		}
 		if foot.Rows == 0 {
 			t.DeltaNoDead = true
+			// The pair removes nothing; whether it adds nothing either
+			// (#3744). An upserts footer that cannot be read keeps the
+			// union the view has always had, as an unreadable posdel
+			// keeps its join.
+			nothing, err := baseline.TableDeltaPairAddsNothing(t.Path, pair.Upserts)
+			if err != nil {
+				slog.Warn("views: could not read a table delta's changed rows; the view keeps reading them beside the table",
+					"table", t.Schema+"."+t.Table, "path", pair.Upserts, "error", err)
+			}
+			t.DeltaNoRows = err == nil && nothing
 			continue
 		}
 		if foot.Range == nil {
@@ -3145,6 +3167,10 @@ func deltaStateStar(t BaselineTable, p string, expr func(string) string, pinned 
 		f := t.DeltaResolved
 		if f == nil {
 			f = &t.DeltaFiles[0]
+		}
+		if t.DeltaNoRows {
+			// The pair holds no row: the state is the base's rows (#3744).
+			return baseline.TableDeltaOnePairNoRowsStateSQL(expr(fileGlob(p)), expr(fileGlob(f.Posdel)), expr(fileGlob(f.Upserts)), replace)
 		}
 		if t.DeltaNoDead {
 			// Its posdel is empty: the base's rows are all alive (#2478).
