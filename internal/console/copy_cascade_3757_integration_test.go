@@ -126,6 +126,16 @@ func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T
 		ddlFK(t, r, 1, "SHOP", strings.ToUpper(tb.Table), "CASCADE", "RESTRICT", after(r))
 		r.wantNot(cascadeWords, tb)
 	})
+	t.Run("a key recorded at another table's DDL", func(t *testing.T) {
+		// Every DDL snapshot covers the whole schema: a key of tb in the
+		// snapshot of another table's ALTER is evidence too.
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
+		ddlFK(t, r, 2, "shop", tb.Table, "", "", after(r).Add(time.Hour))
+		testutil.MustExec(t, r.db, "UPDATE schema_changes SET table_name = 'other' WHERE snapshot_id = 1")
+		r.wantNot(cascadeWords, tb)
+	})
 	t.Run("a statement recorded with no schema", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
@@ -152,8 +162,8 @@ func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T
 		tb := r.table(nil)
 		ddlFK(t, r, 1, "shop", tb.Table, "CASCADE", "RESTRICT", after(r))
 		// A value the reader cannot scan: neither 1146 nor 1054.
-		testutil.MustExec(t, r.db, "ALTER TABLE schema_changes MODIFY snapshot_id VARCHAR(16) NULL")
-		testutil.MustExec(t, r.db, "UPDATE schema_changes SET snapshot_id = 'x'")
+		testutil.MustExec(t, r.db, "ALTER TABLE schema_changes MODIFY detected_at VARCHAR(32) NOT NULL")
+		testutil.MustExec(t, r.db, "UPDATE schema_changes SET detected_at = 'garbage'")
 		r.wantNot("could not be read", tb)
 	})
 }

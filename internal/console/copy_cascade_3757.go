@@ -25,17 +25,32 @@ import (
 // key just before the read.
 const cascadeReadSlack = time.Hour
 
-// cascadeRefusal is the refusal for schema.table when a DDL capture read
-// after its rows were last read from the source (sourceRead) recorded a
-// cascading foreign key of the table, "" for any other; the words are the
-// footer check's, so both read the same to the person who asked. An index
-// that cannot say (an fk_constraints or schema_changes older than this
-// record) gives "": the footer check alone, as before #3757. A key whose
-// rules an older build left empty does not match.
-func cascadeRefusal(ctx context.Context, db *sql.DB, schema, table string, sourceRead time.Time) (string, error) {
-	found, known, err := metadata.CascadeRecordedSince(ctx, db, schema, table, sourceRead.Add(-cascadeReadSlack))
-	if err != nil || !known || !found {
-		return "", err
+// cascadeRecord reads capture's record back to the oldest of the reads
+// (each one widened by cascadeReadSlack). A zero read is skipped: only a cut
+// refused for another reason has one, and it must not widen the read to the
+// whole history. ok false: the index cannot say, and the footer check alone
+// stands, as before #3757.
+func cascadeRecord(ctx context.Context, db *sql.DB, reads ...time.Time) (rec metadata.CascadeRecord, ok bool, err error) {
+	var oldest time.Time
+	for _, r := range reads {
+		if !r.IsZero() && (oldest.IsZero() || r.Before(oldest)) {
+			oldest = r
+		}
 	}
-	return fmt.Sprintf("%s.%s has a foreign key that changes its rows when another table changes, with no event of its own", schema, table), nil
+	if oldest.IsZero() {
+		return metadata.CascadeRecord{}, false, nil
+	}
+	return metadata.ReadCascadeRecord(ctx, db, oldest.Add(-cascadeReadSlack))
+}
+
+// cascadeRefusal is the refusal for schema.table, last read from the source
+// at sourceRead, when the record says it had a cascading key since then, ""
+// for any other or when the index cannot say (ok false); the words are the
+// footer check's, so both read the same to the person who asked. A key whose
+// rules an older build left empty does not match.
+func cascadeRefusal(rec metadata.CascadeRecord, ok bool, schema, table string, sourceRead time.Time) string {
+	if !ok || !rec.Has(schema, table, sourceRead.Add(-cascadeReadSlack)) {
+		return ""
+	}
+	return fmt.Sprintf("%s.%s has a foreign key that changes its rows when another table changes, with no event of its own", schema, table)
 }

@@ -46,15 +46,15 @@ func expectSnapshotLoad(mock sqlmock.Sqlmock, id int, tables ...string) {
 }
 
 // expectNoCascadeRecord expects the cascade check of a Start that passed
-// every other rule (#3757): no schema change of the table since the copy's
-// last read, so nothing beyond the footer.
+// every other rule (#3757): no cascading key in capture's record.
 func expectNoCascadeRecord(mock sqlmock.Sqlmock) {
-	mock.ExpectQuery(cascadeChangesRE).WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}))
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "at"}))
 }
 
 const (
-	cascadeChangesRE = `SELECT snapshot_id FROM schema_changes`
-	cascadeFKRE      = `SELECT 1 FROM fk_constraints`
+	cascadeNowRE   = `SELECT schema_name, table_name FROM fk_constraints`
+	cascadeSinceRE = `SELECT f.schema_name, f.table_name, MAX\(c.detected_at\)`
 )
 
 // A read of capture's foreign keys that fails is an error, never "no
@@ -79,17 +79,22 @@ func TestIndexTailSource_cascadeReadFails_3757(t *testing.T) {
 	}
 	expectLatest(mock, 12)
 	expectSnapshotLoad(mock, 12, "sbtest.sbtest1")
-	mock.ExpectQuery(cascadeChangesRE).WillReturnError(errors.New("connection reset"))
+	mock.ExpectQuery(cascadeNowRE).WillReturnError(errors.New("connection reset"))
 	start("error")
 
 	expectLatest(mock, 12)
-	mock.ExpectQuery(cascadeChangesRE).WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(12))
-	mock.ExpectQuery(cascadeFKRE).WillReturnError(errors.New("connection reset"))
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnError(errors.New("connection reset"))
 	start("error")
 
 	expectLatest(mock, 12)
-	mock.ExpectQuery(cascadeChangesRE).WillReturnRows(sqlmock.NewRows([]string{"snapshot_id"}).AddRow(12))
-	mock.ExpectQuery(cascadeFKRE).WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "at"}).AddRow("SBTEST", "sbtest1", time.Now()))
+	start("has a foreign key that changes its rows")
+
+	expectLatest(mock, 12)
+	mock.ExpectQuery(cascadeNowRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name"}).AddRow("sbtest", "sbtest1"))
+	mock.ExpectQuery(cascadeSinceRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "at"}))
 	start("has a foreign key that changes its rows")
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Error(err)
