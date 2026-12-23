@@ -362,6 +362,9 @@ func newHarness(t *testing.T, provider string) *harness {
 		probePostgres: func(context.Context, *connection, string, bool) (pgProbe, error) {
 			return pgProbe{vars: goodPG(), pubExists: true, pubTables: 1}, nil
 		},
+		listDatabases: func(context.Context, *connection, bool, string) ([]string, error) {
+			return []string{"shop"}, nil
+		},
 	}
 	return h
 }

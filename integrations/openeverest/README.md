@@ -232,11 +232,13 @@ reads, and do not reuse the Secret for anything else.
 
 With DBTrail's registration token, the Status tab of a database DBTrail does
 not record has a **Turn on DBTrail** button. It asks once for confirmation,
-then:
+and, for a database DBTrail does not have yet, which databases to record. Then
+it:
 
 1. reads the database and its connection details with the viewer's own
    OpenEverest token, and looks for it in DBTrail's server list;
-2. adds it, when it is not there, as `<instance>.<namespace>`;
+2. adds it, when it is not there, as `<instance>.<namespace>`, with the
+   databases chosen;
 3. asks DBTrail to start its capture. DBTrail runs its own checks first. When
    one fails, the tab shows it with its fix, and on PostgreSQL the block of
    commands DBTrail writes for it. The database is then in DBTrail and is not
@@ -277,14 +279,75 @@ DBTrail once, does not store it, and never logs it or shows it.
 - On a Percona PostgreSQL instance with pgBouncer it adds the primary,
   `<name>-primary.<namespace>.svc`, never the pooler. When the plugin cannot
   tell whether the address is a pooler, it refuses.
-- An instance that publishes no database name is refused on PostgreSQL:
-  DBTrail records one database per server.
 - On PostgreSQL the server reads the publication `dbtrail.publication`, which
   must exist (nothing creates it), and a replication slot named
   `bintrail_<database>`, which DBTrail creates when capture starts, as it does
   for a server added by hand. A slot holds the server's WAL while DBTrail is
   not reading it: see
   [the replication slot](../../docs/postgres.md#5-the-replication-slot--created-for-you).
+
+**The databases it records.** The tab lists the databases the instance has
+now, read with the account OpenEverest publishes when the tab asks for the
+status, and the plugin reads the list again when the click arrives: a name the
+instance no longer has, or one the tab did not offer, is refused, and nothing
+is added.
+
+- On MySQL and MariaDB the tab lists every database but `mysql`, `sys`,
+  `information_schema` and `performance_schema`, all chosen at first. DBTrail
+  records the ones chosen and no other: a database created later is not
+  recorded until it is added to the list. Once recorded, the tab names the
+  list and gives the command that saves it with one more,
+  `dbtrail server edit --schemas='<the list>,<database>' <server>`, to run in
+  the DBTrail pod with the new name in place of `<database>` (the command
+  replaces the saved list). When the saved list holds a name the plugin cannot
+  read as a database (a control character, longer than 64 characters, or only
+  `information_schema` and `performance_schema`), the tab names it, gives no
+  command, and says to look at the server in DBTrail. The list is also what
+  DBTrail's own login gets its
+  grants on (see
+  [DBTrail's login on a database](#dbtrails-login-on-a-database)). An instance
+  with no database of its own yet gets no button: create one, and the tab
+  offers it. Before, Turn on added such an instance with no list, which
+  records every database.
+- On PostgreSQL, when OpenEverest publishes a database name, that one is
+  recorded and nothing is listed. When it publishes none (Percona PostgreSQL
+  publishes only a URL that ends in `/postgres`), the tab lists the databases
+  the account may connect to, templates left out, and you choose one: DBTrail
+  records one database per server, and the slot is named after it. The tab
+  then shows the server of that database as the one that records the
+  instance, and reads its settings in that database; when DBTrail also has a
+  server of `postgres` there, that one is. DBTrail's own login gets its
+  grants in that database and is checked there; when DBTrail's server does
+  not say which database it records, the button refuses and grants nothing.
+- A database is not offered, and the tab names it and says why, when DBTrail's
+  list of databases cannot hold its name as it is: a comma, a line break, a
+  control character such as a tab, or a space at the start or the end; a name
+  longer than 64 characters on MySQL and MariaDB or 63 bytes on PostgreSQL;
+  or a name that is not valid UTF-8 (a `SQL_ASCII` PostgreSQL database can
+  have one). When every database is left out, the tab offers no button.
+- If DBTrail already has the database when the click arrives (another click,
+  or someone, added it), the click starts it with its saved settings, and the
+  tab says the databases chosen were not used.
+
+Because the button now reads the list of databases first, it is not offered,
+and the tab says why, in each case where that read fails:
+
+- the CA certificate OpenEverest publishes does not verify the server's
+  certificate under `databaseTLS: verify`, the default. This is the case on
+  XtraDB Cluster (provider-percona-xtradb-cluster 0.5.1): install the plugin
+  with `databaseTLS: encrypt`;
+  on Percona PostgreSQL (provider-percona-postgresql 0.7.3) the published CA
+  verifies the server, so the list is read with the default install;
+- the instance publishes no CA certificate, under `databaseTLS: verify`;
+- the plugin pod cannot reach the database;
+- the database does not answer within 5 seconds;
+- the database refuses the account, or asks for password or md5
+  authentication under `databaseTLS: encrypt`.
+
+Before, a MySQL or MariaDB instance in one of these cases was offered the
+button and added with no list. On PostgreSQL with a published database name
+nothing is read, so nothing changes. Each refusal also names the other way
+in: `dbtrail server add` in the DBTrail pod.
 
 **What it does not do.** Reports read DBTrail's copy, and the copy needs a
 first full read: `dbtrail snapshot run <server>` in the DBTrail pod. On
@@ -320,8 +383,8 @@ Each click is in the plugin's log: the user the token names, the
 database, how it ended, and the failed checks and warnings.
 
 **The risk.** DBTrail stores that account's password and the change history,
-row values included, of every database the account can read on that server (on
-PostgreSQL, of the one database it names), and whoever can open DBTrail can
+row values included, of the databases chosen in the tab (on PostgreSQL, the
+one database it names), and whoever can open DBTrail can
 read them. The token itself, outside the plugin, adds any database of the
 cluster to DBTrail for someone who has a login on it; it reads no row data.
 Keep it in a Secret only the plugin reads.
@@ -426,7 +489,9 @@ on a database DBTrail already has:
 - **PostgreSQL behind pgBouncer:** on a Percona PostgreSQL instance with a
   pgBouncer proxy, the plugin reads the plan, creates the role and logs in as
   it on the primary, `<name>-primary.<namespace>.svc`, the host DBTrail
-  records from, and not through the pooler OpenEverest publishes: the
+  records from, and not through the pooler OpenEverest publishes, in the
+  database DBTrail records (the one chosen in the tab when OpenEverest
+  publishes no database name): the
   operator's pgBouncer looks roles up with `pgbouncer.get_auth`, which leaves
   out every role with `REPLICATION` except `postgres`, so the new role cannot
   log in through it. With `databaseTLS: verify` the primary's certificate is

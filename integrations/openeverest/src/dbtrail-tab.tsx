@@ -29,12 +29,13 @@ import {
   ownLoginAccountText,
   ownLoginOffered,
   poolerUnknownText,
+  recordedDatabasesText,
   stateWords,
   StatusResponse,
   turnOn,
   unsupportedText,
 } from './api';
-import { HistoryView } from './history-view';
+import { CopyBox, HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
 import { TurnOn } from './turn-on';
 
@@ -217,7 +218,6 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
           {notRecordedText(d.address, d.primary_address, {
             poolerUnknown: d.pooler_unknown,
             database: d.database,
-            databaseAssumed: d.database_assumed,
             otherDatabases: d.other_databases,
             primaryOtherDatabases: d.primary_other_databases,
           })}{' '}
@@ -243,6 +243,14 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
           <Typography variant="body2" color="text.secondary">
             Since {new Date(d.server.since).toLocaleString()}
           </Typography>
+        ) : null}
+        {recordedDatabasesText(status.family, d.server) ? (
+          <Typography variant="body2" sx={{ mt: 1 }}>
+            {recordedDatabasesText(status.family, d.server)}
+          </Typography>
+        ) : null}
+        {status.family !== 'postgres' && d.server.schemas_command ? (
+          <CopyBox text={d.server.schemas_command} label="Command that adds a database to the list DBTrail records" />
         ) : null}
         {d.error ? (
           <Alert severity="warning" sx={{ mt: 1 }}>
@@ -298,7 +306,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   // Held here, so its result stays through the History view and a status
   // that fails to load.
   const click = useMutation({
-    mutationFn: () => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+    mutationFn: (databases: string[]) => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }, databases),
     // Offline it fails at once: paused, it would be sent later by itself.
     networkMode: 'always',
     // Not awaited: the result shows at once.

@@ -270,7 +270,9 @@ func TestStatusMonitorFields(t *testing.T) {
 }
 
 // pgHarness with no published database: the checks use postgres and say so,
-// and servers of other databases on the same address are named.
+// and a server of any database on the same address records the instance,
+// since the tab's Turn on DBTrail adds the one the user chose. With a
+// published name, servers of other databases are named.
 func TestStatusPGDatabaseAssumed(t *testing.T) {
 	h := pgHarness(t, nil)
 	h.ev.conn["host"] = "db-primary.ns.svc"
@@ -287,13 +289,46 @@ func TestStatusPGDatabaseAssumed(t *testing.T) {
 		t.Fatalf("capture: %+v", c)
 	}
 	d := resp.DBTrail
-	if d.Registered || d.Database != "postgres" || !d.DatabaseAssumed || strings.Join(d.OtherDatabases, ",") != "audit,billing" {
+	if !d.Registered || !d.Ambiguous || strings.Join(d.Candidates, ",") != "billing,audit,audit-2" || d.Database != "" || d.OtherDatabases != nil {
 		t.Fatalf("dbtrail: %s", body)
+	}
+	// One of them: that one, whatever its database, and the checks read
+	// its database, assumed no more.
+	var checked []string
+	h.srv.probePostgres = func(_ context.Context, c *connection, _ string, _ bool) (pgProbe, error) {
+		checked = append(checked, pgDatabase(c))
+		return pgProbe{}, nil
+	}
+	h.dt.servers = h.dt.servers[:1]
+	if _, resp, body = h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.Server == nil || resp.DBTrail.Server.Name != "billing" || resp.DBTrail.Ambiguous {
+		t.Fatalf("one: %s", body)
+	}
+	if c := resp.Capture; c.Database != "billing" || c.DatabaseAssumed || strings.Join(checked, ",") != "billing" {
+		t.Fatalf("one, capture: %+v, checked %q", c, checked)
+	}
+	if h.ev.conn["database"] != "" {
+		t.Errorf("the published connection was changed: %v", h.ev.conn)
+	}
+	// Ambiguous again: postgres, assumed, as before.
+	checked = nil
+	h.dt.servers = []dbtrailServer{
+		{ID: "1", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "billing"},
+		{ID: "3", Name: "audit-2", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "audit"},
+	}
+	if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); resp.Capture.Database != "postgres" || !resp.Capture.DatabaseAssumed || strings.Join(checked, ",") != "postgres" {
+		t.Fatalf("ambiguous, capture: %+v, checked %q", resp.Capture, checked)
+	}
+	h.dt.servers = []dbtrailServer{
+		{ID: "1", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432", SourceDatabase: "billing"},
+		{ID: "2", Name: "audit", HasSource: true, SourceHost: "db-primary.ns", SourceDatabase: "audit"},
+		{ID: "3", Name: "audit-2", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "audit"},
+		{ID: "4", Name: "elsewhere", HasSource: true, SourceHost: "other.ns.svc", SourceDatabase: "x"},
+		{ID: "5", Name: "other-port", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5433", SourceDatabase: "y"},
 	}
 	// Published: not assumed; the same naming of other databases.
 	h.ev.conn["database"] = "shop"
 	_, resp, _ = h.status(t, "namespace=ns&instance=db", "tok")
-	if d := resp.DBTrail; d.DatabaseAssumed || d.Database != "shop" || strings.Join(d.OtherDatabases, ",") != "audit,billing" || resp.Capture.DatabaseAssumed {
+	if d := resp.DBTrail; d.Registered || d.Database != "shop" || strings.Join(d.OtherDatabases, ",") != "audit,billing" || resp.Capture.DatabaseAssumed {
 		t.Fatalf("published: %+v %+v", d, resp.Capture)
 	}
 	// With DBTrail's namespace unknown, a host saved with no namespace is a

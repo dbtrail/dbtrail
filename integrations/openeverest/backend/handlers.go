@@ -58,6 +58,8 @@ type server struct {
 	// probe functions, replaced in tests.
 	probeMySQL    func(ctx context.Context, conn *connection, encrypt bool) (map[string]string, error)
 	probePostgres func(ctx context.Context, conn *connection, publication string, encrypt bool) (pgProbe, error)
+	// listDatabases reads the databases Turn on DBTrail offers (checks.go).
+	listDatabases func(ctx context.Context, conn *connection, encrypt bool, family string) ([]string, error)
 
 	// release is DBTrail's Helm release, for the command that reads its
 	// monitoring token.
@@ -108,6 +110,20 @@ type serverView struct {
 	Retrying    bool   `json:"retrying,omitempty"`
 	Phase       string `json:"phase,omitempty"`
 	PhaseDetail string `json:"phase_detail,omitempty"`
+	// RecordsEvery, on MySQL and MariaDB: DBTrail saves no list of databases
+	// for the server, so it records every one, those created later too.
+	// Schemas: the databases it records otherwise, none when the saved list
+	// holds a name the plugin cannot read. SchemasCommand saves them with one more,
+	// to paste in the DBTrail pod with the new name in place of <database>:
+	// the list replaces the saved one.
+	RecordsEvery   bool     `json:"records_every,omitempty"`
+	Schemas        []string `json:"schemas,omitempty"`
+	SchemasCommand string   `json:"schemas_command,omitempty"`
+
+	// SchemasUnread is the name in the saved list the plugin cannot read as
+	// a database to record (or, when every name is one it leaves out, the
+	// list), quoted, so the card says so instead of nothing.
+	SchemasUnread string `json:"schemas_unread,omitempty"`
 }
 
 type dbtrailView struct {
@@ -127,13 +143,13 @@ type dbtrailView struct {
 	// cannot be read, so whether its published host is a pgBouncer pooler
 	// is not known.
 	PoolerUnknown bool `json:"pooler_unknown,omitempty"`
-	// Database is the PostgreSQL database looked up (the published one,
-	// else postgres, DatabaseAssumed), and OtherDatabases the databases
-	// DBTrail records on the same host and port instead, when no server
-	// matched only because of the database.
-	Database        string   `json:"database,omitempty"`
-	DatabaseAssumed bool     `json:"database_assumed,omitempty"`
-	OtherDatabases  []string `json:"other_databases,omitempty"`
+	// Database is the PostgreSQL database looked up, the one the instance
+	// publishes, and OtherDatabases the databases DBTrail records on the
+	// same host and port instead, when no server matched only because of
+	// the database. With no published name a server of any database of the
+	// instance matches (matchInstance), so both are empty.
+	Database       string   `json:"database,omitempty"`
+	OtherDatabases []string `json:"other_databases,omitempty"`
 	// PrimaryOtherDatabases is the same for PrimaryAddress, the primary
 	// behind a published pooler.
 	PrimaryOtherDatabases []string `json:"primary_other_databases,omitempty"`
@@ -157,6 +173,9 @@ type dbtrailView struct {
 	// PortRefused is DBTrail's reason for not serving this server on its
 	// PostgreSQL port, in place of a line that would be refused.
 	PortRefused string `json:"port_refused,omitempty"`
+
+	// sourceDatabase is Server's PostgreSQL database (checksConn).
+	sourceDatabase string
 }
 
 type statusResponse struct {
@@ -245,7 +264,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	resp := statusResponse{Provider: strings.TrimSpace(in.Spec.ProviderRef.Name)}
 	resp.History = s.historyState()
-	resp.TurnOn = s.turnOnState(ctx, token, instanceRef{}, "", "", nil, nil)
+	resp.TurnOn = s.turnOnState(ctx, token, instanceRef{}, "", "", nil, nil, false)
 	resp.Family = providerFamily(resp.Provider)
 	resp.Supported = resp.Family != ""
 	resp.Capture.Checks = []check{}
@@ -261,9 +280,13 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := s.everest.getConnection(ctx, token, ref)
+	// DBTrail first: the server that records the instance names the database
+	// the checks read when OpenEverest publishes none (checksConn).
+	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
 	switch {
 	case err == nil:
-		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, conn)
+		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, checksConn(resp.Family, conn, resp.DBTrail))
 	case isStatus(err, http.StatusForbidden):
 		// The one reason that is not a problem: the user's own permissions.
 		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
@@ -276,9 +299,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
 		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
 	}
-	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
-	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
-	resp.TurnOn = s.turnOnState(ctx, token, ref, resp.Provider, resp.Family, in, conn)
+	resp.TurnOn = s.turnOnState(ctx, token, ref, resp.Provider, resp.Family, in, conn, resp.DBTrail.Registered)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -406,6 +427,16 @@ func probeFailureDetail(err error, verifying bool, password string) (reason, det
 
 // probeFailureText is the rest of probeFailureDetail's sentences.
 func probeFailureText(err error, verifying bool, msg string) string {
+	if r := authRemedy(err, verifying); r != "" {
+		return r
+	}
+	return "its settings could not be read: " + msg
+}
+
+// authRemedy is what to change when the database's authentication refused
+// databaseTLS: encrypt, "" for another error. The settings checks and the
+// list of databases say it alike.
+func authRemedy(err error, verifying bool) string {
 	switch {
 	case !verifying && strings.Contains(err.Error(), "server requested md5 authentication"),
 		!verifying && strings.Contains(err.Error(), "server requested password authentication"):
@@ -417,12 +448,25 @@ func probeFailureText(err error, verifying bool, msg string) string {
 		return "the database (or a pooler in front of it, such as pgBouncer) does not offer SCRAM with channel binding, which databaseTLS: encrypt requires. " +
 			"Publish a CA for it and use databaseTLS: verify."
 	}
-	return "its settings could not be read: " + msg
+	return ""
 }
 
 func isStatus(err error, status int) bool {
 	var se *statusError
 	return errors.As(err, &se) && se.status == status
+}
+
+// checksConn is the connection the settings checks use: conn, but on
+// PostgreSQL with no published database name and one server that records
+// the instance, that server's database (the one Turn on DBTrail added), as
+// the own-login button does. postgres is assumed only when none is known.
+func checksConn(family string, conn *connection, d dbtrailView) *connection {
+	if conn == nil || family != familyPostgres || publishedDatabase(conn) != "" || d.Server == nil || d.sourceDatabase == "" {
+		return conn
+	}
+	c := *conn
+	c.Database = d.sourceDatabase
+	return &c
 }
 
 // capture runs the read-only checks of the instance's settings.
@@ -446,7 +490,7 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 			v.Checks = evalMySQL(vars, provider)
 		}
 	case familyPostgres:
-		v.Database, v.DatabaseAssumed = pgDatabase(conn), conn.Database == ""
+		v.Database, v.DatabaseAssumed = pgDatabase(conn), publishedDatabase(conn) == ""
 		var p pgProbe
 		if p, err = s.probePostgres(ctx, conn, s.publication, encrypt); err == nil {
 			v.Checks = evalPostgres(p, s.publication)
@@ -510,7 +554,9 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 			// which, rather than that nothing records the address.
 			// Each address apart, so the tab names the one they were
 			// found on: the published address, or the primary behind it.
-			v.Database, v.DatabaseAssumed = target.database, conn.Database == ""
+			// With no published name every database matches, so none is
+			// another one.
+			v.Database = target.database
 			target.host = conn.Host
 			v.OtherDatabases = otherDatabases(servers, target)
 			if v.PrimaryAddress != "" {
@@ -537,6 +583,22 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	only := found[0]
 	v.Server = &serverView{ID: only.ID, Name: only.Name}
+	v.sourceDatabase = only.SourceDatabase
+	if family == familyMySQL {
+		v.Server.RecordsEvery = strings.TrimSpace(only.Schemas) == ""
+		schemas, bad := recordedSchemas(only.Schemas)
+		v.Server.Schemas = schemas
+		if bad == "" && len(schemas) == 0 && strings.Trim(only.Schemas, " ,\r\n\t") != "" {
+			bad = strings.TrimSpace(only.Schemas)
+		}
+		if bad != "" {
+			v.Server.SchemasUnread = fmt.Sprintf("%q", bad)
+			log.Printf("dbtrail server %s: its saved list of databases holds %s, which the plugin cannot read as a database", only.Name, v.Server.SchemasUnread)
+		}
+		if len(v.Server.Schemas) > 0 {
+			v.Server.SchemasCommand = serverEdit(only.Name, "--schemas="+shellWord(strings.Join(v.Server.Schemas, ",")+",<database>"))
+		}
+	}
 	v.SourceUser = strings.TrimSpace(only.SourceUser)
 	st, err := s.dbtrail.monitor(ctx, only.ID)
 	if err != nil {
@@ -572,15 +634,30 @@ type instanceMatch struct {
 // that capture from its published host and port, and, when primaryHost is
 // set (pgPrimaryHost), those that capture from the primary behind it. The
 // status card and the history view both decide with it, so they can never
-// name different servers for one database. conn.Host must not be "".
+// name different servers for one database. On PostgreSQL a server records
+// the instance when it captures the database the instance publishes. When it
+// publishes none, that is a server of postgres, the database the checks use,
+// and when there is none, a server of any of its databases: the one Turn on
+// DBTrail added, chosen in the tab. conn.Host must not be "".
 func (s *server) matchInstance(servers []dbtrailServer, ref instanceRef, family string, conn *connection, primaryHost string) instanceMatch {
+	database := publishedDatabase(conn)
+	if family == familyPostgres && database == "" {
+		if m := s.matchDatabase(servers, ref, family, conn, primaryHost, pgDatabase(conn)); len(m.found) > 0 {
+			return m
+		}
+	}
+	return s.matchDatabase(servers, ref, family, conn, primaryHost, database)
+}
+
+// matchDatabase is matchInstance on one PostgreSQL database, every one for "".
+func (s *server) matchDatabase(servers []dbtrailServer, ref instanceRef, family string, conn *connection, primaryHost, database string) instanceMatch {
 	port := conn.Port
 	if port == "" {
 		port = defaultPort(family)
 	}
 	m := instanceMatch{target: matchTarget{
 		host: conn.Host, port: conn.Port, family: family,
-		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: pgDatabase(conn),
+		instanceNS: ref.namespace, dbtrailNS: s.namespace, database: database,
 	}}
 	m.found, m.unsure = matchServers(servers, m.target)
 	if primaryHost != "" && normHost(primaryHost, ref.namespace) != normHost(conn.Host, ref.namespace) {

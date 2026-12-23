@@ -56,7 +56,7 @@ func TestTurnOnNeedsUpdate(t *testing.T) {
 		c.mu.Lock()
 		c.lists = 0 // the status card's own
 		c.mu.Unlock()
-		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if tc.ok {
 			if code != http.StatusOK || !resp.Started {
 				t.Errorf("%s: %d %s", tc.name, code, body)
@@ -79,7 +79,7 @@ func TestTurnOnStartNeedsUpdate(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.servers = []map[string]any{{"id": "a", "name": "shop", "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
 	h.ev.perms = `{"enabled":true,"permissions":[["u","instances","read-connection","*/*/*"]]}`
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusForbidden || len(c.starts) != 0 {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusForbidden || len(c.starts) != 0 {
 		t.Errorf("%d %s, starts %v", code, body, c.starts)
 	}
 }
@@ -101,7 +101,7 @@ func TestTurnOnLogsTheUser(t *testing.T) {
 			change(h)
 		}
 		out.Reset()
-		h.turnOn(t, instanceQuery, token, "")
+		h.turnOn(t, instanceQuery, token, pickShop)
 		return out.String()
 	}
 	alice := jwt(`{"sub":"alice\nturn on: main/ns/db by \"bob\"","iss":"everest"}`)
