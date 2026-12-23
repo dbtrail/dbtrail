@@ -269,7 +269,7 @@ func TestBuildOwnPlanMySQLCases(t *testing.T) {
 		{"TLS preferred", func(in *ownPlanInput) { in.srv.SSLMode = "preferred" }, ownRefused, "its ssl_mode is preferred"},
 		{"TLS verify-identity in capitals", func(in *ownPlanInput) { in.srv.SSLMode = "VERIFY-IDENTITY" }, ownCreate, ""},
 		{"no databases named", func(in *ownPlanInput) { in.srv.Schemas = "" }, ownRefused,
-			"The databases there now: a_b, empty, shop. In the DBTrail pod: dbtrail server edit db.ns --schemas 'a_b,empty,shop'."},
+			"The databases there now: a_b, empty, shop. In the DBTrail pod: dbtrail server edit --schemas='a_b,empty,shop' db.ns."},
 		{"no databases named, none there", func(in *ownPlanInput) { in.srv.Schemas, in.facts.databases = " , ", nil }, ownRefused, "name them first in DBTrail, then press again."},
 		{"a database name with a control character", func(in *ownPlanInput) { in.srv.Schemas = "shop,b\x07d" }, ownRefused, "not a database name"},
 		{"the boot server", func(in *ownPlanInput) { in.srv.ID = "default" }, ownRefused, "command line"},
@@ -327,7 +327,7 @@ func TestBuildOwnPlanManualSQL(t *testing.T) {
 			t.Errorf("MariaDB: %s", s)
 		}
 	}
-	if !strings.Contains(p.NextStep, "dbtrail server edit db.ns -u dbtrail_db -p") || !strings.Contains(p.NextStep, "refused on purpose") {
+	if !strings.Contains(p.NextStep, "dbtrail server edit --user=dbtrail_db -p db.ns and type") || !strings.Contains(p.NextStep, "refused on purpose") {
 		t.Errorf("%q", p.NextStep)
 	}
 }

@@ -202,7 +202,7 @@ func TestIntegrationOwnLoginMySQL(t *testing.T) {
 	none.srv.Schemas = ""
 	p6, _ := itPlan(t, ctx, admin, none, nil)
 	itLogPlan(t, "MySQL plan, DBTrail records every database", p6)
-	if p6.Action != ownRefused || !strings.Contains(p6.Reason, "--schemas 'a_b,empty_db,shop'") {
+	if p6.Action != ownRefused || !strings.Contains(p6.Reason, "--schemas='a_b,empty_db,shop'") {
 		t.Errorf("no schemas: %+v", p6)
 	}
 }

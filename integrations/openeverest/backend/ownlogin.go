@@ -253,7 +253,7 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 				"An account of its own reads only the databases it is granted, so name them first in DBTrail, then press again"
 			if len(f.databases) > 0 {
 				reason += ". The databases there now: " + strings.Join(f.databases, ", ") + ". In the DBTrail pod: " +
-					serverCommand("server edit", in.srv.Name) + " --schemas " + shellWord(strings.Join(f.databases, ","))
+					serverEdit(in.srv.Name, "--schemas="+shellWord(strings.Join(f.databases, ",")))
 			}
 			return done(ownRefused, reason+".")
 		}
@@ -272,8 +272,8 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 	if manual != "" {
 		p.Statements = ownStatements(p, ownManual, "<choose a password>", "")
 		p.NextStep = "Run this as an administrator, with a password of your own where it says <choose a password> (in quotes; as written the line is refused on purpose). " +
-			"Then, in the DBTrail pod, run " + serverCommand("server edit", in.srv.Name) + " -u " + shellWord(p.Account) +
-			" -p and type that password: DBTrail stops recording while it checks the new login, and starts again."
+			"Then, in the DBTrail pod, run " + serverEdit(in.srv.Name, "--user="+shellWord(p.Account), "-p") +
+			" and type that password: DBTrail stops recording while it checks the new login, and starts again."
 		return done(ownManual, manual+" Run the SQL below yourself.")
 	}
 
@@ -1025,8 +1025,17 @@ func ownStaleRepair(server, account, admin, word string, pg bool) string {
 		}
 	}
 	return fmt.Sprintf(" If the tab shows %s and DBTrail does not record, the password DBTrail saved for the %s is an older one than the database has, from an earlier click. "+
-		"To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit %s -u %s -p (it asks for that account's password), then press the button again.",
-		account, word, server, admin)
+		"To repair it, point DBTrail back at the account OpenEverest publishes: %s (it asks for that account's password), then press the button again.",
+		account, word, serverEdit(server, "--user="+shellWord(admin), "-p"))
+}
+
+// serverEdit is a "dbtrail server edit" line to copy into a shell. The flags
+// go before the server's name: serverCommand puts a "--" ahead of a name that
+// starts with a dash, and after it the flags would be read as names. A value
+// is joined to its flag with "=", so one that starts with a dash is not taken
+// for a flag.
+func serverEdit(server string, flags ...string) string {
+	return serverCommand("server edit "+strings.Join(flags, " "), server)
 }
 
 // pgSendersText says what pgStreaming found: sessions logged in as account,

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -373,7 +375,7 @@ func TestOwnLoginStaleRepair(t *testing.T) {
 		t.Cleanup(func() { ownLoginDeadline, ownLoginCoreBudget, ownLoginBusyPause = oldD, oldB, oldP })
 		_, p, _ := h.ownPlan(t)
 		_, _, body := h.ownApply(t, planBody(p))
-		want := "dbtrail server edit " + p.Server + " -u " + c.user + " -p"
+		want := "dbtrail server edit --user=" + c.user + " -p " + p.Server
 		if !strings.Contains(body, "is an older one than the database has") || !strings.Contains(body, want) {
 			t.Errorf("%s busy: no %q in %s", c.family, want, body)
 		}
@@ -381,10 +383,10 @@ func TestOwnLoginStaleRepair(t *testing.T) {
 	in := pgPlanInput()
 	in.srv.SourceUser = "dbtrail_db"
 	in.facts.admin = "postgres"
-	if p := buildOwnPlan(in); p.Action != ownAlready || !strings.Contains(p.Reason, "There is nothing to do.") || !strings.Contains(p.Reason, "dbtrail server edit "+p.Server+" -u postgres -p") {
+	if p := buildOwnPlan(in); p.Action != ownAlready || !strings.Contains(p.Reason, "There is nothing to do.") || !strings.Contains(p.Reason, "dbtrail server edit --user=postgres -p "+p.Server) {
 		t.Errorf("already: %+v", p)
 	}
-	if got := ownStaleRepair("shop", "dbtrail_db", "root@%", "account", false); !strings.Contains(got, "-u root -p") {
+	if got := ownStaleRepair("shop", "dbtrail_db", "root@%", "account", false); !strings.Contains(got, "dbtrail server edit --user=root -p shop ") {
 		t.Errorf("MySQL admin: %s", got)
 	}
 }
@@ -442,5 +444,45 @@ func TestPgSendersTexts(t *testing.T) {
 	msg = ownExecError(errOwnStreaming{err: errors.New("boom")}, context.Background(), p, "pw", func(s string) string { return s }).Error()
 	if !strings.Contains(msg, pgSendersMaybeDBTrail) || strings.Index(msg, pgSendersMaybeDBTrail) > strings.Index(msg, "pg_terminate_backend") {
 		t.Errorf("committed, not looked: %s", msg)
+	}
+}
+
+// The repair line is copied into a shell: a server or account name with a
+// space, a quote, a semicolon or a leading dash comes out as one word each,
+// and the flags stay ahead of the "--" that a dashed name gets.
+func TestOwnLoginRepairCommandQuoting(t *testing.T) {
+	server, admin := "-my shop'; echo injected", "-ad min';x"
+	words := func(line string) []string {
+		t.Helper()
+		out, err := exec.Command("sh", "-c", `printf '%s\n' `+strings.TrimPrefix(line, "dbtrail ")).Output()
+		if err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		return strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	}
+	cmd := func(text string) string {
+		t.Helper()
+		i := strings.Index(text, "dbtrail server edit ")
+		j := strings.Index(text, " (it asks")
+		if i < 0 || j < i {
+			t.Fatalf("no command in %s", text)
+		}
+		return text[i:j]
+	}
+	want := []string{"server", "edit", "--user=" + admin, "-p", "--", server}
+	in := pgPlanInput()
+	in.srv.Name, in.srv.SourceUser, in.facts.admin = server, "dbtrail_db", admin
+	p := buildOwnPlan(in)
+	if got := words(cmd(p.Reason)); !slices.Equal(got, want) {
+		t.Errorf("already: %q", got)
+	}
+	if got := words(cmd(ownStaleRepair(server, "dbtrail_db", admin+"@%", "account", false))); !slices.Equal(got, want) {
+		t.Errorf("MySQL: %q", got)
+	}
+	if got := words(serverEdit(server, "--schemas="+shellWord("a b,c'd"))); !slices.Equal(got, []string{"server", "edit", "--schemas=a b,c'd", "--", server}) {
+		t.Errorf("schemas: %q", got)
+	}
+	if got := words(serverEdit("shop", "--user="+shellWord("root"), "-p")); !slices.Equal(got, []string{"server", "edit", "--user=root", "-p", "shop"}) {
+		t.Errorf("plain: %q", got)
 	}
 }
