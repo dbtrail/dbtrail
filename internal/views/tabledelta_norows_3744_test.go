@@ -279,10 +279,32 @@ func TestStateView_tailOverAPairWithoutRows(t *testing.T) {
 	root := t.TempDir()
 	base := writeSnapshot(t, root, stamp, true, "a", "b", "c")
 	writeDeltaPair(t, base, 0, nil, nil)
-	// A tail file has the layout of an upserts file: one is written as the
+	// A tail file has the layout of an upserts file, with the key's typed
+	// value on a tombstone too (reconstruct.Tail): one is written as the
 	// pair of a table of its own.
 	tailBase := filepath.Join(t.TempDir(), "tail.parquet")
-	writeDeltaPair(t, tailBase, 0, nil, [][3]string{{"1", "changed", "u"}, {"2", "", "d"}, {"9", "new", "u"}})
+	cols, err := baseline.ParseSchema(writeSchemaFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = baseline.WriteTableDeltaPair(tailBase, 0, cols, nil, nil, func(emit func([]string, []bool) error) error {
+		for _, r := range []struct {
+			vals  []string
+			nulls []bool
+		}{
+			{[]string{"1", "changed", "1", "u"}, []bool{false, false, false, false}},
+			{[]string{"2", "", "2", "d"}, []bool{false, true, false, false}},
+			{[]string{"9", "new", "9", "u"}, []bool{false, false, false, false}},
+		} {
+			if err := emit(r.vals, r.nulls); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, tail := baseline.TableDeltaPaths(tailBase, 0)
 	tables := onePairTables(base)
 	if err := MarkTableDeltas(context.Background(), tables); err != nil {
