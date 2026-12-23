@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
@@ -191,9 +192,39 @@ func TestDefinitionRecorder_3757(t *testing.T) {
 		t.Fatalf("a skipped read: %+v, said:\n%s", got, buf.String())
 	}
 	buf.Reset()
-	r.record = func(*sql.DB, parser.Event, string, string, string, string, uint64) error { return errors.New("no schema_changes row for it") }
+	r.record = func(*sql.DB, parser.Event, string, string, string, string, uint64) error {
+		return errors.New("no schema_changes row for it")
+	}
 	r.store(alter, []tableDefinition{{schema: "shop", table: "items", text: createItems}})
 	if !strings.Contains(buf.String(), "could not record the table's definition") {
 		t.Fatalf("a failed write was not said:\n%s", buf.String())
+	}
+}
+
+// One deadline for the whole statement: a read that uses it up leaves the
+// other tables of a RENAME unread, and they are named.
+func TestDefinitionRecorder_oneDeadline_3757(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	var reads int
+	r := definitionRecorder{read: func(ctx context.Context, _ *sql.DB, schema, table string) (tableDefinition, string, error) {
+		reads++
+		<-ctx.Done() // the first read spends the whole budget
+		return tableDefinition{}, "", ctx.Err()
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	ev := parser.Event{DDLType: parser.DDLRenameTable, DDLTables: []event.DDLTable{
+		{Schema: "shop", Table: "a"}, {Schema: "shop", Table: "a2"},
+		{Schema: "shop", Table: "b"}, {Schema: "shop", Table: "b2"},
+		{Schema: "shop", Table: "c"}, {Schema: "shop", Table: "c2"},
+	}}
+	if got := r.readFor(ctx, ev, func(string, string) bool { return true }); len(got) != 0 || reads != 1 {
+		t.Fatalf("got %+v after %d reads; want none after one", got, reads)
+	}
+	if !strings.Contains(buf.String(), "shop.b2, shop.c2") {
+		t.Fatalf("the tables left unread were not named:\n%s", buf.String())
 	}
 }

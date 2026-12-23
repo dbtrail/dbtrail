@@ -151,11 +151,20 @@ func definedBy(ev parser.Event) [][2]string {
 
 // readFor reads, before ev's schema_changes rows are written, the definition
 // of each table ev leaves defined that capture follows (followed: in its
-// filters and in the snapshot the DDL just took).
+// filters and in the snapshot the DDL just took). One deadline covers every
+// read of the statement, so a RENAME of many tables holds the parser for
+// tableDefinitionTimeout at most; the tables left when it passes are said.
 func (r definitionRecorder) readFor(ctx context.Context, ev parser.Event, followed func(schema, table string) bool) []tableDefinition {
+	ctx, cancel := context.WithTimeout(ctx, tableDefinitionTimeout)
+	defer cancel()
 	var out []tableDefinition
+	var left []string
 	for _, n := range definedBy(ev) {
 		if n[0] == "" || n[1] == "" || !followed(n[0], n[1]) {
+			continue
+		}
+		if ctx.Err() != nil {
+			left = append(left, n[0]+"."+n[1])
 			continue
 		}
 		d, skip, err := r.read(ctx, r.sourceDB, n[0], n[1])
@@ -169,6 +178,10 @@ func (r definitionRecorder) readFor(ctx context.Context, ev parser.Event, follow
 		default:
 			out = append(out, d)
 		}
+	}
+	if len(left) > 0 {
+		slog.Warn("no time left to read the definitions of these tables after a schema change; a snapshot update keeps the definitions it has until the next full read of each",
+			"tables", strings.Join(left, ", "), "ddl_type", ev.DDLType, "pos", ev.EndPos)
 	}
 	return out
 }
