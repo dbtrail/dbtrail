@@ -199,7 +199,7 @@ func forgetMySQLShape(t *testing.T) {
 	t.Helper()
 	mysqlShapeSeenMu.Lock()
 	mysqlShapeSeen = map[string]int64{}
-	mysqlShapeWarned = map[string]bool{}
+	mysqlShapeWarned = map[string]string{}
 	mysqlShapeSeenMu.Unlock()
 }
 
@@ -263,7 +263,7 @@ func TestMySQLShapeEarly_failingLookWarnsOnce_3750(t *testing.T) {
 	warned := func() bool {
 		mysqlShapeSeenMu.Lock()
 		defer mysqlShapeSeenMu.Unlock()
-		return mysqlShapeWarned["w"]
+		return mysqlShapeWarned["w"] != ""
 	}
 	b.mysqlShapeEarly(context.Background(), e, every, time.Now())
 	if !warned() {
@@ -273,5 +273,176 @@ func TestMySQLShapeEarly_failingLookWarnsOnce_3750(t *testing.T) {
 	b.mysqlShapeEarly(context.Background(), e, every, time.Now())
 	if warned() {
 		t.Fatal("a look that read did not clear the warning")
+	}
+}
+
+// Through each look itself, not through startEarlyRebuild: the look must
+// start its update as an early one. A failed one takes no fallback and reads
+// nothing; one that goes through still clears what an ordinary update clears
+// (here, a full read the window held back). Swapping either look's
+// startEarlyRebuild for startRebuild fails the "fails" rows; returning early
+// on every early update fails the "goes through" rows.
+func TestShapeLooks_startTheirUpdateAsEarly_3750(t *testing.T) {
+	looks := []struct {
+		name   string
+		flavor string
+		arm    func(t *testing.T, id string)
+		look   func(b *backupScheduler, e console.ServerEntry, p console.ParsedBackupSchedule) bool
+	}{
+		{"mysql", console.FlavorMySQL, func(t *testing.T, id string) {
+			(&fakeMySQLShape{maxID: 8, ok: true, captured: query.BinlogPos{File: "binlog.000003", Pos: 600},
+				rows: []mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders ADD COLUMN flag2 TINYINT NULL")}}).install(t)
+			mysqlShapeSeenMu.Lock()
+			mysqlShapeSeen[id] = 7
+			mysqlShapeSeenMu.Unlock()
+		}, func(b *backupScheduler, e console.ServerEntry, p console.ParsedBackupSchedule) bool {
+			return b.mysqlShapeEarly(context.Background(), e, p, time.Now().UTC())
+		}},
+		{"postgres", console.FlavorPostgres, func(t *testing.T, id string) {
+			old := pgShapeMarkFn
+			pgShapeMarkFn = func(context.Context, string) (pgShapeMark, bool, error) {
+				return pgShapeMark{snapshotID: 8, seenLSN: 100, indexed: 200}, true, nil
+			}
+			t.Cleanup(func() { pgShapeMarkFn = old })
+			pgShapeSeenMu.Lock()
+			pgShapeSeen[id] = 7
+			pgShapeSeenMu.Unlock()
+			t.Cleanup(func() {
+				pgShapeSeenMu.Lock()
+				delete(pgShapeSeen, id)
+				pgShapeSeenMu.Unlock()
+			})
+		}, func(b *backupScheduler, e console.ServerEntry, p console.ParsedBackupSchedule) bool {
+			return b.pgShapeEarly(context.Background(), e, p, time.Now().UTC())
+		}},
+	}
+	for _, lk := range looks {
+		for _, fails := range []bool{true, false} {
+			name := lk.name + "/goes through"
+			if fails {
+				name = lk.name + "/fails"
+			}
+			t.Run(name, func(t *testing.T) {
+				forgetMySQLShape(t)
+				holdFold(t, func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+					if fails {
+						// The refusal an ordinary slot answers with a full read.
+						return nil, nil, errors.New("capture gap in the reconstruction window")
+					}
+					return nil, nil, nil
+				})
+				b, reg, sup := newScheduleFixture(t, true)
+				e := addScheduled(t, reg, true)
+				e.Flavor = lk.flavor
+				e.SourceDSN = "not a dsn" // a fallback full read would fail fast
+				if err := reg.Update(e); err != nil {
+					t.Fatal(err)
+				}
+				p, err := e.BackupSchedule.Parse()
+				if err != nil {
+					t.Fatal(err)
+				}
+				b.mu.Lock()
+				// The loop has seen the schedule, as it has between slots;
+				// without it a fallback stops at "the schedule was removed".
+				b.seen[e.ID] = seenSlot{identity: e.BackupSchedule.Identity()}
+				b.fullWait[e.ID] = console.FullReadWait{Until: time.Now(), Cause: "x"}
+				b.mu.Unlock()
+				lk.arm(t, e.ID)
+				if !lk.look(b, e, p) {
+					t.Fatal("the look started no update")
+				}
+				if st := waitTerminal(t, b, e.ID); st.Last == nil {
+					t.Fatalf("no outcome: %+v", st)
+				}
+				b.watchers.Wait()
+				st := b.ScheduleState(e.ID)
+				b.mu.Lock()
+				_, waiting := b.fullWait[e.ID]
+				b.mu.Unlock()
+				if fails {
+					if st.LastFallbackAt != "" || st.LastMethod == console.BackupMethodFull {
+						t.Fatalf("a failed early update fell back: %+v", st)
+					}
+					if got := sup.Status(e.ID); got.State != "idle" {
+						t.Fatalf("a read of the source ran after the early update failed: %+v", got)
+					}
+					return
+				}
+				if st.Last.State != "succeeded" {
+					t.Fatalf("the update did not go through: %+v", st.Last)
+				}
+				if waiting {
+					t.Fatal("an early update that went through left the held full read owed")
+				}
+			})
+		}
+	}
+}
+
+// A look that finds a passed ADD while the server is busy starts nothing
+// and keeps its mark, so the next look starts the update.
+func TestMySQLShapeEarly_busyKeepsTheMark_3750(t *testing.T) {
+	forgetMySQLShape(t)
+	holdFold(t, func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+		return nil, nil, nil
+	})
+	b, reg, sup := newScheduleFixture(t, true)
+	e := addScheduled(t, reg, true)
+	e.Flavor = console.FlavorMySQL
+	if err := reg.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.BackupSchedule.Parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	(&fakeMySQLShape{maxID: 8, ok: true, captured: query.BinlogPos{File: "binlog.000003", Pos: 600},
+		rows: []mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders ADD COLUMN flag2 TINYINT NULL")}}).install(t)
+	mysqlShapeSeenMu.Lock()
+	mysqlShapeSeen[e.ID] = 7
+	mysqlShapeSeenMu.Unlock()
+	mark := func() int64 {
+		mysqlShapeSeenMu.Lock()
+		defer mysqlShapeSeenMu.Unlock()
+		return mysqlShapeSeen[e.ID]
+	}
+	sup.mu.Lock()
+	sup.exports[e.ID] = &console.BaselineStatus{State: "running"}
+	sup.mu.Unlock()
+	if b.mysqlShapeEarly(context.Background(), e, p, time.Now().UTC()) {
+		t.Fatal("an update started while the server was busy")
+	}
+	if got := mark(); got != 7 {
+		t.Fatalf("the mark moved to %d while nothing started", got)
+	}
+	sup.mu.Lock()
+	delete(sup.exports, e.ID)
+	sup.mu.Unlock()
+	if !b.mysqlShapeEarly(context.Background(), e, p, time.Now().UTC()) {
+		t.Fatal("the next look did not start the update")
+	}
+	if got := mark(); got != 8 {
+		t.Fatalf("mark %d after the update started, want 8", got)
+	}
+	waitTerminal(t, b, e.ID)
+	b.watchers.Wait()
+}
+
+// An early update plans no full read for new tables: it would read the
+// source between slots. An ordinary one keeps the schedule's planner.
+func TestRebuildRequestAs_earlyPlansNoFullReadForNewTables_3750(t *testing.T) {
+	b, reg, _ := newScheduleFixture(t, true)
+	e := addScheduled(t, reg, true)
+	p, err := e.BackupSchedule.Parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	action, reason := b.rebuildRequestAs(e, p, true).PlanNewTables([]string{"shop.fresh"})
+	if action != console.NewTablesActionNotPossible || reason != earlyNewTablesReason {
+		t.Fatalf("early: %q %q", action, reason)
+	}
+	if _, reason := b.rebuildRequestAs(e, p, false).PlanNewTables([]string{"shop.fresh"}); reason == earlyNewTablesReason {
+		t.Fatal("an ordinary update lost the schedule's planner")
 	}
 }

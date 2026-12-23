@@ -1287,6 +1287,21 @@ func (b *backupScheduler) gates() console.BackupScheduleGates {
 	return g
 }
 
+// rebuildRequestAs is rebuildRequest, for an early update when early.
+func (b *backupScheduler) rebuildRequestAs(e console.ServerEntry, p console.ParsedBackupSchedule, early bool) refreshRequest {
+	req := b.rebuildRequest(e, p)
+	if early {
+		// New tables it finds get no full read now: that would read the
+		// source between slots. The slot's update finds them again and
+		// decides there. Not a nil planner, which the page reads as "no
+		// schedule".
+		req.PlanNewTables = func([]string) (string, string) {
+			return console.NewTablesActionNotPossible, earlyNewTablesReason
+		}
+	}
+	return req
+}
+
 // rebuildRequest is the fold a scheduled update dispatches for e.
 func (b *backupScheduler) rebuildRequest(e console.ServerEntry, p console.ParsedBackupSchedule) refreshRequest {
 	req := refreshRequest{
@@ -1313,6 +1328,10 @@ func (b *backupScheduler) startRebuild(e console.ServerEntry, p console.ParsedBa
 	return b.startRebuildAs(e, p, stamp, updateWhy, false)
 }
 
+// earlyNewTablesReason is why an early update takes no full read for new
+// tables (startRebuildAs).
+const earlyNewTablesReason = "this update was started between slots for a change of a table's columns; the next slot decides the full read for these tables"
+
 // startEarlyRebuild is startRebuild for an update a look started between
 // slots (scheduledStart.early).
 func (b *backupScheduler) startEarlyRebuild(e console.ServerEntry, p console.ParsedBackupSchedule, stamp, updateWhy string) error {
@@ -1320,7 +1339,7 @@ func (b *backupScheduler) startEarlyRebuild(e console.ServerEntry, p console.Par
 }
 
 func (b *backupScheduler) startRebuildAs(e console.ServerEntry, p console.ParsedBackupSchedule, stamp, updateWhy string, early bool) error {
-	req := b.rebuildRequest(e, p)
+	req := b.rebuildRequestAs(e, p, early)
 	req.UpdateWhy = updateWhy
 	// The interval is what the overrun warning measures against and names;
 	// for a scheduled rebuild that is the schedule's own `every`. Passing the
@@ -1540,11 +1559,20 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 			b.standInNewTables(e, *st.Last)
 			return
 		}
-		if method == console.BackupMethodRefresh && own.early && st.Last.State == "failed" {
-			slog.Info("snapshot schedule: the update started for a change of a table's columns did not go through; nothing reads the source in its place, and the next slot runs as usual",
+		if method == console.BackupMethodRefresh && own.early && st.Last.State == "failed" && !b.slotSkippedSince(e.ID, own.at) {
+			// Warn for what the slot will hit again and an operator must
+			// see; Info for a refusal of the fill, which the slot does not.
+			level := slog.LevelInfo
+			if strings.HasPrefix(st.Last.LastError, "internal error") || st.Last.DiskRefused {
+				level = slog.LevelWarn
+			}
+			slog.Log(context.Background(), level, "snapshot schedule: the update started for a change of a table's columns did not go through; nothing reads the source in its place, and the next slot runs as usual",
 				"server", e.Name, "id", e.ID, "error", st.Last.LastError)
 			return
 		}
+		// An early update that a slot found running, and that then failed,
+		// goes on below as that slot's update would: otherwise the slot it
+		// displaced is lost, with nothing in its place until the next one.
 		if method == console.BackupMethodRefresh && own.rereadFor != nil {
 			// The read of some tables (#2640): its own end, whatever it did.
 			b.afterReread(e, own, *st.Last)
@@ -1579,6 +1607,23 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 		}
 		return
 	}
+}
+
+// slotSkippedSince reports whether a slot of serverID was skipped after the
+// job started at stamp: a slot that found that job running.
+func (b *backupScheduler) slotSkippedSince(serverID, stamp string) bool {
+	started, err := time.Parse(time.RFC3339, stamp)
+	if err != nil {
+		return false
+	}
+	b.mu.Lock()
+	sk, ok := b.skipped[serverID]
+	b.mu.Unlock()
+	if !ok {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339, sk.at)
+	return err == nil && at.After(started)
 }
 
 // fullReadStandsIn reports whether a failed update is one a full read can

@@ -82,9 +82,9 @@ var (
 	// mysqlShapeSeen is each server's mark, by server ID: every statement
 	// at or before it was either acted on or passed over.
 	mysqlShapeSeen = map[string]int64{}
-	// mysqlShapeWarned: servers whose look failed and was said at Warn
-	// once; cleared by a look that reads.
-	mysqlShapeWarned = map[string]bool{}
+	// mysqlShapeWarned: per server, the error its failing look was last
+	// said at Warn with; cleared by a look that reads.
+	mysqlShapeWarned = map[string]string{}
 )
 
 // mysqlShapeReadFn reads a look; a variable so tests can stand in for the
@@ -195,10 +195,12 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 	mysqlShapeSeenMu.Unlock()
 	l, ok, err := mysqlShapeReadFn(ctx, e.DSN, prev, !looked)
 	mysqlShapeSeenMu.Lock()
-	first := err != nil && !mysqlShapeWarned[e.ID]
-	if err != nil {
-		mysqlShapeWarned[e.ID] = true
-	} else {
+	// Said at Warn once per error text, so a look that starts failing in
+	// another way is said again; not while the daemon is going down.
+	first := err != nil && ctx.Err() == nil && mysqlShapeWarned[e.ID] != err.Error()
+	if first {
+		mysqlShapeWarned[e.ID] = err.Error()
+	} else if err == nil {
 		delete(mysqlShapeWarned, e.ID)
 	}
 	mysqlShapeSeenMu.Unlock()
@@ -206,7 +208,7 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 		// Said once at Warn: a look that fails every minute would otherwise
 		// never start an update, with nothing in the default log.
 		level := slog.LevelDebug
-		if first && ctx.Err() == nil {
+		if first {
 			level = slog.LevelWarn
 		}
 		slog.Log(ctx, level, "snapshot schedule: could not look for an added column; the copy gets it at the next slot", "server", e.Name, "error", err)
