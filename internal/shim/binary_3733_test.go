@@ -238,7 +238,7 @@ func TestRoute_binaryColumnsFromAFileAreTheSameAnswer(t *testing.T) {
 		}
 		// The bytes themselves, not what the worker wrote for them.
 		_, _, cells := binaryCase()
-		if first := pw.packets[cols+2]; !bytes.Contains(first, cells[0][1]) || !bytes.Contains(first, []byte("\x03abc")) || bytes.Contains(first, []byte("\x04YWJj")) {
+		if first := pw.packets[cols+2]; !bytes.Contains(first, cells[0][1]) || !bytes.Contains(first, []byte("\x03abc")) || bytes.Contains(first, []byte(base64.StdEncoding.EncodeToString(cells[0][1]))) {
 			t.Errorf("prepared %v: the first row from the file is %q, want the 25 bytes of the point and abc", prepared, first)
 		}
 		gone(t, f.spools)
