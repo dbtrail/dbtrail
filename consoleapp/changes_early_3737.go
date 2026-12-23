@@ -21,6 +21,8 @@ import (
 // decides whether the port stays fresh. The schedule loop therefore also
 // looks, once a minute, at how many changes capture has indexed since the
 // server's last update, and starts one right away at half of that bound.
+// A PostgreSQL server's tails hold 2,000,000 keys at the least where the
+// router knows its memory, so its updates start at half of that.
 //
 // The count is the index's own (every table of the server, every change of
 // a key), so it is never below the keys any one tail holds: it can start an
@@ -47,9 +49,8 @@ import (
 //     (its last update's mark): after a restart, and after a full read, whose
 //     snapshot has no mark, the slot's update comes first.
 //
-// Not looked at: a server saved as Fast (no tails), a PostgreSQL server (its
-// tails have another bound and another cut), a schedule with no updates,
-// and a server that sends every update to S3 (an early one would be one more
+// Not looked at: a server saved as Fast (no tails), a schedule with no
+// updates, and a server that sends every update to S3 (an early one would be one more
 // upload; with an upload interval the grid decides, as for any update).
 
 // earlyUpdateChanges is the number of changes indexed since a server's last
@@ -57,6 +58,14 @@ import (
 // the keys one table's tail holds by default (console's tailDefaultMaxKeys).
 // The daemon's value of backupScheduler.earlyChanges.
 const earlyUpdateChanges = 250_000
+
+// earlyUpdateChangesPG is earlyUpdateChanges for a PostgreSQL server: half
+// of the least keys one of its tables' tails holds under a memory bound
+// (console's pgTailDefaultMaxKeys). The daemon's value of
+// backupScheduler.earlyChangesPG. A router that does not know its memory
+// holds its PostgreSQL tails to the common 500,000, which this passes: the
+// slot's update is then what unfreezes them, as before.
+const earlyUpdateChangesPG = 1_000_000
 
 // earlyUpdateMinGap is the least time between the end of a server's last
 // update and an early one: the shortest interval a schedule may have.
@@ -98,7 +107,11 @@ func earlyUpdateDue(l earlyUpdateLook) bool {
 // since its last one; reports whether it started one. Asked by tick for a
 // scheduled server whose slot did not come this minute.
 func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntry, p console.ParsedBackupSchedule, now time.Time) bool {
-	if b.earlyChanges == 0 || p.Every <= 0 || e.Flavor == console.FlavorPostgres || !e.SQLFreshOn() || (e.BaselineS3 != "" && p.UploadEvery <= 0) {
+	atLeast := b.earlyChanges
+	if e.Flavor == console.FlavorPostgres {
+		atLeast = b.earlyChangesPG
+	}
+	if atLeast == 0 || p.Every <= 0 || !e.SQLFreshOn() || (e.BaselineS3 != "" && p.UploadEvery <= 0) {
 		return false
 	}
 	b.sup.mu.Lock()
@@ -132,7 +145,7 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	earlyUpdateMu.Lock()
 	over := earlyUpdateOver[e.ID]
 	earlyUpdateMu.Unlock()
-	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, ended: ended, now: now, atLeast: b.earlyChanges}
+	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, ended: ended, now: now, atLeast: atLeast}
 	// What needs no read of the index is asked first: with nothing indexed
 	// since the update (cur == base) the answer is the clock's alone.
 	l.cur += l.atLeast

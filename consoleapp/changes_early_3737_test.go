@@ -72,7 +72,7 @@ func TestChangesEarly_notLookedAt_3737(t *testing.T) {
 		e    console.ServerEntry
 		p    console.ParsedBackupSchedule
 	}{
-		{"PostgreSQL", console.ServerEntry{ID: "p", Flavor: console.FlavorPostgres}, hourly},
+		{"PostgreSQL, with its own number at zero", console.ServerEntry{ID: "p", Flavor: console.FlavorPostgres}, hourly},
 		{"saved as Fast", console.ServerEntry{ID: "f", SQLMode: "fast"}, hourly},
 		{"a schedule with no updates", console.ServerEntry{ID: "n"}, console.ParsedBackupSchedule{}},
 		{"every update goes to S3", console.ServerEntry{ID: "s", BaselineS3: "s3://bucket/x"}, hourly},
@@ -205,8 +205,10 @@ func TestChangesEarly_leftToTheSlot_3737(t *testing.T) {
 // The daemon's scheduler has the look on; one with it off reads nothing.
 func TestChangesEarly_onInTheDaemonOffAtZero_3737(t *testing.T) {
 	b, _, e, now := earlyFixture(t)
-	if got := newBackupScheduler(b.sup, b.reg, false, false).earlyChanges; got != earlyUpdateChanges {
-		t.Fatalf("the daemon's scheduler starts an early update at %d changes, want %d", got, earlyUpdateChanges)
+	d := newBackupScheduler(b.sup, b.reg, false, false)
+	if d.earlyChanges != earlyUpdateChanges || d.earlyChangesPG != earlyUpdateChangesPG {
+		t.Fatalf("the daemon's scheduler starts an early update at %d changes (PostgreSQL %d), want %d (%d)",
+			d.earlyChanges, d.earlyChangesPG, earlyUpdateChanges, earlyUpdateChangesPG)
 	}
 	b.earlyChanges = 0
 	reads := swapIndexMark(t, 9_000_000, nil)
@@ -332,6 +334,31 @@ func TestChangesEarly_notBeforeTheWatcherLooked_3737(t *testing.T) {
 	b.tick(context.Background(), now)
 	if got := b.ScheduleState(e.ID).LastStartedAt; got != now.Format(time.RFC3339) {
 		t.Fatalf("no early update after a slot whose cycle was skipped: last start %q", got)
+	}
+	waitTerminal(t, b, e.ID)
+}
+
+// A PostgreSQL server is counted against its own number: what starts an
+// update of a MySQL server is far short of it, and its own number starts one.
+func TestChangesEarly_postgresHasItsOwnNumber_3737(t *testing.T) {
+	b, _, e, now := earlyFixture(t)
+	b.earlyChangesPG = earlyUpdateChangesPG
+	e.Flavor = console.FlavorPostgres
+	p := console.ParsedBackupSchedule{Every: time.Hour}
+	mark := indexMark{events: 100 + earlyUpdateChangesPG - 1}
+	reads := new(atomic.Int64)
+	old := readIndexMark
+	readIndexMark = func(context.Context, string) (indexMark, error) {
+		reads.Add(1)
+		return mark, nil
+	}
+	t.Cleanup(func() { readIndexMark = old })
+	if b.changesEarly(context.Background(), e, p, now) || reads.Load() != 1 {
+		t.Fatalf("one change short of PostgreSQL's number: started, or not counted (reads %d)", reads.Load())
+	}
+	mark.events++
+	if !b.changesEarly(context.Background(), e, p, now) {
+		t.Fatal("no update started at PostgreSQL's number")
 	}
 	waitTerminal(t, b, e.ID)
 }

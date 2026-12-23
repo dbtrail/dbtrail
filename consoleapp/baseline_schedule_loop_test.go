@@ -55,7 +55,7 @@ func newScheduleFixture(t *testing.T, fullBackups bool) (*backupScheduler, *cons
 	b.window = nil
 	// Off as well: these tests are about what a slot does, and several
 	// leave a server with millions of changes indexed since its last update.
-	b.earlyChanges = 0
+	b.earlyChanges, b.earlyChangesPG = 0, 0
 	return b, reg, sup
 }
 

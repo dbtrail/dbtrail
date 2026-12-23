@@ -70,6 +70,9 @@ type backupScheduler struct {
 	// (#3737, changesEarly): earlyUpdateChanges in the daemon; 0, never, in
 	// the scheduler tests, whose slots are what they are about.
 	earlyChanges uint64
+	// earlyChangesPG is earlyChanges for a PostgreSQL server:
+	// earlyUpdateChangesPG in the daemon.
+	earlyChangesPG uint64
 
 	mu sync.Mutex
 	// seen is the latest slot observed per server, together with the
@@ -250,7 +253,7 @@ func newBackupScheduler(sup *baselineSupervisor, reg *console.Registry, fullBack
 		warned:           make(map[string]bool),
 	}
 	b.window = b.measureWindow
-	b.earlyChanges = earlyUpdateChanges
+	b.earlyChanges, b.earlyChangesPG = earlyUpdateChanges, earlyUpdateChangesPG
 	return b
 }
 
