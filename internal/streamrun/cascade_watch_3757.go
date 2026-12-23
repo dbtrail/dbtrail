@@ -1,9 +1,11 @@
 package streamrun
 
 import (
+	"context"
 	"database/sql"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/parser"
@@ -16,27 +18,46 @@ const fkCascadeConsequence = "The server changes " +
 	"changes to the binary log, so plain `bintrail recover` does not fix the child " +
 	"rows. Undo a parent delete or key change with `bintrail recover-cascade`."
 
-// cascadeWatch says, once per foreign key, a cascading key that appeared in
-// capture's record of the source (fk_constraints) since the record it last
-// read: a key added by an ALTER TABLE while capture runs was said only at the
-// next start (#3757). It reads the index only; a read that fails is said and
-// changes nothing, since capture must not stop for a warning.
+// cascadeWatch says, once per column of a foreign key, a cascading key that appeared in
+// capture's record of the source (metadata.NewestCascadeEdges) since the
+// record it last read: a key added by an ALTER TABLE while capture runs was
+// said only at the next start (#3757). It reads the index only, within
+// cascadeWatchTimeout, inside the DDL hook that holds the parser: a read that
+// fails or runs out of time is said and changes nothing, since capture must
+// not stop for a warning.
 type cascadeWatch struct {
 	indexDB *sql.DB
 	schemas []string
 	known   map[string]bool // nil: not read yet
-	read    func(*sql.DB, []string) ([]metadata.FKCascadeEdge, error)
+	read    cascadeRead
 }
 
-// newCascadeWatch reads the record through read (metadata.CascadeConstraintsInIndex).
-func newCascadeWatch(indexDB *sql.DB, schemas []string, read func(*sql.DB, []string) ([]metadata.FKCascadeEdge, error)) *cascadeWatch {
+// cascadeRead is metadata.NewestCascadeEdges.
+type cascadeRead func(ctx context.Context, db *sql.DB, schemas []string) ([]metadata.FKCascadeEdge, bool, error)
+
+// cascadeWatchTimeout bounds one read of the record.
+const cascadeWatchTimeout = 10 * time.Second
+
+func (w *cascadeWatch) edges() ([]metadata.FKCascadeEdge, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cascadeWatchTimeout)
+	defer cancel()
+	// An index that cannot say (known false) holds no key yet.
+	edges, _, err := w.read(ctx, w.indexDB, w.schemas)
+	return edges, err
+}
+
+func newCascadeWatch(indexDB *sql.DB, schemas []string, read cascadeRead) *cascadeWatch {
 	w := &cascadeWatch{indexDB: indexDB, schemas: schemas, read: read}
 	// What startup already warned about is not said again. A first read that
 	// fails leaves known nil, and the first DDL then says every key it finds:
 	// a key said twice, never one not said.
-	if edges, err := w.read(indexDB, schemas); err == nil {
-		w.known = cascadeEdgeKeys(edges)
+	edges, err := w.edges()
+	if err != nil {
+		slog.Warn("could not read the source's foreign keys capture recorded; the first DDL reports every cascading key it finds, including those reported at startup",
+			"error", err)
+		return w
 	}
+	w.known = cascadeEdgeKeys(edges)
 	return w
 }
 
@@ -55,7 +76,7 @@ func cascadeEdgeKeys(edges []metadata.FKCascadeEdge) map[string]bool {
 // check runs after a DDL's snapshot was written: it warns about each cascading
 // key the new record holds and the last one did not.
 func (w *cascadeWatch) check(ev parser.Event) {
-	edges, err := w.read(w.indexDB, w.schemas)
+	edges, err := w.edges()
 	if err != nil {
 		slog.Warn("could not read the source's foreign keys capture recorded after a DDL; a cascading key it added is reported after the next DDL whose record can be read",
 			"schema", ev.Schema, "table", ev.Table, "error", err)

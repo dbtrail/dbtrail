@@ -92,6 +92,28 @@ func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T
 		testutil.MustExec(t, r.db, "DROP TABLE fk_constraints")
 		r.wantUnchanged(tb)
 	})
+	t.Run("a newer snapshot of another schema only does not hide the key", func(t *testing.T) {
+		// bintrail snapshot --schemas other, after capture's own.
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		snapshotFK(t, r, 2, "other", "x", "")
+		r.wantNot(cascadeWords, tb)
+	})
+	t.Run("every key dropped: a snapshot with no foreign key row decides", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		snapshotFK(t, r, 2, "shop", tb.Table+"_other", "")
+		r.wantUnchanged(tb)
+	})
+	t.Run("an fk_constraints older than its rule columns", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		testutil.MustExec(t, r.db, "ALTER TABLE fk_constraints DROP COLUMN delete_rule, DROP COLUMN update_rule")
+		r.wantUnchanged(tb)
+	})
 	t.Run("a newer snapshot after the remembered one is read again", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)

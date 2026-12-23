@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/metadata"
 )
 
 // A snapshot update carries a table's CREATE TABLE forward, and an ALTER
@@ -51,19 +53,14 @@ type cascadeSeen struct {
 // cascadeMemoMax bounds the memo: one entry per index this daemon reads.
 const cascadeMemoMax = 64
 
-// children reads the cascading children of the index at db.
-//
-//   - No schema_snapshots or fk_constraints table (an index older than
-//     either): nil, nothing is known beyond the footer, as before.
-//   - Rules left empty by snapshots older than cascade recovery do not match,
-//     as they did not before.
-//   - The NEWEST snapshot covers every table capture records: capture's DDL
-//     hook and the console's snapshot job both read the whole scope, and the
-//     only writer of one-table snapshots is PostgreSQL's (WritePGSnapshot),
-//     which never writes a MySQL index.
-//   - The NEWEST snapshot: a key the source has now refuses. A key the copy's
-//     own definition holds is refused by the footer check, so a key dropped
-//     since still refuses.
+// children reads the cascading children of the index at db, from
+// metadata.NewestCascadeEdges: each schema from the newest snapshot that holds
+// it, so a key dropped since no longer refuses and a snapshot narrower than
+// capture's scope does not hide another schema's keys. An index that cannot
+// say (no snapshot, no table, rule columns older than cascade recovery, or
+// rules an older build left empty) gives nil: the footer check alone, as
+// before #3757. The memo is keyed by the newest snapshot id: any snapshot
+// written since reads the record again.
 func (m *cascadeMemo) children(ctx context.Context, db *sql.DB) (cascadingChildren, error) {
 	var id sql.NullInt64
 	err := db.QueryRowContext(ctx, `SELECT MAX(snapshot_id) FROM schema_snapshots`).Scan(&id)
@@ -82,25 +79,16 @@ func (m *cascadeMemo) children(ctx context.Context, db *sql.DB) (cascadingChildr
 	if ok && seen.snapshotID == id.Int64 {
 		return seen.children, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT schema_name, table_name FROM fk_constraints
-		WHERE snapshot_id = ? AND (delete_rule IN ('CASCADE', 'SET NULL') OR update_rule IN ('CASCADE', 'SET NULL'))`, id.Int64)
-	if missingIndexTable(err) {
-		return nil, nil
-	}
+	edges, known, err := metadata.NewestCascadeEdges(ctx, db, nil)
 	if err != nil {
-		return nil, fmt.Errorf("read the foreign keys of schema snapshot %d: %w", id.Int64, err)
+		return nil, err
 	}
-	defer rows.Close()
-	out := cascadingChildren{}
-	for rows.Next() {
-		var schema, table string
-		if err := rows.Scan(&schema, &table); err != nil {
-			return nil, fmt.Errorf("read the foreign keys of schema snapshot %d: %w", id.Int64, err)
+	var out cascadingChildren
+	if known {
+		out = cascadingChildren{}
+		for _, e := range edges {
+			out[cascadeChildKey(e.Schema, e.Table)] = true
 		}
-		out[cascadeChildKey(schema, table)] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read the foreign keys of schema snapshot %d: %w", id.Int64, err)
 	}
 	m.mu.Lock()
 	if m.byDB == nil || len(m.byDB) >= cascadeMemoMax {

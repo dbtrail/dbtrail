@@ -2,6 +2,7 @@ package streamrun
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"log/slog"
@@ -25,7 +26,9 @@ func TestCascadeWatch_3757(t *testing.T) {
 	added := metadata.FKCascadeEdge{Schema: "shop", Table: "items", Column: "id", ReferencedSchema: "shop", ReferencedTable: "orders", DeleteRule: "CASCADE"}
 	var edges []metadata.FKCascadeEdge
 	var readErr error
-	read := func(*sql.DB, []string) ([]metadata.FKCascadeEdge, error) { return edges, readErr }
+	read := func(context.Context, *sql.DB, []string) ([]metadata.FKCascadeEdge, bool, error) {
+		return edges, len(edges) > 0, readErr
+	}
 	said := func() int { return strings.Count(buf.String(), "foreign key that cascades, recorded after a DDL") }
 	ev := parser.Event{Schema: "shop", Table: "items"}
 
@@ -45,18 +48,24 @@ func TestCascadeWatch_3757(t *testing.T) {
 		t.Fatalf("the same key was said twice:\n%s", buf.String())
 	}
 
-	// Dropped, then added again: said again.
+	// Every key dropped (the reader returns none), then one added again:
+	// said again.
+	edges = nil
+	w.check(ev)
 	edges = []metadata.FKCascadeEdge{old}
 	w.check(ev)
+	if said() != 2 {
+		t.Fatalf("a key added again after every key was dropped was not said:\n%s", buf.String())
+	}
 	edges = []metadata.FKCascadeEdge{old, added}
 	readErr = errors.New("connection reset")
 	w.check(ev)
-	if !strings.Contains(buf.String(), "could not read the source's foreign keys") || said() != 1 {
+	if !strings.Contains(buf.String(), "could not read the source's foreign keys") || said() != 2 {
 		t.Fatalf("a failed read was not said, or said a key:\n%s", buf.String())
 	}
 	readErr = nil
 	w.check(ev)
-	if said() != 2 {
+	if said() != 3 {
 		t.Fatalf("the key was not said after the read came back:\n%s", buf.String())
 	}
 
