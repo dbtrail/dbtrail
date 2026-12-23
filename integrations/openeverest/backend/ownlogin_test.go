@@ -379,21 +379,15 @@ func TestBuildOwnPlanPostgres(t *testing.T) {
 		t.Errorf("CONNECT through PUBLIC: %q %q", p.Statements, p.Notes)
 	}
 	in.facts.exists, in.facts.owner, in.facts.mayAlter = true, "main/ns/db", true
-	// Replaced, never kept: dropped and created again, with the mark.
-	in.facts.dropOwned = true
+	// Replaced, never kept: what the plugin grants is revoked, the role
+	// dropped and created again, with the mark. Never DROP OWNED BY.
 	p = buildOwnPlan(in)
-	if p.Action != ownRotate || p.Statements[0] != `DROP OWNED BY "dbtrail_db";` || p.Statements[1] != `DROP ROLE "dbtrail_db";` ||
-		p.Statements[2] != `CREATE ROLE "dbtrail_db" WITH LOGIN REPLICATION PASSWORD <a generated password, not shown>;` ||
-		!strings.HasPrefix(p.Statements[3], `COMMENT ON ROLE "dbtrail_db" IS `) ||
-		slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "ALTER") }) {
+	want := []string{`REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";`, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "dbtrail_db";`,
+		`REVOKE USAGE ON SCHEMA "public" FROM "dbtrail_db";`, `DROP ROLE "dbtrail_db";`,
+		`CREATE ROLE "dbtrail_db" WITH LOGIN REPLICATION PASSWORD <a generated password, not shown>;`}
+	if p.Action != ownRotate || len(p.Statements) < 6 || !slices.Equal(p.Statements[:5], want) || !strings.HasPrefix(p.Statements[5], `COMMENT ON ROLE "dbtrail_db" IS `) ||
+		slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "ALTER") || strings.HasPrefix(s, "DROP OWNED") }) {
 		t.Errorf("replace: %q", p.Statements)
-	}
-	// An admin without the role's privileges revokes what the plugin grants.
-	in.facts.dropOwned = false
-	p2 := buildOwnPlan(in)
-	if p2.Statements[0] != `REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";` || !slices.Contains(p2.Statements, `DROP ROLE "dbtrail_db";`) ||
-		slices.ContainsFunc(p2.Statements, func(s string) bool { return strings.HasPrefix(s, "DROP OWNED") }) || p2.Hash == p.Hash {
-		t.Errorf("replace without DROP OWNED: %q", p2.Statements)
 	}
 }
 
@@ -425,8 +419,10 @@ func TestOwnLoginPostgresTextsSayNoMySQL(t *testing.T) {
 		ans := sourceLoginAnswer{Login: sourceLoginNew, ErrorCode: code, ForwardingOff: true, Monitor: monitorStatus{State: "pending"}}
 		texts = append(texts, ownLoginMessage(p, ans, "role", " stays.", func(s string) string { return s }))
 	}
+	texts = append(texts, ownStaleRepair(p.Server, p.Account, "postgres", "role", true))
 	for _, code := range refusalCodes {
-		texts = append(texts, ownRefusal(&statusError{status: 409, upstream: 409, code: code, jsonBody: true, message: "x"}, p, " stays.", "http://dbtrail", func(s string) string { return s }).Error())
+		texts = append(texts, ownRefusal(&statusError{status: 409, upstream: 409, code: code, jsonBody: true, message: "x"}, p, false, " stays.", "http://dbtrail", func(s string) string { return s }).Error())
+		texts = append(texts, ownRefusal(&statusError{status: 409, upstream: 409, code: code, jsonBody: true, message: "x"}, p, true, " stays.", "http://dbtrail", func(s string) string { return s }).Error())
 	}
 	for _, s := range texts {
 		if strings.Contains(s, "MySQL") || strings.Contains(s, "MariaDB") {
@@ -943,9 +939,9 @@ func TestOwnLoginHidesThePassword(t *testing.T) {
 // be saving the password this click sent.
 func TestOwnLoginLostAnswer(t *testing.T) {
 	h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
-	old := ownLoginDeadline
-	ownLoginDeadline = 300 * time.Millisecond
-	t.Cleanup(func() { ownLoginDeadline = old })
+	old, oldB := ownLoginDeadline, ownLoginCoreBudget
+	ownLoginDeadline, ownLoginCoreBudget = 300*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { ownLoginDeadline, ownLoginCoreBudget = old, oldB })
 	oc.delay, oc.switchTo = time.Second, false
 	_, p, _ := h.ownPlan(t)
 	code, _, body := h.ownApply(t, planBody(p))

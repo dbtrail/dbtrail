@@ -364,13 +364,19 @@ in the plan changed since it was read.
   transaction only, and its lock is a transaction lock, so a pgBouncer in
   transaction mode keeps nothing of them.
 - **A PostgreSQL role that exists is never kept.** Any role with `CREATEROLE`
-  can write the plugin's comment on a role it makes, so the plugin drops the
-  marked role and creates it again, in one transaction. The plan refuses, and
-  shows the SQL to look, while the role owns an object, or while a
-  replication connection is logged in as it or as a role dropped since (one
-  keeps streaming after its role is dropped). When the account OpenEverest
-  publishes may not read what kind of session another role has (it lacks
-  `pg_read_all_stats`), such a session counts as one.
+  can write the plugin's comment on a role it makes, so the plugin takes back
+  what it gives, drops the marked role and creates it again, in one
+  transaction. It never runs `DROP OWNED BY`, which would also drop a row
+  security policy naming the role and, in cascade, what the role granted to
+  others: when the role has anything the plugin did not give, the database
+  refuses to drop it and nothing changes. The plan refuses, and shows the SQL
+  to look, while the role owns an object, or while a replication connection
+  is logged in as it or as a role dropped since (one keeps streaming after its
+  role is dropped, and one may be DBTrail's own capture from an earlier
+  click). When the account OpenEverest publishes may not read what kind of
+  session another role has (it lacks `pg_read_all_stats`), such a session
+  counts as one. The change waits 8 seconds at most for a lock another
+  transaction holds, then stops with nothing changed.
 - **When the plugin cannot do it**, the plan shows the SQL to run by hand
   instead: on MariaDB and MySQL before 8.0.21 (no place for the mark), and
   when the account OpenEverest publishes lacks what it takes (on MySQL,
@@ -388,7 +394,14 @@ in the plan changed since it was read.
   the database for plugin pods side by side (not on XtraDB Cluster, which
   refuses `GET_LOCK`; the chart runs one pod). When DBTrail's answer is lost, the
   database stays busy for a little over a minute, since the change may still be
-  running in DBTrail.
+  running in DBTrail; that wait lives in the plugin pod's memory. A click can
+  take up to 100 seconds, so the chart gives the pod 120 seconds to stop and
+  the plugin waits up to 110 for a click to end.
+- **If the tab shows the new account and DBTrail does not record**, DBTrail
+  saved a password from an earlier click whose answer was lost, older than the
+  one the database has. Point DBTrail back at the account OpenEverest
+  publishes with `dbtrail server edit <server> -u <that account> -p` (it asks
+  for the password), then press the button again.
 
 To do it by hand instead, as DBTrail's Kubernetes docs show:
 [MySQL](../../docs/kubernetes.md#a-user-in-your-mysql),

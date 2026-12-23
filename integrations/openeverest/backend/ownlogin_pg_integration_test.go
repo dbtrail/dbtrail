@@ -13,7 +13,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -484,7 +486,7 @@ func TestIntegrationPostgresReplaceOwnRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Statements[0] != `DROP OWNED BY "dbtrail_db";` || p.Statements[1] != `DROP ROLE "dbtrail_db";` {
+	if !slices.Contains(p.Statements, `DROP ROLE "dbtrail_db";`) || slices.ContainsFunc(p.Statements, func(s string) bool { return strings.HasPrefix(s, "DROP OWNED") }) {
 		t.Errorf("%q", p.Statements)
 	}
 	if after := itPGOID(t, root, "dbtrail_db"); after == before || after == 0 {
@@ -569,5 +571,157 @@ func TestIntegrationPostgresStreamingDuringTheChange(t *testing.T) {
 	// The next plan refuses until it ends.
 	if p2, f2 := itPlan(t, ctx, admin, in, nil); p2.Action != ownRefused || f2.senders.n != 1 {
 		t.Errorf("the next plan: %+v %+v", p2, f2)
+	}
+}
+
+// A role with something the plugin never gives, a row security policy that
+// names it or a privilege it passed on, is not replaced: the transaction is
+// undone and both stay, on the same role.
+func TestIntegrationPostgresReplaceKeepsWhatIsNotOurs(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup []string
+		check string
+	}{
+		{"a policy", []string{`CREATE POLICY round2_policy ON public.orders AS RESTRICTIVE TO dbtrail_db USING (true)`},
+			`SELECT count(*) FROM pg_policies WHERE policyname = 'round2_policy'`},
+		{"a privilege passed on", []string{`CREATE ROLE round2_third`, `GRANT SELECT ON public.orders TO dbtrail_db WITH GRANT OPTION`,
+			`GRANT SELECT ON public.orders TO round2_third GRANTED BY dbtrail_db`},
+			`SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'round2_third' AND table_name = 'orders'`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, in := itPGRoundTwo(t)
+			ctx := itContext(t)
+			clean := func() {
+				itPGTry(t, root, `DROP POLICY IF EXISTS round2_policy ON public.orders`,
+					`DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'round2_third') THEN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'dbtrail_db') THEN EXECUTE 'REVOKE ALL ON public.orders FROM round2_third GRANTED BY dbtrail_db'; END IF;
+  EXECUTE 'REVOKE ALL ON public.orders FROM round2_third'; EXECUTE 'DROP ROLE round2_third'; END IF; END $$`)
+			}
+			clean()
+			t.Cleanup(clean)
+			itPG(t, root, append([]string{`CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '` + pgOwnerPrefix + ownerOf(ownRef) + `'`}, c.setup...)...)
+			before := itPGOID(t, root, "dbtrail_db")
+			admin, err := openAdmin(ctx, root, true, familyPostgres)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.close()
+			p, _, _, err := itPGReplace(t, ctx, admin, in)
+			if err == nil {
+				t.Fatal("replaced a role with something the plugin did not give")
+			}
+			msg := ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error()
+			t.Log(msg)
+			if !strings.Contains(msg, "nothing changed") || statusOf(ownExecError(err, ctx, p, root.Password, func(s string) string { return s })) != http.StatusConflict {
+				t.Errorf("%s", msg)
+			}
+			var n int
+			if err := itPGConn(t, root).QueryRow(ctx, c.check).Scan(&n); err != nil || n != 1 {
+				t.Errorf("what the role had is gone: %d %v", n, err)
+			}
+			if itPGOID(t, root, "dbtrail_db") != before {
+				t.Error("the role changed")
+			}
+		})
+	}
+}
+
+// Another transaction holds what the change needs: the change stops at its
+// own limit, the transaction is undone, and nothing changed.
+func TestIntegrationPostgresChangeWaitsBounded(t *testing.T) {
+	for _, c := range []struct{ name, hold string }{
+		{"the role", `ALTER ROLE dbtrail_db CONNECTION LIMIT 5`},
+		{"the table", `LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, in := itPGRoundTwo(t)
+			ctx := itContext(t)
+			itPG(t, root, `CREATE ROLE dbtrail_db LOGIN`, `COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+			before := itPGOID(t, root, "dbtrail_db")
+			admin, err := openAdmin(ctx, root, true, familyPostgres)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.close()
+			p, _ := itPlan(t, ctx, admin, in, nil)
+			holder := itPGConn(t, root)
+			tx, err := holder.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, c.hold); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, _ = admin.lock(ctx, p.Account)
+			err = admin.exec(ctx, ownStatements(p, ownRotate, "'Unused-pass-12345'", "'Unused-pass-12345'"))
+			took := time.Since(start)
+			_ = tx.Rollback(ctx)
+			msg := ""
+			if err != nil {
+				msg = ownExecError(err, ctx, p, root.Password, func(s string) string { return s }).Error()
+			}
+			t.Logf("after %s: %s", took.Round(time.Millisecond), msg)
+			if err == nil || !strings.Contains(msg, "waited 8s for a lock") || took > ownLoginDBTimeout {
+				t.Errorf("%v (%s)", err, took)
+			}
+			if itPGOID(t, root, "dbtrail_db") != before {
+				t.Error("the role changed")
+			}
+		})
+	}
+}
+
+// The role changes between the plan and the click in a way the plan refuses:
+// it comes to own a table, or a replication connection logs in as it. Read
+// again under the lock, the role is not the planned one: nothing changes.
+func TestIntegrationPostgresRoleChangedAfterThePlan(t *testing.T) {
+	for _, c := range []string{"owns a table", "streams"} {
+		t.Run(c, func(t *testing.T) {
+			root, in := itPGRoundTwo(t)
+			ctx := itContext(t)
+			drop := func() { itPGTry(t, root, `DROP TABLE IF EXISTS public.round2_owned`) }
+			drop()
+			t.Cleanup(drop)
+			itPG(t, root, `CREATE TABLE public.round2_owned (id int)`, `CREATE ROLE dbtrail_db LOGIN REPLICATION PASSWORD 'Planted-pass-12345'`,
+				`COMMENT ON ROLE dbtrail_db IS '`+pgOwnerPrefix+ownerOf(ownRef)+`'`)
+			before := itPGOID(t, root, "dbtrail_db")
+			admin, err := openAdmin(ctx, root, true, familyPostgres)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.close()
+			p, _ := itPlan(t, ctx, admin, in, nil)
+			if p.Action != ownRotate {
+				t.Fatalf("%s: %s", p.Action, p.Reason)
+			}
+			if c == "owns a table" {
+				itPG(t, root, `ALTER TABLE public.round2_owned OWNER TO dbtrail_db`)
+			} else {
+				planted := *root
+				planted.Username, planted.Password = "dbtrail_db", "Planted-pass-12345"
+				cfg := itPGConfig(t, &planted)
+				cfg.RuntimeParams["replication"] = "database"
+				walsender, err := pgconn.ConnectConfig(ctx, &cfg.Config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer walsender.Close(ctx)
+			}
+			_, _ = admin.lock(ctx, p.Account)
+			if err := admin.exec(ctx, ownStatements(p, ownRotate, "'Unused-pass-12345'", "'Unused-pass-12345'")); !errors.Is(err, errOwnChanged) {
+				t.Errorf("exec after the role changed: %v", err)
+			}
+			if itPGOID(t, root, "dbtrail_db") != before {
+				t.Error("the role was replaced")
+			}
+			var owner string
+			if err := itPGConn(t, root).QueryRow(ctx, `SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'round2_owned'`).Scan(&owner); err != nil {
+				t.Errorf("the table is gone: %v", err)
+			} else if c == "owns a table" && owner != "dbtrail_db" {
+				t.Errorf("table owner %s", owner)
+			}
+		})
 	}
 }

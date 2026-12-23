@@ -38,6 +38,10 @@ jobs:
           if [ -n "$out" ]; then echo "not gofmt-ed: $out"; exit 1; fi
       - name: go vet
         run: go vet ./...
+      # The integration tests need real databases, which this job has not:
+      # vetting them with their tag at least proves they compile.
+      - name: go vet (integration tag)
+        run: go vet -tags integration ./...
       - name: go test
         run: go test -race -count=1 ./...
 

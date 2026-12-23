@@ -36,6 +36,10 @@ import (
 // ownLoginDBTimeout bounds the work in the database of one click.
 const ownLoginDBTimeout = 10 * time.Second
 
+// pgServerMargin is how much sooner than ownLoginDBTimeout the server gives
+// up waiting in the change's transaction.
+const pgServerMargin = 2 * time.Second
+
 // The password's alphabet: the one of the web interface's generator, with no
 // quote, backslash, @, colon or slash, so it is the same text in SQL, a DSN
 // and a URL. Letters that read alike (l, I, O) and the digits 0 and 1 are out.
@@ -247,12 +251,10 @@ type ownFacts struct {
 	publicCanUse bool
 	grantConnect bool
 	// PostgreSQL, an existing role: how many objects it owns in any
-	// database, the sessions that may stream as it or as a role dropped
-	// since (pgStreaming, read whether the role exists or not), and whether the
-	// admin has its privileges (so DROP OWNED BY works).
-	owns      int
-	senders   pgSenders
-	dropOwned bool
+	// database, and the sessions that may stream as it or as a role dropped
+	// since (pgStreaming, read whether the role exists or not).
+	owns    int
+	senders pgSenders
 }
 
 // adminSession is a session of the account OpenEverest publishes, held for
@@ -639,24 +641,23 @@ FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()`).
 		return f, err
 	}
 	f.exists, f.owner, f.mayAlter = role.exists, role.owner, role.mayAlter
-	f.owns, f.senders, f.dropOwned = role.owns, role.senders, role.dropOwned
+	f.owns, f.senders = role.owns, role.senders
 	p.seen = role.key()
 	return f, nil
 }
 
 // pgRole is what the plugin reads of the role it would create or replace.
 type pgRole struct {
-	exists    bool
-	oid       uint32
-	owner     string
-	mayAlter  bool
-	owns      int
-	dropOwned bool
-	senders   pgSenders
+	exists   bool
+	oid      uint32
+	owner    string
+	mayAlter bool
+	owns     int
+	senders  pgSenders
 }
 
 func (r pgRole) key() string {
-	return fmt.Sprintf("%t|%d|%s|%t|%d|%t|%+v", r.exists, r.oid, r.owner, r.mayAlter, r.owns, r.dropOwned, r.senders)
+	return fmt.Sprintf("%t|%d|%s|%t|%d|%+v", r.exists, r.oid, r.owner, r.mayAlter, r.owns, r.senders)
 }
 
 // pgRoleOf reads the role account. The plugin's mark is a comment, which any
@@ -671,11 +672,10 @@ func pgRoleOf(ctx context.Context, q pgx.Tx, account string) (pgRole, error) {
 	var comment *string
 	err := q.QueryRow(ctx, `SELECT r.oid, pg_catalog.shobj_description(r.oid, 'pg_authid'),
        pg_catalog.pg_has_role(CURRENT_USER, r.oid, 'MEMBER WITH ADMIN OPTION') OR a.rolsuper,
-       pg_catalog.pg_has_role(CURRENT_USER, r.oid, 'USAGE') OR a.rolsuper,
        (SELECT pg_catalog.count(*) FROM pg_catalog.pg_shdepend d
          WHERE d.refclassid = 'pg_catalog.pg_authid'::pg_catalog.regclass AND d.refobjid = r.oid AND d.deptype = 'o')
 FROM pg_catalog.pg_roles r, pg_catalog.pg_roles a
-WHERE r.rolname = $1::pg_catalog.text AND a.rolname = CURRENT_USER`, account).Scan(&r.oid, &comment, &r.mayAlter, &r.dropOwned, &r.owns)
+WHERE r.rolname = $1::pg_catalog.text AND a.rolname = CURRENT_USER`, account).Scan(&r.oid, &comment, &r.mayAlter, &r.owns)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		r = pgRole{}
@@ -774,11 +774,24 @@ func (e errOwnStreaming) Error() string {
 // while the transaction runs: it is looked for once the transaction
 // committed, when the old role no longer logs in.
 func (p *pgAdmin) exec(ctx context.Context, stmts []string) error {
+	// Bounded like the rest of the click's work in the database, and in the
+	// server too: a lock another transaction holds (on the role, a table, the
+	// catalog) is waited for ownLoginDBTimeout at most, and the transaction
+	// does not stay open behind it for the whole click.
+	ctx, cancel := context.WithTimeout(ctx, ownLoginDBTimeout)
+	defer cancel()
 	tx, err := pgBegin(ctx, p.pg)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	// The server stops first, with its own error (55P03, 57014), before the
+	// context cuts the session and leaves the outcome unknown.
+	limit := strconv.Itoa(int((ownLoginDBTimeout-pgServerMargin)/time.Millisecond)) + "ms"
+	if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('lock_timeout', $1::pg_catalog.text, true),
+       pg_catalog.set_config('statement_timeout', $1::pg_catalog.text, true)`, limit); err != nil {
+		return err
+	}
 	var old pgRole
 	if p.account != "" {
 		var got bool

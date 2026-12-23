@@ -24,13 +24,17 @@ package main
 // hand, and nothing is created.
 //
 // Concurrency. One click per instance and plugin pod (turnOns, shared with
-// Turn on DBTrail); across pods, a lock in the database taken on the admin
-// session before anything is read for the click and held until DBTrail
-// answered (GET_LOCK, pg_try_advisory_lock). On an XtraDB Cluster GET_LOCK
-// holds on the node the session reached only; the chart runs one plugin pod.
-// An answer of DBTrail's that did not arrive leaves the change possibly
-// running there, so the instance stays taken for ownLoginHold: a second click
-// must not replace the password DBTrail may be saving.
+// Turn on DBTrail). Across sessions, a lock in the database: on MySQL and
+// MariaDB GET_LOCK, taken on the admin session before anything is read for the
+// click and released when that session closes, at the end of the click; not on
+// an XtraDB Cluster, where it holds on the node the session reached only (the
+// chart runs one plugin pod). On PostgreSQL pg_try_advisory_xact_lock, inside
+// the transaction that changes the role and released at its commit or
+// rollback, with the role read again under it (pgAdmin.exec): DBTrail is told
+// after the lock is gone. An answer of DBTrail's that did not arrive leaves
+// the change possibly running there, so the instance stays taken for
+// ownLoginHold, in this pod's memory only: a second click on it must not
+// replace the password DBTrail may be saving.
 
 import (
 	"context"
@@ -120,9 +124,6 @@ type ownLoginPlan struct {
 	ref              instanceRef
 	published        []pgTable
 	grantConnect     bool
-	// dropOwned: the admin has the role's privileges, so a role replaced
-	// loses its grants by DROP OWNED BY (ownStatements).
-	dropOwned bool
 	// literalDB: the MySQL server reads _ and % in a GRANT's database name
 	// as themselves (partial_revokes on), so mysqlGrantDB leaves them.
 	literalDB bool
@@ -205,7 +206,7 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 		return done(ownRefused, "DBTrail's list does not say which account it connects to this database with, so the plugin cannot tell whether it would change the account in use. Upgrade DBTrail.")
 	}
 	if in.srv.SourceUser == p.Account {
-		return done(ownAlready, fmt.Sprintf("DBTrail already connects to this database as %s, the %s this button creates. There is nothing to do.", p.Account, word))
+		return done(ownAlready, fmt.Sprintf("DBTrail already connects to this database as %s, the %s this button creates. There is nothing to do.", p.Account, word)+ownStaleRepair(p.Server, p.Account, f.admin, word, pg))
 	}
 	switch {
 	case in.srv.ID == "default":
@@ -294,14 +295,13 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 			"WHERE d.refobjid = '%s'::pg_catalog.regrole AND d.deptype = 'o';\nGive those objects to another role (REASSIGN OWNED BY %s TO <role>;, in each database) or drop them, then press again.",
 			p.Account, f.owns, p.Account, p.Account))
 	case pg && f.senders.any():
-		return done(ownRefused, "the plugin changed nothing. "+pgSendersText(p.Account, f.senders, "the account OpenEverest publishes ("+f.admin+")")+" Then press again.")
+		return done(ownRefused, "the plugin changed nothing. "+pgSendersText(p.Account, f.senders, "the account OpenEverest publishes ("+f.admin+")", f.exists, false)+" Then press again.")
 	}
 	action := ownCreate
 	if f.exists {
 		action = ownRotate
 	}
 	p.grantConnect = pg && f.grantConnect
-	p.dropOwned = pg && f.dropOwned
 	p.Statements = ownStatements(p, action, "<a generated password, not shown>", "")
 	p.Notes = ownNotes(p, action, f)
 	return done(action, "")
@@ -320,17 +320,15 @@ func ownStatements(p ownLoginPlan, action, password, verifier string) []string {
 		}
 		var out []string
 		if action == ownRotate {
-			// Never kept: dropped and created again, in one transaction.
-			// DROP OWNED BY needs the role's privileges, which an admin that
-			// administers it alone lacks: that one revokes what the plugin
-			// grants, and DROP ROLE refuses if anything else is left.
-			if p.dropOwned {
-				out = append(out, "DROP OWNED BY "+role+";")
-			} else {
-				out = append(out, "REVOKE CONNECT ON DATABASE "+pgIdent(p.Database)+" FROM "+role+";")
-				for _, s := range pgSchemas(p.published) {
-					out = append(out, "REVOKE SELECT ON ALL TABLES IN SCHEMA "+pgIdent(s)+" FROM "+role+";", "REVOKE USAGE ON SCHEMA "+pgIdent(s)+" FROM "+role+";")
-				}
+			// Never kept: dropped and created again, in one transaction. Only
+			// what the plugin grants is revoked first, never DROP OWNED BY,
+			// which also drops row security policies naming the role and,
+			// in cascade, what the role granted on to others: when the role
+			// has anything else, REVOKE or DROP ROLE refuses (2BP01) and the
+			// transaction is undone, so nothing changes.
+			out = append(out, "REVOKE CONNECT ON DATABASE "+pgIdent(p.Database)+" FROM "+role+";")
+			for _, s := range pgSchemas(p.published) {
+				out = append(out, "REVOKE SELECT ON ALL TABLES IN SCHEMA "+pgIdent(s)+" FROM "+role+";", "REVOKE USAGE ON SCHEMA "+pgIdent(s)+" FROM "+role+";")
 			}
 			out = append(out, "DROP ROLE "+role+";")
 		}
@@ -382,7 +380,7 @@ func ownNotes(p ownLoginPlan, action string, f ownFacts) []string {
 	if p.family == familyPostgres {
 		n = append(n, fmt.Sprintf("DBTrail connects as %s now. That role is not changed.", p.CurrentUser))
 		if action == ownRotate {
-			n = append(n, fmt.Sprintf("The role %s exists already, with this plugin's mark, and DBTrail does not use it now. The plugin does not keep it: it drops it and creates it again, in one transaction, so nothing given to the old role (a grant, a membership, a session logged in as it) carries over. If the role still has something the plugin did not give, DROP ROLE refuses and nothing changes.", p.Account))
+			n = append(n, fmt.Sprintf("The role %s exists already, with this plugin's mark, and DBTrail does not use it now. The plugin does not keep it: it takes back what the plugin gives, drops the role and creates it again, in one transaction, so a membership of the old role or a session logged in as it gains nothing from the new one. If the role has anything else (a grant the plugin did not give, here or in another database, a row security policy naming it, a privilege it passed on to another role), the database refuses and nothing changes.", p.Account))
 		}
 		n = append(n,
 			"Its password is generated by the plugin (28 characters) and sent to DBTrail only. The database gets it as a SCRAM-SHA-256 verifier, so no log of the database holds it, and the plugin keeps no copy.",
@@ -741,8 +739,16 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 		return fail(http.StatusBadGateway, "the plugin could not log in as the new %s %s: %s. DBTrail was not told and still connects as %s.%s", word, plan.Account, ownDBError(err, ctx, pw), plan.CurrentUser, stays)
 	}
 
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < ownLoginCoreBudget {
+		// Not enough of the click left for DBTrail's whole change: sent now,
+		// its answer could be cut, and the outcome would be unknown.
+		return fail(http.StatusGatewayTimeout, "the database work of this click took too long to leave DBTrail the time it may need, so DBTrail was not told and still connects as %s.%s",
+			plan.CurrentUser, stays)
+	}
 	ans, err := s.registration.sourceLogin(ctx, saved.ID, plan.Account, pw)
+	busy := false
 	for tries := 1; isCode(err, "source_login_busy"); tries++ {
+		busy = true
 		// DBTrail is changing this server's login already, maybe with this
 		// account's previous password from an earlier click whose answer was
 		// lost: that one no longer logs in. The same password again, while a
@@ -750,8 +756,8 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < ownLoginCoreBudget+ownLoginBusyPause {
 			s.turnOns.hold(ref, ownLoginHold)
 			return fail(http.StatusConflict, "the %s %s was %s in the database, and DBTrail refused it %d time(s) because it was changing this server's login already, maybe for an earlier click. "+
-				"What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show %s.%s",
-				word, plan.Account, changed, tries, plan.Account, stays)
+				"What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show %s.%s%s",
+				word, plan.Account, changed, tries, plan.Account, ownStaleRepair(plan.Server, plan.Account, facts.admin, word, plan.family == familyPostgres), stays)
 		}
 		select {
 		case <-ctx.Done():
@@ -766,7 +772,7 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 			fmt.Sprintf(". DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows %s.", plan.CurrentUser))
 	}
 	if err != nil {
-		return plan, none, ownRefusal(err, plan, stays, s.registration.base, hide)
+		return plan, none, ownRefusal(err, plan, busy, stays, s.registration.base, hide)
 	}
 	clean := func(v string) string { return cutText(hide(v), turnOnMaxCheck) }
 	res := ownLoginResult{Account: plan.Account, Server: saved.Name, Created: created, Login: ans.Login,
@@ -794,21 +800,27 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 		// Committed: the role is the new one, DBTrail was not told.
 		if streaming.err != nil {
 			return fail(http.StatusBadGateway, "the plugin replaced the role %s (it dropped it and created it again), then could not look for replication connections still logged in as the old one: %s. "+
-				"DBTrail was not told. %s Then press the button again", plan.Account, ownDBError(streaming.err, ctx, adminPassword), pgSendersSQL(plan.Account))
+				"DBTrail was not told. %s %s Then press the button again", plan.Account, ownDBError(streaming.err, ctx, adminPassword), pgSendersMaybeDBTrail, pgSendersSQL(plan.Account))
 		}
-		return fail(http.StatusConflict, "the plugin replaced the role %s (it dropped it and created it again), and DBTrail was not told. %s Then press the button again",
-			plan.Account, pgSendersText(plan.Account, streaming.senders, "the account OpenEverest publishes"))
+		return fail(http.StatusConflict, "the plugin replaced the role %s (it dropped it and created it again), and DBTrail was not told. Then it found: %s Then press the button again",
+			plan.Account, pgSendersText(plan.Account, streaming.senders, "the account OpenEverest publishes", true, true))
 	}
 	var pgErr *pgconn.PgError
 	var myErr *mysql.MySQLError
 	switch {
 	case plan.family == familyPostgres && plan.Action == ownRotate && errors.As(err, &pgErr) && pgErr.Code == "2BP01":
-		// dependent_objects_still_exist: DROP ROLE refused, the transaction
-		// is undone.
-		return fail(http.StatusConflict, "the database refused to drop the role %s, because something still depends on it: %s. The transaction was undone, so nothing changed, and DBTrail was not told. "+
-			"The role may hold grants in another database, which DROP OWNED BY does not reach from this one. See them with:\n"+
+		// dependent_objects_still_exist: REVOKE or DROP ROLE refused, the
+		// transaction is undone.
+		return fail(http.StatusConflict, "the database refused to drop the role %s, because it has something this plugin did not give it: %s. The transaction was undone, so nothing changed, and DBTrail was not told. "+
+			"It may be a grant in another database, a row security policy naming the role, or a privilege the role passed on to another role. See them with this, in each database listed:\n"+
 			"SELECT db.datname, d.deptype, pg_catalog.pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_catalog.pg_shdepend d LEFT JOIN pg_catalog.pg_database db ON db.oid = d.dbid "+
-			"WHERE d.refobjid = '%s'::pg_catalog.regrole;\nIn each database listed, run DROP OWNED BY %s; then press again", plan.Account, msg, plan.Account, plan.Account)
+			"WHERE d.refobjid = '%s'::pg_catalog.regrole;\nDecide what to keep, take the rest from the role, then press again", plan.Account, msg, plan.Account)
+	case plan.family == familyPostgres && errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "57014"):
+		// lock_not_available, query_canceled: the limits exec sets.
+		return fail(http.StatusConflict, "the database waited %s for a lock another transaction holds (on the role %s, a table or the catalog), and the plugin stopped there: "+
+			"the transaction was undone, nothing changed, and DBTrail was not told. Find the transaction that holds it with: "+
+			"SELECT pid, usename, xact_start, state, query FROM pg_catalog.pg_stat_activity WHERE xact_start < now() - interval '5 seconds' ORDER BY xact_start; then press again",
+			ownLoginDBTimeout-pgServerMargin, plan.Account)
 	case plan.family == familyPostgres && errors.As(err, &pgErr):
 		// The database refused a statement: the transaction is undone.
 		return fail(http.StatusBadGateway, "the database refused the SQL for the role %s, so the transaction was undone, nothing changed, and DBTrail was not told: %s", plan.Account, msg)
@@ -889,6 +901,10 @@ func ownLoginWords(p ownLoginPlan, ans sourceLoginAnswer, word, stays string, cl
 	var what string
 	switch ans.ErrorCode {
 	case "":
+		if ans.Login == sourceLoginNew && !ans.Capturing && ans.Monitor.State != "stopped" {
+			// No error, and nothing says the capture runs with the new login.
+			capture += " DBTrail's answer does not confirm that its capture runs with " + p.Account + ": the tab shows its state."
+		}
 		return uses + capture + forwarding
 	case "checks_failed":
 		what = "DBTrail's checks failed with " + p.Account + ", so it changed nothing."
@@ -917,16 +933,26 @@ func ownLoginWords(p ownLoginPlan, ans sourceLoginAnswer, word, stays string, cl
 
 // ownRefusal is a refusal of DBTrail's to a change of login, in words of its
 // code: nothing was changed in DBTrail, and the account stays.
-func ownRefusal(err error, p ownLoginPlan, stays, base string, hide func(string) string) error {
+func ownRefusal(err error, p ownLoginPlan, afterBusy bool, stays, base string, hide func(string) string) error {
 	var se *statusError
 	if !errors.As(err, &se) {
 		return err
 	}
 	if se.upstream == 0 {
 		// Not DBTrail's refusal: the plugin's own words about the call.
-		return &statusError{status: se.status, message: hide(se.message) + "." + stays}
+		tab := ""
+		if afterBusy {
+			tab = " DBTrail was changing this server's login before this press, maybe for an earlier click, so which login it uses now is not known here: the tab shows it."
+		}
+		return &statusError{status: se.status, message: hide(se.message) + "." + tab + stays}
 	}
 	nothing := " DBTrail changed nothing and still connects as " + p.CurrentUser + "."
+	if afterBusy {
+		// Refused after DBTrail had been changing this server's login,
+		// maybe for an earlier click: that change may have ended with any
+		// login.
+		nothing = " DBTrail changed nothing for this press, but it was changing this server's login before it, maybe for an earlier click, so which login it uses now is not known here: the tab shows it."
+	}
 	var text string
 	switch se.code {
 	case "source_login_busy":
@@ -972,6 +998,11 @@ func ownRefusal(err error, p ownLoginPlan, stays, base string, hide func(string)
 			// Not DBTrail's words: a proxy, a service mesh, or another server.
 			return &statusError{status: se.status, message: fmt.Sprintf("Something between the plugin and DBTrail answered HTTP %d, without DBTrail's own words: a proxy, a service mesh, "+
 				"or a dbtrail.url that does not point at DBTrail's web interface. Check dbtrail.url (it is %s).", se.upstream, base) + stays}
+		case !se.jsonBody:
+			// Not DBTrail's words either: what answered is not known, so
+			// neither is whether DBTrail saw the call.
+			return &statusError{status: se.status, message: fmt.Sprintf("Something answered HTTP %d without DBTrail's own words (%s), so the plugin cannot tell whether DBTrail saw this change: "+
+				"a proxy, a service mesh, or a dbtrail.url that does not point at DBTrail's web interface (it is %s). The tab shows which login DBTrail uses.", se.upstream, strings.TrimSuffix(hide(se.message), "."), base) + stays}
 		default:
 			return &statusError{status: se.status, message: hide(se.message) + "." + nothing + stays}
 		}
@@ -982,27 +1013,65 @@ func ownRefusal(err error, p ownLoginPlan, stays, base string, hide func(string)
 	return &statusError{status: se.status, message: text + nothing + stays}
 }
 
+// ownStaleRepair is for a tab that shows the account while DBTrail does not
+// record: an earlier click whose answer was lost saved a password in DBTrail
+// that a later click replaced in the database. The button sees the account in
+// use and does nothing, so the way back is by hand, to the account OpenEverest
+// publishes (admin, user@host on MySQL), then the button again.
+func ownStaleRepair(server, account, admin, word string, pg bool) string {
+	if !pg {
+		if i := strings.LastIndex(admin, "@"); i > 0 {
+			admin = admin[:i]
+		}
+	}
+	return fmt.Sprintf(" If the tab shows %s and DBTrail does not record, the password DBTrail saved for the %s is an older one than the database has, from an earlier click. "+
+		"To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit %s -u %s -p (it asks for that account's password), then press the button again.",
+		account, word, server, admin)
+}
+
 // pgSendersText says what pgStreaming found: sessions logged in as account,
 // or as a role dropped since, that stream a role's changes or may, which
-// dropping a role does not end (seen on PostgreSQL 16).
-func pgSendersText(account string, s pgSenders, admin string) string {
+// dropping a role does not end (seen on PostgreSQL 16). exists: the role is
+// there, so the sessions may be its own; when it is not (a create), they are
+// of roles dropped before, whose names are gone. committed: found after the
+// change, when the old role is already dropped.
+func pgSendersText(account string, s pgSenders, admin string, exists, committed bool) string {
+	as := "a role dropped before, whose name is no longer known"
+	switch {
+	case committed:
+		as = "the old role " + account + ", dropped now, or as a role dropped before"
+	case exists:
+		as = "the role " + account + ", or as a role dropped since"
+	}
 	var parts []string
 	if s.n > 0 {
-		parts = append(parts, fmt.Sprintf("%d replication connection(s) are logged in as the role %s, or as a role dropped since", s.n, account))
+		parts = append(parts, fmt.Sprintf("%d replication connection(s) are logged in as %s", s.n, as))
 	}
 	if s.unseen > 0 {
-		parts = append(parts, fmt.Sprintf("%d session(s) logged in as the role %s, or as a role dropped since, could not be checked: %s may not read what kind of session they are (that needs pg_read_all_stats), "+
-			"so the plugin takes them for replication connections", s.unseen, account, admin))
+		parts = append(parts, fmt.Sprintf("%d session(s) logged in as %s could not be checked: %s may not read what kind of session they are (that needs pg_read_all_stats), "+
+			"so the plugin takes them for replication connections", s.unseen, as, admin))
 	}
-	return strings.Join(parts, "; and ") + ". A replication connection keeps streaming after its role is dropped, so the plugin does not replace the role while one is there. " +
-		pgSendersSQL(account)
+	why := ". A replication connection keeps streaming after its role is dropped"
+	switch {
+	case committed:
+		why += "."
+	case exists:
+		why += ", so the plugin does not replace the role while one is there."
+	default:
+		why += ", and the plugin cannot tell whose these are, so it does not create the role while one is there."
+	}
+	return strings.Join(parts, "; and ") + why + " " + pgSendersMaybeDBTrail + " " + pgSendersSQL(account)
 }
+
+// pgSendersMaybeDBTrail comes before any advice to end a replication
+// connection: DBTrail's own capture is one.
+const pgSendersMaybeDBTrail = "One of them may be DBTrail's own capture, from an earlier click of this button: the tab shows which login DBTrail uses, and ending a capture logged in as a dropped role stops DBTrail's recording, since that role cannot log in again."
 
 // pgSendersSQL is the SQL, for a superuser, that shows the sessions
 // pgStreaming counts and ends them.
 func pgSendersSQL(account string) string {
 	where := "FROM pg_catalog.pg_stat_activity a WHERE a.usesysid IS NOT NULL AND (a.usename = '" + account +
 		"' OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid = a.usesysid)) AND (a.backend_type = 'walsender' OR a.backend_type IS NULL)"
-	return "See them as a superuser, and end them if they are not yours:\nSELECT a.pid, a.usesysid, a.usename, a.backend_type, a.client_addr, a.backend_start " + where +
+	return "See them as a superuser, and end the ones that are neither yours nor DBTrail's:\nSELECT a.pid, a.usesysid, a.usename, a.backend_type, a.client_addr, a.backend_start " + where +
 		";\nSELECT pg_catalog.pg_terminate_backend(a.pid) " + where + ";\n"
 }

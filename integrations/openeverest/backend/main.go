@@ -241,6 +241,8 @@ func main() {
 // own deadline is under it.
 const writeTimeout = 30 * time.Second
 
-// shutdownGrace outlasts one answer, a turn-on included; Kubernetes' default
-// terminationGracePeriodSeconds (30) outlasts it.
-const shutdownGrace = 28 * time.Second
+// shutdownGrace outlasts the longest request, one click of "Create DBTrail's
+// own login" (ownLoginDeadline, 100s), so a pod stopped mid-click still
+// gives its answer; the chart's terminationGracePeriodSeconds (120) outlasts
+// it, since Kubernetes' default 30 would kill the pod first.
+const shutdownGrace = 110 * time.Second

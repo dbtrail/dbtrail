@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -51,24 +52,29 @@ func TestOwnLoginCoreWords(t *testing.T) {
 
 // The admin session uses what OpenEverest publishes; the check logs in as
 // the new account, with the generated password, the same TLS and the same CA.
+// With and without verifying the CA, so a check that always passes false is
+// caught.
 func TestOwnLoginSessions(t *testing.T) {
 	for _, family := range []string{"percona-xtradb-cluster", "provider-cloudnative-pg"} {
-		h, _, fa := ownHarness(t, family)
-		fixedPassword(t, testPassword)
-		_, p, _ := h.ownPlan(t)
-		if code, _, body := h.ownApply(t, planBody(p)); code != http.StatusOK {
-			t.Fatalf("%s: %d %s", family, code, body)
-		}
-		published := h.ev.conn
-		if fa.openConn.Username != published["username"] || fa.openConn.Password != published["password"] {
-			t.Errorf("%s: the admin session is %s", family, fa.openConn.Username)
-		}
-		v := fa.verifyConn
-		if v.Username != p.Account || v.Password != testPassword {
-			t.Errorf("%s: the check logged in as %q with another password", family, v.Username)
-		}
-		if v.Host != fa.openConn.Host || v.Port != fa.openConn.Port || v.CA != fa.openConn.CA || v.CA == "" || fa.verifyEncrypt != fa.openEncrypt {
-			t.Errorf("%s: the check's connection differs: %+v / %+v, encrypt %t / %t", family, v, fa.openConn, fa.verifyEncrypt, fa.openEncrypt)
+		for _, skip := range []bool{false, true} {
+			h, _, fa := ownHarness(t, family)
+			h.srv.skipCAVerify = skip
+			fixedPassword(t, testPassword)
+			_, p, _ := h.ownPlan(t)
+			if code, _, body := h.ownApply(t, planBody(p)); code != http.StatusOK {
+				t.Fatalf("%s: %d %s", family, code, body)
+			}
+			published := h.ev.conn
+			if fa.openConn.Username != published["username"] || fa.openConn.Password != published["password"] {
+				t.Errorf("%s: the admin session is %s", family, fa.openConn.Username)
+			}
+			v := fa.verifyConn
+			if v.Username != p.Account || v.Password != testPassword {
+				t.Errorf("%s: the check logged in as %q with another password", family, v.Username)
+			}
+			if v.Host != fa.openConn.Host || v.Port != fa.openConn.Port || v.CA != fa.openConn.CA || v.CA == "" || fa.openEncrypt != skip || fa.verifyEncrypt != skip {
+				t.Errorf("%s, skip %t: the check's connection differs: %+v / %+v, encrypt %t / %t", family, skip, v, fa.openConn, fa.verifyEncrypt, fa.openEncrypt)
+			}
 		}
 	}
 }
@@ -209,6 +215,8 @@ func TestOwnLoginExecErrors(t *testing.T) {
 		{"PG cut", "provider-cloudnative-pg", io.ErrUnexpectedEOF, http.StatusBadGateway, "The role may exist now"},
 		{"PG lock", "provider-cloudnative-pg", errOwnLockBusy, http.StatusConflict, "another session is changing the role dbtrail_db"},
 		{"PG changed", "provider-cloudnative-pg", errOwnChanged, http.StatusConflict, "changed between the plan and this click"},
+		{"PG lock wait", "provider-cloudnative-pg", &pgconn.PgError{Code: "55P03", Message: "canceling statement due to lock timeout"}, http.StatusConflict, "waited 8s for a lock another transaction holds"},
+		{"PG statement cut", "provider-cloudnative-pg", &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}, http.StatusConflict, "the transaction was undone, nothing changed"},
 		{"MySQL lost the race", "percona-xtradb-cluster", &mysql.MySQLError{Number: 1396, Message: "Operation CREATE USER failed"}, http.StatusConflict, "was created in the database after the plan was read"},
 		{"MySQL grant refused", "percona-xtradb-cluster", &mysql.MySQLError{Number: 1045, Message: "denied"}, http.StatusBadGateway, "The account may exist now"},
 	} {
@@ -280,7 +288,7 @@ func TestOwnLoginReplaceTexts(t *testing.T) {
 			"NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.oid = a.usesysid)", "pg_terminate_backend"}},
 		{"could not look", errOwnStreaming{oid: 16461, err: io.ErrUnexpectedEOF}, http.StatusBadGateway, []string{"replaced the role dbtrail_db", "could not look for replication connections"}},
 		{"drop refused", &pgconn.PgError{Code: "2BP01", Message: "role \"dbtrail_db\" cannot be dropped because some objects depend on it"}, http.StatusConflict,
-			[]string{"refused to drop the role dbtrail_db", "nothing changed", "pg_shdepend", "DROP OWNED BY dbtrail_db"}},
+			[]string{"refused to drop the role dbtrail_db", "nothing changed", "pg_shdepend", "row security policy"}},
 	} {
 		h, oc, fa := ownHarness(t, "provider-cloudnative-pg")
 		fa.facts.exists, fa.facts.owner, fa.facts.mayAlter = true, ownerOf(ownRef), true
@@ -306,5 +314,133 @@ func TestOwnLoginReplaceTexts(t *testing.T) {
 	_, p, _ := h.ownPlan(t)
 	if _, _, body := h.ownApply(t, planBody(p)); !strings.Contains(body, "pressing the button again replaces it (drops it and creates it again)") || strings.Contains(body, "new password") {
 		t.Errorf("%s", body)
+	}
+}
+
+// Without time for DBTrail's whole change, DBTrail is not called.
+func TestOwnLoginNoTimeLeftForDBTrail(t *testing.T) {
+	h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
+	oldD, oldB := ownLoginDeadline, ownLoginCoreBudget
+	ownLoginDeadline, ownLoginCoreBudget = 2*time.Second, 5*time.Second
+	t.Cleanup(func() { ownLoginDeadline, ownLoginCoreBudget = oldD, oldB })
+	_, p, _ := h.ownPlan(t)
+	code, _, body := h.ownApply(t, planBody(p))
+	if code != http.StatusGatewayTimeout || !strings.Contains(body, "DBTrail was not told and still connects as root") || len(oc.logins) != 0 {
+		t.Errorf("%d %s, %d calls", code, body, len(oc.logins))
+	}
+	if !h.srv.turnOns.beginFor(ownRef, clickOwnLogin) {
+		t.Error("held although DBTrail was not called")
+	}
+}
+
+// Refused after a busy: DBTrail may have ended an earlier change with any
+// login, so the answer sends to the tab and does not name one.
+func TestOwnLoginRefusedAfterBusy(t *testing.T) {
+	busy := ownAnswer{http.StatusConflict, `{"error":"busy","code":"source_login_busy"}`}
+	old := ownLoginBusyPause
+	ownLoginBusyPause = 10 * time.Millisecond
+	t.Cleanup(func() { ownLoginBusyPause = old })
+	for _, then := range []ownAnswer{
+		{http.StatusConflict, `{"error":"x","code":"source_login_edited"}`},
+		{http.StatusConflict, `{"error":"x","code":"source_login_lock_waiting"}`},
+		{http.StatusInternalServerError, `{"error":"x","code":"source_login_checks_did_not_run"}`},
+	} {
+		h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
+		oc.queue = []ownAnswer{busy, then}
+		_, p, _ := h.ownPlan(t)
+		code, _, body := h.ownApply(t, planBody(p))
+		if code == http.StatusOK || strings.Contains(body, "still connects as") || !strings.Contains(body, "which login it uses now is not known here: the tab shows it") {
+			t.Errorf("%s: %d %s", then.raw, code, body)
+		}
+	}
+	// The same refusal without a busy before it names the login.
+	h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
+	oc.queue = []ownAnswer{{http.StatusConflict, `{"error":"x","code":"source_login_edited"}`}}
+	_, p, _ := h.ownPlan(t)
+	if _, _, body := h.ownApply(t, planBody(p)); !strings.Contains(body, "DBTrail changed nothing and still connects as root") {
+		t.Errorf("without a busy: %s", body)
+	}
+}
+
+// The tab can show the account while DBTrail does not record: the timeout of
+// a busy and the plan for an account in use say how to repair it.
+func TestOwnLoginStaleRepair(t *testing.T) {
+	for _, c := range []struct{ family, user string }{{"percona-xtradb-cluster", "root"}, {"provider-cloudnative-pg", "postgres"}} {
+		h, oc, _ := ownHarness(t, c.family)
+		oc.status, oc.raw = http.StatusConflict, `{"error":"busy","code":"source_login_busy"}`
+		oldD, oldB, oldP := ownLoginDeadline, ownLoginCoreBudget, ownLoginBusyPause
+		ownLoginDeadline, ownLoginCoreBudget, ownLoginBusyPause = 2*time.Second, time.Second, 10*time.Millisecond
+		t.Cleanup(func() { ownLoginDeadline, ownLoginCoreBudget, ownLoginBusyPause = oldD, oldB, oldP })
+		_, p, _ := h.ownPlan(t)
+		_, _, body := h.ownApply(t, planBody(p))
+		want := "dbtrail server edit " + p.Server + " -u " + c.user + " -p"
+		if !strings.Contains(body, "is an older one than the database has") || !strings.Contains(body, want) {
+			t.Errorf("%s busy: no %q in %s", c.family, want, body)
+		}
+	}
+	in := pgPlanInput()
+	in.srv.SourceUser = "dbtrail_db"
+	in.facts.admin = "postgres"
+	if p := buildOwnPlan(in); p.Action != ownAlready || !strings.Contains(p.Reason, "There is nothing to do.") || !strings.Contains(p.Reason, "dbtrail server edit "+p.Server+" -u postgres -p") {
+		t.Errorf("already: %+v", p)
+	}
+	if got := ownStaleRepair("shop", "dbtrail_db", "root@%", "account", false); !strings.Contains(got, "-u root -p") {
+		t.Errorf("MySQL admin: %s", got)
+	}
+}
+
+// A 4xx without DBTrail's words is not DBTrail's refusal: the answer does
+// not say DBTrail changed nothing.
+func TestOwnLoginForeign4xx(t *testing.T) {
+	h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
+	oc.status, oc.raw = http.StatusRequestEntityTooLarge, "<html>413 Request Entity Too Large</html>\n"
+	_, p, _ := h.ownPlan(t)
+	code, _, body := h.ownApply(t, planBody(p))
+	if code == http.StatusOK || strings.Contains(body, "DBTrail changed nothing") || !strings.Contains(body, "Something answered HTTP 413 without DBTrail's own words") ||
+		!strings.Contains(body, "stays in the database") {
+		t.Errorf("%d %s", code, body)
+	}
+}
+
+// A new login with no error and no capture: not said to run.
+func TestOwnLoginNewNotConfirmed(t *testing.T) {
+	for _, c := range []struct {
+		raw     string
+		unknown bool
+	}{
+		{`{"login":"new","capturing":false}`, true},
+		{`{"login":"new","capturing":false,"monitor":{"state":"starting"}}`, true},
+		{`{"login":"new","capturing":true,"monitor":{"state":"running"}}`, false},
+		{`{"login":"new","capturing":false,"monitor":{"state":"stopped"}}`, false},
+	} {
+		h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
+		oc.raw = c.raw
+		_, p, _ := h.ownPlan(t)
+		code, res, body := h.ownApply(t, planBody(p))
+		if code != http.StatusOK || strings.Contains(res.Message, "does not confirm that its capture runs with dbtrail_db") != c.unknown {
+			t.Errorf("%s: %d %s", c.raw, code, body)
+		}
+	}
+}
+
+// The texts on replication connections: whose they may be, by the action,
+// and never "does not replace" once the role was replaced.
+func TestPgSendersTexts(t *testing.T) {
+	in := pgPlanInput()
+	in.facts.senders = pgSenders{n: 1}
+	p := buildOwnPlan(in)
+	if p.Action != ownRefused || strings.Contains(p.Reason, "the role dbtrail_db") || !strings.Contains(p.Reason, "a role dropped before, whose name is no longer known") ||
+		!strings.Contains(p.Reason, "does not create the role") || !strings.Contains(p.Reason, pgSendersMaybeDBTrail) {
+		t.Errorf("create: %s", p.Reason)
+	}
+	p.family, p.Action, p.Account = familyPostgres, ownRotate, "dbtrail_db"
+	msg := ownExecError(errOwnStreaming{senders: pgSenders{n: 1}}, context.Background(), p, "pw", func(s string) string { return s }).Error()
+	if !strings.Contains(msg, "the plugin replaced the role dbtrail_db") || strings.Contains(msg, "does not replace") || !strings.Contains(msg, "the old role dbtrail_db, dropped now") ||
+		strings.Index(msg, pgSendersMaybeDBTrail) < 0 || strings.Index(msg, pgSendersMaybeDBTrail) > strings.Index(msg, "pg_terminate_backend") {
+		t.Errorf("committed: %s", msg)
+	}
+	msg = ownExecError(errOwnStreaming{err: errors.New("boom")}, context.Background(), p, "pw", func(s string) string { return s }).Error()
+	if !strings.Contains(msg, pgSendersMaybeDBTrail) || strings.Index(msg, pgSendersMaybeDBTrail) > strings.Index(msg, "pg_terminate_backend") {
+		t.Errorf("committed, not looked: %s", msg)
 	}
 }

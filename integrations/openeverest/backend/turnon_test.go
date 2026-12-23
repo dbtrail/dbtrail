@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -961,11 +963,30 @@ func TestStatusPortRefused(t *testing.T) {
 	}
 }
 
-// The deadline fits the server's WriteTimeout and the shutdown grace covers
-// it, inside Kubernetes' 30 seconds.
+// The deadline fits the server's WriteTimeout.
 func TestTurnOnDeadlineFits(t *testing.T) {
-	if turnOnDeadline >= writeTimeout || shutdownGrace <= turnOnDeadline || shutdownGrace >= 30*time.Second {
-		t.Errorf("deadline %s, write timeout %s, shutdown grace %s", turnOnDeadline, writeTimeout, shutdownGrace)
+	if turnOnDeadline >= writeTimeout {
+		t.Errorf("deadline %s, write timeout %s", turnOnDeadline, writeTimeout)
+	}
+}
+
+// The shutdown grace covers the longest click, and the chart's
+// terminationGracePeriodSeconds covers the shutdown grace.
+func TestShutdownGraceFits(t *testing.T) {
+	if shutdownGrace <= turnOnDeadline || shutdownGrace <= ownLoginDeadline {
+		t.Errorf("shutdown grace %s, turn on %s, own login %s", shutdownGrace, turnOnDeadline, ownLoginDeadline)
+	}
+	b, err := os.ReadFile("../chart/plugin-dbtrail/templates/deployment.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\s*terminationGracePeriodSeconds:\s*(\d+)\s*$`).FindAllSubmatch(b, -1)
+	if len(m) != 1 {
+		t.Fatalf("terminationGracePeriodSeconds set %d times in the chart", len(m))
+	}
+	n, _ := strconv.Atoi(string(m[0][1]))
+	if time.Duration(n)*time.Second <= shutdownGrace {
+		t.Errorf("terminationGracePeriodSeconds %d does not outlast the shutdown grace %s", n, shutdownGrace)
 	}
 }
 
