@@ -382,7 +382,7 @@ func TestBuildOwnPlanPostgres(t *testing.T) {
 	// Replaced, never kept: what the plugin grants is revoked, the role
 	// dropped and created again, with the mark. Never DROP OWNED BY.
 	p = buildOwnPlan(in)
-	want := []string{`REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";`, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "dbtrail_db";`,
+	want = []string{`REVOKE CONNECT ON DATABASE "shop" FROM "dbtrail_db";`, `REVOKE SELECT ON ALL TABLES IN SCHEMA "public" FROM "dbtrail_db";`,
 		`REVOKE USAGE ON SCHEMA "public" FROM "dbtrail_db";`, `DROP ROLE "dbtrail_db";`,
 		`CREATE ROLE "dbtrail_db" WITH LOGIN REPLICATION PASSWORD <a generated password, not shown>;`}
 	if p.Action != ownRotate || len(p.Statements) < 6 || !slices.Equal(p.Statements[:5], want) || !strings.HasPrefix(p.Statements[5], `COMMENT ON ROLE "dbtrail_db" IS `) ||
