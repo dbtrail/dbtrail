@@ -353,6 +353,10 @@ func TestRun_spatialPredicateMacros(t *testing.T) {
 		{"POLYGON((0 0, 0.00000001 0, 4 0, 4 4, 0 0))", "POINT(3 1)", no, no}, // a side too short
 		{"POLYGON((0 0, 200000000 0, 200000000 4, 0 0))", "POINT(3 1)", no, no},
 		{square, "POINT(200000000 1)", no, no},
+		{"POLYGON((0 0, 24000000 0, 24000000 24000000, 0 0))", "POINT(20000000.5 1.5)", "true", "true"},
+		{"POLYGON((0 0, 26000000 0, 26000000 4, 0 0))", "POINT(3 1)", no, no},
+		{square, "POINT(24000000 1)", "false", "false"},
+		{square, "POINT(1 -26000000)", no, no},
 		{square, square, no, no},
 		{"POINT(1 1)", "POINT(1 1)", no, no},
 		{"LINESTRING(0 0, 4 4)", "POINT(1 1)", no, no},

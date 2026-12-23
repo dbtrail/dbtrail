@@ -4030,7 +4030,7 @@ declares an SRID or holds several. So is one that meets:
 - For the three predicates, a point on a side of the polygon or within
   0.0000001 of it, unless the polygon and the point are whole numbers of up to
   six digits; a polygon that crosses itself; a side shorter than a ten-millionth
-  of the polygon's width (or than 0.0000001); a coordinate past 100,000,000.
+  of the polygon's width (or than 0.0000001); a coordinate past 25,000,000.
 
 One such value is enough to send the whole statement to MySQL.
 

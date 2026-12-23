@@ -25,15 +25,16 @@ package sqlsandbox
 //     point. MySQL and the extension differ over a point on a side or within
 //     rounding of it (up to 7e-9 away over a side 1e-8 long), and over a
 //     polygon that crosses itself. So the answer is given for a valid polygon,
-//     no side shorter than a ten-millionth of its width, no coordinate past 1e8,
-//     and a point farther than 1e-7 from every side, or whole numbers of up to
+//     no side shorter than a ten-millionth of its width, no coordinate past
+//     2.5e7 (a map of the world in meters reaches 20,037,508), and a point
+//     farther than 1e-7 from every side, or whole numbers of up to
 //     six digits, which both compute exactly. Made so, of 1,440,000 cases a
 //     version, most of them points on or beside a side, 44% were refused and
-//     no answer differed.
+//     no answer differed; nor in 480,000 more over polygons up to 8.75e7 wide.
 //
 // ST_DWithin is written bare in the predicates so that the engine joins a
-// table of points to one of polygons as a spatial join: three million by 200
-// in 1.5 seconds, as the extension's own ST_Contains alone.
+// table of points to one of polygons as a spatial join: in the engine alone,
+// three million by 200 took 1.5 seconds, as the extension's own ST_Contains.
 
 // SpatialRefusal starts every refusal of the macros; the routing port reads
 // it to send the statement to MySQL under the spatial veto, not as a fault
@@ -85,14 +86,14 @@ CREATE OR REPLACE TEMP MACRO _bintrail_st_reach(x) AS (
   greatest(abs(ST_XMin(x)), abs(ST_XMax(x)), abs(ST_YMin(x)), abs(ST_YMax(x)))
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_st_polygonok(x) AS (
-  ST_IsValid(x) AND _bintrail_st_reach(x) <= 1e8
+  ST_IsValid(x) AND _bintrail_st_reach(x) <= 2.5e7
   AND ST_NPoints(ST_RemoveRepeatedPoints(x, 1e-7 * greatest(1, ST_XMax(x) - ST_XMin(x), ST_YMax(x) - ST_YMin(x)))) = ST_NPoints(x)
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_st_checked(g) AS (
   CASE WHEN g IS NULL THEN NULL
   WHEN NOT _bintrail_st_srid0(g) THEN error('` + spatialRefusalValue + `')
   WHEN _bintrail_st_ispoint(g) THEN
-    CASE WHEN _bintrail_st_reach(_bintrail_st_plain(g)) <= 1e8 THEN _bintrail_st_plain(g) ELSE error('` + spatialRefusalShape + `') END
+    CASE WHEN _bintrail_st_reach(_bintrail_st_plain(g)) <= 2.5e7 THEN _bintrail_st_plain(g) ELSE error('` + spatialRefusalShape + `') END
   WHEN g[6:9] IN ('\x03\x00\x00\x00'::BLOB, '\x06\x00\x00\x00'::BLOB) THEN
     CASE WHEN _bintrail_st_polygonok(_bintrail_st_plain(g)) THEN _bintrail_st_plain(g) ELSE error('` + spatialRefusalShape + `') END
   ELSE error('` + spatialRefusalValue + `') END

@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	gomysqlclient "github.com/go-mysql-org/go-mysql/client"
+	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
@@ -120,6 +122,13 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	add("wgs", "NULL")
 	add("crossed", g("POLYGON((0 0,4 4,4 0,0 4,0 0))"))
 	add("crossed", g("POLYGON((0 0,40 0,40 40,0 0))"))
+	// Points and one empty geometry, which is near nothing: alone in its
+	// table too.
+	for _, wkt := range []string{"POINT(1 1)", "GEOMETRYCOLLECTION EMPTY", "POINT(9 9)"} {
+		add("empties", g(wkt))
+	}
+	add("lone", g("GEOMETRYCOLLECTION EMPTY"))
+	add("lone", g("GEOMETRYCOLLECTION EMPTY"))
 	columns := map[string]string{
 		"pts": "p POINT NULL SRID 0, q POINT NULL", "near": "p POINT NULL", "zones": "z GEOMETRY NULL SRID 0", "wgs": "g POINT NULL SRID 4326",
 	}
@@ -231,6 +240,14 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 		{"SELECT pts.side, pts.id, ST_X(p), ST_X(g) FROM pts JOIN wgs ON pts.id = wgs.id", false},
 		{"SELECT side, id, ST_X(g) FROM shapes", false},
 		{"SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(1 1)')) FROM shapes", false},
+		{"SELECT side, id, " + inBox("ST_Contains") + " FROM empties", false},
+		{"SELECT side, id, " + inBox("ST_Within") + " FROM empties", false},
+		{"SELECT side, id, " + inBox("ST_Intersects") + " FROM empties", false},
+		{"SELECT side, id, ST_Intersects(g, " + g(box) + ") FROM lone", false},
+		{"SELECT side, id, " + inBox("ST_Contains") + " FROM lone", false},
+		{"SELECT side, id FROM empties WHERE " + inBox("ST_Contains"), false},
+		{"SELECT side, id FROM empties WHERE " + inBox("ST_Within"), false},
+		{"SELECT side, id FROM empties WHERE " + inBox("ST_Intersects"), false},
 		{"SELECT side, id FROM crossed WHERE ST_Contains(g, ST_GeomFromText('POINT(2 1)'))", false},
 		// A point on a side that is not made of whole numbers.
 		{"SELECT side, id FROM grid WHERE ST_Intersects(ST_GeomFromText('POLYGON((0 0.5,8 0,8 8,0 8,0 0.5))'), g)", false},
@@ -280,6 +297,17 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	}
 	for _, c := range cases {
 		check(c)
+	}
+
+	// What a client is told each column holds: a number, text or bytes.
+	const described = "SELECT side, ST_AsText(p) AS t, ST_X(p) AS x, ST_Distance(p, ST_GeomFromText('POINT(50 50)')) AS d, ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p) AS c FROM near"
+	fromSource, fromPort := spatialColumns(t, source, described), spatialColumns(t, port, described)
+	t.Logf("columns: source %v, port %v", fromSource, fromPort)
+	if side, _, err := spatialPackets(port, described); err != nil || side != "copy" {
+		t.Errorf("%s: answered by %s, %v; want the copy", described, side, err)
+	}
+	if want := []string{"side text", "t text", "x double", "d double", "c integer"}; !slices.Equal(fromSource, want) || !slices.Equal(fromPort, want) {
+		t.Errorf("columns: source %v, port %v, want %v", fromSource, fromPort, want)
 	}
 
 	// Prepared, the source answers, with a parameter or none.
@@ -460,6 +488,34 @@ func spatialPackets(c *gomysqlclient.Conn, stmt string) (side string, rows []str
 		sort.Strings(rows)
 	}
 	return side, rows, nil
+}
+
+// spatialColumns is the name of each column stmt returns and the kind of value
+// its type announces.
+func spatialColumns(t *testing.T, c *gomysqlclient.Conn, stmt string) []string {
+	t.Helper()
+	res, err := c.Execute(stmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, f := range res.Fields {
+		kind := fmt.Sprintf("type %d", f.Type)
+		switch f.Type {
+		case gomysql.MYSQL_TYPE_TINY, gomysql.MYSQL_TYPE_SHORT, gomysql.MYSQL_TYPE_LONG, gomysql.MYSQL_TYPE_LONGLONG, gomysql.MYSQL_TYPE_INT24:
+			kind = "integer"
+		case gomysql.MYSQL_TYPE_DOUBLE:
+			kind = "double"
+		case gomysql.MYSQL_TYPE_STRING, gomysql.MYSQL_TYPE_VAR_STRING, gomysql.MYSQL_TYPE_VARCHAR, gomysql.MYSQL_TYPE_BLOB, gomysql.MYSQL_TYPE_MEDIUM_BLOB, gomysql.MYSQL_TYPE_LONG_BLOB, gomysql.MYSQL_TYPE_TINY_BLOB:
+			kind = "text"
+			if f.Charset == 63 {
+				kind = "bytes"
+			}
+		}
+		t.Logf("%s: type %d, character set %d, length %d, flags %d", f.Name, f.Type, f.Charset, f.ColumnLength, f.Flag)
+		out = append(out, string(f.Name)+" "+kind)
+	}
+	return out
 }
 
 func mysqlErrorText(err error) string {
