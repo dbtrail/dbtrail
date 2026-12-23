@@ -9,6 +9,7 @@ import (
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 
+	"github.com/dbtrail/dbtrail/internal/indexer"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -37,10 +38,10 @@ func TestIntegrationAlterRecordsTheDefinition_3757(t *testing.T) {
 		Deps:       testStreamDeps(),
 	}
 	type row struct {
-		ddl, file         string
-		pos               uint64
-		def, rfile        sql.NullString
-		rpos              sql.NullInt64
+		ddl, file  string
+		pos        uint64
+		def, rfile sql.NullString
+		rpos       sql.NullInt64
 	}
 	read := func() []row {
 		rows, err := indexDB.Query(`SELECT ddl_query, binlog_file, binlog_pos, table_definition, definition_read_file, definition_read_pos
@@ -97,7 +98,7 @@ func TestIntegrationEnsureSchemaAddsDefinitionColumns_3757(t *testing.T) {
 	indexDB, _ := testutil.CreateTestDB(t)
 	testutil.InitIndexTables(t, indexDB)
 	testutil.MustExec(t, indexDB, `ALTER TABLE schema_changes DROP COLUMN table_definition, DROP COLUMN definition_read_file, DROP COLUMN definition_read_pos`)
-	if err := testStreamDeps().EnsureSchema(indexDB); err != nil {
+	if err := indexer.EnsureSchema(indexDB); err != nil {
 		t.Fatal(err)
 	}
 	var n int
