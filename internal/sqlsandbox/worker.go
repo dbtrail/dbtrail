@@ -658,7 +658,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		}
 	}
 	res.Rows = [][]any{}
-	var rd renderer
+	rd := renderer{hexBinary: job.BinaryHex}
 	var bytesSoFar int64
 	// sp is the file the rows go to once they pass MaxResultBytes, when the
 	// job gave a folder for it (wireJob.SpoolDir); nil while they are held.
@@ -695,7 +695,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		}
 		row := make([]any, len(raw))
 		for i, v := range raw {
-			row[i] = rd.cell(v, typeNames[i])
+			row[i] = rd.column(v, typeNames[i])
 		}
 		n++
 		// Count the result as it grows, in the bytes the parent will read,
@@ -1509,7 +1509,61 @@ func infinityText(x time.Time, typ string) string {
 }
 
 // renderer turns driver values into cells and counts the ones it cut.
-type renderer struct{ truncated int }
+// hexBinary: a binary column's cells are always "0x" and their bytes in
+// hexadecimal (wireJob.BinaryHex).
+type renderer struct {
+	truncated int
+	hexBinary bool
+}
+
+// BinaryType says a column of this DuckDB type holds bytes rather than
+// text: a BLOB, or a GEOMETRY, which arrives as its bytes too. Not a nested
+// type, whatever its elements, and not a UUID or a BIT, which are text.
+//
+// The worker and the MySQL port both decide by it (#3733): for a caller
+// that asks (Session.MySQLText), every non-NULL cell of such a column is
+// "0x" followed by its bytes in hexadecimal, and the port turns each back
+// into the bytes.
+func BinaryType(duckType string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(duckType))
+	if strings.HasSuffix(upper, "]") {
+		return false
+	}
+	if i := strings.IndexByte(upper, '('); i >= 0 {
+		upper = strings.TrimSpace(upper[:i])
+	}
+	switch upper {
+	case "BLOB", "BYTEA", "BINARY", "VARBINARY", "GEOMETRY", "WKB_BLOB":
+		return true
+	}
+	return false
+}
+
+// column renders one value of a result's column: cell, but for a binary
+// column under hexBinary, whose value is always hexadecimal, so that a
+// reader can tell the bytes whatever they are. More bytes than MaxCellBytes
+// are cut there and counted; no marker is added, which would read as data.
+func (r *renderer) column(v any, typ string) any {
+	if !r.hexBinary || v == nil || !BinaryType(typ) {
+		return r.cell(v, typ)
+	}
+	var b []byte
+	switch x := v.(type) {
+	case []byte:
+		b = x
+	case string:
+		b = []byte(x)
+	default:
+		// The driver hands a BLOB and a GEOMETRY over as bytes. Anything
+		// else is rendered as before, and the port refuses the cell.
+		return r.cell(v, typ)
+	}
+	if len(b) > MaxCellBytes {
+		b = b[:MaxCellBytes]
+		r.truncated++
+	}
+	return "0x" + strings.ToUpper(hex.EncodeToString(b))
+}
 
 // cell renders one value as a JSON-shaped cell (see Result). typ is the
 // driver's type name for the value (DatabaseTypeName), used where its Go value does not say

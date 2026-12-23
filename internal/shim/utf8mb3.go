@@ -208,8 +208,8 @@ func (e *narrowResultError) Error() string {
 // narrowTextColumn says a column of the copy's answer is text MySQL would
 // convert to character_set_results: what applyDuckType declares utf8mb4
 // (a nested column's JSON included), but not a BLOB, which MySQL sends as
-// its bytes whatever the session's character sets (the copy declares it
-// utf8mb4 too, an older difference).
+// its bytes whatever the session's character sets, and so does the port
+// (sqlsandbox.BinaryType).
 func narrowTextColumn(duckType string) bool {
 	base, nested := duckBaseType(duckType)
 	if nested {

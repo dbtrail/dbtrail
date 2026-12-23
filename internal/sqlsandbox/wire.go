@@ -36,6 +36,9 @@ type wireJob struct {
 	Schema        string `json:"schema,omitempty"`
 	TimeZone      string `json:"time_zone,omitempty"`
 	MySQLClock    bool   `json:"mysql_clock,omitempty"`
+	// BinaryHex: Session.MySQLText. A binary column's cells are always
+	// hexadecimal (BinaryType).
+	BinaryHex bool `json:"binary_hex,omitempty"`
 	SelectLimit   int    `json:"select_limit,omitempty"`
 	// SpatialFile, SpatialUnavailable: see SpatialExtension.
 	SpatialFile        string `json:"spatial_file,omitempty"`

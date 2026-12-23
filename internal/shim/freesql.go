@@ -2,6 +2,7 @@ package shim
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1793,7 +1794,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	}
 	var warnings []string
 	if res.TruncatedCells > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d cell(s) longer than this server's cap were cut; each ends with a marker", res.TruncatedCells))
+		warnings = append(warnings, fmt.Sprintf("%d cell(s) longer than this server's cap were cut; a text cell ends with a marker", res.TruncatedCells))
 	}
 	code := uint16(mysql.ER_WARN_TOO_MANY_RECORDS)
 	if res.Note != "" {
@@ -2249,6 +2250,9 @@ func freeSQLCellDigits(v any, duckType string, loc *time.Location, binary bool, 
 			return floatCellText(v, single, binary)
 		}
 	}
+	if v != nil && sqlsandbox.BinaryType(duckType) {
+		return binaryCellBytes(v)
+	}
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
@@ -2281,6 +2285,30 @@ func freeSQLCellDigits(v any, duckType string, loc *time.Location, binary bool, 
 	default:
 		return []byte(fmt.Sprint(x)), nil
 	}
+}
+
+// errBinaryCell: a cell of a binary column the worker sent as something
+// other than "0x" and hexadecimal, which only a bug does.
+var errBinaryCell = errors.New("the copy sent a binary cell that is not hexadecimal")
+
+// binaryCellBytes is freeSQLCell for a non-NULL cell of a binary column
+// (sqlsandbox.BinaryType): the bytes themselves, as MySQL sends a BLOB. The
+// worker sends each as "0x" and the bytes in hexadecimal, in every row
+// (Session.MySQLText), because the bytes need not be text and its answer is
+// JSON (#3733).
+func binaryCellBytes(v any) ([]byte, error) {
+	s, ok := v.(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: it arrived as %T", errBinaryCell, v)
+	}
+	if !strings.HasPrefix(s, "0x") {
+		return nil, fmt.Errorf("%w: it does not start with 0x", errBinaryCell)
+	}
+	b, err := hex.DecodeString(s[2:])
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errBinaryCell, err)
+	}
+	return b, nil
 }
 
 // errNotFinite: the copy computed NaN or an infinity for a FLOAT or DOUBLE
@@ -2392,7 +2420,11 @@ func isInstantType(duckType string) bool {
 // applyDuckType sets the MySQL column type a DuckDB type maps to. Text
 // columns are declared utf8mb4, never binary: a MySQL 8 client shows a
 // binary-charset string column as hex, which would make every VARCHAR
-// unreadable. Numbers, dates and times keep MySQL's own convention
+// unreadable. A binary column (sqlsandbox.BinaryType: a BLOB, a GEOMETRY)
+// is a LONGBLOB in the binary character set, as MySQL declares the bytes
+// it sends: a client that reads a text column cuts or converts them
+// (#3733). A GEOMETRY is declared a BLOB too, not MySQL's GEOMETRY, which
+// some connectors return as text in one row and bytes in the next. Numbers, dates and times keep MySQL's own convention
 // (charset 63, binary flag). A HUGEINT is a DECIMAL with no fraction: it is
 // what the copy's SUM of whole numbers returns, and MySQL types that SUM as
 // a DECIMAL (#2806; the cell is already the number's digits). What has no
@@ -2416,6 +2448,11 @@ func applyDuckType(f *mysql.Field, duckType string) {
 	switch {
 	case nested:
 		text(mysql.MYSQL_TYPE_JSON)
+	case sqlsandbox.BinaryType(duckType):
+		f.Type = mysql.MYSQL_TYPE_BLOB
+		f.Charset = 63
+		f.Flag |= mysql.BLOB_FLAG | mysql.BINARY_FLAG
+		f.ColumnLength = longBlobLength
 	case base == "TINYINT", base == "SMALLINT", base == "INTEGER", base == "BIGINT":
 		numeric(mysql.MYSQL_TYPE_LONGLONG, false)
 	case base == "UTINYINT", base == "USMALLINT", base == "UINTEGER", base == "UBIGINT":
@@ -2448,6 +2485,10 @@ func applyDuckType(f *mysql.Field, duckType string) {
 		text(mysql.MYSQL_TYPE_VAR_STRING)
 	}
 }
+
+// longBlobLength is the length MySQL declares a LONGBLOB (and a GEOMETRY)
+// column with.
+const longBlobLength = 4294967295
 
 // notFixedDecimals is MySQL's NOT_FIXED_DEC (31), the decimals it sends for
 // a FLOAT or DOUBLE column whose digits are not declared.
