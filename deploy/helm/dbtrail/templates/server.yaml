@@ -116,6 +116,9 @@ spec:
         differ from history-token. */}}
         {{- include "dbtrail.tokenCheck" (dict "root" . "name" "history" "others" (list "index-password" "web-password" "port-password" "monitoring-token")) | nindent 8 }}
         {{- include "dbtrail.tokenCheck" (dict "root" . "name" "registration" "others" (list "index-password" "web-password" "port-password" "monitoring-token" "history-token")) | nindent 8 }}
+        {{- if .Values.duckdbSpatial.download }}
+        {{- include "dbtrail.spatialInit" . | nindent 8 }}
+        {{- end }}
       containers:
         - name: console
           image: {{ include "dbtrail.image" . }}
@@ -183,6 +186,7 @@ spec:
             {{- toYaml .Values.console.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /var/lib/bintrail}
+            {{- include "dbtrail.spatialMount" true | nindent 12 }}
             - {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}
             - {name: history-token, mountPath: /run/history-token, readOnly: true}
             - {name: registration-token, mountPath: /run/registration-token, readOnly: true}

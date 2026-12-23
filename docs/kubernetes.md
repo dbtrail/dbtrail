@@ -457,6 +457,57 @@ other node in its disk's zone), the drain waits until it can, or until you
 stop the drain. There is no `minAvailable`: with one pod each, a budget that
 kept one always up would stop every drain.
 
+<a id="duckdbs-spatial-extension"></a>
+**DuckDB's spatial extension.** The web interface's SQL page needs DuckDB's
+`spatial` extension for a statement that calls one of its `ST_` functions
+([Map functions](console.md#map-functions-on-the-sql-page)); nothing else does.
+The image does not carry it. When `dbtrail-0` starts and the file is not on
+the state volume, its `duckdb-spatial` step downloads it from DuckDB's own
+repository, `https://extensions.duckdb.org` (27 to 29 MB, 73 to 81 MB once
+unpacked), for the DuckDB version of the image, and keeps it only when its
+SHA-256 is the one the chart has. A restart finds it there and downloads
+nothing; an upgrade to an image with another DuckDB downloads that one and
+removes the old one. How it ended, and what DBTrail finds:
+
+```bash
+kubectl -n dbtrail logs dbtrail-0 -c duckdb-spatial
+kubectl -n dbtrail exec dbtrail-0 -- dbtrail doctor | grep spatial
+```
+
+When the download fails, the pod starts without the extension and the next
+start tries again. The step gives up after 120 seconds, or a few seconds after
+a connection that gets no answer; capture and the MySQL port wait for it
+meanwhile. In a cluster with no way out to that address, turn it off:
+
+```yaml
+duckdbSpatial:
+  download: false
+```
+
+and put the file there by hand if you want those functions. The `doctor` line
+above names the DuckDB version and the platform (`v1.5.6` and `linux_amd64`
+here). On a machine with internet:
+
+```bash
+curl -fsSLO https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz
+gzip -dc spatial.duckdb_extension.gz | sha256sum
+grep SPATIAL_SHA_ "dbtrail-$tag/deploy/helm/dbtrail/files/duckdb-spatial.sh"
+```
+
+The sum has to be the one the chart has for that version and platform: with
+`download: false` nothing else checks it. Then, where `kubectl` reaches the
+cluster:
+
+```bash
+kubectl -n dbtrail exec -i dbtrail-0 -- sh -c '
+  d=/var/lib/bintrail/dbtrail-duckdb/v1.5.6/linux_amd64
+  mkdir -p "$d" && gzip -dc > "$d/spatial.new" && mv "$d/spatial.new" "$d/spatial.duckdb_extension"
+' < spatial.duckdb_extension.gz
+```
+
+DBTrail finds it with no restart. Do it again when an upgrade brings another
+DuckDB version.
+
 **A history store of your own** (MySQL 8.0 or newer). Nothing is then started
 for it. Make the Secret before the install:
 

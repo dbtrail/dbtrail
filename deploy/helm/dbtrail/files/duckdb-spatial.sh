@@ -1,0 +1,132 @@
+# DuckDB's spatial extension, put in the state volume by dbtrail-0's
+# duckdb-spatial step (dbtrail.spatialInit in templates/_helpers.tpl). The
+# same steps and the same SPATIAL_SHA_ lines as docker-compose.yml's
+# duckdb-spatial service, but run by user 999. test/installer runs this file
+# and holds its lines equal to install-server.sh's.
+# The pod starts whatever happens here: every way out exits 0 and says one last
+# line, the only one that starts with "spatial extension: ". The step makes
+# the pod wait only while the file is missing, never past the limit below.
+# Kubernetes turns two dollar signs in a row into one: write none here.
+top=/var/lib/dbtrail-duckdb
+prog=/usr/local/bin/bintrail-console
+base=https://extensions.duckdb.org
+max=268435456
+# The most the download may take, in seconds.
+limit=120
+SPATIAL_SHA_v1_5_6_linux_amd64=bcaa2dd6b967b20985bf34aef3f9f1c04621d81546580cf6ee897c388bdd67c0
+SPATIAL_SHA_v1_5_6_linux_arm64=96b8d4b5d735e9ebe91da7badee4328dfbd07068ce4885d1d9b6de8c22370b14
+again="It is tried again each time this pod starts. By hand, or with no internet: docs/kubernetes.md, DuckDB's spatial extension."
+ok() { echo "spatial extension: $1"; exit 0; }
+# held: the folder holds an extension file DuckDB may load: one for this
+# image's DuckDB, or any while that version is not known.
+v=
+held() { find "$top/$v" -type f -name spatial.duckdb_extension 2>/dev/null | grep -q .; }
+# A warning says what is left: nothing, or a file this run did not check.
+no() {
+  if held; then
+    echo "spatial extension: warning: $1 What $top already holds was left there unchecked, and the web interface could load it."
+  else
+    echo "spatial extension: warning: $1 DBTrail runs without it.${2:+ $2}"
+  fi
+  exit 0
+}
+# The DuckDB version a duckdb-go-bindings version stands for, as
+# install-server.sh reads it.
+duckdb_of() {
+  m=${1#v0.}; m=${m%%.*}
+  case "$m" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "${#m}" -ge 5 ] && [ "${#m}" -le 6 ] || return 1
+  printf 'v%s.%s.%s' "$((m / 10000))" "$((m / 100 % 100))" "$((m % 100))"
+}
+umask 022
+for c in wget timeout; do
+  command -v "$c" > /dev/null || no "this image has no $c, so DuckDB's spatial extension was not downloaded."
+done
+arch=$(uname -m)
+case "$arch" in
+  x86_64|amd64) plat=linux_amd64 ;;
+  aarch64|arm64) plat=linux_arm64 ;;
+  *) no "DuckDB publishes no build of DuckDB's spatial extension for this machine ($arch), so it was not added." ;;
+esac
+# Links and what a run cut short left go. Not the folder itself: Kubernetes
+# makes it, and it is not this user's.
+find "$top" -mindepth 1 \( -type l -o \( ! -type d ! -type f \) -o \( -type f -name '.spatial.*' \) \) -exec rm -f {} + ||
+  no "could not put $top in order (the words are above), so DuckDB's spatial extension was not added." "$again"
+tab=$(printf '\t')
+b=$(LC_ALL=C grep -a -o -m 1 "github.com/duckdb/duckdb-go-bindings${tab}v0\.[0-9]*\.[0-9]*" "$prog" | head -n 1 | cut -f 2)
+v=$(duckdb_of "$b") || no "could not tell which DuckDB this image's DBTrail links (read: \"$b\"), so DuckDB's spatial extension was not added."
+for d in "$top"/v*; do
+  [ -e "$d" ] || continue
+  [ "${d##*/}" = "$v" ] && continue
+  if rm -rf "${d:?}"; then
+    echo "removed DuckDB's spatial extension ${d##*/}: this image's DBTrail links DuckDB $v"
+  else
+    echo "could not remove DuckDB's spatial extension ${d##*/}, which this image's DBTrail does not use (the words are above)"
+  fi
+done
+key=$(printf '%s_%s' "$v" "$plat" | tr . _)
+eval "want=\${SPATIAL_SHA_$key:-}"
+# No SHA-256 for this version: nothing of it can be checked, so whatever is
+# there for it goes.
+if [ -z "$want" ]; then
+  gonev=
+  if [ -e "$top/$v" ] && rm -rf "${top:?}/${v:?}"; then
+    gonev=" What was there for $v was removed, since it could not be checked."
+  fi
+  no "this image's DBTrail links DuckDB $v, and this chart has no SHA-256 of DuckDB's spatial extension for it, so it was not added. The chart of the release you run has it.$gonev"
+fi
+dir=$top/$v/$plat
+file=$dir/spatial.duckdb_extension
+for d in "$top/$v" "$dir"; do
+  [ -d "$d" ] || { rm -f "${d:?}" && mkdir "$d"; } || no "could not make the folder $d (the words are above), so DuckDB's spatial extension was not added." "$again"
+done
+if [ -f "$file" ] && [ "$(sha256sum < "$file" | cut -d ' ' -f 1)" = "$want" ]; then
+  ok "DuckDB $v's build for $plat is already in place, checked against its SHA-256; not downloaded again."
+fi
+# Only a file checked against its SHA-256 stays: another one goes now, so a
+# download that fails below leaves nothing unchecked.
+if [ -e "$file" ]; then
+  rm -rf "${file:?}" || no "could not remove the file in $dir, which is not the build this chart has the SHA-256 of (the words are above)."
+  echo "removed the file in $dir, which is not the build this chart has the SHA-256 of"
+fi
+url=$base/$v/$plat/spatial.duckdb_extension.gz
+gz=$(mktemp "$dir/.spatial.download.XXXXXX") && flag=$(mktemp "$dir/.spatial.flag.XXXXXX") ||
+  no "could not write in $dir (is the state volume full?), so DuckDB's spatial extension was not added." "$again"
+gone() { rm -f "$gz" "$flag" "${tmp:-}"; no "$@"; }
+# The exit code goes through a file: sh has no pipefail. head stops at max + 1
+# bytes, so anything larger is caught below.
+{ timeout "$limit" wget -nv --dns-timeout=5 --connect-timeout=5 --read-timeout=20 --tries=2 -O - "$url" || echo "$?" > "$flag"; } | head -c "$((max + 1))" > "$gz" ||
+  gone "could not write the download to $dir (is the state volume full?), so DuckDB's spatial extension was not added." "$again"
+size=$(wc -c < "$gz" | tr -d ' ')
+case "$size" in ''|*[!0-9]*) gone "could not read back the download in $dir (the words are above), so DuckDB's spatial extension was not added." "$again" ;; esac
+[ "$size" -le "$max" ] ||
+  gone "the file at $url is larger than $((max / 1048576)) MB, which is not DuckDB's spatial extension, so it was not added."
+case "$(cat "$flag")" in
+  '') ;;
+  124) gone "the download of $url was not done in $limit seconds, so DuckDB's spatial extension was not added." "$again" ;;
+  8) gone "DuckDB's extension repository answered $url with an error (wget's words are above), so DuckDB's spatial extension was not added." "$again" ;;
+  3) gone "could not write the download to $dir (is the state volume full?), so DuckDB's spatial extension was not added." "$again" ;;
+  *) gone "could not download $url (wget's words are above; no way out of the cluster, or a connection cut short), so DuckDB's spatial extension was not added." "$again" ;;
+esac
+[ "$(head -c 2 "$gz" | od -An -tx1 | tr -d ' \n')" = 1f8b ] ||
+  gone "the answer from $url is not a gzip file (a proxy's page, most likely), so DuckDB's spatial extension was not added." "$again"
+tmp=$(mktemp "$dir/.spatial.duckdb_extension.XXXXXX") ||
+  gone "could not write in $dir (is the state volume full?), so DuckDB's spatial extension was not added." "$again"
+{ gzip -dc < "$gz" || echo bad > "$flag"; } | head -c "$((max + 1))" > "$tmp" ||
+  gone "could not write DuckDB's spatial extension to $dir (is the state volume full?), so it was not added." "$again"
+size=$(wc -c < "$tmp" | tr -d ' ')
+case "$size" in ''|*[!0-9]*) gone "could not read back what was unpacked in $dir (the words are above), so DuckDB's spatial extension was not added." "$again" ;; esac
+[ "$size" -le "$max" ] ||
+  gone "$url unpacks to more than $((max / 1048576)) MB, which is not DuckDB's spatial extension, so it was not added."
+[ ! -s "$flag" ] ||
+  gone "$url is not a whole gzip file (cut short, or damaged), so DuckDB's spatial extension was not added." "$again"
+got=$(sha256sum < "$tmp" | cut -d ' ' -f 1)
+case "$got" in
+  ''|*[!0-9a-f]*) gone "could not compute the SHA-256 of what was unpacked in $dir (the words are above), so DuckDB's spatial extension was not added." "$again" ;;
+esac
+[ "$got" = "$want" ] ||
+  gone "the file at $url is not the build of DuckDB's spatial extension this chart has the SHA-256 of (its SHA-256, unpacked, is $got; that one is $want), so it was not added. DuckDB may have published a new build for $v; the chart of a newer release may know it."
+chmod 0644 "$tmp" && mv -fT "$tmp" "$file" ||
+  gone "could not move DuckDB's spatial extension into $dir (the words are above), so it was not added." "$again"
+rm -f "$gz" "$flag"
+ok "DuckDB $v's build for $plat added, from $base, checked against its SHA-256."

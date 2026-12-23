@@ -225,6 +225,9 @@ jobs:
               - 'install.sh'
               - 'install-postgres.sh'
               - 'docker-compose.yml'
+              # The Helm chart's copy of that script, which test/installer
+              # runs too and holds to the same SHA-256 lines (#3714).
+              - 'deploy/helm/dbtrail/files/**'
               # The MySQL regression gate's reviewed answers and its fixed
               # dump (#2814): a pull request that changes only those must run
               # the gate, or the answers could be rewritten with nothing

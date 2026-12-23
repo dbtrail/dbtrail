@@ -110,6 +110,11 @@ type spatialEnv struct {
 	// command runs.
 	failCmd, failArg string
 	noWget           bool // the image has no wget
+	// chart runs the Helm chart's script instead (#3714). wgetSleep makes
+	// wget wait that many seconds before it answers, and limit is the
+	// chart's cap on the download, when not its own.
+	chart            bool
+	wgetSleep, limit string
 	prep             func(vol string)
 }
 
@@ -184,6 +189,7 @@ func runSpatial(t *testing.T, want string, e spatialEnv) spatialRun {
 		"wget": `#!/bin/sh
 for a in "$@"; do url=$a; done
 echo "$url" >> "$WGET_LOG"
+[ -z "$WGET_SLEEP" ] || sleep "$WGET_SLEEP"
 if [ -n "$WGET_EXIT" ]; then echo "wget: unable to resolve host address" >&2; exit "$WGET_EXIT"; fi
 cat "$WGET_BODY"
 `,
@@ -237,6 +243,9 @@ exec ` + real + ` "$@"
 		}
 	}
 	script := spatialScript(t)
+	if e.chart {
+		script = chartSpatialScript(t)
+	}
 	script = replaceOnce(t, script, "top="+duckdbext.SystemDir, "top="+vol)
 	script = replaceOnce(t, script, "prog=/usr/local/bin/bintrail-console", "prog="+prog)
 	// The size cap, when the test sets one, and the stand-in's SHA-256
@@ -246,6 +255,9 @@ exec ` + real + ` "$@"
 		newMax = "max=" + e.max
 	}
 	script = replaceOnce(t, script, "max=268435456", newMax+"\nSPATIAL_SHA_v9_9_9_linux_amd64="+want+"\nSPATIAL_SHA_v9_9_9_linux_arm64="+want)
+	if e.limit != "" {
+		script = replaceOnce(t, script, "limit=120", "limit="+e.limit)
+	}
 	arch := e.arch
 	if arch == "" {
 		arch = "x86_64"
@@ -258,6 +270,7 @@ exec ` + real + ` "$@"
 		"WGET_LOG=" + wgetLog,
 		"WGET_BODY=" + served,
 		"WGET_EXIT=" + e.wgetExit,
+		"WGET_SLEEP=" + e.wgetSleep,
 		"STUB_ARCH=" + arch,
 	}
 	if e.skip {
@@ -277,6 +290,9 @@ exec ` + real + ` "$@"
 		t.Fatal(err)
 	}
 	t.Logf("the service printed:\n%s", out)
+	if e.chart {
+		return r
+	}
 	// Every run starts with its run line, which install.sh splits the log
 	// by: `up -d` starts the same container again, and its log holds every
 	// run.
@@ -822,8 +838,13 @@ func TestComposeSpatial_aFolderWhereTheFileGoes(t *testing.T) {
 // the way fingerprints reads install-server.sh's.
 func composeFingerprints(t *testing.T) map[string]string {
 	t.Helper()
+	return scriptFingerprints(t, spatialScript(t), "the "+spatialService+" service")
+}
+
+func scriptFingerprints(t *testing.T, script, where string) map[string]string {
+	t.Helper()
 	var lines []string
-	for _, l := range strings.Split(spatialScript(t), "\n") {
+	for _, l := range strings.Split(script, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(l), "SPATIAL_SHA_") {
 			lines = append(lines, strings.TrimSpace(l))
 		}
@@ -832,32 +853,37 @@ func composeFingerprints(t *testing.T) map[string]string {
 	out := map[string]string{}
 	for _, l := range lines {
 		if !fingerprintRE.MatchString(l) {
-			t.Errorf("the %s service has %q, which is not SPATIAL_SHA_v<major>_<minor>_<patch>_linux_<amd64|arm64>=<sha256>", spatialService, l)
+			t.Errorf("%s has %q, which is not SPATIAL_SHA_v<major>_<minor>_<patch>_linux_<amd64|arm64>=<sha256>", where, l)
 		}
 	}
 	for _, m := range fingerprintRE.FindAllStringSubmatch(text, -1) {
 		out[m[1]+"."+m[2]+"."+m[3]+" "+m[4]] = m[5]
 	}
 	if len(out) == 0 {
-		t.Fatalf("the %s service has no SPATIAL_SHA_ lines", spatialService)
+		t.Fatalf("%s has no SPATIAL_SHA_ lines", where)
 	}
 	return out
 }
 
-// The two installers download the same files: their SHA-256 lines are the
-// same, every one, so the check of install-server.sh's lines against
-// DuckDB's files (spatial_fingerprints) and against the newest release's
-// DuckDB holds for the compose file too.
+// The compose file, the Helm chart (#3714) and install-server.sh download the
+// same files: their SHA-256 lines are the same, every one, so the check of
+// install-server.sh's lines against DuckDB's files (spatial_fingerprints) and
+// against the newest release's DuckDB holds for the other two.
 func TestComposeSpatial_fingerprintsAreInstallServers(t *testing.T) {
-	got, want := composeFingerprints(t), fingerprints(t)
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("DuckDB %s: install-server.sh has %s, docker-compose.yml has %q", k, v, got[k])
+	want := fingerprints(t)
+	for where, got := range map[string]map[string]string{
+		"docker-compose.yml": composeFingerprints(t),
+		chartSpatialFile:     scriptFingerprints(t, chartSpatialScript(t), chartSpatialFile),
+	} {
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("DuckDB %s: install-server.sh has %s, %s has %q", k, v, where, got[k])
+			}
 		}
-	}
-	for k, v := range got {
-		if _, ok := want[k]; !ok {
-			t.Errorf("DuckDB %s: docker-compose.yml has %s, install-server.sh has none", k, v)
+		for k, v := range got {
+			if _, ok := want[k]; !ok {
+				t.Errorf("DuckDB %s: %s has %s, install-server.sh has none", k, where, v)
+			}
 		}
 	}
 }
@@ -877,20 +903,24 @@ func shellFuncIn(t *testing.T, text, name, where string) string {
 	return strings.Join(out, "\n")
 }
 
-// Both installers read the same DuckDB version out of the same program.
+// All three read the same DuckDB version out of the same program.
 func TestComposeSpatial_duckdbOfIsInstallServers(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "install-server.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	const bindings = `"github.com/duckdb/duckdb-go-bindings${tab}v0\.[0-9]*\.[0-9]*"`
 	server := shellFuncIn(t, string(b), "duckdb_of", "install-server.sh")
-	compose := shellFuncIn(t, "\n"+spatialScript(t), "duckdb_of", "the "+spatialService+" service")
-	if server != compose {
-		t.Errorf("duckdb_of differs:\ninstall-server.sh:\n%s\ndocker-compose.yml:\n%s", server, compose)
+	if !strings.Contains(string(b), bindings) {
+		t.Errorf("install-server.sh does not look for %s", bindings)
 	}
-	if !strings.Contains(spatialScript(t), `"github.com/duckdb/duckdb-go-bindings${tab}v0\.[0-9]*\.[0-9]*"`) ||
-		!strings.Contains(string(b), `"github.com/duckdb/duckdb-go-bindings${tab}v0\.[0-9]*\.[0-9]*"`) {
-		t.Error("the two installers no longer look for the same duckdb-go-bindings text")
+	for where, script := range map[string]string{"docker-compose.yml": spatialScript(t), chartSpatialFile: chartSpatialScript(t)} {
+		if got := shellFuncIn(t, "\n"+script, "duckdb_of", where); got != server {
+			t.Errorf("duckdb_of differs:\ninstall-server.sh:\n%s\n%s:\n%s", server, where, got)
+		}
+		if !strings.Contains(script, bindings) {
+			t.Errorf("%s does not look for %s, as install-server.sh does", where, bindings)
+		}
 	}
 }
 

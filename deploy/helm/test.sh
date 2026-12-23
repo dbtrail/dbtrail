@@ -52,16 +52,17 @@ count "$ext" "updateStrategy: {type: RollingUpdate}" 1
 # Not in a comment: the templates explain why these are not used.
 yaml=$(grep -v '^[[:space:]]*#' <<<"$all")
 for w in OnDelete Parallel maxUnavailable partition; do hasnot "$yaml" "$w"; done
-# Nothing runs as root: two pods, seven containers (status-token, web-login,
-# history-check, registration-check, console, router, history store) in $all; one pod and six in $ext.
+# Nothing runs as root: two pods, eight containers (status-token, web-login,
+# history-check, registration-check, duckdb-spatial, console, router, history
+# store) in $all; one pod and seven in $ext.
 count "$all" "runAsNonRoot: true" 2
 count "$ext" "runAsNonRoot: true" 1
 count "$all" "runAsUser: 999" 2
 count "$ext" "runAsUser: 999" 1
-count "$all" 'drop: ["ALL"]' 7
-count "$ext" 'drop: ["ALL"]' 6
-count "$all" "allowPrivilegeEscalation: false" 7
-count "$ext" "allowPrivilegeEscalation: false" 6
+count "$all" 'drop: ["ALL"]' 8
+count "$ext" 'drop: ["ALL"]' 7
+count "$all" "allowPrivilegeEscalation: false" 8
+count "$ext" "allowPrivilegeEscalation: false" 7
 # Two minutes of TCP keepalive in the history store's pod.
 count "$all" "{name: net.ipv4.tcp_keepalive_time, value: \"60\"}" 1
 count "$all" "{name: net.ipv4.tcp_keepalive_intvl, value: \"10\"}" 1
@@ -395,6 +396,54 @@ t1=$(cat "$tmp/vol/router-status-token" 2>/dev/null)
 sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"; [ "$(cat "$tmp/vol/router-status-token")" = "$t1" ] || fail "a second run of the status-token step changed the token"
 printf '\n' > "$tmp/vol/router-status-token"; sh -c "${init//\/var\/lib\/bintrail/$tmp/vol}"
 [ "$(wc -c < "$tmp/vol/router-status-token" | tr -d ' ')" = 48 ] || fail "a status token file holding only a newline was kept: the router would refuse every reader forever"
+# DuckDB's spatial extension (#3714): one step of dbtrail-0 downloads it into a
+# folder of the state volume, which stays through a restart, and everything
+# that reads the copy sees that folder read-only, the router pods too. The step
+# mounts nothing else: not the logins, not the Secret. What its script does is
+# test/installer's (helm_spatial_3714_test.go).
+sprw="- {name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: dbtrail-duckdb}"
+spro="- {name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: dbtrail-duckdb, readOnly: true}"
+spatial() { # spatial <label> <steps wanted> <helm arguments...>
+  local label=$1 steps=$2 r sts c reader
+  shift 2
+  r=$(helm template t "$chart" "$@") || { fail "$label does not render"; return; }
+  sts=$(doc "$r" StatefulSet t)
+  count "$r" "- name: duckdb-spatial" "$steps"
+  count "$r" "$sprw" "$steps"
+  count "$r" "$spro" 2
+  count "$sts" "claimName: t-state" 1
+  c=$(ctr "$sts" duckdb-spatial)
+  if [ "$steps" = 1 ]; then
+    count "$c" "mountPath:" 1
+    has "$c" "$sprw"
+    has "$c" "exit 0"
+    has "$c" "SPATIAL_SHA_"
+    # An init container: before the console in the pod.
+    [ "$(grep -n -- '- name: duckdb-spatial$' <<<"$sts" | cut -d: -f1)" -lt "$(grep -n '^      containers:$' <<<"$sts" | cut -d: -f1)" ] || fail "$label: the duckdb-spatial step is not an init container"
+  else
+    hasnot "$r" "SPATIAL_SHA_"
+    hasnot "$r" "extensions.duckdb.org"
+  fi
+  for reader in "$(ctr "$sts" console)" "$(ctr "$sts" router)$(ctr "$(doc "$r" Deployment t-router)" router)"; do
+    has "$reader" "$spro"
+  done
+}
+spatial default 1
+spatial replicas 1 --set port.replicas=2
+spatial "download false" 0 --set duckdbSpatial.download=false
+spatial "download false, replicas" 0 --set duckdbSpatial.download=false,port.replicas=1
+# The script reaches the pod as the file has it.
+got=$(ctr "$(doc "$all" StatefulSet t)" duckdb-spatial | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')
+[ "$got" = "$(cat "$chart/files/duckdb-spatial.sh")" ] || fail "the duckdb-spatial step does not run files/duckdb-spatial.sh as it is"
+refused "/duckdbSpatial/download" --set duckdbSpatial.download=yes
+refused "/duckdbSpatial/download" --set duckdbSpatial.download=1
+refused "/duckdbSpatial/download" --set-string duckdbSpatial.download=false
+refused "/duckdbSpatial" --set duckdbSpatial.skip=true
+# Nothing the chart renders may stop the step from reaching the internet: its
+# one NetworkPolicy is for what comes in, to the router pods.
+np=$(doc "$(helm template t "$chart" --set port.replicas=1)" NetworkPolicy t-port-routers)
+has "$np" "policyTypes: [Ingress]"
+hasnot "$np" "egress"
 for k in BINTRAIL_ROUTER_STATUS_TOKEN BINTRAIL_ROUTER_STATUS_TOKEN_FILE; do refused "router.env: $k is not set here" --set router.env.$k=x; done
 for k in BINTRAIL_CONSOLE_ROUTER_TOKEN BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE; do refused "console.env: $k is not set here" --set console.env.$k=x; done
 # The read-only monitoring token: a key of the Secret, made and read back like

@@ -84,6 +84,7 @@ wait before the stop. (dict "root" $ "env" <its settings> ["pod" true]) */}}
     {{- toYaml $root.Values.router.resources | nindent 4 }}
   volumeMounts:
     - {name: state, mountPath: /var/lib/bintrail, readOnly: true}
+    {{- include "dbtrail.spatialMount" true | nindent 4 }}
 {{- end }}
 
 {{/* A router pod's readiness and its wait before the stop, on the named port
@@ -137,6 +138,32 @@ is deleted, and is no more secret than the logins beside it. */}}
     {{- include "dbtrail.containerSecurity" . | nindent 4 }}
   volumeMounts:
     - {name: state, mountPath: /var/lib/bintrail}
+{{- end }}
+
+{{/* The folder DBTrail's programs look for DuckDB's spatial extension in, a
+folder of the state volume: it stays through a pod restart, and the router
+pods, which mount that volume too, see the same file. Only the duckdb-spatial
+step mounts it to write; true makes it read-only. Mounted with
+duckdbSpatial.download false too, for a file put there by hand. */}}
+{{- define "dbtrail.spatialMount" -}}
+- {name: state, mountPath: /var/lib/dbtrail-duckdb, subPath: dbtrail-duckdb{{ if . }}, readOnly: true{{ end }}}
+{{- end }}
+
+{{/* The init container that downloads that file when it is not there, checks
+it against its SHA-256 and never fails the pod (files/duckdb-spatial.sh). It
+mounts only its own folder of the volume, not the logins beside it. */}}
+{{- define "dbtrail.spatialInit" -}}
+# DuckDB's spatial extension, downloaded once (duckdbSpatial.download).
+- name: duckdb-spatial
+  image: {{ include "dbtrail.image" . }}
+  command: ["/bin/sh", "-c"]
+  args:
+    - |
+      {{- .Files.Get "files/duckdb-spatial.sh" | trim | nindent 6 }}
+  securityContext:
+    {{- include "dbtrail.containerSecurity" . | nindent 4 }}
+  volumeMounts:
+    {{- include "dbtrail.spatialMount" false | nindent 4 }}
 {{- end }}
 
 {{/* port.replicas as a number: 0 is the router inside dbtrail-0. */}}
