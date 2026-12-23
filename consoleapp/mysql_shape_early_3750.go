@@ -34,9 +34,14 @@ import (
 // read early is the opposite of what this is for. Such statements, and ones
 // that cannot be placed by binlog position, are passed over: the slot
 // handles them as before. Capture must have saved its position at or past
-// the statement (schema_changes.binlog_pos is its end position, and capture
-// saves its position at the DDL boundary): the fill places the ADD by that
-// position and refuses an ADD past the update's cut.
+// the statement, and a row change after it must be indexed: an update's cut
+// is the end of the newest indexed event (ResolveSnapshotCut), the fill
+// places the ADD by its position (schema_changes.binlog_pos, the statement's
+// end) and refuses an ADD past the cut, and it refuses a cut capture has not
+// saved its position up to (captureForFill). So a statement is passed when
+// statement <= newest indexed event <= capture's saved position; until a
+// write comes after it, the look waits, where an update would refuse the
+// table and read it again from the source.
 //
 // The same limits as #3533: only an update (startRebuild), only for an idle
 // server with a schedule that CheckBackupSchedule accepts, and the first look
@@ -54,11 +59,12 @@ type mysqlDDLRow struct {
 }
 
 // mysqlShapeLook is what one look at a MySQL index finds: the newest
-// statement's id, the rows after the server's mark, and capture's saved
-// position.
+// statement's id, the rows after the server's mark, the end of the newest
+// indexed event, and capture's saved position.
 type mysqlShapeLook struct {
 	maxID    int64
 	rows     []mysqlDDLRow
+	newest   query.BinlogPos
 	captured query.BinlogPos
 }
 
@@ -108,6 +114,18 @@ func readMySQLShapeLook(ctx context.Context, dsn string, after int64, first bool
 	if first || l.maxID <= after {
 		return l, true, nil
 	}
+	// The newest event's end, as ResolveSnapshotCut reads it; none is a cut
+	// no statement is at or before.
+	var nf sql.NullString
+	var np sql.NullInt64
+	err = db.QueryRowContext(ctx, `SELECT binlog_file, end_pos FROM binlog_events
+		WHERE binlog_file IS NOT NULL AND end_pos IS NOT NULL ORDER BY event_id DESC LIMIT 1`).Scan(&nf, &np)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return l, false, err
+	}
+	if nf.Valid && np.Valid && np.Int64 > 0 {
+		l.newest = query.BinlogPos{File: nf.String, Pos: uint64(np.Int64)}
+	}
 	rows, err := db.QueryContext(ctx, `SELECT id, ddl_type, schema_name, ddl_query, binlog_file, binlog_pos
 		FROM schema_changes WHERE id > ? ORDER BY id LIMIT ?`, after, mysqlShapeRowsLimit)
 	if err != nil {
@@ -133,17 +151,19 @@ func readMySQLShapeLook(ctx context.Context, dsn string, after int64, first bool
 // mysqlShapeDue says whether the rows after the mark prev call for an update
 // now, and where the mark goes. rows are in id order.
 //
-// A row is acted on when it is an ALTER TABLE that only adds columns and
-// capture has passed it in the same binlog sequence: due. A row capture has
-// not passed yet holds the mark just before it, so the next look sees it
-// again, whatever comes after. Every other row is passed over.
-func mysqlShapeDue(prev int64, rows []mysqlDDLRow, captured query.BinlogPos) (due bool, next int64) {
+// A row is acted on when it is an ALTER TABLE that only adds columns, in the
+// binlog sequence of capture's saved position, and passed: at or before the
+// newest indexed event, itself at or before capture's saved position. Then
+// it is due. A row not passed yet holds the mark just before it, so the next
+// look sees it again, whatever comes after. Every other row is passed over.
+func mysqlShapeDue(prev int64, rows []mysqlDDLRow, newest, captured query.BinlogPos) (due bool, next int64) {
 	next = prev
+	settled := newest.File != "" && reconstruct.SameBinlogSequence(newest.File, captured.File) && newest.AtOrBefore(captured)
 	for _, r := range rows {
 		if r.ddlType == string(event.DDLAlterTable) && r.pos.File != "" && r.pos.Pos > 0 &&
 			reconstruct.SameBinlogSequence(r.pos.File, captured.File) {
 			if _, _, ok := ddltext.AddedColumnDefs(r.query, r.schema); ok {
-				if !r.pos.AtOrBefore(captured) {
+				if !settled || !reconstruct.SameBinlogSequence(r.pos.File, newest.File) || !r.pos.AtOrBefore(newest) {
 					return due, next
 				}
 				due = true
@@ -181,7 +201,7 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 		setMark(l.maxID)
 		return false
 	}
-	due, next := mysqlShapeDue(prev, l.rows, l.captured)
+	due, next := mysqlShapeDue(prev, l.rows, l.newest, l.captured)
 	if !due {
 		setMark(next)
 		return false

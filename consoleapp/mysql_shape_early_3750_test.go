@@ -23,6 +23,9 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		captured query.BinlogPos
 		wantDue  bool
 		wantNext int64
+		// newest is the newest indexed event's end; zero means the same as
+		// captured (a write after everything, saved).
+		newest *query.BinlogPos
 	}{
 		{"no new statement", 7, nil, cap("binlog.000003", 900), false, 7},
 		{"added column, capture past it", 7,
@@ -34,7 +37,21 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		{"added column, capture in a later file", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000004", 4), true, 8},
 		{"added column, capture not past it yet", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 400), false, 7},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 400), false, 7, nil},
+		// The update's cut is the newest event's end: with no write after the
+		// ADD, the fill would refuse and the table be read from the source.
+		{"saved past the ADD, but no row change after it yet", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 500), false, 7, ptr(cap("binlog.000003", 450))},
+		{"a row change after the ADD, saved position behind it", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 600), false, 7, ptr(cap("binlog.000003", 700))},
+		{"a row change after the ADD, saved up to it", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 700), true, 8, ptr(cap("binlog.000003", 700))},
+		{"nothing indexed with a coordinate", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 900), false, 7, ptr(query.BinlogPos{})},
+		{"newest event in another binlog sequence", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 900), false, 7, ptr(cap("mysql-bin.000003", 800))},
+		{"drop column while no write came after it: passed over all the same", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 500), false, 8, ptr(cap("binlog.000003", 450))},
 		{"lowercase, several lines, two columns", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "alter table shop.orders\n  add column a int null,\n  add column b varchar(10) null")}, cap("binlog.000003", 900), true, 8},
 		{"drop column: not started, passed over", 7,
@@ -58,12 +75,18 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		{"same statement on two tables: one start", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 500, "(same ALTER TABLE statement as the row for shop.orders)")}, cap("binlog.000003", 900), true, 9},
 	} {
-		due, next := mysqlShapeDue(tc.prev, tc.rows, tc.captured)
+		newest := tc.captured
+		if tc.newest != nil {
+			newest = *tc.newest
+		}
+		due, next := mysqlShapeDue(tc.prev, tc.rows, newest, tc.captured)
 		if due != tc.wantDue || next != tc.wantNext {
 			t.Errorf("%s: due=%v next=%d, want due=%v next=%d", tc.name, due, next, tc.wantDue, tc.wantNext)
 		}
 	}
 }
+
+func ptr(p query.BinlogPos) *query.BinlogPos { return &p }
 
 // fakeMySQLShape stands in for the index.
 type fakeMySQLShape struct {
@@ -88,7 +111,7 @@ func (f *fakeMySQLShape) install(t *testing.T) {
 				}
 			}
 		}
-		return mysqlShapeLook{maxID: f.maxID, rows: out, captured: f.captured}, f.ok, nil
+		return mysqlShapeLook{maxID: f.maxID, rows: out, newest: f.captured, captured: f.captured}, f.ok, nil
 	}
 	t.Cleanup(func() { mysqlShapeReadFn = old })
 }

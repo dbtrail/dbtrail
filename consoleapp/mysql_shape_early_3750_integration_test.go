@@ -154,7 +154,16 @@ func TestIntegrationReadMySQLShapeLook_3750(t *testing.T) {
 	}
 	// The ADD at 500 is passed, the one at 950 is not: an update now, and
 	// the mark stays before the pending one.
-	if due, next := mysqlShapeDue(1, l.rows, l.captured); !due || next != 2 {
+	// No row event is indexed: nothing is passed yet.
+	if due, next := mysqlShapeDue(1, l.rows, l.newest, l.captured); due || next != 1 || l.newest.File != "" {
+		t.Fatalf("with no indexed event: due=%v next=%d newest=%+v, want a wait", due, next, l.newest)
+	}
+	testutil.InsertEvent(t, db, "binlog.000003", 600, 700, time.Now().UTC().Format("2006-01-02 15:04:05"), nil,
+		"shop", "orders", 1, "1", nil, nil, []byte(`{"id":1}`))
+	if l, _, err = readMySQLShapeLook(ctx, dsn, 1, false); err != nil || l.newest != (query.BinlogPos{File: "binlog.000003", Pos: 700}) {
+		t.Fatalf("newest event read as %+v (%v), want binlog.000003:700", l.newest, err)
+	}
+	if due, next := mysqlShapeDue(1, l.rows, l.newest, l.captured); !due || next != 2 {
 		t.Fatalf("due=%v next=%d, want an update and the mark at 2", due, next)
 	}
 }
