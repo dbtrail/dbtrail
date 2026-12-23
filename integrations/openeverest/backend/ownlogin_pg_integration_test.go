@@ -631,7 +631,10 @@ func TestIntegrationPostgresReplaceKeepsWhatIsNotOurs(t *testing.T) {
 // own limit, the transaction is undone, and nothing changed.
 func TestIntegrationPostgresChangeWaitsBounded(t *testing.T) {
 	for _, c := range []struct{ name, hold string }{
-		{"the table", `LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE`},
+		{"the role", `ALTER ROLE dbtrail_db CONNECTION LIMIT 5`},
+		// A table lock alone does not hold a GRANT up (PostgreSQL 16): an
+		// uncommitted change of the same table's privileges does.
+		{"the table", `GRANT SELECT ON public.orders TO PUBLIC`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root, in := itPGRoundTwo(t)
@@ -722,5 +725,24 @@ func TestIntegrationPostgresRoleChangedAfterThePlan(t *testing.T) {
 				t.Errorf("table owner %s", owner)
 			}
 		})
+	}
+}
+
+// A statement of the change that runs long is cut by the server, at the
+// change's own limit, before the click's context cuts the session.
+func TestIntegrationPostgresChangeStatementBounded(t *testing.T) {
+	root, _ := itPGRoundTwo(t)
+	ctx := itContext(t)
+	admin, err := openAdmin(ctx, root, true, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.close()
+	start := time.Now()
+	err = admin.exec(ctx, []string{"SELECT pg_catalog.pg_sleep(9.5);"})
+	took := time.Since(start)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "57014" || took >= ownLoginDBTimeout {
+		t.Errorf("%v after %s", err, took)
 	}
 }
