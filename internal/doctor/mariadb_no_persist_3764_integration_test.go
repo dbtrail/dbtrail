@@ -50,15 +50,17 @@ func TestBuild_MariaDBFixesWithoutSetPersist_3764(t *testing.T) {
 			}
 			return v
 		}
-		if _, err := db.Exec(fmt.Sprintf("SET GLOBAL %s = %s", s.variable, literal(s.value))); err != nil {
-			t.Fatalf("set %s: %v", s.variable, err)
-		}
+		// Registered before the change: a SET the server applied and the
+		// driver reported as failed is still put back.
 		variable, restore := s.variable, literal(was)
 		t.Cleanup(func() {
 			if _, err := db.Exec(fmt.Sprintf("SET GLOBAL %s = %s", variable, restore)); err != nil {
 				t.Errorf("restore %s = %s: %v", variable, restore, err)
 			}
 		})
+		if _, err := db.Exec(fmt.Sprintf("SET GLOBAL %s = %s", s.variable, literal(s.value))); err != nil {
+			t.Fatalf("set %s: %v", s.variable, err)
+		}
 	}
 
 	r := Build(t.Context(), dsn, "", "", 0)
