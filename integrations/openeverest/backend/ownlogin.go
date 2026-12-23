@@ -11,7 +11,9 @@ package main
 // it what DBTrail reads, logs in with it to check those grants, and only then
 // hands it to DBTrail through POST /api/servers/{id}/source-login with the
 // registration token. DBTrail runs its own checks with it and goes back to the
-// previous login if the database refuses the new one.
+// previous login if the database refuses the new one. On PostgreSQL every
+// session of the button, the plan's included, goes to the primary DBTrail
+// records from, never through a pgBouncer pooler (ownLoginHost).
 //
 // Two steps. GET /api/own-login reads, as the account OpenEverest publishes,
 // what the button would do and returns it as a plan with a hash. POST
@@ -633,6 +635,16 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 	if strings.TrimSpace(conn.Host) == "" {
 		return fail(http.StatusUnprocessableEntity, "OpenEverest publishes no address for this database")
 	}
+	// db is where the plugin logs in, as the published account and then as
+	// the new one; conn stays what OpenEverest publishes, which DBTrail's
+	// servers are matched on.
+	host, refusal := ownLoginHost(t.provider, t.family, t.in, ref, conn)
+	if refusal != "" {
+		return fail(http.StatusUnprocessableEntity, "%s", refusal)
+	}
+	dbConn := *conn
+	dbConn.Host = host
+	db := &dbConn
 	encrypt := s.skipCAVerify
 	if !encrypt && conn.CA == "" {
 		return fail(http.StatusUnprocessableEntity, "%s", strings.Replace(errNoCA.Error(), "its settings were not read", "the plugin does not log in to it", 1))
@@ -647,7 +659,7 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 		defer s.turnOns.end(ref)
 	}
 
-	admin, err := s.openAdmin(ctx, conn, encrypt, t.family)
+	admin, err := s.openAdmin(ctx, db, encrypt, t.family)
 	if err != nil {
 		return fail(http.StatusBadGateway, "the plugin could not log in to the database as %s, the account OpenEverest publishes: %s", conn.Username, ownDBError(err, ctx, conn.Password))
 	}
@@ -675,6 +687,13 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 	if saved == nil {
 		return fail(http.StatusConflict, "DBTrail does not record this database yet: press Turn on DBTrail first")
 	}
+	if normHost(db.Host, ref.namespace) != normHost(conn.Host, ref.namespace) &&
+		len(s.matchInstance([]dbtrailServer{*saved}, ref, t.family, db, "").found) == 0 {
+		// Saved with the pooler's address: the role would be checked on the
+		// primary while DBTrail logs in through the pooler, which refuses it.
+		return fail(http.StatusConflict, "the DBTrail server %s records this database through %s, a connection pooler, and not from its primary %s, where the plugin creates the role and checks it, so the plugin changed nothing",
+			saved.Name, saved.SourceHost, db.Host)
+	}
 	publication := saved.SourcePublication
 	if publication == "" {
 		publication = s.publication
@@ -698,7 +717,37 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 	if plan.Action != ownCreate && plan.Action != ownRotate {
 		return fail(http.StatusConflict, "the plan creates no account: %s", strings.TrimSuffix(plan.Reason, "."))
 	}
-	return s.applyOwnLogin(ctx, ref, conn, encrypt, admin, plan, facts, *saved)
+	return s.applyOwnLogin(ctx, ref, db, encrypt, admin, plan, facts, *saved)
+}
+
+// ownLoginHost is where the button logs in, as the account OpenEverest
+// publishes and then as the new role, or refusal says why it does not. On
+// MySQL and MariaDB it is the published host. On PostgreSQL it is the
+// primary DBTrail records from (pgPrimaryHost), never a pgBouncer pooler: the
+// Percona operator's pgBouncer looks roles up with pgbouncer.get_auth, which
+// leaves out every role with REPLICATION but postgres, so the new role could
+// not log in through it ("no such user"). Turn on DBTrail refuses the same
+// cases (registrationFor).
+func ownLoginHost(provider, family string, in *instance, ref instanceRef, conn *connection) (host, refusal string) {
+	if family != familyPostgres {
+		return conn.Host, ""
+	}
+	host = conn.Host
+	primary, unknown := pgPrimaryHost(provider, in, ref)
+	switch {
+	case unknown, primary == "" && in.pgBouncer() != poolerNo:
+		return "", "the plugin cannot tell this database's primary from a connection pooler, so it creates no login for it: " +
+			"it creates the role and checks it on the primary, which DBTrail records from"
+	case primary != "":
+		host = primary
+	}
+	if svc, err := clusterServiceHost(host, ref.namespace); err == nil {
+		if service, _, _ := strings.Cut(svc, "."); strings.HasSuffix(service, "-pgbouncer") {
+			return "", fmt.Sprintf("OpenEverest publishes the address %q for this database, which looks like a pgBouncer pooler, so the plugin creates no login for it: "+
+				"it creates the role and checks it on the primary, which DBTrail records from", conn.Host)
+		}
+	}
+	return host, ""
 }
 
 // ownDBError is a database error for the tab, without the password.

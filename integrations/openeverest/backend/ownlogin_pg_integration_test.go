@@ -8,11 +8,15 @@ package main
 //
 //	OE_TEST_PGBOUNCER  a pgBouncer (pool_mode = transaction, client TLS) in
 //	                   front of OE_TEST_PG's database shop, user postgres
+//	OE_TEST_PGBOUNCER_PUBLISHED  the same pgBouncer by a name, with the
+//	                   Percona operator's auth_query: see
+//	                   TestIntegrationOwnLoginBehindPerconaPgBouncer
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -744,5 +748,68 @@ func TestIntegrationPostgresChangeStatementBounded(t *testing.T) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "57014" || took >= ownLoginDBTimeout {
 		t.Errorf("%v after %s", err, took)
+	}
+}
+
+// The whole click on a Percona instance with pgBouncer (#3761): OpenEverest
+// publishes the pooler, a pgBouncer that looks roles up the way the Percona
+// operator's does (auth_query pgbouncer.get_auth, which leaves out every
+// role with REPLICATION except postgres), so the new role cannot log in
+// through it. The plugin reads the plan, creates the role and checks it on
+// the primary. In this test's /etc/hosts, db-primary.ns.svc must lead to
+// OE_TEST_PG's server and the published name to the pgBouncer, on the same
+// port, each with a certificate for its name signed by OE_TEST_CA:
+//
+//	OE_TEST_PGBOUNCER_PUBLISHED  db-pgbouncer.ns.svc:<port>, that pgBouncer
+func TestIntegrationOwnLoginBehindPerconaPgBouncer(t *testing.T) {
+	published := os.Getenv("OE_TEST_PGBOUNCER_PUBLISHED")
+	if published == "" {
+		t.Skip("OE_TEST_PGBOUNCER_PUBLISHED is not set")
+	}
+	root, _ := itPGRoundTwo(t)
+	host, port, err := net.SplitHostPort(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(os.Getenv("OE_TEST_CA"))
+	if err != nil {
+		t.Fatalf("OE_TEST_CA: %v", err)
+	}
+	h, oc, _ := ownHarness(t, "provider-percona-postgresql")
+	h.srv.openAdmin = openAdmin
+	verifyOwnLogin = verifyLogin
+	h.srv.skipCAVerify = false
+	h.ev.conn = map[string]string{"host": host, "port": port, "username": "postgres", "password": root.Password, "database": "shop", "ca.crt": string(ca)}
+	h.ev.components = pgProxy("pgbouncer", 1)
+	oc.registrationCore.servers[0]["source_port"] = port
+	oc.registrationCore.servers[0]["source_publication"] = itRoundTwoPub
+	fixedPassword(t, testPassword)
+
+	code, p, body := h.ownPlan(t)
+	if code != http.StatusOK || p.Action != ownCreate {
+		t.Fatalf("plan: %d %s", code, body)
+	}
+	code, res, body := h.ownApply(t, planBody(p))
+	t.Logf("click: %d %s", code, body)
+	if code != http.StatusOK || res.Login != "new" || !res.Created {
+		t.Fatalf("click: %d %s", code, body)
+	}
+	if len(oc.logins) != 1 || oc.logins[0]["user"] != "dbtrail_db" {
+		t.Errorf("DBTrail was sent %v", oc.logins)
+	}
+	if ok, comment := itPGRoleExists(t, root, "dbtrail_db"); !ok || comment == "" {
+		t.Errorf("the role: %t %q", ok, comment)
+	}
+	// The pooler refuses the role still: the check passed only because it
+	// ran on the primary.
+	cfg, err := pgConfig(&connection{Host: host, Port: port, Username: "dbtrail_db", Password: testPassword, Database: "shop", CA: string(ca)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := pgx.ConnectConfig(itContext(t), cfg); err == nil {
+		c.Close(context.Background())
+		t.Error("the new role logged in through the pooler: this pgBouncer does not refuse roles with REPLICATION as the operator's does")
+	} else if !strings.Contains(err.Error(), "no such user") {
+		t.Errorf("through the pooler: %v", err)
 	}
 }
