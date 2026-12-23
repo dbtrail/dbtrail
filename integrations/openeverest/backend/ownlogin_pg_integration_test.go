@@ -7,7 +7,10 @@ package main
 // admin session through a pgBouncer in transaction mode.
 //
 //	OE_TEST_PGBOUNCER  a pgBouncer (pool_mode = transaction, client TLS) in
-//	                   front of OE_TEST_PG's database shop, user postgres
+//	                   front of OE_TEST_PG's database shop, user postgres,
+//	                   with max_prepared_statements above 0: pgx prepares
+//	                   its statements, and with 0 (the default of
+//	                   pgBouncer 1.22) they fail with 42P05
 //	OE_TEST_PGBOUNCER_PUBLISHED  the same pgBouncer by a name, with the
 //	                   Percona operator's auth_query: see
 //	                   TestIntegrationOwnLoginBehindPerconaPgBouncer
@@ -780,7 +783,7 @@ func TestIntegrationOwnLoginBehindPerconaPgBouncer(t *testing.T) {
 	verifyOwnLogin = verifyLogin
 	h.srv.skipCAVerify = false
 	h.ev.conn = map[string]string{"host": host, "port": port, "username": "postgres", "password": root.Password, "database": "shop", "ca.crt": string(ca)}
-	h.ev.components = pgProxy("pgbouncer", 1)
+	h.ev.components = ownPGProxy("pgbouncer", 1)
 	oc.registrationCore.servers[0]["source_port"] = port
 	oc.registrationCore.servers[0]["source_publication"] = itRoundTwoPub
 	fixedPassword(t, testPassword)

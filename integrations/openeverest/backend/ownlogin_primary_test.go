@@ -11,14 +11,14 @@ import (
 	"testing"
 )
 
-func pgProxy(typ string, replicas any) map[string]any {
+func ownPGProxy(typ string, replicas any) map[string]any {
 	return map[string]any{"proxy": map[string]any{"type": typ, "replicas": replicas}}
 }
 
 const (
-	percona     = "provider-percona-postgresql"
-	cloudnative = "provider-cloudnative-pg"
-	cannotTell  = "the plugin cannot tell this database's primary from a connection pooler, so it creates no login for it"
+	ownPercona     = "provider-percona-postgresql"
+	ownCloudNative = "provider-cloudnative-pg"
+	ownCannotTell  = "the plugin cannot tell this database's primary from a connection pooler, so it creates no login for it"
 )
 
 func TestOwnLoginPostgresHost(t *testing.T) {
@@ -31,31 +31,31 @@ func TestOwnLoginPostgresHost(t *testing.T) {
 		code int
 		says string
 	}{
-		{name: "Percona with pgBouncer", provider: percona, published: "db-pgbouncer.ns.svc", saved: "db-primary.ns.svc",
-			components: pgProxy("pgbouncer", 1), want: "db-primary.ns.svc", code: http.StatusOK},
-		{name: "two pgBouncer replicas, saved with the cluster domain", provider: percona, published: "db-pgbouncer.ns.svc",
-			saved: "db-primary.ns.svc.cluster.local", components: pgProxy("pgbouncer", 2), want: "db-primary.ns.svc", code: http.StatusOK},
-		{name: "published in upper case", provider: percona, published: "DB-PgBouncer.NS.svc", saved: "db-primary.ns.svc",
-			components: pgProxy("PgBouncer", 1), want: "db-primary.ns.svc", code: http.StatusOK},
-		{name: "Percona without pgBouncer", provider: percona, published: "db-ha.ns.svc", saved: "db-ha.ns.svc",
+		{name: "Percona with pgBouncer", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-primary.ns.svc",
+			components: ownPGProxy("pgbouncer", 1), want: "db-primary.ns.svc", code: http.StatusOK},
+		{name: "two pgBouncer replicas, saved with the cluster domain", provider: ownPercona, published: "db-pgbouncer.ns.svc",
+			saved: "db-primary.ns.svc.cluster.local", components: ownPGProxy("pgbouncer", 2), want: "db-primary.ns.svc", code: http.StatusOK},
+		{name: "published in upper case", provider: ownPercona, published: "DB-PgBouncer.NS.svc", saved: "db-primary.ns.svc",
+			components: ownPGProxy("PgBouncer", 1), want: "db-primary.ns.svc", code: http.StatusOK},
+		{name: "Percona without pgBouncer", provider: ownPercona, published: "db-ha.ns.svc", saved: "db-ha.ns.svc",
 			want: "db-ha.ns.svc", code: http.StatusOK},
-		{name: "pgBouncer with no replicas", provider: percona, published: "db-ha.ns.svc", saved: "db-ha.ns.svc",
-			components: pgProxy("pgbouncer", 0), want: "db-ha.ns.svc", code: http.StatusOK},
-		{name: "CloudNativePG", provider: cloudnative, published: "db-rw.ns.svc", saved: "db-rw.ns.svc",
+		{name: "pgBouncer with no replicas", provider: ownPercona, published: "db-ha.ns.svc", saved: "db-ha.ns.svc",
+			components: ownPGProxy("pgbouncer", 0), want: "db-ha.ns.svc", code: http.StatusOK},
+		{name: "CloudNativePG", provider: ownCloudNative, published: "db-rw.ns.svc", saved: "db-rw.ns.svc",
 			want: "db-rw.ns.svc", code: http.StatusOK},
 
-		{name: "components not readable", provider: percona, published: "db-pgbouncer.ns.svc", saved: "db-primary.ns.svc",
-			components: "text", code: http.StatusUnprocessableEntity, says: cannotTell},
-		{name: "components not readable, the primary published", provider: percona, published: "db-primary.ns.svc", saved: "db-primary.ns.svc",
-			components: "text", code: http.StatusUnprocessableEntity, says: cannotTell},
-		{name: "another proxy", provider: percona, published: "db-x.ns.svc", saved: "db-primary.ns.svc",
-			components: pgProxy("pgcat", 1), code: http.StatusUnprocessableEntity, says: cannotTell},
-		{name: "CloudNativePG with a pooler", provider: cloudnative, published: "db-pooler.ns.svc", saved: "db-rw.ns.svc",
-			components: pgProxy("pgbouncer", 1), code: http.StatusUnprocessableEntity, says: cannotTell},
-		{name: "says no proxy and publishes one", provider: percona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
-			components: pgProxy("pgbouncer", 0), code: http.StatusUnprocessableEntity, says: "which looks like a pgBouncer pooler, so the plugin creates no login for it"},
-		{name: "DBTrail saved with the pooler", provider: percona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
-			components: pgProxy("pgbouncer", 1), code: http.StatusConflict,
+		{name: "components not readable", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-primary.ns.svc",
+			components: "text", code: http.StatusUnprocessableEntity, says: ownCannotTell},
+		{name: "components not readable, the primary published", provider: ownPercona, published: "db-primary.ns.svc", saved: "db-primary.ns.svc",
+			components: "text", code: http.StatusUnprocessableEntity, says: ownCannotTell},
+		{name: "another proxy", provider: ownPercona, published: "db-x.ns.svc", saved: "db-primary.ns.svc",
+			components: ownPGProxy("pgcat", 1), code: http.StatusUnprocessableEntity, says: ownCannotTell},
+		{name: "CloudNativePG with a pooler", provider: ownCloudNative, published: "db-pooler.ns.svc", saved: "db-rw.ns.svc",
+			components: ownPGProxy("pgbouncer", 1), code: http.StatusUnprocessableEntity, says: ownCannotTell},
+		{name: "says no proxy and publishes one", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
+			components: ownPGProxy("pgbouncer", 0), code: http.StatusUnprocessableEntity, says: "which looks like a pgBouncer pooler, so the plugin creates no login for it"},
+		{name: "DBTrail saved with the pooler", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
+			components: ownPGProxy("pgbouncer", 1), code: http.StatusConflict,
 			says: "the DBTrail server db.ns records this database through db-pgbouncer.ns.svc, a connection pooler, and not from its primary db-primary.ns.svc"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,7 +116,7 @@ func TestOwnLoginPostgresHost(t *testing.T) {
 // MySQL and MariaDB keep the published host, whatever the instance's
 // components say.
 func TestOwnLoginMySQLHostUnchanged(t *testing.T) {
-	for _, components := range []any{nil, pgProxy("haproxy", 2), "text"} {
+	for _, components := range []any{nil, ownPGProxy("haproxy", 2), "text"} {
 		h, _, fa := ownHarness(t, "percona-xtradb-cluster")
 		h.ev.components = components
 		fixedPassword(t, testPassword)
@@ -150,12 +150,12 @@ func TestOwnLoginHost(t *testing.T) {
 		name, provider, family, instance, components, published string
 		want, refusal                                           string
 	}{
-		{"primary name too long", percona, familyPostgres, strings.Repeat("a", 56), bouncer, "x-pgbouncer.ns.svc", "", cannotTell},
-		{"primary name not a label", percona, familyPostgres, "Db", bouncer, "db-pgbouncer.ns.svc", "", cannotTell},
-		{"longest primary name", percona, familyPostgres, strings.Repeat("a", 55), bouncer, "x.ns.svc", strings.Repeat("a", 55) + "-primary.ns.svc", ""},
-		{"no pooler, spaces and case", percona, familyPostgres, "db", "", " DB-PgBouncer.NS.svc. ", "", "looks like a pgBouncer pooler"},
-		{"no pooler, an address", percona, familyPostgres, "db", "", "10.0.0.7", "10.0.0.7", ""},
-		{"a database named like the pooler", percona, familyPostgres, "db-pgbouncer", bouncer, "db-pgbouncer-pgbouncer.ns.svc", "db-pgbouncer-primary.ns.svc", ""},
+		{"primary name too long", ownPercona, familyPostgres, strings.Repeat("a", 56), bouncer, "x-pgbouncer.ns.svc", "", ownCannotTell},
+		{"primary name not a label", ownPercona, familyPostgres, "Db", bouncer, "db-pgbouncer.ns.svc", "", ownCannotTell},
+		{"longest primary name", ownPercona, familyPostgres, strings.Repeat("a", 55), bouncer, "x.ns.svc", strings.Repeat("a", 55) + "-primary.ns.svc", ""},
+		{"no pooler, spaces and case", ownPercona, familyPostgres, "db", "", " DB-PgBouncer.NS.svc. ", "", "looks like a pgBouncer pooler"},
+		{"no pooler, an address", ownPercona, familyPostgres, "db", "", "10.0.0.7", "10.0.0.7", ""},
+		{"a database named like the pooler", ownPercona, familyPostgres, "db-pgbouncer", bouncer, "db-pgbouncer-pgbouncer.ns.svc", "db-pgbouncer-primary.ns.svc", ""},
 		{"MySQL with a pgBouncer in its components", "percona-xtradb-cluster", familyMySQL, "db", bouncer, "db-pgbouncer.ns.svc", "db-pgbouncer.ns.svc", ""},
 		{"MySQL, components not readable", "percona-xtradb-cluster", familyMySQL, "db", `"text"`, "db-haproxy.ns.svc", "db-haproxy.ns.svc", ""},
 	} {
