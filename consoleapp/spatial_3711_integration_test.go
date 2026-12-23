@@ -159,12 +159,93 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	add("strays", g("POINT(3 3)"))
 	add("strays", "ST_GeomFromText('POINT(0 5)', 4326)")
 	add("strays", g("POINT(20 20)"))
+	// Triangles whose corners are whole numbers of six digits and points of
+	// whole numbers on their sides, on their corners and one unit beside.
+	within := func(n int) int { return 100000 + r.Intn(n) }
+	for len(tables["wholes"]) < 600 {
+		p, q, u, v := r.Intn(401)-200, r.Intn(401)-200, r.Intn(401)-200, r.Intn(401)-200
+		n, m := 1+r.Intn(900), 1+r.Intn(900)
+		ax, ay := within(900000), within(900000)
+		bx, by := ax+n*p, ay+n*q
+		cx, cy := bx+m*u, by+m*v
+		if p*v == q*u || min(ax, ay, bx, by, cx, cy) < 0 || max(ax, ay, bx, by, cx, cy) > 999999 {
+			continue
+		}
+		z := g(fmt.Sprintf("POLYGON((%d %d,%d %d,%d %d,%d %d))", ax, ay, bx, by, cx, cy, ax, ay))
+		for _, w := range [][2]int{{ax, ay}, {bx, by}, {cx, cy}, {ax + r.Intn(n+1)*p, 0}, {bx + r.Intn(m+1)*u, 1}} {
+			switch w[1] {
+			case 0:
+				if p != 0 {
+					w[1] = ay + (w[0]-ax)/p*q
+				} else {
+					w[1] = ay
+				}
+			case 1:
+				if u != 0 {
+					w[1] = by + (w[0]-bx)/u*v
+				} else {
+					w[1] = by
+				}
+			}
+			for _, d := range [][2]int{{0, 0}, {1, 0}, {0, -1}} {
+				if x, y := w[0]+d[0], w[1]+d[1]; x <= 999999 && y >= 0 {
+					add("wholes", z, g(fmt.Sprintf("POINT(%d %d)", x, y)))
+				}
+			}
+		}
+	}
+	// Coordinates of one to twenty million with decimals, and points 2e-7 to
+	// 1e-3 from a side.
+	for len(tables["millions"]) < 600 {
+		var c [3][2]float64
+		for i := range c {
+			c[i] = [2]float64{1e6 + r.Float64()*1.9e7, 1e6 + r.Float64()*1.9e7}
+		}
+		z := g(fmt.Sprintf("POLYGON((%v %v,%v %v,%v %v,%v %v))", c[0][0], c[0][1], c[1][0], c[1][1], c[2][0], c[2][1], c[0][0], c[0][1]))
+		for i := range c {
+			a, b := c[i], c[(i+1)%3]
+			dx, dy := b[0]-a[0], b[1]-a[1]
+			for _, d := range []float64{2e-7, -2e-7, 1e-6, -1e-6, 1e-3, -1e-3} {
+				at := 0.1 + 0.8*r.Float64()
+				add("millions", z, lit(pt(a[0]+at*dx-d*dy/math.Hypot(dx, dy), a[1]+at*dy+d*dx/math.Hypot(dx, dy))))
+			}
+		}
+	}
+	// One polygon and one point far from its sides, the polygon or the point
+	// past what the copy takes in one direction alone.
+	var pairs []string
+	for table, zg := range map[string][2]string{
+		"farwest":    {"POLYGON((-30000000 0.5,10 0.5,10 100,-30000000 100,-30000000 0.5))", "POINT(5.5 50)"},
+		"farsouth":   {"POLYGON((0.5 -30000000,100 -30000000,100 10,0.5 10,0.5 -30000000))", "POINT(50 5.5)"},
+		"westpoint":  {"POLYGON((0.5 0.5,10 0.5,10 10,0.5 10,0.5 0.5))", "POINT(-30000000 5)"},
+		"southpoint": {"POLYGON((0.5 0.5,10 0.5,10 10,0.5 10,0.5 0.5))", "POINT(5 -30000000)"},
+		"west":       {"POLYGON((-20000000 0.5,10 0.5,10 100,-20000000 100,-20000000 0.5))", "POINT(5.5 50)"},
+		"south":      {"POLYGON((0.5 -20000000,100 -20000000,100 10,0.5 10,0.5 -20000000))", "POINT(50 5.5)"},
+		// A side of 0.47: short beside a height of ten million, and not
+		// beside a width of ten.
+		"tallshort": {"POLYGON((0.5 0,10.5 0,10.5 10000000,5 10000000.25,4.6 10000000,0.5 10000000,0.5 0))", "POINT(5.25 5000)"},
+		"tall":      {"POLYGON((0.5 0,10.5 0,10.5 10000000,5 10000002.25,0.5 10000000,0.5 0))", "POINT(5.25 5000)"},
+		// Half a unit wide, with a side of 6e-8 or none.
+		"smallshort": {"POLYGON((0.25 0.25,0.75 0.25,0.75 0.75,0.25000006 0.75,0.25 0.75,0.25 0.25))", "POINT(0.5 0.4)"},
+		"small":      {"POLYGON((0.25 0.25,0.75 0.25,0.75 0.75,0.25 0.75,0.25 0.25))", "POINT(0.5 0.4)"},
+	} {
+		pairs = append(pairs, table)
+		add(table, g(zg[0]), g(zg[1]))
+		add(table, g(zg[0]), g(zg[1]))
+	}
+	for _, p := range [][3]string{{"1 2", "9 1", "7"}, {"1 2.5", "3 1", "5"}, {"-4 2", "-5 1", "1"}, {"20 3", "1 1", "3"}} {
+		add("places", g("POINT("+p[0]+")"), g("POINT("+p[1]+")"), "'"+p[2]+"'")
+	}
 	// MySQL stores these when it is given their bytes.
 	add("notnumbers", lit(pt(1, 2)))
 	add("notnumbers", lit(pt(math.NaN(), math.NaN())))
 	add("notnumbers", lit(pt(math.Inf(1), 1)))
 	columns := map[string]string{
 		"pts": "p POINT NULL SRID 0, q POINT NULL", "near": "p POINT NULL", "zones": "z GEOMETRY NULL SRID 0", "wgs": "g POINT NULL SRID 4326",
+		"places": "g POINT NULL, h POINT NULL, x VARCHAR(8) NOT NULL",
+	}
+	for _, table := range append([]string{"wholes", "millions"}, pairs...) {
+		columns[table] = "z GEOMETRY NULL, g POINT NULL"
 	}
 
 	src := openRaw(t, withZone(sourceDSN, "+00:00"))
@@ -235,7 +316,8 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	type spatialCase struct {
 		stmt string
 		// by: who answers. "copy"; or the source, for a "value" the copy met
-		// and refused, or by a "veto", the copy not tried.
+		// and refused, or by a "veto", the copy not tried, or "refused", a
+		// fault of the copy.
 		by string
 	}
 	// What a client is told each column holds, with a name of its own and
@@ -324,6 +406,49 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 		{"SELECT side, id FROM grid WHERE ST_Contains(ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8))'), g)", "veto"},
 		{"SELECT side, ST_X('x') FROM grid", "veto"},
 	}
+	of := func(table string) string {
+		return "SELECT side, id, ST_Contains(z, g), ST_Within(g, z), ST_Intersects(z, g) FROM " + table
+	}
+	cases = append(cases,
+		// Whole numbers of six digits, on the sides and the corners too, and
+		// the largest coordinates there are, 2e-7 or more from every side.
+		spatialCase{of("wholes"), "copy"}, spatialCase{of("millions"), "copy"},
+		// Past the size the copy takes, to the west and to the south alone.
+		spatialCase{of("farwest"), "value"}, spatialCase{of("farsouth"), "value"},
+		spatialCase{of("westpoint"), "value"}, spatialCase{of("southpoint"), "value"},
+		spatialCase{of("west"), "copy"}, spatialCase{of("south"), "copy"},
+		// A side is short beside the polygon's height, or on its own.
+		spatialCase{of("tallshort"), "value"}, spatialCase{of("tall"), "copy"},
+		spatialCase{of("smallshort"), "value"}, spatialCase{of("small"), "copy"},
+	)
+	// A place written with a sign or in parentheses in the ORDER BY: the
+	// copy would sort by nothing, or a text by its bytes, where 2.5) is after
+	// 2). In the order the rows come.
+	for _, by := range []string{"3", "(3)", "((3)) DESC", "+3", "(+3) DESC", "+(+ 3)"} {
+		for _, value := range []string{"ST_AsText(g)", "ST_X(g)", "ST_Distance(g, ST_GeomFromText('POINT(1 2)'))", "ST_Within(g, ST_GeomFromText('POLYGON((0.5 0.5,1.5 0.5,1.5 2.2,0.5 2.2,0.5 0.5))'))"} {
+			who := "veto"
+			if by == "3" && value != "ST_AsText(g)" {
+				who = "copy"
+			}
+			cases = append(cases, spatialCase{"SELECT side, id, " + value + " FROM places ORDER BY " + by + ", id", who})
+		}
+	}
+	for _, stmt := range []string{
+		// A name that is a column of the table and one of the answer.
+		"SELECT side, id, h AS 'g' FROM places ORDER BY ST_X(g), id",
+		"SELECT side, id, ST_X(g) AS x FROM places ORDER BY ABS(x), id",
+		// An OR beside the call, near or far.
+		"SELECT side, id FROM places WHERE ST_X(g) > 0 AND id = 1 OR x = '1'",
+		"SELECT side, id FROM places WHERE x = '1' OR id = 1 AND ST_X(g) > 0",
+		"SELECT p.side, p.id FROM places p JOIN places q ON ST_X(p.g) > 0 AND q.id = 1 OR q.x = '9'",
+	} {
+		cases = append(cases, spatialCase{stmt, "veto"})
+	}
+	cases = append(cases, spatialCase{"SELECT side, id, ST_X(g) AS x FROM places ORDER BY x, id", "copy"},
+		spatialCase{"SELECT side, id FROM places WHERE ST_X(g) > 0 AND (id = 1 OR x = '1')", "copy"})
+	// The port remembers the shape of a statement whose value the copy
+	// refused: a second case of the shape would not try the copy.
+	refused := map[string]bool{}
 	check := func(c spatialCase) {
 		t.Helper()
 		_, want, wantErr := spatialPackets(source, c.stmt)
@@ -342,11 +467,20 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 		if err == nil && side != wantSide {
 			t.Errorf("%s through the port: answered by %s, want %s; reasons %v, before %v", c.stmt, side, wantSide, after, before)
 		}
-		reason := map[string]string{"copy": "expensive_plan", "value": "copy_spatial_value", "veto": "veto"}[c.by]
+		reason := map[string]string{"copy": "expensive_plan", "value": "copy_spatial_value", "veto": "veto", "refused": "copy_refused"}[c.by]
+		if n := after[reason] - before[reason]; n != 1 {
+			t.Errorf("%s: counted %d as %s, want 1; reasons %v, before %v", c.stmt, n, reason, after, before)
+		}
 		for name, n := range after {
-			if added := n - before[name]; name == reason && added != 1 || name != reason && added != 0 {
+			if added := n - before[name]; name != reason && added != 0 {
 				t.Errorf("%s: counted %d as %s, want 1 as %s alone", c.stmt, added, name, reason)
 			}
+		}
+		if shape := readrouter.Fingerprint(c.stmt); c.by == "value" {
+			if refused[shape] {
+				t.Errorf("%s: a case before it has the same shape, so the copy was not tried", c.stmt)
+			}
+			refused[shape] = true
 		}
 		if err == nil && len(want) == 0 {
 			t.Errorf("%s: no rows, the case compares nothing", c.stmt)
@@ -408,11 +542,7 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	check(spatialCase{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), "veto"})
 	check(spatialCase{"SELECT side, id, ST_AsText(g), ST_X(g) FROM grid", "copy"})
 	probe = duckdbext.Result{Name: "spatial", State: duckdbext.StateFound, Path: t.TempDir() + "/spatial.duckdb_extension", From: duckdbext.FromSystem}
-	stmt := "SELECT side, id FROM grid WHERE " + inBox("ST_Contains")
-	_, want, _ := spatialPackets(source, stmt)
-	if side, got, err := spatialPackets(port, stmt); err != nil || side != "live" || strings.Join(got, "") != strings.Join(want, "") {
-		t.Errorf("an extension that does not load: %d rows from %s, %v; want the source's %d", len(got), side, err, len(want))
-	}
+	check(spatialCase{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), "refused"})
 
 	spatialLiteralsAreMySQLs(t, src, r)
 }

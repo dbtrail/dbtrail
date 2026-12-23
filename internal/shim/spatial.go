@@ -2,6 +2,7 @@ package shim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,14 +17,17 @@ import (
 // calls the spatial macros, and why it must stay on the source. A statement
 // that calls a spatial function and is not written with the macros is one: the
 // veto list holds it before this, and here nothing rests on the two reading it
-// alike.
+// alike. why is what refused it.
 func spatialCopyText(stmt string, opts readrouter.CopyOptions) (text string, spatial bool, why string) {
 	text, refused := readrouter.ForCopyOpts(stmt, opts)
 	if refused == "" && readrouter.CallsSpatialMacro(text) {
 		return text, true, ""
 	}
 	if readrouter.CallsSpatial(stmt) {
-		return "", false, readrouter.VetoSpatialSource
+		if refused == "" {
+			refused = readrouter.VetoSpatialForm
+		}
+		return "", false, refused
 	}
 	return text, false, ""
 }
@@ -44,6 +48,9 @@ func (h *Handler) spatialSource() (mysql8, known bool) {
 // version it greets with.
 const spatialVersionSQL = "SELECT @@version, @@version_comment"
 
+// spatialSourceUnread is the warning for a source that does not answer it.
+const spatialSourceUnread = "Engine Routing: the source did not say its version, so mysql answered an expensive spatial statement the copy could have answered; the next one asks again"
+
 // spatialAsked is what the source said to it, kept for the connection to the
 // source it was asked on (router). Used by the goroutine that runs the
 // connection's statements alone, as heavy is.
@@ -55,17 +62,21 @@ type spatialAsked struct {
 // spatialSourceAsked says why the server behind h.router is not a MySQL 8 or
 // later, or "" when it is. The greeting is not enough: a proxy greets with a
 // version of its own, whatever is behind it. Asked once per connection to the
-// source; an answer that does not come is not kept.
+// source; an answer that does not come is not kept, and is warned of, since
+// the copy then answers no spatial statement.
 func (h *Handler) spatialSourceAsked(ctx context.Context) string {
 	if h.spatialAsked.router != nil && h.spatialAsked.router == h.router {
 		return h.spatialAsked.why
 	}
 	var buf readrouter.BufferSink
 	if _, err := h.router.Forward(ctx, spatialVersionSQL, &buf); err != nil {
+		h.routeWarn("spatial-source", spatialSourceUnread, err)
 		return "its version could not be read (" + shortErr(err) + ")"
 	}
 	if len(buf.Rows) != 1 || len(buf.Rows[0]) != 2 {
-		return fmt.Sprintf("it answered %d rows for its version", len(buf.Rows))
+		why := fmt.Sprintf("it answered %d rows of %d columns for its version, where one row of two was asked for", len(buf.Rows), len(buf.Fields))
+		h.routeWarn("spatial-source", spatialSourceUnread, errors.New(why))
+		return why
 	}
 	version, _ := cellText(buf.Rows[0][0])
 	comment, _ := cellText(buf.Rows[0][1])

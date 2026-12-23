@@ -51,6 +51,17 @@ func TestSpatialForCopy(t *testing.T) {
 		"SELECT COUNT(*) FROM (SELECT id FROM p WHERE ST_Intersects(g, z)) d":                 "SELECT COUNT(*) FROM (SELECT id FROM p WHERE _bintrail_st_intersects(g, z)) d",
 		"WITH c AS (SELECT id FROM p WHERE ST_Intersects(g, z)) SELECT COUNT(*) FROM c":       "WITH c AS (SELECT id FROM p WHERE _bintrail_st_intersects(g, z)) SELECT COUNT(*) FROM c",
 		"SELECT id FROM p WHERE id BETWEEN 1 AND 9 AND ST_Within(g, z) AND k = 1":             "SELECT id FROM p WHERE id BETWEEN 1 AND 9 AND _bintrail_st_within(g, z) AND k = 1",
+		// An OR of its own, in parentheses or in another condition.
+		"SELECT id FROM p WHERE ST_Within(g, z) AND (id = 1 OR k = 2)":                                                      "SELECT id FROM p WHERE _bintrail_st_within(g, z) AND (id = 1 OR k = 2)",
+		"SELECT z.id FROM z JOIN p ON ST_Within(p.g, z.g) WHERE p.k = 1 OR z.k":                                             "SELECT z.id FROM z JOIN p ON _bintrail_st_within(p.g, z.g) WHERE p.k = 1 OR z.k",
+		"SELECT z.id FROM z JOIN q ON z.k = q.k OR q.k = 1 JOIN p ON ST_Within(p.g, z.g) LEFT JOIN r ON r.k = 1 OR r.k = 2": "SELECT z.id FROM z JOIN q ON z.k = q.k OR q.k = 1 JOIN p ON _bintrail_st_within(p.g, z.g) LEFT JOIN r ON r.k = 1 OR r.k = 2",
+		"SELECT id FROM p WHERE ST_Within(g, z) AND p.or = 1":                                                               "SELECT id FROM p WHERE _bintrail_st_within(g, z) AND p.or = 1",
+		// A position as plain as it comes, and the name of a value on a
+		// column of another table.
+		"SELECT id, ST_X(g) FROM p ORDER BY 2, 1 DESC":              "SELECT id, _bintrail_st_x(g) FROM p ORDER BY 2, 1 DESC",
+		"SELECT q.x, ST_X(p.g) AS x FROM p JOIN q ORDER BY x":       "SELECT q.x, _bintrail_st_x(p.g) AS x FROM p JOIN q ORDER BY x",
+		"SELECT id FROM p WHERE n = 'g' ORDER BY ST_X(g), id":       "SELECT id FROM p WHERE n = 'g' ORDER BY _bintrail_st_x(g), id",
+		"SELECT id, ST_X(g) AS x FROM p WHERE k IN (1, +2) LIMIT 3": "SELECT id, _bintrail_st_x(g) AS x FROM p WHERE k IN (1, +2) LIMIT 3",
 	} {
 		if v := VetoOpts(stmt, spatialOpts); v != "" {
 			t.Errorf("VetoOpts(%q) = %q, want none", stmt, v)
@@ -100,6 +111,8 @@ func TestSpatialForCopy_keptOnTheSource(t *testing.T) {
 		"SELECT ST_X(NULL) FROM p",
 		"SELECT ST_X(true) FROM p",
 		"SELECT ST_X('POINT(1 2)') FROM p",
+		"SELECT ST_X(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))')) FROM p",
+		"SELECT ST_Distance(g, ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))')) FROM p",
 		"SELECT ST_X(0x00) FROM p",
 		"SELECT ST_X((g)) FROM p",
 		"SELECT ST_X(COALESCE(g, h)) FROM p",
@@ -138,6 +151,28 @@ func TestSpatialForCopy_keptOnTheSource(t *testing.T) {
 		"SELECT id, ST_AsText(g) AS T FROM p ORDER BY id, `t`",
 		"SELECT ST_AsText(g) FROM p ORDER BY 1",
 		"SELECT id, ST_AsText(g) FROM p ORDER BY id, 2 DESC",
+		"SELECT id, ST_AsText(g) FROM p ORDER BY (2)",
+		"SELECT id, ST_AsText(g) FROM p ORDER BY id, (2)",
+		"SELECT id, ST_AsText(g) FROM p ORDER BY ((2)) DESC",
+		"SELECT id, ST_AsText(g) FROM p ORDER BY\n( 2 ) LIMIT 1",
+		"SELECT id, ST_AsText(g) FROM p ORDER BY 2 LOCK IN SHARE MODE",
+		// A place written with a sign or in parentheses, of any value: the
+		// copy reads +2 as a number and sorts by nothing.
+		"SELECT id, ST_AsText(g) FROM p ORDER BY +2",
+		"SELECT id, ST_X(g) FROM p ORDER BY +2",
+		"SELECT id, ST_Y(g) FROM p ORDER BY + 2, id",
+		"SELECT id, ST_X(g) FROM p ORDER BY ++2",
+		"SELECT id, ST_X(g) FROM p ORDER BY + +2",
+		"SELECT id, ST_X(g) FROM p ORDER BY +/**/2",
+		"SELECT id, ST_X(g) FROM p ORDER BY (+2) DESC",
+		"SELECT id, ST_X(g) FROM p ORDER BY id, +(2)",
+		"SELECT id, ST_X(g) FROM p ORDER BY +(+(02))",
+		"SELECT id, ST_X(g) FROM p ORDER BY (2)",
+		"SELECT id, ST_Distance(g, h) FROM p ORDER BY +2 DESC LIMIT 1",
+		"SELECT id, ST_Contains(z, g) FROM p ORDER BY +2",
+		"SELECT id, k FROM p WHERE ST_Contains(z, g) ORDER BY +2",
+		"SELECT k, COUNT(*) FROM p WHERE ST_X(g) > 0 GROUP BY k ORDER BY +2",
+		"SELECT m FROM (SELECT MAX(id) m FROM p WHERE ST_X(g) > 0 GROUP BY k ORDER BY +1 LIMIT 2) d",
 		"SELECT id FROM p ORDER BY ST_AsText(g)",
 		"SELECT id FROM p WHERE ST_AsText(g) = 'POINT(1 2)'",
 		"SELECT id FROM p WHERE ST_AsText(g) < 5",
@@ -145,6 +180,19 @@ func TestSpatialForCopy_keptOnTheSource(t *testing.T) {
 		// answer.
 		"SELECT h AS g FROM p ORDER BY ST_X(g)",
 		"SELECT h g FROM p ORDER BY ST_X(g)",
+		"SELECT h AS 'g' FROM p ORDER BY ST_X(g)",
+		"SELECT h 'G' FROM p ORDER BY ST_Distance(g, ST_GeomFromText('POINT(1 2)'))",
+		"SELECT p.h AS'g', k FROM p ORDER BY k, ST_X(g)",
+		// The name of a value anywhere but as a whole ORDER BY item: the
+		// table may have a column of that name.
+		"SELECT id, ST_X(g) AS x FROM p ORDER BY ABS(x)",
+		"SELECT id, ST_X(g) AS x FROM p ORDER BY -x",
+		"SELECT id, ST_X(g) x FROM p ORDER BY `X` + 1",
+		"SELECT id, ST_Distance(g, h) AS `d` FROM p ORDER BY id, ROUND(d)",
+		"SELECT id, ST_Contains(z, g) AS c FROM p ORDER BY 1 - c",
+		"SELECT id, ST_X(g) AS x FROM p WHERE x > 1",
+		"SELECT x, ST_X(g) AS x FROM p ORDER BY x",
+		"SELECT ST_X(g) AS x, ST_Y(g) AS x FROM p ORDER BY x",
 		// Conditions of another form: never timed, or a join the copy would
 		// not make as a spatial one.
 		"SELECT id FROM p WHERE ST_Contains(z, g) = 1",
@@ -153,6 +201,17 @@ func TestSpatialForCopy_keptOnTheSource(t *testing.T) {
 		"SELECT id FROM p WHERE ST_Contains(z, g) IS NULL",
 		"SELECT id FROM p WHERE ST_Contains(z, g) OR id = 1",
 		"SELECT id FROM p WHERE id = 1 OR ST_Contains(z, g)",
+		"SELECT id FROM p WHERE ST_Contains(z, g) AND id = 1 OR k = 2",
+		"SELECT id FROM p WHERE k = 2 OR id = 1 AND ST_Contains(z, g)",
+		"SELECT id FROM p WHERE ST_X(g) > 1 AND k = 1 OR k = 2",
+		"SELECT id FROM p WHERE (ST_Contains(z, g)) AND id = 1 or k = 2",
+		"SELECT id FROM p WHERE ST_Contains(z, g) AND LEFT(n, 1) = 'x' OR k = 2",
+		"SELECT id FROM p WHERE ST_Contains(z, g) AND p.order = 1 OR k = 2",
+		"SELECT id FROM p WHERE ST_Contains(z, g) AND `where` = 1 OR k = 2",
+		"SELECT id FROM p WHERE ST_Contains(z, g) AND (k = 1) XOR k = 2",
+		"SELECT id FROM p WHERE ST_Contains(z, g) AND k = 1 || k = 2",
+		"SELECT z.id FROM z JOIN p ON ST_Contains(z.g, p.g) AND p.k = 1 OR p.k = 2",
+		"SELECT z.id FROM z JOIN p ON p.k = 2 OR p.k = 1 AND ST_Contains(z.g, p.g)",
 		"SELECT id FROM p WHERE id BETWEEN 0 AND ST_Contains(z, g)",
 		"SELECT id FROM p WHERE id BETWEEN brand AND ST_Contains(z, g)",
 		"SELECT id FROM p WHERE id BETWEEN (1) AND ST_Contains(z, g)",

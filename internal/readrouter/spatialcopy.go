@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -69,12 +70,13 @@ func CallsSpatial(stmt string) bool { return spatialCall.MatchString(scan(stmt).
 // extension.
 func NeedsSpatialExtension(text string) bool { return spatialPredicateCall.MatchString(text) }
 
-// VetoSpatialSource and the two after it keep on the source a statement whose
+// VetoSpatialSource and the ones after it keep on the source a statement whose
 // text the copy could answer, for what is only known later: what the source
-// is, whether the extension is here, and the values.
+// is, whether the extension is here, how it came out written, and the values.
 const (
 	VetoSpatialSource    = vetoSpatial + " (the source is not known to be MySQL 8 or later)"
 	VetoSpatialExtension = "ST_Contains, ST_Within and ST_Intersects need DuckDB's spatial extension on the copy, and there is no usable file of it on this server (bintrail doctor says where it is looked for): answered by the source"
+	VetoSpatialForm      = "spatial function the port did not write for the copy"
 	VetoSpatialValue     = "spatial value the copy does not answer as the source does (a SRID other than 0, another shape, a number it prints otherwise, or a point on or beside a side)"
 )
 
@@ -92,10 +94,16 @@ var (
 	// not hold.
 	spatialAlone = regexp.MustCompile(`(?i)\b(?:distinct|distinctrow|group|having|union|intersect|except|over|window)\b`)
 	spatialOrder = regexp.MustCompile(`(?i)\border\b`)
-	// orderPosition is ORDER BY 2.
-	orderPosition = regexp.MustCompile(`(?i)(?:\bby|,)[\s\v]*[0-9]+[\s\v]*(?:$|[,;)]|asc\b|desc\b|limit\b|for\b|into\b)`)
-	andWord       = regexp.MustCompile(`(?i)\band\b`)
-	betweenWord   = regexp.MustCompile(`(?i)\bbetween\b`)
+	// orderPosition is ORDER BY 2, a column of the answer by its place. An item
+	// that only starts with a number (2 + id) reads as one too.
+	orderPosition = regexp.MustCompile(`(?i)(?:\bby|,)[\s\v]*[0-9]`)
+	// orderPositionWritten is one with any number of parentheses and plus
+	// signs before the number. MySQL 8.0.46, 8.4.13 and 9.7.4 drop both and
+	// sort by the second column, where the copy reads +2 as a number and sorts
+	// by nothing. (-2, 2.0, '2', 0x2 and 2+0 are constants to the three.)
+	orderPositionWritten = regexp.MustCompile(`(?i)(?:\bby|,)[\s\v]*[(+][\s\v(+]*[0-9]`)
+	andWord              = regexp.MustCompile(`(?i)\band\b`)
+	betweenWord          = regexp.MustCompile(`(?i)\bbetween\b`)
 )
 
 // wrapSpatial is stmt, MySQL's text, with each spatial call written as the
@@ -110,11 +118,19 @@ func wrapSpatial(stmt string) (string, bool) {
 		return stmt, false
 	}
 	bl, at := sc.blanked, sc.blankedAt
+	if o := spatialOrder.FindStringIndex(bl); o != nil && orderPositionWritten.MatchString(bl[o[0]:]) {
+		return stmt, false
+	}
 	alone := !spatialAlone.MatchString(bl)
 	var b strings.Builder
 	cur := 0
 	var inside [][2]int // the calls' spans
 	var sorted []string // the bare columns a sorted call reads
+	type named struct {
+		name string
+		at   int
+	}
+	var aliases []named // the names given to the values in the select list
 	for {
 		m := spatialCall.FindStringIndex(bl[cur:])
 		if m == nil {
@@ -159,10 +175,17 @@ func wrapSpatial(stmt string) (string, bool) {
 			return stmt, false
 		}
 		call := f.macro + "(" + strings.Join(args, ", ") + ")"
+		alias, aliasAt, selected := "", -1, false
+		if alone && divDepth(bl, s) == 0 {
+			alias, aliasAt, selected = spatialSelectItem(bl, s, i, !f.predicate && !f.number)
+		}
 		switch {
 		case f.predicate && spatialCondition(bl, s, i):
 		case f.number && spatialComparison(bl, s, i):
-		case alone && divDepth(bl, s) == 0 && spatialSelectItem(bl, s, i, !f.predicate && !f.number):
+		case selected:
+			if alias != "" {
+				aliases = append(aliases, named{sameName(alias), aliasAt})
+			}
 			if f.predicate {
 				// MySQL's 0 or 1, where the copy's is true or false.
 				call = "CAST(" + call + " AS INTEGER)"
@@ -184,13 +207,28 @@ func wrapSpatial(stmt string) (string, bool) {
 		inside = append(inside, [2]int{s, i})
 		cur = i
 	}
-	// ORDER BY f(g): MySQL reads g as a column of the answer before one of the
-	// table. Held unless the name is written in spatial calls alone.
-	if len(sorted) > 0 {
+	// Two places where a name is a column of the table or one of the answer:
+	// ORDER BY f(g) beside h AS g, and ORDER BY ABS(x) beside f(g) AS x. In
+	// what was run both sides took the table's column, on MySQL 8.0.46, 8.4.13
+	// and 9.7.4. Held all the same: nothing here knows which tables have a
+	// column of that name. So a sorted call's column is written in spatial
+	// calls alone, with no column named by a string, which the blanked text
+	// does not show; and a value's name is a whole ORDER BY item wherever else
+	// it is written.
+	if len(sorted) > 0 && stringAliased(sc.blankedCopy) {
+		return stmt, false
+	}
+	if len(sorted) > 0 || len(aliases) > 0 {
 		for _, m := range divNameToken.FindAllStringIndex(bl, -1) {
+			if spatialInside(inside, m[0]) || namedByDot(bl, m[0], m[1]-m[0]) {
+				continue
+			}
 			name := sameName(strings.Trim(bl[m[0]:m[1]], "`"))
-			for _, c := range sorted {
-				if name == c && !spatialInside(inside, m[0]) && !namedByDot(bl, m[0], m[1]-m[0]) {
+			if slices.Contains(sorted, name) {
+				return stmt, false
+			}
+			for _, a := range aliases {
+				if name == a.name && m[0] != a.at && !divWholeOrderItem(bl, m[0], m[1]) {
 					return stmt, false
 				}
 			}
@@ -210,39 +248,40 @@ func spatialInside(spans [][2]int, i int) bool {
 }
 
 // spatialSelectItem reports whether bl[s:e] is a whole column of the select
-// list, with or without a name. text: an ST_AsText, which nothing in the
-// ORDER BY may name, by its alias or by its place: MySQL would sort it by its
-// collation.
-func spatialSelectItem(bl string, s, e int, text bool) bool {
+// list, and the name it is given there, with where it is. text: an ST_AsText,
+// which nothing in the ORDER BY may name, by its alias or by its place: MySQL
+// would sort it by its collation.
+func spatialSelectItem(bl string, s, e int, text bool) (alias string, aliasAt int, ok bool) {
 	if clause, _ := divClauseOf(bl, s); clause != "select" {
-		return false
+		return "", -1, false
 	}
 	p := lastNonSpace(bl, s)
 	if w, _ := divWordBefore(bl, p); bl[p] != ',' && !strings.EqualFold(w, "select") {
-		return false
+		return "", -1, false
 	}
-	alias, _, ok := divSelectItemEnd(bl, e)
+	alias, aliasAt, ok = divSelectItemEnd(bl, e)
 	if !ok || !text {
-		return ok
+		return alias, aliasAt, ok
 	}
 	o := spatialOrder.FindStringIndex(bl[e:])
 	if o == nil {
-		return true
+		return alias, aliasAt, true
 	}
 	tail := bl[e+o[0]:]
 	if orderPosition.MatchString(tail) {
-		return false
+		return "", -1, false
 	}
 	for _, name := range divNameToken.FindAllString(tail, -1) {
 		if alias != "" && sameName(strings.Trim(name, "`")) == sameName(alias) {
-			return false
+			return "", -1, false
 		}
 	}
-	return true
+	return alias, aliasAt, true
 }
 
 // spatialCondition reports whether bl[s:e] is a whole condition of a WHERE or
-// an ON, alone or joined to the others with AND, in parentheses or not.
+// an ON, alone or joined to the others with AND, in parentheses or not. Not
+// with an OR beside it at any distance: ST_Contains(a, b) AND x OR y is one.
 func spatialCondition(bl string, s, e int) bool {
 	for {
 		p, n := lastNonSpace(bl, s), firstNonSpace(bl, e)
@@ -268,7 +307,7 @@ func spatialCondition(bl string, s, e int) bool {
 		default:
 			return false
 		}
-		if clause, _ := divClauseOf(bl, s); clause != "where" && clause != "on" {
+		if clause, k := divClauseOf(bl, s); clause != "where" && clause != "on" || spatialOr(bl, k+len(clause)) {
 			return false
 		}
 		if n >= len(bl) || bl[n] == ')' || bl[n] == ';' {
@@ -280,6 +319,41 @@ func spatialCondition(bl string, s, e int) bool {
 		}
 		return false
 	}
+}
+
+// spatialOr reports whether the condition that starts at i, after its WHERE or
+// ON, has an OR outside parentheses. LEFT and RIGHT do not end it: they are
+// functions too, and the JOIN after them does. A || is held by a veto of its
+// own.
+func spatialOr(bl string, i int) bool {
+	for i < len(bl) {
+		switch c := bl[i]; {
+		case c == '`' || c == '"' || c == '\'':
+			i = quoteEnd(bl, i) + 1
+		case c == '(':
+			end, ok := divCloseParen(bl, i)
+			if !ok {
+				return true
+			}
+			i = end
+		case c == ')' || c == ';':
+			return false
+		case wordByte(c):
+			w := divWordAt(bl, i)
+			if !namedByDot(bl, i, len(w)) {
+				switch strings.ToLower(w) {
+				case "or", "xor":
+					return true
+				case "where", "on", "join", "straight_join", "group", "having", "order", "limit", "union", "window":
+					return false
+				}
+			}
+			i += len(w)
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 // spatialComparison reports whether bl[s:e], a call that gives a number, is

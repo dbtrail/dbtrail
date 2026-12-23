@@ -36,6 +36,10 @@ func (r *spatialRouter) Forward(ctx context.Context, stmt string, sink readroute
 		return nil, errors.New("no answer")
 	case "":
 		version = "8.4.13"
+	case "no rows":
+		return sourceRows(sink, []string{"@@version", "@@version_comment"}, nil)
+	case "one column":
+		return sourceRows(sink, []string{"@@version"}, [][]any{{[]byte("8.4.13")}})
 	case "comment":
 		version, comment = "8.4.13", "mariadb.org binary distribution"
 	}
@@ -93,6 +97,8 @@ func TestRouter_spatialOnTheCopy(t *testing.T) {
 		{name: "the same, told by the comment alone", stmt: value, mysql8: true, early: true, ready: true, version: "comment", observed: "mysql/veto", reason: "mariadb.org"},
 		{name: "a proxy, MySQL 5.7 behind", stmt: predicate, mysql8: true, early: true, ready: true, version: "5.7.44-log", observed: "mysql/veto", reason: "5.7.44"},
 		{name: "a source that does not say", stmt: value, mysql8: true, early: true, ready: true, version: "-", observed: "mysql/veto", reason: "its version could not be read"},
+		{name: "a source that answers no rows", stmt: value, mysql8: true, early: true, ready: true, version: "no rows", observed: "mysql/veto", reason: "it answered 0 rows of 2 columns"},
+		{name: "a source that answers one column", stmt: value, mysql8: true, early: true, ready: true, version: "one column", observed: "mysql/veto", reason: "it answered 1 rows of 1 columns"},
 		{name: "a function not on the list", stmt: "SELECT ST_AsText(g), ST_Area(g) FROM t", mysql8: true, early: true, ready: true, observed: "mysql/veto", noPlan: true},
 		{name: "a relaxed veto beside it", stmt: "SELECT ST_X(g), WEEK(d) FROM t", mysql8: true, early: true, ready: true, observed: "mysql/veto", noPlan: true},
 	} {
@@ -128,6 +134,10 @@ func TestRouter_spatialOnTheCopy(t *testing.T) {
 		}
 		if strings.Contains(logs.String(), "level=WARN msg=\"Engine Routing: the copy started an expensive spatial statement") != (c.copyErr != nil) {
 			t.Errorf("%s: a warning is due for the refused value alone:\n%s", c.name, logs.String())
+		}
+		unread := c.version == "-" || c.version == "no rows" || c.version == "one column"
+		if n := strings.Count(logs.String(), "level=WARN msg=\"Engine Routing: the source did not say its version"); (n == 1) != unread || n > 1 {
+			t.Errorf("%s: %d warnings for a version that was not said:\n%s", c.name, n, logs.String())
 		}
 		if c.copyRan == 1 {
 			if !f.gotSess.MySQLSpatial || f.gotSess.HeavyOnCopy || strings.Contains(strings.ToLower(f.gotStmt), " st_") || !strings.Contains(f.gotStmt, "_bintrail_st_") {
@@ -185,6 +195,10 @@ func TestRouter_spatialRefusalIsRemembered(t *testing.T) {
 	if r.asked != 1 {
 		t.Errorf("the source was asked its version %d times on one connection, want 1", r.asked)
 	}
+	// With the statement's shape, and nothing the client wrote in it.
+	if !strings.Contains(logs.String(), `statement="select id from t where st_contains(st_geomfromtext(?), g)"`) || strings.Contains(logs.String(), "POLYGON") {
+		t.Errorf("the warning does not give the statement's shape alone:\n%s", logs.String())
+	}
 	h = connect()
 	run(area, nil, byCopy, 1)
 
@@ -216,6 +230,74 @@ func TestRouter_spatialVersionIsAskedAgain(t *testing.T) {
 	r = &spatialRouter{fakeRouter: heavyPlan(), mysql8: true, version: "11.4.14-MariaDB"}
 	h.BindRouter(r, RouterConfig{MaxCopyAge: time.Minute})
 	run(1, 2)
+	// It said it is not MySQL 8: kept, as a yes is.
+	run(1, 2)
+}
+
+// limitRouter keeps how long each statement forwarded to the source had left.
+type limitRouter struct {
+	*spatialRouter
+	left []time.Duration
+	err  []error
+}
+
+func (r *limitRouter) Forward(ctx context.Context, stmt string, sink readrouter.RowSink) (*mysql.Result, error) {
+	if strings.HasPrefix(stmt, "SELECT id, ST_X") {
+		end, _ := ctx.Deadline()
+		r.left, r.err = append(r.left, time.Until(end)), append(r.err, ctx.Err())
+	}
+	return r.spatialRouter.Forward(ctx, stmt, sink)
+}
+
+// A statement the copy ran and refused for a value has the whole time limit on
+// the source, however much the copy spent of its own, all of it included. One
+// whose client left meanwhile is not sent.
+func TestRouter_spatialRefusalLeavesTheWholeLimit(t *testing.T) {
+	const stmt = "SELECT id, ST_X(g) FROM t"
+	refused := errors.New("Invalid Input Error: " + sqlsandbox.SpatialRefusal + ": a point on a side")
+	for _, c := range []struct {
+		name  string
+		limit time.Duration
+		// spend is what the copy takes before it refuses.
+		spend  time.Duration
+		leaves bool
+		want   string
+	}{
+		{name: "part of it", limit: time.Minute, spend: 1500 * time.Millisecond, want: "mysql/copy_spatial_value"},
+		{name: "all of it", limit: 2 * time.Second, spend: 2500 * time.Millisecond, want: "mysql/copy_spatial_value"},
+		{name: "the client left", limit: time.Minute, leaves: true, want: "refused/cancelled"},
+	} {
+		h := NewHandlerWithConfig(nil, Config{QueryTimeout: c.limit}, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+		conn, leave := context.WithCancel(context.Background())
+		defer leave()
+		h.BindConnContext(conn)
+		f := &spatialCopy{copyAnswer(), true}
+		f.err = refused
+		f.onRun = func() {
+			time.Sleep(c.spend)
+			if c.leaves {
+				leave()
+			}
+		}
+		h.BindFreeSQL(f)
+		r := &limitRouter{spatialRouter: &spatialRouter{fakeRouter: heavyPlan(), mysql8: true}}
+		var observed []string
+		h.BindRouter(r, RouterConfig{MaxCopyAge: time.Minute,
+			Observe: func(side RouteSide, reason RouteReason) { observed = append(observed, string(side)+"/"+string(reason)) }})
+		_, err := h.HandleQuery(stmt)
+		if strings.Join(observed, ",") != c.want || (err != nil) != c.leaves || f.calls != 1 {
+			t.Errorf("%s: %v, err %v, copy ran %d; want %s", c.name, observed, err, f.calls, c.want)
+		}
+		if c.leaves {
+			if len(r.left) != 0 {
+				t.Errorf("%s: sent to the source", c.name)
+			}
+			continue
+		}
+		if len(r.left) != 1 || r.err[0] != nil || r.left[0] < c.limit-time.Second {
+			t.Errorf("%s: the source was given %v (%v) of a limit of %v", c.name, r.left, r.err, c.limit)
+		}
+	}
 }
 
 // A spatial statement that is not written with the macros stays on the
@@ -235,7 +317,18 @@ func TestSpatialCopyText(t *testing.T) {
 			t.Errorf("%s: %q, spatial %v, why %q; want %v", stmt, text, spatial, why, want)
 		}
 	}
-	if _, spatial, why := spatialCopyText("SELECT ST_X(g) FROM t", readrouter.CopyOptions{}); spatial || why == "" {
-		t.Errorf("ST_X with the macros off: spatial %v, why %q; want the source", spatial, why)
+	// Why, as it is: never what the source is, which this does not read.
+	for stmt, c := range map[string]struct {
+		opts readrouter.CopyOptions
+		why  string
+	}{
+		"SELECT ST_X(g) FROM t":                  {readrouter.CopyOptions{}, readrouter.VetoSpatialForm},
+		"SELECT ST_Area(g) FROM t":               {opts, readrouter.VetoOpts("SELECT ST_Area(g) FROM t", opts)},
+		"SELECT /*+ NO_ICP(t) */ ST_X(g) FROM t": {opts, readrouter.VetoOpts("SELECT /*+ NO_ICP(t) */ 1 FROM t", opts)},
+		`SELECT ST_X(g) FROM t WHERE a = 'x\\y'`: {readrouter.CopyOptions{}, readrouter.VetoOpts(`SELECT 1 FROM t WHERE a = 'x\\y'`, opts)},
+	} {
+		if _, spatial, why := spatialCopyText(stmt, c.opts); spatial || why == "" || why != c.why || why == readrouter.VetoSpatialSource {
+			t.Errorf("%s: spatial %v, why %q; want the source, for %q", stmt, spatial, why, c.why)
+		}
 	}
 }

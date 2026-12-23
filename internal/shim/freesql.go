@@ -486,6 +486,9 @@ var errCopyTruncated = errors.New("the copy's result exceeded the port's row or 
 type routeOps struct {
 	// forward runs the statement on the source and observes the decision.
 	forward func(reason RouteReason, detail string) (*mysql.Result, error)
+	// forwardAnew is forward with the whole time limit ahead of it, for a
+	// statement the copy ran and handed back. Set for one sent as text.
+	forwardAnew func(reason RouteReason, detail string) (*mysql.Result, error)
 	// decide asks the source for the plan and applies the policy.
 	decide func() (readrouter.Decision, error)
 	// runCopy runs the statement on the copy; reason is the decision's.
@@ -539,6 +542,13 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		text: !h.buffered,
 		forward: func(reason RouteReason, detail string) (*mysql.Result, error) {
 			return h.forward(ctx, qstr, reason, detail)
+		},
+		forwardAnew: func(reason RouteReason, detail string) (*mysql.Result, error) {
+			// Of the connection's context, as ctx: a client that leaves
+			// still ends it.
+			anew, done := h.queryContext()
+			defer done()
+			return h.forward(anew, qstr, reason, detail)
 		},
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
@@ -1129,6 +1139,17 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		h.routeWarn("busy", "Engine Routing: the copy was busy (every slot taken, and the line for one full or the wait over), an expensive statement forwarded to mysql", err)
 		return ops.forward(reason, detail+err.Error())
 	}
+	if err != nil && h.heavy.spatial && strings.Contains(err.Error(), sqlsandbox.SpatialRefusal) && !errors.Is(ctx.Err(), context.Canceled) {
+		// A row in another SRID, a point on a side of a polygon, ...: known
+		// only by its values, once the copy has run the statement, perhaps
+		// all of it. Not a fault, and not to be paid for again. MySQL gets the
+		// whole time limit, as if the statement had gone to it first, so this
+		// is read before the limit is: the copy may have spent all of it.
+		h.rememberSpatial(spatialFP)
+		h.routeWarn("spatial-value", "Engine Routing: the copy started an expensive spatial statement and met a value it does not answer as MySQL does, so MySQL answered it; "+
+			"statements of the same shape go straight to MySQL for the rest of this connection", err, "statement", spatialFP)
+		return ops.forwardAnew(RouteReasonCopySpatialValue, readrouter.VetoSpatialValue+": "+shortErr(err))
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (err != nil && ctx.Err() != nil) {
 		// The statement ended, in the line or on the copy, before the copy
 		// answered (RouteReasonCancelled). Not a fault of the copy, and not
@@ -1144,15 +1165,6 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		// expensive statement let past AvgVeto: AVG's veto, not a fault of
 		// the copy, and no warning.
 		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoAvgRefused)
-	}
-	if err != nil && h.heavy.spatial && strings.Contains(err.Error(), sqlsandbox.SpatialRefusal) {
-		// A row in another SRID, a point on a side of a polygon, ...: known
-		// only by its values, once the copy has run the statement, perhaps
-		// all of it. Not a fault, and not to be paid for again.
-		h.rememberSpatial(spatialFP)
-		h.routeWarn("spatial-value", "Engine Routing: the copy started an expensive spatial statement and met a value it does not answer as MySQL does, so MySQL answered it; "+
-			"statements of the same shape go straight to MySQL for the rest of this connection", err)
-		return ops.forward(RouteReasonCopySpatialValue, readrouter.VetoSpatialValue+": "+shortErr(err))
 	}
 	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
 		// The copy's division refused a side that is not a whole number or
@@ -1309,8 +1321,8 @@ func refusalDiagnostics(msg string) (*mysql.Result, error) {
 // routeWarn logs a fallback that hides an operational problem (the feature
 // is on, yet the copy never answers) once per key per connection, so a
 // broken copy path is visible without debug logging and without a line per
-// statement.
-func (h *Handler) routeWarn(key, msg string, err error) {
+// statement. attrs are more keys and values for the line.
+func (h *Handler) routeWarn(key, msg string, err error, attrs ...any) {
 	h.mu.Lock()
 	if h.routeWarned == nil {
 		h.routeWarned = map[string]bool{}
@@ -1322,10 +1334,9 @@ func (h *Handler) routeWarn(key, msg string, err error) {
 		return
 	}
 	if err != nil {
-		h.logger.Warn(msg, "err", err, "note", "logged once per connection")
-		return
+		attrs = append(attrs, "err", err)
 	}
-	h.logger.Warn(msg, "note", "logged once per connection")
+	h.logger.Warn(msg, append(attrs, "note", "logged once per connection")...)
 }
 
 // forward sends the statement to MySQL and hands its result back as is. A

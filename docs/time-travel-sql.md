@@ -4057,11 +4057,12 @@ declares an SRID or holds several. So is one that meets:
   of the polygon's width (or than 0.0000001); a coordinate past 25,000,000.
 
 One such value is enough to send the whole statement to MySQL, and the copy
-finds it only by running the statement. That time counts against the
-statement's time limit, and is spent once: from then on, a statement that
-differs from it at most in the numbers and texts written in it goes straight to
-MySQL until the client connects again. The log gives the reason once per
-connection, and both are counted as `copy_spatial_value`.
+finds it only by running the statement. MySQL then has the whole time limit of
+the port ahead of it, so that statement can take almost twice the limit in all.
+It happens once: from then on, a statement that differs from it at most in the
+numbers and texts written in it goes straight to MySQL until the client connects
+again. The log gives the reason and the statement, without its numbers and
+texts, once per connection, and both are counted as `copy_spatial_value`.
 
 A statement MySQL fails with an error can get an answer from the copy, when
 another condition leaves out the row that fails: with a line in row 7,
@@ -4070,12 +4071,16 @@ conditions in that order, and the copy may read `id` first.
 
 MySQL also answers, without trying the copy: any other spatial function, alone
 or inside one of these; `ST_GeomFromText` with an SRID; a predicate written
-`= 1`, under `NOT` or joined with `OR`; a value inside another expression or an
-aggregate, or beside `DISTINCT`, `GROUP BY`, `HAVING`, `UNION` or a window; one
-in the select list of a subquery or a `WITH`; `ST_AsText` sorted or compared; a
-prepared statement; and everything spatial on MariaDB or on MySQL 5.7. The port
-asks the server for its version, so a proxy in front of one is not taken for
-MySQL 8 by the version the proxy announces.
+`= 1` or under `NOT`; one of these calls in a condition with an `OR` outside
+parentheses (`ST_Contains(a, b) AND x OR y`; with `AND (x OR y)` the copy can
+answer); a value inside another expression or an aggregate, or beside
+`DISTINCT`, `GROUP BY`, `HAVING`, `UNION` or a window; one in the select list of
+a subquery or a `WITH`; `ST_AsText` sorted or compared; a sort by a column's
+place written in parentheses or with a sign (`ORDER BY (2)`, `ORDER BY +2`); a
+value whose name is used in an expression or a `WHERE` (`ST_X(g) AS x` with
+`ORDER BY ABS(x)`); a prepared statement; and everything spatial on MariaDB or
+on MySQL 5.7. The port asks the server for its version, so a proxy in front of
+one is not taken for MySQL 8 by the version the proxy announces.
 
 The predicates run on DuckDB's `spatial` extension
 ([where it is looked for](rotation-and-status.md)). Without it they are MySQL's,
