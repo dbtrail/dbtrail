@@ -143,7 +143,8 @@ const narrowMemoSize = 256
 // from the copy held what utf8mb3 results cannot carry, on this
 // connection's session as it was read: kept on the routeSession, so a
 // session read again (after a SET NAMES, a SET of any kind, a change the
-// source reported) starts with none. Under the connection's lock.
+// source reported) starts with none. Under the connection's lock. The spatial
+// refusals of a connection are kept in one of their own (spatial.go).
 type narrowMemo struct {
 	seen  map[string]bool
 	order []string

@@ -1065,7 +1065,7 @@ func writeExtensions(w io.Writer, exts []duckdbext.Result) {
 	for _, e := range exts {
 		fmt.Fprintf(w, "  %s: %s\n", e.Name, e.Summary())
 	}
-	fmt.Fprintln(w, "  The console's SQL page and the MCP sql tool load spatial for a statement that calls one of its ST_ functions.")
+	fmt.Fprintln(w, "  The console's SQL page and the MCP sql tool load spatial for a statement that calls one of its ST_ functions, and the MySQL port for ST_Contains, ST_Within and ST_Intersects.")
 }
 
 // writeBaselinesUnavailable renders a visible Baselines block when the

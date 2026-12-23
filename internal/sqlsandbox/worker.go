@@ -460,6 +460,17 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 				}
 			}
 		}
+		// And the spatial calls the routing port writes as macros (#3711).
+		if job.MySQLSpatial {
+			if _, err := conn.ExecContext(ctx, spatialMacros); err != nil {
+				return sessionErr("define the spatial functions: %v", err)
+			}
+			if wantsSpatial(job, stmt) && spatialNote == "" {
+				if _, err := conn.ExecContext(ctx, spatialPredicateMacros); err != nil {
+					return sessionErr("define the spatial predicates: %v", err)
+				}
+			}
+		}
 		// And DATE_ADD, and d + INTERVAL n unit (#2800).
 		if _, err := conn.ExecContext(ctx, dateAddMacro); err != nil {
 			return sessionErr("define DATE_ADD: %v", err)

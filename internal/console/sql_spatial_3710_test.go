@@ -30,9 +30,16 @@ func TestSQLSpatial(t *testing.T) {
 	if got := s.sqlSpatial(sqlsandbox.Session{TimeZone: "Etc/GMT-3", SelectLimit: 10}); got.File != file {
 		t.Errorf("a session with a zone and a limit is still the copy's dialect: %+v", got)
 	}
+	if got := s.sqlSpatial(sqlsandbox.Session{MySQLClock: true, MySQLText: true, StrictStar: true, MySQLSpatial: true}); got.File != file {
+		t.Errorf("a routed statement whose spatial calls are the copy's macros (#3711): %+v", got)
+	}
+	if why := (&SQLOnCopy{s: s}).SpatialUnready(); why != "" {
+		t.Errorf("SpatialUnready with the file found: %q", why)
+	}
 	calls = 0
 	for name, sess := range map[string]sqlsandbox.Session{
 		"the MySQL port":      {MySQLClock: true, MySQLText: true},
+		"the port, routed":    {MySQLClock: true, MySQLText: true, StrictStar: true},
 		"a PostgreSQL source": {PostgresRules: true},
 	} {
 		if got := s.sqlSpatial(sess); got != (sqlsandbox.SpatialExtension{}) {
@@ -48,6 +55,9 @@ func TestSQLSpatial(t *testing.T) {
 		got := s.sqlSpatial(sqlsandbox.Session{})
 		if got.File != "" || got.Unavailable != r.Summary() || got.Unavailable == "" {
 			t.Errorf("%s: %+v, want the reason doctor prints (%q)", r.State, got, r.Summary())
+		}
+		if why := (&SQLOnCopy{s: s}).SpatialUnready(); why != r.Summary() {
+			t.Errorf("%s: SpatialUnready = %q, want what doctor prints (%q)", r.State, why, r.Summary())
 		}
 	}
 

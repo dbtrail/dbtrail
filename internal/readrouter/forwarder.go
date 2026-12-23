@@ -527,6 +527,36 @@ func ExplainVersionDefaultsToTwo(version string) bool {
 	return err == nil && n >= 9
 }
 
+// SpatialSource reports whether the source is a MySQL of version 8 or later,
+// the only one whose spatial functions the copy's macros were compared with
+// (#3711), by what it greeted with; known is false before there is a
+// connection to it, or when its greeting does not parse. A proxy greets with a
+// version of its own, so a true here is not the last word: the port asks the
+// server itself (SpatialVersion) before the copy answers.
+func (f *Forwarder) SpatialSource() (mysql8, known bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.conn == nil {
+		return false, false
+	}
+	return spatialSource(f.conn.GetServerVersion())
+}
+
+// SpatialVersion is SpatialSource's reading of a version the source gave.
+func SpatialVersion(version string) bool {
+	mysql8, _ := spatialSource(version)
+	return mysql8
+}
+
+func spatialSource(version string) (mysql8, known bool) {
+	major, _, _ := strings.Cut(version, ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return false, false
+	}
+	return n >= 8 && !strings.Contains(strings.ToLower(version), "mariadb"), true
+}
+
 // lose records that the upstream connection is gone, closes it, and makes
 // every later statement fail with CodeUpstreamLost naming the cause. It is
 // called by the goroutine that runs the connection's statements, never by

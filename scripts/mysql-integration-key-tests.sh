@@ -51,6 +51,10 @@ grep -q -- '--- PASS: TestIntegrationFlashbackRoutedUnchangedRealCapture_2085 ' 
   || { echo "FATAL: read routing by table over a real capture did not run: is the GTID source in the shard that runs it? (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationFlashbackCaptureWatermark_realGTIDSets_2085 ' "$log" \
   || { echo "FATAL: the capture watermark test over real GTID sets did not run (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestIntegrationSpatialOnCopyAnswersAsMySQL ' "$log" \
+  || { echo "FATAL: the copy's spatial answers were not compared with MySQL's (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestIntegrationSpatialStaysOnMySQL ' "$log" \
+  || { echo "FATAL: the spatial statements the copy must not answer were not run against MySQL (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationSQLCompareGeneratedNames ' "$log" \
   || { echo "FATAL: read-routing generated-column names test did not run (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationFlashbackRoutedSessionFunction_2127 ' "$log" \
