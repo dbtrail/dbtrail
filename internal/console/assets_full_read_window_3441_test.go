@@ -123,3 +123,28 @@ func TestNewTablesNote_heldByTheWindow_3441(t *testing.T) {
 		t.Fatalf("note = %q\nwant it to contain %q", got.Text, want)
 	}
 }
+
+// The new tables an early update found (#3750) are said as waiting for the
+// next scheduled run, not as something to fix.
+func TestNewTablesNote_earlyUpdate_3750(t *testing.T) {
+	st := BaselineStatus{State: "succeeded", Published: true, Tables: 1, NewTables: []string{"demo.devices"},
+		NewTablesSnapshot: "2026-10-01T09:05:00Z", NewTablesAction: NewTablesActionNotPossible,
+		NewTablesActionReason: EarlyUpdateNewTablesReason}
+	snap := map[string]any{"time": time.Date(2026, 10, 1, 9, 5, 0, 0, time.UTC).Format(consoleTSFormat), "tables": []string{"demo.kept"}}
+	arg, _ := json.Marshal(map[string]any{"run": st, "snap": snap})
+	js := readAsset(t, "app.js")
+	script := "const READ_DB_CONFIRM = 'confirm';\n" + functionBody(t, js, "function utcLabel(") + "\n" + functionBody(t, js, "function newTablesNote(") + "\n" +
+		"const c = " + string(arg) + ";\nprocess.stdout.write(JSON.stringify(newTablesNote(c.run, c.snap)));\n"
+	var got struct {
+		Text string `json:"text"`
+	}
+	raw := runNodeNewTables(t, script)
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("parse: %v\n%s", err, raw)
+	}
+	t.Logf("%s", got.Text)
+	want := "This update was started between scheduled runs for a change of a table's columns, so it took no full snapshot. The next scheduled run takes one that includes it. To include it sooner, read the database now."
+	if !strings.Contains(got.Text, want) || strings.Contains(got.Text, "Fix it") {
+		t.Fatalf("note = %q\nwant it to contain %q", got.Text, want)
+	}
+}

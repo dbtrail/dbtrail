@@ -53,6 +53,9 @@ func newScheduleFixture(t *testing.T, fullBackups bool) (*backupScheduler, *cons
 	// (#2659) instead of running the scheduled update. Off by default; the
 	// cut-over's own tests turn it back on.
 	b.window = nil
+	// Off as well: these tests are about what a slot does, and several
+	// leave a server with millions of changes indexed since its last update.
+	b.earlyChanges, b.earlyChangesPG = 0, 0
 	return b, reg, sup
 }
 

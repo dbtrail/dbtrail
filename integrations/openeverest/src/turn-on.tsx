@@ -17,7 +17,7 @@ import { CopyBox } from './history-view';
 
 const pre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
 
-const CheckList = ({ checks }: { checks: FailedCheck[] }) => (
+export const CheckList = ({ checks }: { checks: FailedCheck[] }) => (
   <>
     {checks.map((c, i) => (
       <Box key={`${i} ${c.name}`} sx={{ pl: 2 }}>

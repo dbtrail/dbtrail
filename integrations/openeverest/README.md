@@ -340,6 +340,62 @@ It works in two steps. The first reads the database and DBTrail and shows the
 plan: the account, the SQL, and why. The second runs it, and only if nothing
 in the plan changed since it was read.
 
+In the tab it is the section **DBTrail's own login**, under the DBTrail card,
+on a database DBTrail already has:
+
+- The section says which account DBTrail connects with now. That comes from
+  the status (`dbtrail.source_user` in `GET /api/status`, which the plugin
+  takes from DBTrail's list of servers), so it follows the status as the tab
+  reads it again every 30 seconds. When the status could not be read again,
+  the line is not shown: the tab keeps the older status with a warning, and
+  the account in it may be the one from before a click. Opening the tab reads
+  no plan and logs in to no database.
+- **Show what it would do** reads the plan and shows it: the login it would
+  create or replace, the SQL with the password left out (with a Copy button),
+  and the plugin's notes. Nothing is changed by it. This is the only time the
+  plugin logs in to the database before a confirmation. A user who may not
+  update the database, or a database behind ProxySQL or MySQL Router, reads
+  the plugin's reason here instead of a plan.
+- **Confirm and create the login** (or **replace**) sends the hash of the plan
+  on screen. A plan that only has SQL to run by hand, that is already done or
+  that the plugin refuses has no such button.
+- When the plugin refuses the click (the plan changed, another click is
+  running, the database or DBTrail said no), the tab shows its answer, reads
+  the plan again and shows it again. Only a new confirmation runs it.
+- Some of the plugin's answers cannot say how the click ended:
+  - DBTrail's answer did not arrive, or does not say how it ended.
+  - What answered was not DBTrail: a proxy, a service mesh or another server,
+    with none of DBTrail's own words.
+  - DBTrail was busy with an earlier change of this login, or one ended a
+    moment ago without DBTrail's answer.
+  - MySQL refused a statement partway, so the account may exist without every
+    grant.
+  - The database dropped the session while the account was written.
+
+  The plugin marks those with `"outcome_unknown": true` next to `error`, and
+  the tab reads the field, never the words. It keeps the answer on screen as
+  a warning, reads no plan and offers nothing to confirm until
+  **Show what it would do** is pressed again.
+- How the last click ended stays on screen until another click ends, under
+  the line "Result of the click at" with the time it was pressed (the
+  browser's local time), because the account line and the plan above and
+  below it keep changing. **Dismiss this result** takes it away; the tab
+  never does by itself.
+- While it runs the button is disabled and the tab says it can take up to two
+  minutes. The tab waits 120 seconds for the answer, longer than the plugin's
+  100. The result of a click shows on the tab of its own database only:
+  opening another database before it ends loses it, and the account line says
+  how it ended on the way back.
+- How a click ended (its result, or the plugin's refusal) stays on screen
+  until another click ends.
+- The result is the plugin's own text. It is shown as success only when
+  DBTrail answers that it uses the new login, that its capture runs, and
+  nothing else came with it; DBTrail's failed checks and warnings are listed
+  under it.
+- When no answer arrives, the tab says the result is not known and asks to
+  wait a minute for the account line to say which login DBTrail uses. It does
+  not send the click again.
+
 - **The account DBTrail uses now is never changed.** The new one is named
   after the instance (`dbtrail_<instance>`, cut to 32 characters on MySQL and
   63 on PostgreSQL) and is marked as the plugin's: on MySQL 8.0.21 and later

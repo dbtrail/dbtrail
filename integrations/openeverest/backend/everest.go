@@ -43,6 +43,11 @@ type statusError struct {
 	upstream int
 	code     string
 	jsonBody bool
+	// unknown: the plugin cannot say what this answer left behind, in the
+	// database or in DBTrail (the own-login button). The answer carries it
+	// as "outcome_unknown", so the tab does not offer the same plan again
+	// beside it.
+	unknown bool
 }
 
 func (e *statusError) Error() string { return e.message }
