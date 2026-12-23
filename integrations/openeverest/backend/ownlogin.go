@@ -639,11 +639,10 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 	}
 	account := ownAccountName(ref.name, t.family)
 	if want != "" {
-		if !s.turnOns.beginFor(ref, clickOwnLogin) {
-			// Held: an earlier change of login ended without DBTrail's
-			// answer, so which login DBTrail uses is not known.
-			text, held := s.turnOns.busy(ref)
-			return ownLoginPlan{}, none, &statusError{status: http.StatusConflict, message: text, unknown: held}
+		// Held: an earlier change of login ended without DBTrail's answer,
+		// so which login DBTrail uses is not known.
+		if refusal, held := s.turnOns.take(ref, clickOwnLogin); refusal != "" {
+			return ownLoginPlan{}, none, &statusError{status: http.StatusConflict, message: refusal, unknown: held}
 		}
 		defer s.turnOns.end(ref)
 	}

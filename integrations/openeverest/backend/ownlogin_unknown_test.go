@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -235,5 +236,150 @@ func TestStatusSourceUserAmbiguous(t *testing.T) {
 	_, st, body := h.status(t, instanceQuery, "tok")
 	if !st.DBTrail.Ambiguous || st.DBTrail.SourceUser != "" || strings.Contains(body, "source_user") {
 		t.Errorf("%s", body)
+	}
+}
+
+// begin and beginFor take ref as a click would, for the tests that only
+// need to know whether it was free.
+func (t *turnOns) begin(ref instanceRef) bool { return t.beginFor(ref, clickTurnOn) }
+
+func (t *turnOns) beginFor(ref instanceRef, button string) bool {
+	refusal, _ := t.take(ref, button)
+	return refusal == ""
+}
+
+// take answers the refusal and whether it is a hold from one look at ref.
+func TestTakeSaysWhyItRefused(t *testing.T) {
+	const turningOn, creating = "DBTrail is already being turned on for this database", "a login of DBTrail's own is being created for this database"
+	for _, button := range []string{clickTurnOn, clickOwnLogin} {
+		var ts turnOns
+		if refusal, held := ts.take(ownRef, button); refusal != "" || held {
+			t.Fatalf("%s: a free instance refused: %q %t", button, refusal, held)
+		}
+		want := turningOn
+		if button == clickOwnLogin {
+			want = creating
+		}
+		for _, next := range []string{clickTurnOn, clickOwnLogin} {
+			if refusal, held := ts.take(ownRef, next); !strings.HasPrefix(refusal, want) || held {
+				t.Errorf("%s while %s runs: %q, held %t", next, button, refusal, held)
+			}
+		}
+		// It ended with nothing unknown: free again, and no word of a hold.
+		ts.end(ownRef)
+		if refusal, held := ts.take(ownRef, button); refusal != "" || held {
+			t.Errorf("%s after a click that ended: %q %t", button, refusal, held)
+		}
+		// It ended without DBTrail's answer: held, and said so.
+		ts.hold(ownRef, time.Minute)
+		ts.end(ownRef)
+		for _, next := range []string{clickTurnOn, clickOwnLogin} {
+			if refusal, held := ts.take(ownRef, next); refusal != heldText || !held {
+				t.Errorf("%s while held: %q, held %t", next, refusal, held)
+			}
+		}
+		// A click that still runs is what is said, hold or not.
+		ts.hold(ownRef, 0)
+		ts.take(ownRef, button)
+		ts.hold(ownRef, time.Minute)
+		if refusal, held := ts.take(ownRef, button); !strings.HasPrefix(refusal, want) || held {
+			t.Errorf("%s running and held: %q, held %t", button, refusal, held)
+		}
+		// Another instance is not in the way.
+		other := ownRef
+		other.name = "other"
+		if refusal, _ := ts.take(other, button); refusal != "" {
+			t.Errorf("another instance: %q", refusal)
+		}
+	}
+}
+
+// A click that ends cleanly while another is being refused: the refusal is
+// about the click that was running, never the words or the mark of a hold
+// that no one set.
+func TestTakeNeverInventsAHold(t *testing.T) {
+	var ts turnOns
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if refusal, _ := ts.take(ownRef, clickOwnLogin); refusal == "" {
+				ts.end(ownRef)
+			}
+		}
+	}()
+	for range 200000 {
+		refusal, held := ts.take(ownRef, clickOwnLogin)
+		if refusal == "" {
+			ts.end(ownRef)
+			continue
+		}
+		if held || refusal == heldText {
+			close(stop)
+			<-done
+			t.Fatalf("no hold was set, and the refusal says one: %q, held %t", refusal, held)
+		}
+	}
+	close(stop)
+	<-done
+}
+
+// The same through the handler: a click refused because another runs
+// answers that one's words without the mark, whenever the other ends.
+func TestOwnLoginRefusedByARunningClickIsNeverAHold(t *testing.T) {
+	h, _, _ := ownHarness(t, "percona-xtradb-cluster")
+	_, p, _ := h.ownPlan(t)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if h.srv.turnOns.beginFor(ownRef, clickOwnLogin) {
+				h.srv.turnOns.end(ownRef)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	refused := 0
+	for range 300 {
+		_, _, body := h.ownApply(t, `{"plan":"not `+p.Hash+`"}`)
+		if strings.Contains(body, "is being created for this database") {
+			refused++
+		}
+		if has, _ := marked(t, body); has || strings.Contains(body, "ended a moment ago") {
+			t.Fatalf("no hold was set: %s", body)
+		}
+	}
+	t.Logf("%d of 300 clicks were refused by the running one", refused)
+}
+
+// wrapStatus keeps everything of the error but its words.
+func TestWrapStatusKeepsTheMark(t *testing.T) {
+	in := &statusError{status: http.StatusBadGateway, message: "it broke.", upstream: 500, code: "c", jsonBody: true, unknown: true}
+	var out *statusError
+	if !errors.As(wrapStatus(in, "Before: ", ". After."), &out) {
+		t.Fatal("not a statusError")
+	}
+	if want := (statusError{status: http.StatusBadGateway, message: "Before: it broke. After.", upstream: 500, code: "c", jsonBody: true, unknown: true}); *out != want {
+		t.Errorf("%+v", *out)
+	}
+	in.unknown = false
+	if errors.As(wrapStatus(in, "", ""), &out); out.unknown {
+		t.Error("a mark from nowhere")
+	}
+	plain := errors.New("plain")
+	if got := wrapStatus(plain, "a", "b"); got != plain {
+		t.Errorf("%v", got)
 	}
 }

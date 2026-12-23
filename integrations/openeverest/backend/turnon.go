@@ -146,43 +146,31 @@ const (
 	clickOwnLogin = "own login"
 )
 
-// begin is beginFor of Turn on DBTrail.
-func (t *turnOns) begin(ref instanceRef) bool { return t.beginFor(ref, clickTurnOn) }
-
-// beginFor takes ref for a click of button, false when it is taken.
-func (t *turnOns) beginFor(ref instanceRef, button string) bool {
+// take takes ref for a click of button. When ref is taken it changes
+// nothing and returns the refusal to answer with, and held: the refusal is
+// the hold of a click that ended without DBTrail's answer, so which login
+// DBTrail uses is not known. Both are read under the lock that refused, so
+// they are about the click that was in the way, not about what came after
+// it.
+func (t *turnOns) take(ref instanceRef, button string) (refusal string, held bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.running[ref] != "" || time.Now().Before(t.held[ref]) {
-		return false
+	switch t.running[ref] {
+	case "":
+	case clickOwnLogin:
+		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses", false
+	default:
+		return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded", false
+	}
+	if time.Now().Before(t.held[ref]) {
+		return heldText, true
 	}
 	delete(t.held, ref)
 	if t.running == nil {
 		t.running = map[instanceRef]string{}
 	}
 	t.running[ref] = button
-	return true
-}
-
-// busyText is the refusal of a click while ref is taken.
-func (t *turnOns) busyText(ref instanceRef) string {
-	text, _ := t.busy(ref)
-	return text
-}
-
-// busy is busyText, and whether the refusal is the hold of a click that
-// ended without DBTrail's answer: which login DBTrail uses is then not
-// known.
-func (t *turnOns) busy(ref instanceRef) (text string, held bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	switch t.running[ref] {
-	case "":
-		return heldText, true
-	case clickOwnLogin:
-		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses", false
-	}
-	return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded", false
+	return "", false
 }
 
 func (t *turnOns) end(ref instanceRef) {
@@ -706,8 +694,8 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 	in, provider, family, conn := t.in, t.provider, t.family, t.conn
 	// Only a user who may turn it on gets this far, so no
 	// one else can hold an instance's turn.
-	if !s.turnOns.begin(ref) {
-		return fail(http.StatusConflict, "%s", s.turnOns.busyText(ref))
+	if refusal, _ := s.turnOns.take(ref, clickTurnOn); refusal != "" {
+		return fail(http.StatusConflict, "%s", refusal)
 	}
 	defer s.turnOns.end(ref)
 
@@ -933,14 +921,14 @@ func (s *server) findSavedIn(servers []dbtrailServer, ref instanceRef, provider,
 }
 
 // wrapStatus puts before and after around the message of a *statusError and
-// keeps its status.
+// keeps the rest of it: its status, what DBTrail answered, and its mark.
 func wrapStatus(err error, before, after string) error {
 	var se *statusError
 	if !errors.As(err, &se) {
 		return err
 	}
 	return &statusError{status: se.status, message: before + strings.TrimSuffix(se.message, ".") + after,
-		upstream: se.upstream, code: se.code, jsonBody: se.jsonBody}
+		upstream: se.upstream, code: se.code, jsonBody: se.jsonBody, unknown: se.unknown}
 }
 
 // clickBudgetKey carries the time a click is given, for the words of a

@@ -353,7 +353,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
             status={status}
             action={<TurnOn status={status} click={click} reading={query.isFetching} />}
           />
-          <OwnLogin login={ownLogin} account={ownLoginAccountText(query.data)} />
+          <OwnLogin login={ownLogin} account={ownLoginAccountText(query.data, query.isError)} />
         </Stack>
       ) : (
         <HistoryView

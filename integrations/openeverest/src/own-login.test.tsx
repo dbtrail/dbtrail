@@ -9,7 +9,9 @@ import {
   OWN_LOGIN_APPLY_TIMEOUT_MS,
   OWN_LOGIN_PLAN_TIMEOUT_MS,
   ownLoginAccountText,
+  ownLoginClickTimeText,
   ownLoginDeniedText,
+  ownLoginDismissLabel,
   OwnLoginError,
   ownLoginIntroText,
   ownLoginLostText,
@@ -85,7 +87,8 @@ const answer = (r: Reply): Response | Promise<Response> => (typeof r === 'functi
 // one from then on), the plans in order and the clicks in order.
 interface Scripted {
   status?: StatusResponse;
-  statuses?: StatusResponse[];
+  // 'fail' is a read of the status the plugin answers with an error.
+  statuses?: (StatusResponse | 'fail')[];
   plans?: Reply[];
   applies?: Reply[];
 }
@@ -109,7 +112,8 @@ const open = async (o: Scripted & { db2?: Scripted }) => {
     if (!s) return json(404, { error: `not in this test: ${path}` });
     if (path.startsWith('/api/status')) {
       const statuses = s.statuses ?? [s.status ?? recorded()];
-      return json(200, statuses[Math.min(n.statuses++, statuses.length - 1)]);
+      const status = statuses[Math.min(n.statuses++, statuses.length - 1)];
+      return status === 'fail' ? json(500, { error: 'the status broke' }) : json(200, status);
     }
     const plans = s.plans ?? [];
     const applies = s.applies ?? [];
@@ -1252,5 +1256,202 @@ describe('the requests', () => {
     // A plan is no click: the mark means nothing on it.
     const plan = await getOwnLoginPlan(answers({ error: 'no', outcome_unknown: true }), ref).then(() => undefined, (e: OwnLoginError) => e);
     expect([plan?.message, plan?.uncertain]).toEqual(['no', false]);
+  });
+});
+
+describe('a status that could not be read again', () => {
+  const OLD = 'The state could not be read again, so what is below may be old';
+
+  it('the account line is not shown from an older status, and comes back with the next one that is read', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const t = await open({ statuses: [recorded(), 'fail', recorded('mysql', 'running', 'dbtrail_db')] });
+      expect(t.text()).toContain(`${AS} root.`);
+      expect(t.text()).not.toContain(OLD);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      await settle();
+      // The rest of the tab keeps the older status, with its warning. The
+      // account is not said from it.
+      expect(t.text()).toContain(OLD);
+      expect(t.text()).toContain("DBTrail's own login");
+      expect(t.button(SHOW)).toBeTruthy();
+      expect(t.text()).not.toContain(AS);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      await settle();
+      expect(t.text()).not.toContain(OLD);
+      expect(t.text()).toContain(`${AS} dbtrail_db.`);
+      expect(t.text()).not.toContain(`${AS} root.`);
+      expect(t.calls.filter((c) => c.path.startsWith('/api/status')).length).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the text of the line: nothing when the status is stale, whatever it says', () => {
+    expect(ownLoginAccountText(recorded())).toBe(`${AS} root.`);
+    expect(ownLoginAccountText(recorded(), false)).toBe(`${AS} root.`);
+    expect(ownLoginAccountText(recorded(), true)).toBe('');
+    expect(ownLoginAccountText(undefined, true)).toBe('');
+  });
+});
+
+describe('which click the kept answer is about', () => {
+  const PREFIX = 'Result of the click at ';
+  // Two times with different minutes, in the browser's own time zone.
+  const pressed = new Date(2026, 11, 22, 14, 5, 40).getTime();
+  const answered = new Date(2026, 11, 22, 14, 7, 10).getTime();
+
+  it('the time is the local hour and minute, with nothing else', () => {
+    const text = ownLoginClickTimeText(pressed);
+    expect(text.startsWith(PREFIX)).toBe(true);
+    const time = text.slice(PREFIX.length);
+    expect(time).toBe(new Date(pressed).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    expect(time).toMatch(/^(02|14)[:.]05/);
+    expect(time).not.toContain('40');
+    expect(ownLoginClickTimeText(answered)).not.toBe(text);
+    console.log(`click time: ${text}`);
+  });
+
+  it('nothing says a time, and nothing is there to dismiss, before a click ends', async () => {
+    const pending = held(fx.mysqlApplied);
+    const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [pending.reply] });
+    expect(t.text()).not.toContain(PREFIX);
+    expect(t.button(ownLoginDismissLabel)).toBeUndefined();
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.text()).not.toContain(PREFIX);
+    expect(t.button(ownLoginDismissLabel)).toBeUndefined();
+    await act(async () => pending.release());
+    await settle();
+    expect(t.text()).toContain(PREFIX);
+    expect(t.button(ownLoginDismissLabel)).toBeTruthy();
+  });
+
+  it.each([
+    ['an answer that is not known', () => refuse(fx.maybeDone), 'Warning', fx.maybeDone.error],
+    ['an answer that did not arrive', () => (): Response => { throw new Error('the network broke'); }, 'Warning', ownLoginLostText],
+    ['a refusal', () => refuse(fx.busy), 'Warning', fx.busy.error],
+    ['a result', () => ok(fx.mysqlApplied), 'Success', fx.mysqlApplied.message],
+  ] as const)('%s says when its click was pressed, not when it ended', async (_name, reply, severity, words) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const now = vi.spyOn(Date, 'now');
+    const answerIt = reply();
+    const t = await open({
+      plans: [ok(fx.mysqlCreate)],
+      applies: [
+        async () => {
+          now.mockReturnValue(answered);
+          return answer(answerIt);
+        },
+      ],
+    });
+    await t.click(SHOW);
+    now.mockReturnValue(pressed);
+    await t.click(CREATE);
+    expect(t.alert(severity)).toEqual([words]);
+    expect(t.text()).toContain(ownLoginClickTimeText(pressed));
+    expect(t.text()).not.toContain(ownLoginClickTimeText(answered));
+    expect(t.text().split(PREFIX).length).toBe(2);
+  });
+
+  it('the answer that is not known stays, with its time, while the status moves on and a plan is read: only the person puts it away', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.spyOn(Date, 'now').mockReturnValue(pressed);
+      const t = await open({
+        statuses: [fx.mysqlStatus, fx.mysqlStatus, fx.mysqlStatusOwn],
+        plans: [ok(fx.mysqlCreate), ok(fx.mysqlAlready)],
+        applies: [refuse(fx.maybeDone)],
+      });
+      await t.click(SHOW);
+      await t.click(CREATE);
+      expect(t.alert('Warning')).toEqual([fx.maybeDone.error]);
+      // The status moves on to the new account, and the plan now says it is
+      // already done: the kept answer is still there, and says of when it is.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      await settle();
+      expect(t.text()).toContain(`${AS} ${fx.mysqlApplied.account}.`);
+      await t.click(SHOW);
+      expect(t.text()).toContain(ownLoginPlanText(fx.mysqlAlready));
+      expect(t.confirmButtons()).toEqual([]);
+      expect(t.alert('Warning')).toEqual([fx.maybeDone.error]);
+      expect(t.text()).toContain(ownLoginClickTimeText(pressed));
+
+      const before = t.calls.length;
+      await t.click(ownLoginDismissLabel);
+      expect(t.alert('Warning')).toEqual([]);
+      expect(t.text()).not.toContain(PREFIX);
+      expect(t.button(ownLoginDismissLabel)).toBeUndefined();
+      // Putting it away asks the plugin nothing and leaves the rest as it was.
+      expect(t.calls.length).toBe(before);
+      expect(t.text()).toContain(ownLoginPlanText(fx.mysqlAlready));
+      expect(t.text()).toContain(`${AS} ${fx.mysqlApplied.account}.`);
+      expect(t.posts().length).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a result is put away the same way', async () => {
+    const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [ok(fx.mysqlApplied)] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.alert('Success')).toEqual([fx.mysqlApplied.message]);
+    await t.click(ownLoginDismissLabel);
+    expect(t.alert('Success')).toEqual([]);
+    expect(t.text()).not.toContain(PREFIX);
+    expect(t.button(ownLoginDismissLabel)).toBeUndefined();
+    expect(t.button(SHOW)).toBeTruthy();
+  });
+});
+
+describe('why a request got no answer', () => {
+  const ref = { k8sCluster: 'main', namespace: 'ns', instance: 'db' };
+
+  it('goes to the console with its cause, and the words on screen stay the same', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const cause = new TypeError('Failed to fetch');
+    const broken = async (): Promise<Response> => {
+      throw cause;
+    };
+    const plan = await getOwnLoginPlan(broken, ref).then(() => undefined, (e: OwnLoginError) => e);
+    expect(plan?.message).toBe(ownLoginPlanNoAnswerText);
+    expect(logged.mock.calls).toEqual([["DBTrail's own login: the request for the plan got no answer.", cause]]);
+    logged.mockClear();
+    const click = await applyOwnLogin(broken, ref, 'the-hash-of-the-plan').then(() => undefined, (e: OwnLoginError) => e);
+    expect([click?.message, click?.lost]).toEqual([ownLoginLostText, true]);
+    expect(logged.mock.calls).toEqual([["DBTrail's own login: the click got no answer.", cause]]);
+    // Neither line carries what was sent.
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('the-hash-of-the-plan');
+  });
+
+  it('an answer of the plugin, refusal or not, logs nothing', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const answers = (status: number, body: unknown) => async () => json(status, body);
+    await getOwnLoginPlan(answers(200, fx.mysqlCreate), ref);
+    await getOwnLoginPlan(answers(409, { error: 'no' }), ref).catch(() => undefined);
+    await applyOwnLogin(answers(200, fx.mysqlApplied), ref, 'h');
+    await applyOwnLogin(answers(502, { error: 'no', outcome_unknown: true }), ref, 'h').catch(() => undefined);
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  it('on screen: the same words as before', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const t = await open({
+      plans: [
+        () => {
+          throw new Error('the network broke');
+        },
+      ],
+    });
+    await t.click(SHOW);
+    expect(t.planNotice()?.textContent).toBe(ownLoginPlanErrorText(ownLoginPlanNoAnswerText));
+    expect(t.text()).not.toContain('the network broke');
   });
 });

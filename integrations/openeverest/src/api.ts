@@ -793,7 +793,9 @@ export const getOwnLoginPlan = async (pluginFetch: PluginFetch, ref: InstanceRef
       const response = await pluginFetch(ownLoginPath(ref), { signal });
       return { response, body: await response.json().catch(() => null) };
     });
-  } catch {
+  } catch (cause) {
+    // The words on screen stay the same; why it failed goes to the console.
+    console.error("DBTrail's own login: the request for the plan got no answer.", cause);
     throw new OwnLoginError(ownLoginPlanNoAnswerText);
   }
   const { response, body } = answer;
@@ -833,7 +835,8 @@ export const applyOwnLogin = async (pluginFetch: PluginFetch, ref: InstanceRef, 
       });
       return { response, body: await response.json().catch(() => null) };
     });
-  } catch {
+  } catch (cause) {
+    console.error("DBTrail's own login: the click got no answer.", cause);
     throw new OwnLoginError(ownLoginLostText, undefined, true);
   }
   const { response, body } = answer;
@@ -865,11 +868,20 @@ export const ownLoginCanRun = (plan: OwnLoginPlan): boolean => plan.action === '
 
 // ownLoginAccountText says the account DBTrail connects with, as the status
 // has it (it is read again every 30 seconds). Nothing when the status does
-// not say.
-export const ownLoginAccountText = (status: StatusResponse | undefined): string => {
+// not say, and nothing when the last read of the status failed (stale): the
+// status on screen is then an older one, and so would the account be.
+export const ownLoginAccountText = (status: StatusResponse | undefined, stale = false): string => {
   const user = status?.dbtrail.source_user;
-  return typeof user === 'string' && user.trim() ? `DBTrail connects to this database as ${user}.` : '';
+  return !stale && typeof user === 'string' && user.trim() ? `DBTrail connects to this database as ${user}.` : '';
 };
+
+// ownLoginClickTimeText says which click the notice under it is about, in
+// the browser's local time: the notice stays until another click ends or it
+// is dismissed, and the lines around it move on meanwhile.
+export const ownLoginClickTimeText = (at: number): string =>
+  `Result of the click at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+
+export const ownLoginDismissLabel = 'Dismiss this result';
 
 export const ownLoginIntroText =
   'DBTrail can have a login of its own on this database, with only what it reads. The button reads what creating ' +

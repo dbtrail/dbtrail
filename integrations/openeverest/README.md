@@ -346,8 +346,10 @@ on a database DBTrail already has:
 - The section says which account DBTrail connects with now. That comes from
   the status (`dbtrail.source_user` in `GET /api/status`, which the plugin
   takes from DBTrail's list of servers), so it follows the status as the tab
-  reads it again every 30 seconds. Opening the tab reads no plan and logs in
-  to no database.
+  reads it again every 30 seconds. When the status could not be read again,
+  the line is not shown: the tab keeps the older status with a warning, and
+  the account in it may be the one from before a click. Opening the tab reads
+  no plan and logs in to no database.
 - **Show what it would do** reads the plan and shows it: the login it would
   create or replace, the SQL with the password left out (with a Copy button),
   and the plugin's notes. Nothing is changed by it. This is the only time the
@@ -360,13 +362,25 @@ on a database DBTrail already has:
 - When the plugin refuses the click (the plan changed, another click is
   running, the database or DBTrail said no), the tab shows its answer, reads
   the plan again and shows it again. Only a new confirmation runs it.
-- Some of the plugin's answers cannot say how the click ended: DBTrail's
-  answer did not arrive or does not say, DBTrail was busy with an earlier
-  change of this login, or the database dropped the session while the account
-  was written. The plugin marks those with `"outcome_unknown": true` next to
-  `error`, and the tab reads the field, never the words. It keeps the answer
-  on screen as a warning, reads no plan and offers nothing to confirm until
+- Some of the plugin's answers cannot say how the click ended:
+  - DBTrail's answer did not arrive, or does not say how it ended.
+  - What answered was not DBTrail: a proxy, a service mesh or another server,
+    with none of DBTrail's own words.
+  - DBTrail was busy with an earlier change of this login, or one ended a
+    moment ago without DBTrail's answer.
+  - MySQL refused a statement partway, so the account may exist without every
+    grant.
+  - The database dropped the session while the account was written.
+
+  The plugin marks those with `"outcome_unknown": true` next to `error`, and
+  the tab reads the field, never the words. It keeps the answer on screen as
+  a warning, reads no plan and offers nothing to confirm until
   **Show what it would do** is pressed again.
+- How the last click ended stays on screen until another click ends, under
+  the line "Result of the click at" with the time it was pressed (the
+  browser's local time), because the account line and the plan above and
+  below it keep changing. **Dismiss this result** takes it away; the tab
+  never does by itself.
 - While it runs the button is disabled and the tab says it can take up to two
   minutes. The tab waits 120 seconds for the answer, longer than the plugin's
   100. The result of a click shows on the tab of its own database only:

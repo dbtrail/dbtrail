@@ -5,7 +5,9 @@ import {
   getOwnLoginPlan,
   InstanceRef,
   ownLoginCanRun,
+  ownLoginClickTimeText,
   ownLoginConfirmLabel,
+  ownLoginDismissLabel,
   OwnLoginError,
   ownLoginFailureSeverity,
   ownLoginIntroText,
@@ -44,9 +46,11 @@ interface State {
   reread: boolean;
   running: boolean;
   // How the last click ended: the plugin's result, or why there is none. It
-  // stays on screen until another click ends.
+  // stays on screen until another click ends or it is dismissed. at is when
+  // that click was pressed.
   result?: OwnLoginResult;
   failure?: Said;
+  at?: number;
 }
 
 export interface OwnLoginHandle extends State {
@@ -54,6 +58,7 @@ export interface OwnLoginHandle extends State {
   show: () => void;
   close: () => void;
   confirm: () => void;
+  dismiss: () => void;
 }
 
 // asError: an error that is not the request's own leaves the outcome unknown.
@@ -120,12 +125,13 @@ export const useOwnLogin = (pluginFetch: PluginFetch, ref: InstanceRef, offered:
     busy.current = true;
     // The hash of the plan on screen, and of no other.
     const hash = now.plan.hash;
+    const at = Date.now();
     setState((s) => ({ ...s, running: true }));
     void (async () => {
       try {
         const result = await applyOwnLogin(pluginFetch, { k8sCluster, namespace, instance }, hash);
         // The plan is done with: it names the account from before the click.
-        setState((s) => ({ ...s, running: false, open: false, reread: false, plan: undefined, planError: undefined, result, failure: undefined }));
+        setState((s) => ({ ...s, running: false, open: false, reread: false, plan: undefined, planError: undefined, result, failure: undefined, at }));
       } catch (e) {
         const err = asError(e);
         const failure = { text: err.message, severity: ownLoginFailureSeverity(err) };
@@ -144,9 +150,10 @@ export const useOwnLogin = (pluginFetch: PluginFetch, ref: InstanceRef, offered:
             planError: undefined,
             result: undefined,
             failure,
+            at,
           }));
         } else {
-          setState((s) => ({ ...s, running: false, result: undefined, failure }));
+          setState((s) => ({ ...s, running: false, result: undefined, failure, at }));
           // The plugin's answer: the plan is read again and shown again, and
           // only a new confirmation runs it.
           void read({ open: true, reread: true });
@@ -158,7 +165,11 @@ export const useOwnLogin = (pluginFetch: PluginFetch, ref: InstanceRef, offered:
     })();
   };
 
-  return { ...state, offered: on, show, close, confirm };
+  // dismiss takes how the last click ended off the screen. Only the person
+  // does: nothing here knows when it stopped being news.
+  const dismiss = () => setState((s) => ({ ...s, result: undefined, failure: undefined, at: undefined }));
+
+  return { ...state, offered: on, show, close, confirm, dismiss };
 };
 
 // PlanView is the plan as the plugin answered it. Its texts are the plugin's.
@@ -223,7 +234,7 @@ export const OwnLoginResultView = ({ result }: { result: OwnLoginResult }) => {
 // account is the line about the account DBTrail connects with, from the
 // status ('' when the status does not say).
 export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: string }) => {
-  const { plan, planError, reading, open, reread, running, result, failure } = login;
+  const { plan, planError, reading, open, reread, running, result, failure, at } = login;
   const outcome = useRef<HTMLDivElement>(null);
   const planBox = useRef<HTMLDivElement>(null);
   const planOnScreen = open && !reading && !!plan;
@@ -258,11 +269,23 @@ export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: s
             {ownLoginIntroText}
           </Typography>
           <Box ref={outcome} tabIndex={-1} sx={{ outline: 'none' }}>
+            {/* Which click this is about: it stays while the lines around
+                it move on, so it says its time and can be put away. */}
+            {(result || failure) && at !== undefined ? (
+              <Typography variant="caption" color="text.secondary" component="p">
+                {ownLoginClickTimeText(at)}
+              </Typography>
+            ) : null}
             {result ? <OwnLoginResultView result={result} /> : null}
             {failure ? (
               <Alert severity={failure.severity} sx={pre}>
                 {failure.text}
               </Alert>
+            ) : null}
+            {result || failure ? (
+              <Button size="small" onClick={login.dismiss} sx={{ mt: 0.5 }}>
+                {ownLoginDismissLabel}
+              </Button>
             ) : null}
           </Box>
           {/* Always there, like the line below it: a region that comes with
