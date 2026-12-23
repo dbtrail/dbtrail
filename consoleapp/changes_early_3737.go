@@ -29,13 +29,16 @@ import (
 // update a tail did not need yet, never miss one that did. What it costs is
 // bounded by what follows:
 //
-//   - an update (which, like any update that goes through, may be followed
-//     by the read of tables created since), only when the server is idle, and only where the
+//   - an early update (startEarlyRebuild), as for a change of a table's
+//     columns (#3533, #3750): tables created since are left to the slot,
+//     and nothing reads the source between slots; only when the server is
+//     idle, and only where the
 //     slot's own choice (console.ChooseBackupMethod) would be an update: so
 //     many changes that a full read is cheaper are the slot's;
 //   - no full read in its place when it fails (scheduledStart.early): the
 //     snapshot stays as it was and the slot's update is next, with the slot's
-//     own handling of a failure;
+//     own handling of a failure. One that a slot found running is handled
+//     as that slot's update would be;
 //   - one per published snapshot, not another try every minute;
 //   - not within earlyUpdateMinGap of the end of the server's last update,
 //     so a source that writes faster than updates can follow gets them no
@@ -208,7 +211,7 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	}
 	why := "many changes were recorded since the last update; the copy is updated now instead of at the next slot, so the SQL port keeps showing the newest ones"
 	stamp := now.Format(time.RFC3339)
-	if err := b.startRebuild(e, p, stamp, why); err != nil {
+	if err := b.startEarlyRebuild(e, p, stamp, why); err != nil {
 		if errors.Is(err, console.ErrBaselineRunning) {
 			// Another job took the server since the look: asked again
 			// once it is free.
@@ -220,12 +223,6 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 		slog.Warn("snapshot schedule: could not start the update for the changes recorded since the last one; it waits for the slot", "server", e.Name, "error", err)
 		return false
 	}
-	b.mu.Lock()
-	if st, ok := b.started[e.ID]; ok && st.at == stamp {
-		st.early = true
-		b.started[e.ID] = st
-	}
-	b.mu.Unlock()
 	b.watch(e, stamp, console.BackupMethodRefresh)
 	slog.Info("snapshot schedule: "+why, "server", e.Name, "id", e.ID, "changes", l.cur-l.base, "at_least", l.atLeast)
 	return true

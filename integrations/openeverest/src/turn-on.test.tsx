@@ -95,6 +95,8 @@ const open = async (statuses: (StatusResponse | Error)[], answer?: Answer) => {
       const s = statuses[Math.min(asked++, statuses.length - 1)];
       return s instanceof Error ? json(502, { error: s.message }) : json(200, path.includes('instance=db2') ? absent() : s);
     }
+    // DBTrail's own login has its own tests (own-login.test.tsx).
+    if (path.startsWith('/api/own-login')) return json(503, { error: 'not part of this test' });
     if (typeof answer === 'function') return answer();
     if (answer instanceof Error) return json(409, { error: answer.message });
     return json(200, await answer);

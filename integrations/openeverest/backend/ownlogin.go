@@ -80,6 +80,22 @@ func isCode(err error, code string) bool {
 	return errors.As(err, &se) && se.upstream != 0 && se.code == code
 }
 
+// outcomeUnknown marks err, a *statusError, as an answer that cannot say
+// what the click left behind: whether the database kept the account, or
+// which login DBTrail uses now. The tab keeps such an answer on screen and
+// offers no plan to confirm beside it, as it does for an answer that never
+// arrived. Every answer of this button that says "is not known", "may" or
+// "cannot tell" about its own outcome carries the mark.
+func outcomeUnknown(err error) error {
+	var se *statusError
+	if !errors.As(err, &se) {
+		return err
+	}
+	marked := *se
+	marked.unknown = true
+	return &marked
+}
+
 // The actions of a plan.
 const (
 	ownCreate  = "create"
@@ -623,8 +639,10 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 	}
 	account := ownAccountName(ref.name, t.family)
 	if want != "" {
-		if !s.turnOns.beginFor(ref, clickOwnLogin) {
-			return fail(http.StatusConflict, "%s", s.turnOns.busyText(ref))
+		// Held: an earlier change of login ended without DBTrail's answer,
+		// so which login DBTrail uses is not known.
+		if refusal, held := s.turnOns.take(ref, clickOwnLogin); refusal != "" {
+			return ownLoginPlan{}, none, &statusError{status: http.StatusConflict, message: refusal, unknown: held}
 		}
 		defer s.turnOns.end(ref)
 	}
@@ -755,9 +773,10 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 		// whole change still fits in the click.
 		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < ownLoginCoreBudget+ownLoginBusyPause {
 			s.turnOns.hold(ref, ownLoginHold)
-			return fail(http.StatusConflict, "the %s %s was %s in the database, and DBTrail refused it %d time(s) because it was changing this server's login already, maybe for an earlier click. "+
+			p, r, err := fail(http.StatusConflict, "the %s %s was %s in the database, and DBTrail refused it %d time(s) because it was changing this server's login already, maybe for an earlier click. "+
 				"What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show %s.%s%s",
 				word, plan.Account, changed, tries, plan.Account, ownStaleRepair(plan.Server, plan.Account, facts.admin, word, plan.family == familyPostgres), stays)
+			return p, r, outcomeUnknown(err)
 		}
 		select {
 		case <-ctx.Done():
@@ -767,12 +786,18 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	}
 	if errors.Is(err, errMaybeDone) {
 		s.turnOns.hold(ref, ownLoginHold)
-		return plan, none, wrapStatus(&statusError{status: statusOf(err), message: hide(statusText(err))},
+		return plan, none, outcomeUnknown(wrapStatus(&statusError{status: statusOf(err), message: hide(statusText(err))},
 			fmt.Sprintf("The %s %s is ready and was sent to DBTrail, and DBTrail's answer does not say how it ended: ", word, plan.Account),
-			fmt.Sprintf(". DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows %s.", plan.CurrentUser))
+			fmt.Sprintf(". DBTrail may be using it now. Wait a minute: the tab then shows which login DBTrail uses. Press again only if it still shows %s.", plan.CurrentUser)))
 	}
 	if err != nil {
-		return plan, none, ownRefusal(err, plan, busy, stays, s.registration.base, hide)
+		err = ownRefusal(err, plan, busy, stays, s.registration.base, hide)
+		if busy {
+			// Refused after DBTrail had been changing this server's login:
+			// every such answer says which login it uses now is not known.
+			err = outcomeUnknown(err)
+		}
+		return plan, none, err
 	}
 	clean := func(v string) string { return cutText(hide(v), turnOnMaxCheck) }
 	res := ownLoginResult{Account: plan.Account, Server: saved.Name, Created: created, Login: ans.Login,
@@ -831,15 +856,15 @@ func ownExecError(err error, ctx context.Context, plan ownLoginPlan, adminPasswo
 	case plan.family == familyPostgres:
 		// Cut off or out of time, maybe while committing: the plugin cannot
 		// tell whether the transaction was.
-		return fail(http.StatusBadGateway, "the plugin lost its session with the database while it wrote the role %s, and cannot tell whether the database committed it: %s. "+
-			"The role may exist now. DBTrail was not told. Read the plan again: it shows whether the role is there", plan.Account, msg)
+		return outcomeUnknown(fail(http.StatusBadGateway, "the plugin lost its session with the database while it wrote the role %s, and cannot tell whether the database committed it: %s. "+
+			"The role may exist now. DBTrail was not told. Read the plan again: it shows whether the role is there", plan.Account, msg))
 	case plan.Action == ownCreate && errors.As(err, &myErr) && myErr.Number == 1396:
 		// ER_CANNOT_USER: an account of that name appeared since the plan.
 		return fail(http.StatusConflict, "an account named %s was created in the database after the plan was read, so the plugin created nothing and DBTrail was not told. "+
 			"Read the plan again: it says whose that account is", plan.Account)
 	}
-	return fail(http.StatusBadGateway, "the database refused the SQL for the account %s, so DBTrail was not told: %s. The account may exist now, without every grant; "+
-		"read the plan again, which shows it as this plugin's, and pressing the button then gives it a new password and the grants.", plan.Account, msg)
+	return outcomeUnknown(fail(http.StatusBadGateway, "the database refused the SQL for the account %s, so DBTrail was not told: %s. The account may exist now, without every grant; "+
+		"read the plan again, which shows it as this plugin's, and pressing the button then gives it a new password and the grants.", plan.Account, msg))
 }
 
 // statusOf is the status of a *statusError, 502 for another error.
@@ -1005,7 +1030,7 @@ func ownRefusal(err error, p ownLoginPlan, afterBusy bool, stays, base string, h
 		case !se.jsonBody:
 			// Not DBTrail's words either: what answered is not known, so
 			// neither is whether DBTrail saw the call.
-			return &statusError{status: se.status, message: fmt.Sprintf("Something answered HTTP %d without DBTrail's own words (%s), so the plugin cannot tell whether DBTrail saw this change: "+
+			return &statusError{status: se.status, unknown: true, message: fmt.Sprintf("Something answered HTTP %d without DBTrail's own words (%s), so the plugin cannot tell whether DBTrail saw this change: "+
 				"a proxy, a service mesh, or a dbtrail.url that does not point at DBTrail's web interface (it is %s). The tab shows which login DBTrail uses.", se.upstream, strings.TrimSuffix(hide(se.message), "."), base) + stays}
 		default:
 			return &statusError{status: se.status, message: hide(se.message) + "." + nothing + stays}

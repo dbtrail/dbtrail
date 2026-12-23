@@ -1856,8 +1856,9 @@ Two budgets bound the tails, because they live in the router's memory:
   starts is an update, and one that fails is not followed by a full read:
   the slot decides. Where the slot would take a full read instead of an
   update, nothing starts early. An update that is still running when its
-  slot comes takes the slot's place, and the slot is recorded as skipped
-  because a job was running. A server saved as Fast is not counted, and neither is
+  slot comes takes the slot's place: the slot is recorded as skipped
+  because a job was running, and if that update then fails it is handled
+  as the slot's own would be. A server saved as Fast is not counted, and neither is
   one whose every update is sent to S3, where an update before its slot
   would be one more upload; with an upload interval set, it is counted.
 - `BINTRAIL_SQL_TAIL_MAX_BYTES` is the most memory every tail of one
