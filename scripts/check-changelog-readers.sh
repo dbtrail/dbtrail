@@ -32,7 +32,8 @@ READERS=(
   # failure message only; reads no .md file. Nothing to run at release.
   "internal/pgcompare/announced_types_3073_integration_test.go|-"
   # Reads docs/kubernetes.md by path for its commands; its one WalkDir is over
-  # a temporary folder that stands for the volume. Nothing to run at release.
+  # deploy/helm/dbtrail-postgres and its one Glob over a temporary folder.
+  # Nothing to run at release.
   "test/installer/helm_spatial_3714_test.go|-"
 )
 
