@@ -154,6 +154,10 @@ func TestStateView_pairReplacedAfterTheNoRowsMarkFailsTheStatement(t *testing.T)
 				t.Fatalf("the case needs a view generated without the union\n%s", sqlText)
 			}
 			writeDeltaPair(t, base, 0, c.dead, c.upserts)
+			// That DuckDB evaluates the check when the statement's own
+			// filter leaves no row (the last one below) is its behaviour,
+			// not a contract: this is the case that says so when the
+			// engine is upgraded and it no longer does.
 			for _, q := range []string{
 				`SELECT id::VARCHAR || '=' || status FROM shop.orders ORDER BY id`,
 				`SELECT count(*) FROM shop.orders`,

@@ -113,10 +113,11 @@ type BaselineTable struct {
 	DeltaNoDead bool
 
 	// DeltaNoRows is true when that same pair holds no row at all, and no
-	// column the table's file lacks or holds as another type (#3744; set by MarkTableDeltaDeadRows,
-	// only beside DeltaNoDead). A PINNED view then reads the table's file
-	// alone: the union with an upserts file of no row adds nothing, and keeps
-	// a count(*) from being answered from the file's footer. A following
+	// column the table's file lacks or holds as another type (#3744; set by
+	// MarkTableDeltaDeadRows, only beside DeltaNoDead). A PINNED view then
+	// reads the table's file alone: the union with an upserts file of no row
+	// adds nothing, and makes a count(*) read the table
+	// (baseline.TableDeltaOnePairNoRowsStateSQL has the times). A following
 	// view ignores it, as it ignores DeltaNoDead.
 	DeltaNoRows bool
 
@@ -354,10 +355,11 @@ func MarkResolvedTableDeltas(tables []BaselineTable) {
 // that is, and only for views generated per statement, like that one: the
 // marks are about files as they are now.
 //
-// Only Parquet footers are read: the posdel's, and the base's when a range
-// is to be weighed against it. A footer that cannot be read leaves the marks
-// off, which keeps the join the view has always had: the statement then
-// reads the file and fails on it as it did before.
+// Only Parquet footers are read: the posdel's; when it holds no row, the
+// upserts' and the base's too (#3744); and the base's when a range is to be
+// weighed against it. A footer that cannot be read leaves its marks off,
+// which keeps the join, or the union, the view has always had: the statement
+// then reads the file and fails on it as it did before.
 func MarkTableDeltaDeadRows(tables []BaselineTable) {
 	for i := range tables {
 		t := &tables[i]
@@ -381,9 +383,8 @@ func MarkTableDeltaDeadRows(tables []BaselineTable) {
 			t.DeltaNoDead = true
 			// The pair removes nothing; whether it adds nothing either
 			// (#3744). A footer that cannot be read, the upserts' or the
-			// base's, keeps the
-			// union the view has always had, as an unreadable posdel
-			// keeps its join.
+			// base's, keeps the union the view has always had, as an
+			// unreadable posdel keeps its join.
 			nothing, err := baseline.TableDeltaPairAddsNothing(t.Path, pair.Upserts)
 			if err != nil {
 				slog.Warn("views: could not tell whether a table delta holds no row; the view keeps reading it beside the table",

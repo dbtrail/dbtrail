@@ -945,11 +945,13 @@ func TableDeltaOnePairNoRowsStateSQL(base, posdel, upserts, replace string) stri
 // TableDeltaPairAddsNothing says whether the pair whose upserts file is at
 // the local path upserts, known to have an empty posdel, leaves the state of
 // the table file at base exactly the base (#3744): the base holds a row, the
-// upserts file holds none, and every column it has besides the two a delta adds is a column of
-// the base with the same type. An upserts file with a column the base lacks
-// (a pair written after the source gained one) adds that column to the state
-// through the union even with no row, so such a pair is not one that adds
-// nothing. Only the two footers are read.
+// upserts file holds none, and every column it has besides the two a delta
+// adds is a column of the base, of the same type and one value per row in
+// both. An upserts file with a column the base lacks (a pair written after
+// the source gained one) adds that column to the state through the union
+// even with no row, so such a pair is not one that adds nothing. Names are
+// compared as their bytes, where the union folds case: two files that spell
+// a column in two cases keep the union. Only the two footers are read.
 func TableDeltaPairAddsNothing(base, upserts string) (bool, error) {
 	uf, err := openParquetFooter(upserts)
 	if err != nil {
