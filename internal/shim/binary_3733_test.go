@@ -125,7 +125,7 @@ func TestFreeSQLResultset_binaryColumns(t *testing.T) {
 // and names the cell, and nothing is sent as a value.
 func TestFreeSQLResultset_binaryCellThatIsNotBase64(t *testing.T) {
 	for name, cell := range map[string]any{
-		"the page's hexadecimal": "0xFF", "a length base64 never has": "abcde", "no padding": "YQ", "a space first": " YWJj",
+		"the page's hexadecimal": "0x00FF", "a length base64 never has": "abcde", "no padding": "YQ", "a space first": " YWJj",
 		"a letter base64 has not": "YW-j", "a number": json.Number("1"), "a list": []any{"YWJj"}, "a boolean": true,
 	} {
 		res := sqlsandbox.Result{Columns: []sqlsandbox.Column{{Name: "id", Type: "BIGINT"}, {Name: "b", Type: "BLOB"}},
