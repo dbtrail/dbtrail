@@ -129,17 +129,11 @@ describe('notRecordedText, the rest', () => {
   });
 
   it('names the databases recorded on the same address', () => {
-    const t = notRecordedText('db.ns.svc:5432', undefined, {
-      database: 'postgres',
-      databaseAssumed: true,
-      otherDatabases: ['audit', 'billing'],
-    });
-    expect(t).toContain('DBTrail records the address db.ns.svc:5432 for databases audit, billing; not for postgres.');
-    expect(t).toContain('OpenEverest publishes no database name for this instance, so postgres was assumed.');
+    const t = notRecordedText('db.ns.svc:5432', undefined, { database: 'app', otherDatabases: ['audit', 'billing'] });
+    expect(t).toContain('DBTrail records the address db.ns.svc:5432 for databases audit, billing; not for app.');
     expect(t).not.toContain('No DBTrail server records');
     const one = notRecordedText('db.ns.svc:5432', undefined, { database: 'shop', otherDatabases: ['billing'] });
     expect(one).toContain('for database billing; not for shop.');
-    expect(one).not.toContain('was assumed');
   });
 });
 

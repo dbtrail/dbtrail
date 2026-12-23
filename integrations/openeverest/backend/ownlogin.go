@@ -52,6 +52,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -184,7 +185,7 @@ func recordedSchemas(list string) (schemas []string, bad string) {
 			continue
 		case strings.EqualFold(name, "information_schema"), strings.EqualFold(name, "performance_schema"):
 			continue
-		case len(name) > 64 || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }):
+		case utf8.RuneCountInString(name) > 64 || !utf8.ValidString(name) || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }):
 			return nil, name
 		}
 		schemas = append(schemas, name)
@@ -219,6 +220,11 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 	}
 	if !accountName.MatchString(p.Account) || !ownerMark.MatchString(ownerOf(in.ref)) {
 		return done(ownRefused, "the plugin could not make an account name out of this instance's name")
+	}
+	if pg && in.srv.SourceDatabase != "" && f.database != in.srv.SourceDatabase {
+		// Grants and the check would land in a database DBTrail does not
+		// connect to.
+		return done(ownRefused, fmt.Sprintf("the plugin read the database %q, but DBTrail records %q on this server, so it grants nothing. Read the plan again.", f.database, in.srv.SourceDatabase))
 	}
 	if strings.TrimSpace(in.srv.SourceUser) == "" {
 		return done(ownRefused, "DBTrail's list does not say which account it connects to this database with, so the plugin cannot tell whether it would change the account in use. Upgrade DBTrail.")
@@ -659,6 +665,29 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 		defer s.turnOns.end(ref)
 	}
 
+	if t.family == familyPostgres && publishedDatabase(conn) == "" {
+		// OpenEverest publishes no database name: the one DBTrail records
+		// was chosen at Turn on and is the saved server's. Every session
+		// goes there, not to postgres. This read only picks the database
+		// to log in to; the one under the lock below decides, and the plan
+		// refuses when the database read differs from it.
+		servers, err := s.dbtrail.servers(ctx)
+		if err != nil {
+			return fail(http.StatusBadGateway, "%s", err.Error())
+		}
+		saved, err := s.findSavedIn(servers, ref, t.provider, t.family, t.in, conn)
+		switch {
+		case err != nil:
+			return ownLoginPlan{}, none, err
+		case saved == nil:
+			return fail(http.StatusConflict, "DBTrail does not record this database yet: press Turn on DBTrail first")
+		case saved.SourceDatabase == "":
+			// Without it the session would go to postgres, and so would
+			// the grants, whatever DBTrail connects to.
+			return fail(http.StatusConflict, "DBTrail's server %s does not say which database it records, and OpenEverest publishes no database name, so the plugin does not know where to grant and changed nothing. Check the server in DBTrail, or upgrade DBTrail", saved.Name)
+		}
+		db.Database = saved.SourceDatabase
+	}
 	admin, err := s.openAdmin(ctx, db, encrypt, t.family)
 	if err != nil {
 		where, out := "", ""

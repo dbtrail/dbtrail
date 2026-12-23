@@ -322,12 +322,12 @@ func (h *harness) turnOn(t *testing.T, query, token, body string) (int, turnOnRe
 // the browser sends.
 func TestTurnOnMySQL(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
-	code, resp, body := h.turnOn(t, instanceQuery+"&source_host=evil.ns.svc&name=evil", "tok", `{"source_host":"evil.ns.svc","dsn":"x"}`)
+	code, resp, body := h.turnOn(t, instanceQuery+"&source_host=evil.ns.svc&name=evil", "tok", `{"source_host":"evil.ns.svc","dsn":"x","databases":["shop"]}`)
 	if code != http.StatusOK || !resp.Started || !resp.Added || resp.AlreadyOn || resp.Server != "db.ns" || resp.State != "pending" {
 		t.Fatalf("%d %s", code, body)
 	}
 	want := map[string]any{"name": "db.ns", "flavor": "mysql", "source_host": "db-haproxy.ns.svc", "source_port": "3306",
-		"source_user": "root", "source_password": "secret-pw", "ssl_mode": "required"}
+		"source_user": "root", "source_password": "secret-pw", "ssl_mode": "required", "schemas": "shop"}
 	if len(c.bodies) != 1 || fmt.Sprint(c.bodies[0]) != fmt.Sprint(want) {
 		t.Fatalf("sent %v, want %v", c.bodies, want)
 	}
@@ -335,7 +335,7 @@ func TestTurnOnMySQL(t *testing.T) {
 		t.Errorf("a secret in the answer: %s", body)
 	}
 	// Pressed again: nothing is added or started.
-	code, resp, body = h.turnOn(t, instanceQuery, "tok", "")
+	code, resp, body = h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != http.StatusOK || resp.Started || resp.Added || !resp.AlreadyOn || resp.State != "pending" {
 		t.Fatalf("again: %d %s", code, body)
 	}
@@ -353,7 +353,7 @@ func TestTurnOnMariaDBFlavor(t *testing.T) {
 	h, c := turnOnHarness(t, "mariadb")
 	h.ev.conn["host"] = "DB."
 	delete(h.ev.conn, "port")
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusOK {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusOK {
 		t.Fatalf("%d %s", code, body)
 	}
 	b := c.bodies[0]
@@ -367,7 +367,7 @@ func TestTurnOnPostgres(t *testing.T) {
 	h.ev.conn["host"] = "db-rw"
 	h.ev.conn["database"] = "My-Shop"
 	h.srv.publication = "shop_pub"
-	code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != http.StatusOK || !resp.Started {
 		t.Fatalf("%d %s", code, body)
 	}
@@ -377,7 +377,7 @@ func TestTurnOnPostgres(t *testing.T) {
 	if fmt.Sprint(c.bodies[0]) != fmt.Sprint(want) {
 		t.Fatalf("sent %v, want %v", c.bodies[0], want)
 	}
-	if _, resp, _ := h.turnOn(t, instanceQuery, "tok", ""); !resp.AlreadyOn {
+	if _, resp, _ := h.turnOn(t, instanceQuery, "tok", pickShop); !resp.AlreadyOn {
 		t.Error("the second press did not find the server")
 	}
 	if n, _, _ := c.counts(); n != 1 {
@@ -393,13 +393,13 @@ func TestTurnOnPgBouncer(t *testing.T) {
 	h, c := turnOnHarness(t, "provider-percona-postgresql")
 	h.ev.conn["host"] = "db-pgbouncer.ns.svc"
 	h.ev.components = proxy("pgbouncer", 1)
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusOK {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusOK {
 		t.Fatalf("%d %s", code, body)
 	}
 	if got := c.bodies[0]["source_host"]; got != "db-primary.ns.svc" {
 		t.Fatalf("registered %v", got)
 	}
-	if _, resp, body := h.turnOn(t, instanceQuery, "tok", ""); !resp.AlreadyOn {
+	if _, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); !resp.AlreadyOn {
 		t.Errorf("the second press did not find the primary: %s", body)
 	}
 
@@ -416,7 +416,7 @@ func TestTurnOnPgBouncer(t *testing.T) {
 		h, c := turnOnHarness(t, tc.provider)
 		h.ev.conn["host"] = tc.host
 		h.ev.components = tc.components
-		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != http.StatusUnprocessableEntity || !strings.Contains(body, "pooler") {
 			t.Errorf("%s: %d %s", tc.name, code, body)
 		}
@@ -460,7 +460,7 @@ func TestTurnOnMySQLProxies(t *testing.T) {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		h.ev.conn["host"] = tc.host
 		h.ev.components = tc.components
-		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		_, creates, _ := c.counts()
 		if tc.ok != (code == http.StatusOK) || tc.ok != (creates == 1) {
 			t.Errorf("%s: %d %s (creates %d)", tc.name, code, body, creates)
@@ -495,7 +495,6 @@ func TestTurnOnRefusals(t *testing.T) {
 		{"port 0", "", "tok", "", func(h *harness) { h.ev.conn["port"] = "0" }, 422, "port"},
 		{"no user", "", "tok", "", func(h *harness) { delete(h.ev.conn, "username") }, 422, "no user"},
 		{"no password", "", "tok", "", func(h *harness) { delete(h.ev.conn, "password") }, 422, "no password"},
-		{"no database", "provider-cloudnative-pg", "tok", "", func(h *harness) { h.ev.conn["database"] = " " }, 422, "no database name"},
 		{"no token", "", "tok", "", func(h *harness) { h.srv.registration = nil }, 503, "dbtrail.registrationTokenSecret"},
 		{"no DBTrail", "", "tok", "", func(h *harness) { h.srv.dbtrail = nil }, 503, "dbtrail.url"},
 	} {
@@ -511,7 +510,7 @@ func TestTurnOnRefusals(t *testing.T) {
 		if query == "" {
 			query = instanceQuery
 		}
-		code, _, body := h.turnOn(t, query, tc.token, "")
+		code, _, body := h.turnOn(t, query, tc.token, pickShop)
 		if code != tc.code || !strings.Contains(body, tc.says) {
 			t.Errorf("%s: %d %s", tc.name, code, body)
 		}
@@ -562,7 +561,7 @@ func TestTurnOnExisting(t *testing.T) {
 		h.ev.conn["host"] = "db-proxysql.ns.svc"
 		c.servers = []map[string]any{saved("a/b", "shop", "db-proxysql.ns.svc.cluster.local")}
 		c.states["a/b"] = tc.state
-		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		_, creates, starts := c.counts()
 		if code != tc.code || creates != 0 || (starts == 1) != tc.start || resp.Added || (code == 200 && resp.AlreadyOn == tc.start) {
 			t.Errorf("%s: %d %s (creates %d, starts %d)", tc.name, code, body, creates, starts)
@@ -574,16 +573,16 @@ func TestTurnOnExisting(t *testing.T) {
 	// More than one, or one that is a guess: refused, naming them.
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.servers = []map[string]any{saved("1", "one", "db-haproxy.ns.svc"), saved("2", "two", "db-haproxy.ns")}
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != 409 || !strings.Contains(body, "one, two") {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 409 || !strings.Contains(body, "one, two") {
 		t.Errorf("two: %d %s", code, body)
 	}
 	h.srv.namespace = ""
 	c.servers = []map[string]any{saved("1", "one", "db-haproxy")}
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != 409 || !strings.Contains(body, "one") {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 409 || !strings.Contains(body, "one") {
 		t.Errorf("unsure: %d %s", code, body)
 	}
 	c.servers = []map[string]any{saved("", "one", "db-haproxy.ns.svc")}
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != 502 {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 502 {
 		t.Errorf("no id: %d %s", code, body)
 	}
 	if _, creates, starts := c.counts(); creates+starts != 0 {
@@ -597,7 +596,7 @@ func TestTurnOnOtherNamespace(t *testing.T) {
 	h.ev.conn["host"] = "db-haproxy"
 	c.servers = []map[string]any{{"id": "1", "name": "db.other", "has_source": true, "source_host": "db-haproxy.other.svc", "source_port": "3306"}}
 	c.states["1"] = map[string]any{"state": "running"}
-	if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.Added || resp.Server != "db.ns" {
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !resp.Added || resp.Server != "db.ns" {
 		t.Fatalf("%d %s", code, body)
 	}
 }
@@ -612,7 +611,7 @@ func TestTurnOnConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			codes[i], _, _ = h.turnOn(t, instanceQuery, "tok", "")
+			codes[i], _, _ = h.turnOn(t, instanceQuery, "tok", pickShop)
 		}()
 	}
 	wg.Wait()
@@ -624,7 +623,7 @@ func TestTurnOnConcurrent(t *testing.T) {
 		t.Errorf("codes %v", codes)
 	}
 	// Released afterwards.
-	if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.AlreadyOn {
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !resp.AlreadyOn {
 		t.Errorf("afterwards: %d %s", code, body)
 	}
 }
@@ -635,7 +634,7 @@ func TestTurnOnTwoPlugins(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.createDelay = 150 * time.Millisecond
 	other := &server{everest: h.srv.everest, dbtrail: h.srv.dbtrail, registration: h.srv.registration, family: h.srv.family,
-		namespace: h.srv.namespace, k8sCluster: h.srv.k8sCluster, publication: h.srv.publication}
+		namespace: h.srv.namespace, k8sCluster: h.srv.k8sCluster, publication: h.srv.publication, listDatabases: h.srv.listDatabases}
 	h2 := &harness{ev: h.ev, srv: other}
 	var wg sync.WaitGroup
 	codes := [2]int{}
@@ -644,7 +643,7 @@ func TestTurnOnTwoPlugins(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			codes[i], _, bodies[i] = x.turnOn(t, instanceQuery, "tok", "")
+			codes[i], _, bodies[i] = x.turnOn(t, instanceQuery, "tok", pickShop)
 		}()
 	}
 	wg.Wait()
@@ -660,7 +659,7 @@ func TestTurnOnTwoPlugins(t *testing.T) {
 func TestTurnOnNameTaken(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.servers = []map[string]any{{"id": "1", "name": "db.ns", "has_source": true, "source_host": "elsewhere.ns.svc", "source_port": "3306"}}
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 409 || !strings.Contains(body, "a server with this name already exists") || !strings.Contains(body, "db.ns") {
 		t.Errorf("%d %s", code, body)
 	}
@@ -673,11 +672,11 @@ func TestTurnOnNameTaken(t *testing.T) {
 func TestTurnOnLostAnswer(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.createLost = true
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 502 || !strings.Contains(body, "may have been added") || !strings.Contains(body, "press Turn on DBTrail again") {
 		t.Fatalf("%d %s", code, body)
 	}
-	if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.Started || resp.Added {
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !resp.Started || resp.Added {
 		t.Fatalf("retry: %d %s", code, body)
 	}
 	if servers, creates, starts := c.counts(); servers != 1 || creates != 1 || starts != 1 {
@@ -696,13 +695,13 @@ func TestTurnOnTimeouts(t *testing.T) {
 	shortTurnOn(t, 300*time.Millisecond)
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.createDelay = 600 * time.Millisecond
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 504 || !strings.Contains(body, "may have been added") || !strings.Contains(body, "safe") || !strings.Contains(body, "dbtrail server add") {
 		t.Errorf("add: %d %s", code, body)
 	}
 	h, c = turnOnHarness(t, "percona-xtradb-cluster")
 	c.startDelay = 600 * time.Millisecond
-	code, _, body = h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body = h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 504 || !strings.Contains(body, "was added to DBTrail as db.ns") || !strings.Contains(body, "may or may not have started") || !strings.Contains(body, "dbtrail server start db.ns") {
 		t.Errorf("start: %d %s", code, body)
 	}
@@ -714,7 +713,7 @@ func TestTurnOnBrowserGone(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.createDelay = 200 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest(http.MethodPost, "/api/turn-on?"+instanceQuery, nil).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "/api/turn-on?"+instanceQuery, strings.NewReader(pickShop)).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer tok")
 	time.AfterFunc(100*time.Millisecond, cancel)
 	newMux(h.srv).ServeHTTP(httptest.NewRecorder(), req)
@@ -734,7 +733,7 @@ func TestTurnOnChecksFail(t *testing.T) {
 	 {"name":"max_slot_wal_keep_size","status":"warn","detail":"-1"}],
 	 "passed":1,"failed":1,"warnings":1,"skipped":0,"optional":0,"fix_block":"psql <<'SQL'\nCREATE PUBLICATION bintrail_pub;\nSQL\n","fix_notes":["a note"]},
 	 "started":false,"monitor":{"state":"stopped"}}`
-	code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 200 || resp.Started || !resp.Added || resp.AlreadyOn || resp.Server != "db.ns" || resp.State != "stopped" {
 		t.Fatalf("%d %s", code, body)
 	}
@@ -750,7 +749,7 @@ func TestTurnOnChecksFail(t *testing.T) {
 		}
 	}
 	// Pressed again: the server is there, and only started.
-	if _, resp, _ = h.turnOn(t, instanceQuery, "tok", ""); resp.Added || resp.Started {
+	if _, resp, _ = h.turnOn(t, instanceQuery, "tok", pickShop); resp.Added || resp.Started {
 		t.Errorf("again: %+v", resp)
 	}
 	if servers, creates, starts := c.counts(); servers != 1 || creates != 1 || starts != 2 {
@@ -764,7 +763,7 @@ func TestTurnOnFixBlockWithPassword(t *testing.T) {
 	h.ev.conn["password"] = "bintrail_pub"
 	c.startRaw = `{"doctor":{"checks":[{"name":"Publication coverage","status":"fail","detail":"x"}],"failed":1,` +
 		`"fix_block":"CREATE PUBLICATION bintrail_pub;"},"started":false,"monitor":{"state":"stopped"}}`
-	code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 200 || resp.FixBlock != "" || len(resp.FixNotes) != 1 || !strings.Contains(resp.FixNotes[0], "not shown") {
 		t.Errorf("%d %s", code, body)
 	}
@@ -806,7 +805,7 @@ func TestTurnOnDBTrailErrors(t *testing.T) {
 		if tc.token != "" {
 			h.srv.registration.token = tc.token
 		}
-		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != tc.code {
 			t.Errorf("%s: %d %s", tc.name, code, body)
 			continue
@@ -843,7 +842,7 @@ func TestTurnOnChecksWhatWasSaved(t *testing.T) {
 	}))
 	defer ts.Close()
 	h.srv.dbtrail, h.srv.registration = newDBTrailClient(ts.URL, "mon"), newRegistrationClient(ts.URL, "reg")
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != 502 || !strings.Contains(body, "another address") || starts != 0 {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 502 || !strings.Contains(body, "another address") || starts != 0 {
 		t.Errorf("%d %s (starts %d)", code, body, starts)
 	}
 }
@@ -884,11 +883,11 @@ func TestTurnOnLogs(t *testing.T) {
 	defer log.SetOutput(os.Stderr)
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.createStatus, c.createError = 502, "Access denied, password secret-pw"
-	h.turnOn(t, instanceQuery, "tok", "")
+	h.turnOn(t, instanceQuery, "tok", pickShop)
 	c.createStatus = 0
 	c.createLost = true
-	h.turnOn(t, instanceQuery, "tok", "")
-	h.turnOn(t, instanceQuery, "tok", "")
+	h.turnOn(t, instanceQuery, "tok", pickShop)
+	h.turnOn(t, instanceQuery, "tok", pickShop)
 	if !strings.Contains(buf.String(), "turn on: main/ns/db") {
 		t.Errorf("the click is not in the log: %s", buf.String())
 	}
@@ -1042,12 +1041,12 @@ func TestTurnOnUnreadableAnswer(t *testing.T) {
 	for name, f := range brokenAnswers(http.StatusCreated) {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		intercept(t, h, c, "/api/servers", f)
-		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != http.StatusBadGateway || !strings.Contains(body, "may have been added to DBTrail") || !strings.Contains(body, "safe to press") {
 			t.Errorf("add, %s: %d %s", name, code, body)
 		}
 		t.Logf("add, %s: %s", name, body)
-		if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.Started || resp.Added {
+		if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !resp.Started || resp.Added {
 			t.Errorf("add, %s, pressed again: %d %s", name, code, body)
 		}
 		if servers, creates, _ := c.counts(); servers != 1 || creates != 1 {
@@ -1057,12 +1056,12 @@ func TestTurnOnUnreadableAnswer(t *testing.T) {
 	for name, f := range brokenAnswers(http.StatusOK) {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		intercept(t, h, c, "/monitor/start", f)
-		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != http.StatusBadGateway || !strings.Contains(body, "was added to DBTrail as db.ns") || !strings.Contains(body, "may or may not have started") || strings.Contains(body, "not being recorded") {
 			t.Errorf("start, %s: %d %s", name, code, body)
 		}
 		t.Logf("start, %s: %s", name, body)
-		if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.AlreadyOn {
+		if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !resp.AlreadyOn {
 			t.Errorf("start, %s, pressed again: %d %s", name, code, body)
 		}
 	}
@@ -1072,7 +1071,7 @@ func TestTurnOnUnreadableAnswer(t *testing.T) {
 func TestTurnOnLargeAnswer(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.startRaw = `{"doctor":{"checks":[{"name":"n","status":"warn","detail":"` + strings.Repeat("shop.t, ", 400_000) + `"}]},"started":true,"monitor":{"state":"pending"}}`
-	code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != 200 || !resp.Started || len(resp.Warnings) != 1 || len(body) > 3*turnOnMaxCheck {
 		t.Errorf("%d, %d bytes: %.300s", code, len(body), body)
 	}
@@ -1084,7 +1083,7 @@ func TestTurnOnNeverConnected(t *testing.T) {
 	ts := httptest.NewServer(http.NotFoundHandler())
 	h.srv.registration.base = ts.URL
 	ts.Close()
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != http.StatusBadGateway || !strings.Contains(body, "nothing was sent") || strings.Contains(body, "may have been added") {
 		t.Errorf("%d %s", code, body)
 	}
@@ -1103,14 +1102,14 @@ func TestTurnOnWarnings(t *testing.T) {
 	} {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		c.startRaw = tc.raw
-		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		want := []failedCheck{{Name: "Primary keys", Detail: "shop.log has none, using [password]", Remediation: "ALTER TABLE shop.log [password]"}}
 		if code != 200 || !slices.Equal(resp.Warnings, want) || resp.Started != (tc.name == "started") || len(resp.Checks) != map[bool]int{true: 0, false: 1}[resp.Started] {
 			t.Errorf("%s: %d %s", tc.name, code, body)
 		}
 	}
 	h, _ := turnOnHarness(t, "percona-xtradb-cluster")
-	if _, resp, body := h.turnOn(t, instanceQuery, "tok", ""); !resp.Started || resp.Warnings != nil || strings.Contains(body, "warnings") {
+	if _, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); !resp.Started || resp.Warnings != nil || strings.Contains(body, "warnings") {
 		t.Errorf("no warnings: %s", body)
 	}
 }
@@ -1130,7 +1129,7 @@ func TestTurnOnRedactsBeforeCutting(t *testing.T) {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		h.ev.conn["password"] = password
 		c.createStatus, c.createError = 400, strings.Repeat("a", turnOnMaxMessage-off)+password+strings.Repeat("b", 100)
-		code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != 400 || !strings.Contains(body, "aaa") {
 			t.Fatalf("%d %s", code, body)
 		}
@@ -1141,7 +1140,7 @@ func TestTurnOnRedactsBeforeCutting(t *testing.T) {
 		h, c = turnOnHarness(t, "percona-xtradb-cluster")
 		h.ev.conn["password"] = password
 		c.startRaw = `{"doctor":{"checks":[{"status":"fail",` + check + `},{"status":"warn",` + check + `}],"fix_notes":[` + string(text) + `]},"started":false,"monitor":{"state":"stopped"}}`
-		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != 200 || len(resp.Checks) != 1 || len(resp.Warnings) != 1 || len(resp.FixNotes) != 1 {
 			t.Fatalf("%d %.300s", code, body)
 		}
@@ -1158,13 +1157,13 @@ func TestTurnOnsAreByInstance(t *testing.T) {
 			t.Fatalf("%v was held", other)
 		}
 	}
-	if code, resp, body := h.turnOn(t, instanceQuery, "tok", ""); code != 200 || !resp.Started {
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !resp.Started {
 		t.Errorf("held by another instance: %d %s", code, body)
 	}
 	if !h.srv.turnOns.begin(ref) || h.srv.turnOns.begin(ref) {
 		t.Error("the instance's own turn")
 	}
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusConflict || !strings.Contains(body, "already being turned on") {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusConflict || !strings.Contains(body, "already being turned on") {
 		t.Errorf("held by itself: %d %s", code, body)
 	}
 }
@@ -1190,7 +1189,7 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 	}
 	for name, want := range names {
 		h, _ := saved(name)
-		code, resp, body := h.turnOn(t, instanceQuery, "tok", "")
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != 200 || !resp.Started || resp.SnapshotCommand != "dbtrail snapshot run "+want {
 			t.Errorf("%q: %d %s", name, code, body)
 		}
@@ -1208,7 +1207,7 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 	for name, want := range names {
 		h, c := saved(name)
 		c.startDelay = 600 * time.Millisecond
-		_, _, body := h.turnOn(t, instanceQuery, "tok", "")
+		_, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if msg := errorOf(t, body); !strings.Contains(msg, "run dbtrail server start "+want+" in the DBTrail pod") {
 			t.Errorf("%q: %s", name, msg)
 		}
@@ -1224,7 +1223,7 @@ func TestTurnOnLogsTheChecks(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	const warn = `{"name":"Primary keys","status":"warn","detail":"shop.log has none\nusing secret-pw"}`
 	c.startRaw = `{"doctor":{"checks":[{"name":"Grants","status":"fail","detail":"missing for secret-pw"},` + warn + `]},"started":false,"monitor":{"state":"stopped"}}`
-	h.turnOn(t, instanceQuery, "tok", "")
+	h.turnOn(t, instanceQuery, "tok", pickShop)
 	for _, want := range []string{
 		`main/ns/db by "a user the token does not name": failed check "Grants": "missing for [password]"` + "\n",
 		`: warning "Primary keys": "shop.log has none\nusing [password]"` + "\n",
@@ -1235,14 +1234,14 @@ func TestTurnOnLogsTheChecks(t *testing.T) {
 	}
 	buf.Reset()
 	c.startRaw = `{"doctor":{"checks":[` + warn + `]},"started":true,"monitor":{"state":"pending"}}`
-	h.turnOn(t, instanceQuery, "tok", "")
+	h.turnOn(t, instanceQuery, "tok", pickShop)
 	if !strings.Contains(buf.String(), `: warning "Primary keys": `) || strings.Contains(buf.String(), "secret-pw") {
 		t.Errorf("a capture that started: %s", buf.String())
 	}
 
 	buf.Reset()
 	c.startStatus, c.startRaw = 500, `{"error":"cannot connect as root:secret-pw@db"}`
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	for where, got := range map[string]string{"answer": body, "log": buf.String()} {
 		if code != 502 || !strings.Contains(got, "cannot connect as root:[password]@db") || strings.Contains(got, "secret-pw") {
 			t.Errorf("%s of a start error: %d %s", where, code, got)

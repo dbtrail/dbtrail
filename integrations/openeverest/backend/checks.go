@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -346,6 +347,108 @@ func probeMySQL(ctx context.Context, conn *connection, encrypt bool) (map[string
 	return vars, rows.Err()
 }
 
+// listDatabases reads the names of the databases the instance has, for Turn
+// on DBTrail to offer (databaseOffer): on MySQL and MariaDB every schema but
+// the system ones, on PostgreSQL every database the published account may
+// connect to, templates left out. It connects as the checks do. Read only.
+func listDatabases(ctx context.Context, conn *connection, encrypt bool, family string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	var names []string
+	if family == familyPostgres {
+		cfg, err := pgConfig(conn, encrypt)
+		if err != nil {
+			return nil, err
+		}
+		pg, err := pgConnect(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), time.Second)
+			defer ccancel()
+			_ = pg.Close(cctx)
+		}()
+		tx, err := pgBegin(ctx, pg)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
+		rows, err := tx.Query(ctx, `
+SELECT d.datname::pg_catalog.text, d.datistemplate, d.datallowconn, pg_catalog.has_database_privilege(d.oid, 'CONNECT')
+FROM pg_catalog.pg_database d ORDER BY 1`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var all []pgCatalogDatabase
+		for rows.Next() {
+			var d pgCatalogDatabase
+			if err := rows.Scan(&d.name, &d.template, &d.allowConn, &d.connect); err != nil {
+				return nil, err
+			}
+			all = append(all, d)
+		}
+		return pgListable(all), rows.Err()
+	}
+	dsn, tlsName, err := mysqlDSN(conn, encrypt)
+	if err != nil {
+		return nil, err
+	}
+	if tlsName != "" {
+		defer mysql.DeregisterTLSConfig(tlsName)
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return mysqlUserSchemas(names), rows.Err()
+}
+
+// pgCatalogDatabase is one row of pg_database as listDatabases reads it.
+type pgCatalogDatabase struct {
+	name                         string
+	template, allowConn, connect bool
+}
+
+// pgListable are the databases a PostgreSQL account may record: not a
+// template, open to connections, and with CONNECT for the account.
+func pgListable(all []pgCatalogDatabase) []string {
+	var names []string
+	for _, d := range all {
+		if !d.template && d.allowConn && d.connect {
+			names = append(names, d.name)
+		}
+	}
+	return names
+}
+
+// mysqlUserSchemas are the schemas of a MySQL or MariaDB server but the
+// system ones, whatever their case.
+func mysqlUserSchemas(all []string) []string {
+	var names []string
+	for _, name := range all {
+		if !slices.Contains(mysqlSystemSchemas, strings.ToLower(name)) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // pgURL builds the connection URL for conn, on database: verify-full, or
 // require when encrypted, and never clear-text password authentication.
 func pgURL(conn *connection, database string, encrypt bool) string {
@@ -379,11 +482,20 @@ func pgURL(conn *connection, database string, encrypt bool) string {
 	return u.String()
 }
 
+// publishedDatabase is the database name OpenEverest publishes for the
+// instance, "" when it publishes none or only spaces.
+func publishedDatabase(conn *connection) string {
+	if strings.TrimSpace(conn.Database) == "" {
+		return ""
+	}
+	return conn.Database
+}
+
 // pgDatabase is the database the PostgreSQL checks run in: the one the
 // instance publishes, else postgres. Publications live in one database.
 func pgDatabase(conn *connection) string {
-	if conn.Database != "" {
-		return conn.Database
+	if d := publishedDatabase(conn); d != "" {
+		return d
 	}
 	return "postgres"
 }

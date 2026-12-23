@@ -22,6 +22,14 @@ export interface ServerState {
   retrying?: boolean;
   phase?: string;
   phase_detail?: string;
+  // MySQL and MariaDB: DBTrail saves no list of databases, so it records
+  // every one; else schemas, the list, and schemas_command, which saves it
+  // with one more in place of <database>.
+  records_every?: boolean;
+  schemas?: string[];
+  schemas_command?: string;
+  // The name in the saved list the plugin cannot read, quoted.
+  schemas_unread?: string;
 }
 
 export interface StatusResponse {
@@ -60,7 +68,6 @@ export interface StatusResponse {
     primary_address?: string;
     pooler_unknown?: boolean;
     database?: string;
-    database_assumed?: boolean;
     other_databases?: string[];
     primary_other_databases?: string[];
     registered: boolean;
@@ -131,7 +138,6 @@ export interface NotRecordedMore {
   // instead on the published address (otherDatabases) and on the primary
   // (primaryOtherDatabases), each as the backend found them.
   database?: string;
-  databaseAssumed?: boolean;
   otherDatabases?: string[];
   primaryOtherDatabases?: string[];
 }
@@ -153,9 +159,6 @@ export const notRecordedText = (
   }
   if (onPublished.length > 0) {
     text += `DBTrail records ${published} for ${databasesWord(onPublished)}; not for ${more.database}. `;
-  }
-  if (text !== '' && more.databaseAssumed) {
-    text += `OpenEverest publishes no database name for this instance, so ${more.database} was assumed. `;
   }
   if (more.poolerUnknown) {
     if (text === '') text = `No DBTrail server records ${published}. `;
@@ -521,6 +524,25 @@ export interface TurnOnState {
   // PostgreSQL: the slot DBTrail creates there, and the publication it needs.
   slot?: string;
   publication?: string;
+  // The databases the tab offers to record, for a database DBTrail does not
+  // have yet: on MySQL and MariaDB the ones DBTrail's list names, all chosen
+  // at first; on PostgreSQL, when OpenEverest publishes no database name, the
+  // ones to choose one from, each with its slot. databases_left_out are the
+  // instance's databases whose names DBTrail's list cannot hold, each with
+  // why; they come with a refusal too when they are all there is.
+  databases?: OfferedDatabase[];
+  databases_left_out?: LeftOutDatabase[];
+}
+
+export interface LeftOutDatabase {
+  name: string;
+  // not_utf8, empty, line_break, comma, control, edge_space or too_long.
+  reason: string;
+}
+
+export interface OfferedDatabase {
+  name: string;
+  slot?: string;
 }
 
 export interface FailedCheck {
@@ -533,6 +555,9 @@ export interface TurnOnResponse {
   started: boolean;
   already_on?: boolean;
   added: boolean;
+  // The click named databases, but DBTrail had the server already, so it
+  // records the ones saved in it.
+  choice_unused?: boolean;
   server: string;
   state?: string;
   checks?: FailedCheck[];
@@ -553,11 +578,18 @@ export const turnOnLostText =
 export const turnOnDeniedText = (status: number): string =>
   `The request to turn on DBTrail was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
 
-export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<TurnOnResponse> => {
+// turnOn sends the click with the databases chosen. The plugin checks them
+// against the instance, and reads them only for a database DBTrail does not
+// have yet.
+export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef, databases: string[]): Promise<TurnOnResponse> => {
   const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
   let response: Response;
   try {
-    response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
+    response = await pluginFetch(`/api/turn-on?${params}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ databases }),
+    });
   } catch {
     throw new Error(turnOnLostText);
   }
@@ -604,10 +636,74 @@ export const turnOnNotAllowedText = (why: string): string => `You cannot turn on
 
 export const turnOnRefusedText = (refusal: string): string => `This database cannot be added from here: ${refusal}.`;
 
+// turnOnFirstChoice is what the database list starts with: every database on
+// MySQL and MariaDB, the only one on PostgreSQL when there is one, else none.
+export const turnOnFirstChoice = (status: StatusResponse): string[] => {
+  const dbs = (status.turn_on?.databases ?? []).map((d) => d.name);
+  if (status.family === 'postgres') return dbs.length === 1 ? dbs : [];
+  return dbs;
+};
+
+// turnOnPickLabel names the database list.
+export const turnOnPickLabel = (family: string): string =>
+  family === 'postgres'
+    ? 'The database DBTrail records. DBTrail records one database per server.'
+    : 'The databases DBTrail records';
+
+// leftOutWhy says why DBTrail's list cannot hold a name, for each reason
+// the plugin gives. A reason this tab does not know is said as it came.
+const leftOutWhy = (reason: string, family: string): string =>
+  ({
+    comma: 'a comma',
+    line_break: 'a line break',
+    control: 'a control character such as a tab',
+    edge_space: 'a space at the start or the end',
+    empty: 'an empty name',
+    too_long: family === 'postgres' ? 'longer than 63 bytes' : 'longer than 64 characters',
+    not_utf8: 'not valid UTF-8, shown here with \uFFFD in place of the bytes that are not',
+  })[reason] ?? reason;
+
+// turnOnLeftOutText names the databases the list leaves out, and why.
+export const turnOnLeftOutText = (left: LeftOutDatabase[], family: string): string =>
+  `Not offered, because DBTrail's list of databases cannot hold the name as it is: ${left
+    .map((d) => `${JSON.stringify(d.name)} (${leftOutWhy(d.reason, family)})`)
+    .join(', ')}. Rename one to record it.`;
+
+// turnOnSent is what a click sends: the databases chosen that the tab offers
+// now (the status is read again while the dialog is open), one at most on
+// PostgreSQL. What is shown, sent and confirmed is this one value.
+export const turnOnSent = (status: StatusResponse, chosen: string[]): string[] => {
+  const offered = (status.turn_on?.databases ?? []).map((d) => d.name);
+  const sent = chosen.filter((n, i) => offered.includes(n) && chosen.indexOf(n) === i);
+  return status.family === 'postgres' ? sent.slice(0, 1) : sent;
+};
+
+// recordedDatabasesText says which databases DBTrail records on a MySQL or
+// MariaDB server, and how one created later is added, or that the saved
+// list holds a name the plugin cannot read. null on PostgreSQL.
+export const recordedDatabasesText = (family: string, server: ServerState): string | null => {
+  if (family === 'postgres') return null;
+  if (server.records_every) {
+    return 'DBTrail records every database of this server, those created later too.';
+  }
+  if (server.schemas_unread) {
+    return (
+      `DBTrail's saved list of databases for this server holds a name the plugin cannot read as a database: ${server.schemas_unread}. ` +
+      'So this tab does not say which databases DBTrail records: look at the server in DBTrail.'
+    );
+  }
+  if (!server.schemas?.length) return null;
+  return (
+    `DBTrail records ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
+    'A database created later is not recorded until it is added to this list: in the DBTrail pod, run the command below ' +
+    'with its name in place of <database>. The command replaces the saved list.'
+  );
+};
+
 // turnOnConfirmText is what the user reads before the click that does it:
 // which account DBTrail connects with, and that it keeps the password. Each
-// line is one paragraph.
-export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'): string[] => {
+// line is one paragraph. chosen are the databases chosen in the list.
+export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start', chosen: string[] = []): string[] => {
   const t = status.turn_on;
   if (offer === 'start') {
     const server = status.dbtrail.server;
@@ -624,10 +720,22 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
       'and will keep its password. The plugin does not store it.',
     "It connects over TLS only, and does not check the server's certificate.",
   ];
+  const offered = t?.databases ?? [];
   if (status.family === 'postgres') {
+    const picked = offered.length ? offered.find((d) => d.name === chosen[0]) : undefined;
+    const slot = offered.length ? picked?.slot : t?.slot;
     lines.push(
-      `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it. ` +
+      (picked
+        ? `DBTrail records the database ${picked.name}, and creates the replication slot ${slot} on it. `
+        : slot
+          ? `DBTrail creates the replication slot ${slot} on the database. `
+          : 'Choose the database DBTrail records below: DBTrail creates a replication slot named after it. ') +
+        `The publication ${t?.publication} must already exist${offered.length ? ' in that database' : ''}: DBTrail does not create it. ` +
         'If this database is already saved in DBTrail under another address, start it there instead: both would use the same slot.'
+    );
+  } else if (offered.length) {
+    lines.push(
+      'DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.'
     );
   }
   lines.push('It then checks the database and records its changes from that moment on.');
@@ -636,6 +744,11 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
 
 // turnOnIsOn: an already_on capture that records, or is about to.
 export const turnOnIsOn = (r: TurnOnResponse): boolean => r.state === 'running' || r.state === 'pending';
+
+// choiceUnusedText ends a click that found the server saved already: the
+// databases chosen in the dialog were not sent to DBTrail.
+const choiceUnusedText =
+  ' DBTrail had this database already, added by another click or by hand, so the databases chosen here were not used: it records the ones saved in it.';
 
 // turnOnResultText says how a click ended, for the three ways it can.
 export const turnOnResultText = (r: TurnOnResponse): string => {
@@ -647,19 +760,24 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
         : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
       'The state above says how that goes. ' +
       'The copy that reports read needs a first full read, which this does not take: ' +
-      `run ${r.snapshot_command} in the DBTrail pod.`
+      `run ${r.snapshot_command} in the DBTrail pod.` +
+      (r.choice_unused ? choiceUnusedText : '')
     );
   }
   if (r.already_on) {
     // The plugin answers already_on to a failed capture only when DBTrail
     // retries it by itself.
-    return turnOnIsOn(r)
-      ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
-      : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`;
+    return (
+      (turnOnIsOn(r)
+        ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
+        : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`) +
+      (r.choice_unused ? choiceUnusedText : '')
+    );
   }
   return (
     (r.added ? `The database was added to DBTrail as ${r.server}, but it is not being recorded: ` : `DBTrail has this database as ${r.server}, and it is not being recorded: `) +
-    'the checks below failed. Fix them on the database and press Turn on DBTrail again.'
+    'the checks below failed. Fix them on the database and press Turn on DBTrail again.' +
+    (r.choice_unused ? choiceUnusedText : '')
   );
 };
 

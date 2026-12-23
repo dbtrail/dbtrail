@@ -157,7 +157,7 @@ func TestOwnLoginOutcomeUnknown(t *testing.T) {
 func TestTurnOnCarriesNoOutcomeMark(t *testing.T) {
 	h, _, _ := ownHarness(t, "percona-xtradb-cluster")
 	h.srv.turnOns.hold(ownRef, time.Minute)
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	if code != http.StatusConflict || !strings.Contains(body, "may still be running in DBTrail") {
 		t.Fatalf("%d %s", code, body)
 	}
