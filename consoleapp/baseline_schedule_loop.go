@@ -65,6 +65,11 @@ type backupScheduler struct {
 	// fallback when the console has not saved an override; a scheduled
 	// rebuild honours the same setting the refresh loop and a restore do.
 	carryDefault bool
+	// earlyChanges is the number of changes indexed since a server's last
+	// update at which the next one starts without waiting for its slot
+	// (#3737, changesEarly): earlyUpdateChanges in the daemon; 0, never, in
+	// the scheduler tests, whose slots are what they are about.
+	earlyChanges uint64
 
 	mu sync.Mutex
 	// seen is the latest slot observed per server, together with the
@@ -240,6 +245,7 @@ func newBackupScheduler(sup *baselineSupervisor, reg *console.Registry, fullBack
 		warned:           make(map[string]bool),
 	}
 	b.window = b.measureWindow
+	b.earlyChanges = earlyUpdateChanges
 	return b
 }
 

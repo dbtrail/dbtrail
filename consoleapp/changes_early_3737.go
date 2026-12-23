@@ -26,7 +26,9 @@ import (
 // update a tail did not need yet, never miss one that did. What it costs is
 // bounded by what follows:
 //
-//   - only an update, never a full read, and only when the server is idle;
+//   - only an update, never a full read, only when the server is idle, and
+//     only where the slot's own choice (console.ChooseBackupMethod) would be
+//     an update: so many changes that a full read is cheaper are the slot's;
 //   - one per published snapshot: an early update that fails leaves the
 //     snapshot as it was, and the next one is the slot's, with the slot's own
 //     handling of a failure, not another try every minute;
@@ -42,6 +44,7 @@ import (
 // earlyUpdateChanges is the number of changes indexed since a server's last
 // update at which the next one starts without waiting for its slot: half of
 // the keys one table's tail holds by default (console's tailDefaultMaxKeys).
+// The daemon's value of backupScheduler.earlyChanges.
 const earlyUpdateChanges = 250_000
 
 // earlyUpdateMinGap is the least time between a snapshot's instant and an
@@ -63,23 +66,25 @@ type earlyUpdateLook struct {
 	// over, of the one the last early update was started over.
 	published, over time.Time
 	now             time.Time
+	// atLeast is the number of changes that calls for an update; 0 for none.
+	atLeast uint64
 }
 
 // earlyUpdateDue says whether l calls for an update now.
 func earlyUpdateDue(l earlyUpdateLook) bool {
-	if l.published.IsZero() || l.published.Equal(l.over) || l.now.Sub(l.published) < earlyUpdateMinGap {
+	if l.atLeast == 0 || l.published.IsZero() || l.published.Equal(l.over) || l.now.Sub(l.published) < earlyUpdateMinGap {
 		return false
 	}
 	// A counter below the base is an index rebuilt or replaced since: the
 	// slot's update finds that out, with its own words for it.
-	return l.cur >= l.base && l.cur-l.base >= earlyUpdateChanges
+	return l.cur >= l.base && l.cur-l.base >= l.atLeast
 }
 
 // changesEarly starts an update of e now when enough changes were indexed
 // since its last one; reports whether it started one. Asked by tick for a
 // scheduled server whose slot did not come this minute.
 func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntry, p console.ParsedBackupSchedule, now time.Time) bool {
-	if p.Every <= 0 || e.Flavor == console.FlavorPostgres || !e.SQLFreshOn() || (e.BaselineS3 != "" && p.UploadEvery <= 0) {
+	if b.earlyChanges == 0 || p.Every <= 0 || e.Flavor == console.FlavorPostgres || !e.SQLFreshOn() || (e.BaselineS3 != "" && p.UploadEvery <= 0) {
 		return false
 	}
 	b.sup.mu.Lock()
@@ -92,10 +97,10 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	earlyUpdateMu.Lock()
 	over := earlyUpdateOver[e.ID]
 	earlyUpdateMu.Unlock()
-	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, now: now}
+	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, now: now, atLeast: b.earlyChanges}
 	// What needs no read of the index is asked first: with nothing indexed
 	// since the update (cur == base) the answer is the clock's alone.
-	l.cur += earlyUpdateChanges
+	l.cur += l.atLeast
 	if !earlyUpdateDue(l) {
 		return false
 	}
@@ -110,14 +115,20 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	if !earlyUpdateDue(l) {
 		return false
 	}
-	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, b.gates()); err != nil {
+	gates := b.gates()
+	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, gates); err != nil {
 		return false
 	}
-	// Recorded before the start: a start that fails is not tried again over
-	// this snapshot either.
+	// Recorded before the choice and the start: neither a choice that is not
+	// an update nor a start that fails is tried again over this snapshot.
 	earlyUpdateMu.Lock()
 	earlyUpdateOver[e.ID] = memo.publishedAt
 	earlyUpdateMu.Unlock()
+	if method, choiceWhy, err := console.ChooseBackupMethodAt(ctx, e, gates, now); err != nil || method != console.BackupMethodRefresh {
+		slog.Debug("snapshot schedule: many changes were recorded since the last update, and the next slot's choice is not an update; left to the slot",
+			"server", e.Name, "method", method, "reason", choiceWhy, "error", err)
+		return false
+	}
 	why := "many changes were recorded since the last update; the copy is updated now instead of at the next slot, so the SQL port keeps showing the newest ones"
 	if err := b.startRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
 		if !errors.Is(err, console.ErrBaselineRunning) {
@@ -126,6 +137,6 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 		return false
 	}
 	b.watch(e, now.Format(time.RFC3339), console.BackupMethodRefresh)
-	slog.Info("snapshot schedule: "+why, "server", e.Name, "id", e.ID, "changes", l.cur-l.base, "at_least", earlyUpdateChanges)
+	slog.Info("snapshot schedule: "+why, "server", e.Name, "id", e.ID, "changes", l.cur-l.base, "at_least", l.atLeast)
 	return true
 }

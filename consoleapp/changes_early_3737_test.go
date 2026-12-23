@@ -19,17 +19,18 @@ func TestEarlyUpdateDue_3737(t *testing.T) {
 		l    earlyUpdateLook
 		want bool
 	}{
-		{"no update recorded by this daemon", earlyUpdateLook{base: 0, cur: 900_000, now: now}, false},
-		{"one change short", earlyUpdateLook{base: 100, cur: 100 + earlyUpdateChanges - 1, published: pub, now: now}, false},
-		{"exactly enough", earlyUpdateLook{base: 100, cur: 100 + earlyUpdateChanges, published: pub, now: now}, true},
-		{"more than enough", earlyUpdateLook{base: 100, cur: 5_000_000, published: pub, now: now}, true},
-		{"nothing indexed since", earlyUpdateLook{base: 100, cur: 100, published: pub, now: now}, false},
-		{"counter below the base (index rebuilt)", earlyUpdateLook{base: 900_000, cur: 10, published: pub, now: now}, false},
-		{"an early update already started over this snapshot", earlyUpdateLook{base: 100, cur: 5_000_000, published: pub, over: pub, now: now}, false},
-		{"an early update started over an older snapshot", earlyUpdateLook{base: 100, cur: 5_000_000, published: pub, over: pub.Add(-time.Hour), now: now}, true},
-		{"one second short of the gap", earlyUpdateLook{base: 100, cur: 5_000_000, published: now.Add(-earlyUpdateMinGap + time.Second), now: now}, false},
-		{"exactly the gap", earlyUpdateLook{base: 100, cur: 5_000_000, published: now.Add(-earlyUpdateMinGap), now: now}, true},
-		{"a snapshot dated after now", earlyUpdateLook{base: 100, cur: 5_000_000, published: now.Add(time.Hour), now: now}, false},
+		{"no update recorded by this daemon", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 0, cur: 900_000, now: now}, false},
+		{"one change short", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 100 + earlyUpdateChanges - 1, published: pub, now: now}, false},
+		{"exactly enough", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 100 + earlyUpdateChanges, published: pub, now: now}, true},
+		{"more than enough", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: pub, now: now}, true},
+		{"nothing indexed since", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 100, published: pub, now: now}, false},
+		{"counter below the base (index rebuilt)", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 900_000, cur: 10, published: pub, now: now}, false},
+		{"an early update already started over this snapshot", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: pub, over: pub, now: now}, false},
+		{"an early update started over an older snapshot", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: pub, over: pub.Add(-time.Hour), now: now}, true},
+		{"one second short of the gap", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: now.Add(-earlyUpdateMinGap + time.Second), now: now}, false},
+		{"exactly the gap", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: now.Add(-earlyUpdateMinGap), now: now}, true},
+		{"turned off", earlyUpdateLook{base: 100, cur: 5_000_000, published: pub, now: now}, false},
+		{"a snapshot dated after now", earlyUpdateLook{atLeast: earlyUpdateChanges, base: 100, cur: 5_000_000, published: now.Add(time.Hour), now: now}, false},
 	} {
 		if got := earlyUpdateDue(tc.l); got != tc.want {
 			t.Errorf("%s: due=%v, want %v", tc.name, got, tc.want)
@@ -56,7 +57,7 @@ func swapIndexMark(t *testing.T, events uint64, err error) *atomic.Int64 {
 // an upload, is not looked at: neither the supervisor nor the index is read.
 func TestChangesEarly_notLookedAt_3737(t *testing.T) {
 	reads := swapIndexMark(t, 9_000_000, nil)
-	b := &backupScheduler{} // no supervisor: reading it would panic
+	b := &backupScheduler{earlyChanges: earlyUpdateChanges} // no supervisor: reading it would panic
 	now := time.Now().UTC()
 	hourly := console.ParsedBackupSchedule{Every: time.Hour}
 	for _, tc := range []struct {
@@ -86,6 +87,7 @@ func TestChangesEarly_notLookedAt_3737(t *testing.T) {
 func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.ServerEntry, time.Time) {
 	t.Helper()
 	b, reg, sup := newScheduleFixture(t, false)
+	b.earlyChanges = earlyUpdateChanges
 	e := addScheduled(t, reg, true)
 	old := fallbackPoll
 	fallbackPoll = time.Millisecond
@@ -174,5 +176,47 @@ func TestChangesEarly_leftToTheSlot_3737(t *testing.T) {
 				t.Fatalf("the index was read %d times", n)
 			}
 		})
+	}
+}
+
+// The daemon's scheduler has the look on; one with it off reads nothing.
+func TestChangesEarly_onInTheDaemonOffAtZero_3737(t *testing.T) {
+	b, _, e, now := earlyFixture(t)
+	if got := newBackupScheduler(b.sup, b.reg, false, false).earlyChanges; got != earlyUpdateChanges {
+		t.Fatalf("the daemon's scheduler starts an early update at %d changes, want %d", got, earlyUpdateChanges)
+	}
+	b.earlyChanges = 0
+	reads := swapIndexMark(t, 9_000_000, nil)
+	b.tick(context.Background(), now)
+	b.watchers.Wait()
+	if st := b.ScheduleState(e.ID); st.LastStartedAt != "" || reads.Load() != 0 {
+		t.Fatalf("turned off, it still looked: %+v, reads %d", st, reads.Load())
+	}
+}
+
+// So many changes that the slot would take a full read instead (#1721) are
+// the slot's: no update starts, and the choice is not asked again over the
+// same snapshot.
+func TestChangesEarly_notWhereTheSlotWouldReadInFull_3737(t *testing.T) {
+	b, _, e, now := earlyFixture(t)
+	swapIndexMark(t, 9_000_000, nil)
+	asked := 0
+	b.window = func(context.Context, console.ServerEntry, time.Time) console.BackupWindow {
+		asked++
+		// The cheapest update measured took longer than the last full read.
+		return console.BackupWindow{Events: 9_000_000, FoldFixed: 10 * time.Minute, LastFull: time.Minute}
+	}
+	if method, why, err := console.ChooseBackupMethodAt(context.Background(), e, b.gates(), now); method != console.BackupMethodFull {
+		t.Fatalf("the fixture does not make the slot choose a full read: %q %q %v", method, why, err)
+	}
+	asked = 0
+	b.tick(context.Background(), now)
+	b.tick(context.Background(), now.Add(time.Second))
+	b.watchers.Wait()
+	if st := b.ScheduleState(e.ID); st.LastStartedAt != "" {
+		t.Fatalf("an update started where the slot would read in full: %+v", st)
+	}
+	if asked != 1 {
+		t.Fatalf("the choice was asked %d times over one snapshot, want 1", asked)
 	}
 }
