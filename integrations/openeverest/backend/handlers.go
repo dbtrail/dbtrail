@@ -144,6 +144,10 @@ type dbtrailView struct {
 	PrimaryAddress string      `json:"primary_address,omitempty"`
 	Registered     bool        `json:"registered"`
 	Server         *serverView `json:"server,omitempty"`
+	// SourceUser is the account DBTrail connects to the database with now,
+	// as its list of servers says, for the one server that captures this
+	// instance. Left out when DBTrail does not say, or with Ambiguous.
+	SourceUser string `json:"source_user,omitempty"`
 	// Ambiguous: more than one saved server may capture this instance (or
 	// one may, by a host whose namespace is unknown). Then Candidates names
 	// them, and no state or port line is shown for any.
@@ -532,6 +536,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	only := found[0]
 	v.Server = &serverView{ID: only.ID, Name: only.Name}
+	v.SourceUser = strings.TrimSpace(only.SourceUser)
 	st, err := s.dbtrail.monitor(ctx, only.ID)
 	if err != nil {
 		log.Printf("dbtrail monitor %s: %v", only.ID, err)
@@ -601,12 +606,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// errorAnswer is the body of every answer that is not a 2xx.
+type errorAnswer struct {
+	Error string `json:"error"`
+	// OutcomeUnknown: the plugin cannot say what the click left behind, in
+	// the database or in DBTrail (statusError.unknown). Left out otherwise.
+	OutcomeUnknown bool `json:"outcome_unknown,omitempty"`
+}
+
 func writeError(w http.ResponseWriter, err error) {
 	var se *statusError
 	if errors.As(err, &se) {
-		writeJSON(w, se.status, map[string]string{"error": se.message})
+		writeJSON(w, se.status, errorAnswer{Error: se.message, OutcomeUnknown: se.unknown})
 		return
 	}
 	log.Printf("internal error: %v", err)
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+	writeJSON(w, http.StatusInternalServerError, errorAnswer{Error: "internal error"})
 }
