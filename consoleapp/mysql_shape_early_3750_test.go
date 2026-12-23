@@ -222,6 +222,10 @@ func TestWatchScheduled_earlyUpdateFailsWithoutReadingTheSource_3750(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The loop has seen the schedule, as it has for a look's update: without
+	// it a fallback stops at "the schedule was removed", and this test would
+	// pass with the early check gone.
+	b.tick(context.Background(), time.Date(2026, 8, 28, 9, 0, 5, 0, time.UTC))
 	stamp := time.Date(2026, 8, 28, 9, 30, 5, 0, time.UTC).Format(time.RFC3339)
 	if err := b.startEarlyRebuild(e, p, stamp, "capture recorded an ALTER TABLE that adds columns"); err != nil {
 		t.Fatal(err)
