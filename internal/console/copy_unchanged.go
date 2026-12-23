@@ -719,12 +719,6 @@ func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tabl
 	look := make([]copyCut, len(tables))
 	var sourceRead time.Time
 	var oldestCut query.BinlogPos
-	// A cascading key the copy's footer may not hold (#3757).
-	cascades, err := s.copyCascades.children(ctx, b.db)
-	if err != nil {
-		proof.faults.warn(id, proof.indexFault, "server", id, "error", err)
-		return "whether the tables have a foreign key that changes their rows with no event of their own could not be read from the index"
-	}
 	for i, t := range tables {
 		if wm.Captures != nil && !wm.Captures(t.Schema, t.Table) {
 			return fmt.Sprintf("%s.%s is outside what capture records", t.Schema, t.Table)
@@ -736,9 +730,6 @@ func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tabl
 		}
 		if cuts[i].refusal != "" {
 			return cuts[i].refusal
-		}
-		if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
-			return why
 		}
 		look[i] = s.tailLookupCutFrom(t, cuts[i])
 		if why := s.copyChanged.get(id, t, look[i].anchor); why != "" {
@@ -777,10 +768,18 @@ func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tabl
 	if !complete {
 		return "too many schema changes since the snapshot to check each one"
 	}
+	// A cascading key the copy's footer may not hold (#3757).
+	cascades, err := s.copyCascades.children(ctx, b.db)
+	if err != nil {
+		return unreadable("the foreign keys capture recorded", err)
+	}
 	backfilled := indexBackfilled(ctx, b.db)
 	var floor, oldestSince time.Time
 	sinces := make([]time.Time, len(tables))
 	for i, t := range tables {
+		if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
+			return why
+		}
 		for _, r := range ddl {
 			if ddlTouches(r, t.Schema, t.Table, cuts[i].anchor) {
 				return fmt.Sprintf("%s.%s had a schema change since its snapshot", t.Schema, t.Table)

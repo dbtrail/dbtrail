@@ -57,6 +57,10 @@ const cascadeMemoMax = 64
 //     either): nil, nothing is known beyond the footer, as before.
 //   - Rules left empty by snapshots older than cascade recovery do not match,
 //     as they did not before.
+//   - The NEWEST snapshot covers every table capture records: capture's DDL
+//     hook and the console's snapshot job both read the whole scope, and the
+//     only writer of one-table snapshots is PostgreSQL's (WritePGSnapshot),
+//     which never writes a MySQL index.
 //   - The NEWEST snapshot: a key the source has now refuses. A key the copy's
 //     own definition holds is refused by the footer check, so a key dropped
 //     since still refuses.

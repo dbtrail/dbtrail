@@ -572,12 +572,23 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	if err != nil {
 		return nil, fmt.Errorf("read the schema changes: %w", err)
 	}
+	// The check Start makes (#3757), again here: a schema change since the
+	// cut already breaks a tail below, and this one holds should a key appear
+	// without one the cut can see.
+	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]string{}
 	for i, t := range tables {
 		if cuts[i].refusal != "" {
 			continue
 		}
 		key := tailKey(t.Schema, t.Table)
+		if why := cascadeRefusal(cascades, t.Schema, t.Table); why != "" {
+			out[key] = why
+			continue
+		}
 		switch {
 		case !complete:
 			out[key] = "too many schema changes since the snapshot to check each one"

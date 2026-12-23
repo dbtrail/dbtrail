@@ -1,0 +1,132 @@
+//go:build integration
+
+package console
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/dbtrail/dbtrail/internal/testutil"
+	"github.com/dbtrail/dbtrail/internal/views"
+)
+
+// #3757 against a real index: a copy whose footer holds no foreign key, while
+// capture's record of the source (schema_snapshots + fk_constraints, written
+// at every DDL) names the table as the child of a cascading key. The copy
+// must not answer for it: the source changes its rows with no event of their
+// own.
+
+// snapshotFK records schema snapshot id, holding table schema.table, and its
+// foreign key with the given delete rule ("" leaves no key: the snapshot
+// still exists, with no foreign key of the table).
+func snapshotFK(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule string) {
+	t.Helper()
+	testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
+		VALUES (?, UTC_TIMESTAMP(), ?, ?, 'id', 1, 'PRI', 'int', 'NO')`, id, schema, table)
+	if deleteRule == "" {
+		return
+	}
+	testutil.MustExec(t, r.db, `INSERT INTO fk_constraints (snapshot_id, constraint_name, schema_name, table_name, column_name, ordinal_position,
+		referenced_schema_name, referenced_table_name, referenced_column_name, delete_rule, update_rule)
+		VALUES (?, 'fk_parent', ?, ?, 'id', 1, 'shop', 'parent', 'id', ?, 'RESTRICT')`, id, schema, table, deleteRule)
+}
+
+const cascadeWords = "has a foreign key that changes its rows when another table changes"
+
+func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
+	t.Run("the newest record names the table as a cascading child", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		r.wantUnchanged(tb)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		r.wantNot("shop."+tb.Table+" "+cascadeWords, tb)
+		// Also among other tables, whichever comes first.
+		other := r.table(nil)
+		r.wantNot(cascadeWords, other, tb)
+	})
+	t.Run("SET NULL changes the child's rows too", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "SET NULL")
+		r.wantNot(cascadeWords, tb)
+	})
+	t.Run("a key dropped since: the newest record decides", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		r.wantNot(cascadeWords, tb)
+		snapshotFK(t, r, 2, "shop", tb.Table, "")
+		r.wantUnchanged(tb)
+	})
+	t.Run("a key that restricts changes nothing in the child", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "RESTRICT")
+		r.wantUnchanged(tb)
+	})
+	t.Run("rules left empty by an older snapshot", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		testutil.MustExec(t, r.db, "UPDATE fk_constraints SET delete_rule = '', update_rule = ''")
+		r.wantUnchanged(tb)
+	})
+	t.Run("the key of another table", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table+"_child", "CASCADE")
+		snapshotFK(t, r, 1, "other", tb.Table, "CASCADE")
+		r.wantUnchanged(tb)
+	})
+	t.Run("the index wrote the name in another case", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "SHOP", strings.ToUpper(tb.Table), "CASCADE")
+		r.wantNot(cascadeWords, tb)
+	})
+	t.Run("an index older than fk_constraints", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "")
+		testutil.MustExec(t, r.db, "DROP TABLE fk_constraints")
+		r.wantUnchanged(tb)
+	})
+	t.Run("a newer snapshot after the remembered one is read again", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "")
+		r.wantUnchanged(tb)
+		snapshotFK(t, r, 2, "shop", tb.Table, "CASCADE")
+		r.wantNot(cascadeWords, tb)
+	})
+}
+
+// The tail: Start refuses a table capture's record names as a cascading
+// child, and Broken breaks a tail built before the key appeared.
+func TestIntegrationTailSource_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
+	ctx := context.Background()
+	r, _ := newTailRig(t)
+	x := newIndexTailSource(r.s, r.b).capturing(nil)
+	tb := r.table(nil)
+
+	if _, why, err := x.Start(ctx, tb); err != nil || why != "" {
+		t.Fatalf("Start before the key = %q, %v; want a tail", why, err)
+	}
+	if broken, err := x.Broken(ctx, nil); err != nil || len(broken) != 0 {
+		t.Fatalf("Broken with no table = %v, %v", broken, err)
+	}
+	broken, err := x.Broken(ctx, []views.BaselineTable{tb})
+	if err != nil || broken[tailKey(tb.Schema, tb.Table)] != "" {
+		t.Fatalf("Broken before the key = %v, %v; want unbroken", broken, err)
+	}
+
+	snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+	if _, why, err := x.Start(ctx, tb); err != nil || !strings.Contains(why, cascadeWords) {
+		t.Errorf("Start after the key = %q, %v; want a refusal saying %q", why, err, cascadeWords)
+	}
+	broken, err = x.Broken(ctx, []views.BaselineTable{tb})
+	if err != nil || !strings.Contains(broken[tailKey(tb.Schema, tb.Table)], cascadeWords) {
+		t.Errorf("Broken after the key = %v, %v; want the tail broken saying %q", broken, err, cascadeWords)
+	}
+}
