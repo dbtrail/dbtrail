@@ -446,3 +446,46 @@ func TestRebuildRequestAs_earlyPlansNoFullReadForNewTables_3750(t *testing.T) {
 		t.Fatal("an ordinary update lost the schedule's planner")
 	}
 }
+
+// A slot that found an early update running was skipped. When that update
+// then fails, the slot is not lost: the failure gets the slot's usual
+// handling, here the fallback full read.
+func TestWatchScheduled_earlyUpdateThatDisplacedASlotFallsBack_3750(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	holdFold(t, func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+		close(started)
+		<-release
+		return nil, nil, errors.New("capture gap in the reconstruction window")
+	})
+	b, reg, _ := newScheduleFixture(t, true)
+	e := addScheduled(t, reg, true)
+	e.SourceDSN = "not a dsn" // the fallback full read fails fast
+	if err := reg.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.BackupSchedule.Parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	b.seen[e.ID] = seenSlot{identity: e.BackupSchedule.Identity()}
+	b.mu.Unlock()
+	early := time.Date(2026, 8, 28, 9, 50, 5, 0, time.UTC)
+	stamp := early.Format(time.RFC3339)
+	if err := b.startEarlyRebuild(e, p, stamp, "capture recorded an ALTER TABLE that adds columns"); err != nil {
+		t.Fatal(err)
+	}
+	b.watch(e, stamp, console.BackupMethodRefresh)
+	<-started
+	// The 10:00 slot found the server busy.
+	b.mu.Lock()
+	b.skipped[e.ID] = scheduledSkip{at: early.Add(10 * time.Minute).Format(time.RFC3339), reason: "another snapshot job was running"}
+	b.mu.Unlock()
+	close(release)
+	st := waitTerminalMethod(t, b, e.ID, console.BackupMethodFull)
+	if st.LastFallbackAt == "" {
+		t.Fatalf("the displaced slot got no fallback: %+v", st)
+	}
+	b.watchers.Wait()
+}
