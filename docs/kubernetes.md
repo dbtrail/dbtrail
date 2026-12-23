@@ -491,7 +491,7 @@ here). On a machine with internet:
 ```bash
 curl -fsSLO https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz
 gzip -dc spatial.duckdb_extension.gz | sha256sum
-grep SPATIAL_SHA_ "dbtrail-$tag/deploy/helm/dbtrail/files/duckdb-spatial.sh"
+grep ^SPATIAL_SHA_ "dbtrail-$tag/deploy/helm/dbtrail/files/duckdb-spatial.sh"
 ```
 
 The sum has to be the one the chart has for that version and platform: with
