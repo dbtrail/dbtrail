@@ -2,8 +2,10 @@ package shim
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -13,25 +15,31 @@ import (
 )
 
 // binaryCase is a copy answer with a BLOB and a GEOMETRY column beside a
-// text one, as the worker sends it to the port: each binary cell "0x" and
-// its bytes in hexadecimal. The bytes are the kinds a text column breaks:
-// ones that start with zero bytes (a geometry in SRID 0), ones that are
-// valid UTF-8, ones that are not, none at all, and NULL.
+// text one, as the worker sends it to the port: each binary cell its bytes
+// in base64. The bytes are the kinds a text column breaks: ones that start
+// with zero bytes (a geometry in SRID 0), ones that are valid UTF-8, ones
+// that are not, none at all, and NULL. want is the two binary cells of each
+// row.
 func binaryCase() (sqlsandbox.Result, [][]any, [][][]byte) {
 	cols := []sqlsandbox.Column{{Name: "id", Type: "BIGINT"}, {Name: "b", Type: "BLOB"},
 		{Name: "g", Type: "GEOMETRY"}, {Name: "s", Type: "VARCHAR"}}
 	point := []byte{0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0x40}
-	rows := [][]any{
-		{json.Number("1"), "0x616263", "0x000000000101000000000000000000F03F0000000000000040", "0x41"},
-		{json.Number("2"), "0xFF00FE", nil, "abc"},
-		{json.Number("3"), "0x", "0x", ""},
-		{json.Number("4"), nil, "0x30783431", nil},
-	}
 	want := [][][]byte{
 		{[]byte("abc"), point},
 		{{0xFF, 0x00, 0xFE}, nil},
 		{{}, {}},
-		{nil, []byte("0x41")},
+		{nil, []byte("YWJj")},
+	}
+	text := []any{"YWJj", "abc", "", nil}
+	var rows [][]any
+	for i, w := range want {
+		row := []any{json.Number(strconv.Itoa(i + 1)), nil, nil, text[i]}
+		for c, b := range w {
+			if b != nil {
+				row[1+c] = base64.StdEncoding.EncodeToString(b)
+			}
+		}
+		rows = append(rows, row)
 	}
 	return sqlsandbox.Result{Columns: cols}, rows, want
 }
@@ -91,9 +99,15 @@ func TestFreeSQLResultset_binaryColumns(t *testing.T) {
 				}
 			}
 		}
-		// A text cell that reads like hexadecimal is text.
-		if fvs, _ := rs.RowDatas[0].ParseText(rs.Fields, nil); !prepared && string(fvs[3].Value().([]byte)) != "0x41" {
-			t.Errorf("the text cell 0x41 = %#v", fvs[3].Value())
+		// A text cell that reads like base64 is text.
+		if !prepared {
+			fvs, err := rs.RowDatas[0].ParseText(rs.Fields, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := fvs[3].Value().([]byte); string(got) != "YWJj" {
+				t.Errorf("the text cell YWJj = %#v", fvs[3].Value())
+			}
 		}
 	}
 
@@ -107,19 +121,38 @@ func TestFreeSQLResultset_binaryColumns(t *testing.T) {
 	}
 }
 
-// A binary cell that is not "0x" and hexadecimal is the worker's bug: the
-// statement fails and names the cell, and nothing is sent as a value.
-func TestFreeSQLResultset_binaryCellThatIsNotHex(t *testing.T) {
+// A binary cell that is not base64 is the worker's bug: the statement fails
+// and names the cell, and nothing is sent as a value.
+func TestFreeSQLResultset_binaryCellThatIsNotBase64(t *testing.T) {
 	for name, cell := range map[string]any{
-		"text": "abc", "no digits after another letter": "0xZZ", "half a byte": "0x1", "upper-case prefix": "0X41",
-		"a number": json.Number("1"), "a list": []any{"0x41"}, "spaces": " 0x41",
+		"the page's hexadecimal": "0xFF", "a length base64 never has": "abcde", "no padding": "YQ", "a space first": " YWJj",
+		"a letter base64 has not": "YW-j", "a number": json.Number("1"), "a list": []any{"YWJj"}, "a boolean": true,
 	} {
 		res := sqlsandbox.Result{Columns: []sqlsandbox.Column{{Name: "id", Type: "BIGINT"}, {Name: "b", Type: "BLOB"}},
-			Rows: [][]any{{json.Number("1"), "0x41"}, {json.Number("2"), cell}}}
+			Rows: [][]any{{json.Number("1"), "YWJj"}, {json.Number("2"), cell}}}
 		_, err := freeSQLResultset(res, nil, false)
 		if !errors.Is(err, errBinaryCell) || !strings.Contains(err.Error(), "column 2 (b) of row 2") {
 			t.Errorf("%s: err = %v, want errBinaryCell naming column 2 (b) of row 2", name, err)
 		}
+	}
+}
+
+// A binary value past the cell cap has nothing to mark the cut, so the
+// answer is not returned: the statement fails and says why. A text cell
+// that was cut is returned with its marker and a warning, as before.
+func TestFreeSQL_binaryCellPastTheCapIsAnError(t *testing.T) {
+	res := oneCell("b", "BLOB", "YWJj")
+	res.TruncatedCells, res.TruncatedBinary = 2, 1
+	h := NewHandler(nil, nil)
+	h.BindFreeSQL(&fakeFreeSQL{res: res})
+	_, err := h.HandleQuery("SELECT b FROM t")
+	wantMyError(t, err, mysql.ER_TOO_BIG_SELECT, "1 binary value(s) longer than 1048576 bytes", "not returned cut")
+
+	res.TruncatedBinary = 0
+	h = NewHandler(nil, nil)
+	h.BindFreeSQL(&fakeFreeSQL{res: res})
+	if got, err := h.HandleQuery("SELECT b FROM t"); err != nil || got == nil || got.Resultset == nil {
+		t.Errorf("a cut text cell alone: (%v, %v), want the answer", got, err)
 	}
 }
 
@@ -202,6 +235,11 @@ func TestRoute_binaryColumnsFromAFileAreTheSameAnswer(t *testing.T) {
 			if !bytes.Equal(pw.packets[cols+2+i], rd) {
 				t.Errorf("prepared %v, row %d: from the file %q, in memory %q", prepared, i, pw.packets[cols+2+i], rd)
 			}
+		}
+		// The bytes themselves, not what the worker wrote for them.
+		_, _, cells := binaryCase()
+		if first := pw.packets[cols+2]; !bytes.Contains(first, cells[0][1]) || !bytes.Contains(first, []byte("\x03abc")) || bytes.Contains(first, []byte("YWJj\x19")) {
+			t.Errorf("prepared %v: the first row from the file is %q, want the 25 bytes of the point and abc", prepared, first)
 		}
 		gone(t, f.spools)
 	}

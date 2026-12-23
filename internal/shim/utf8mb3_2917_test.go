@@ -2,7 +2,7 @@ package shim
 
 import (
 	"bytes"
-	"encoding/hex"
+	"encoding/base64"
 	"slices"
 	"strconv"
 	"testing"
@@ -235,15 +235,15 @@ func TestRoutedSession_utf8mb3PreparedArgument_2917(t *testing.T) {
 
 // narrowAnswer is a copy answer of many rows: text, a BLOB, a number. blob
 // is the bytes of one BLOB cell, written as text here and sent as the
-// worker sends a binary cell to the port, in hexadecimal (#3733).
+// worker sends a binary cell to the port, in base64 (#3733).
 func narrowAnswer(text, blob any) sqlsandbox.Result {
 	if b, ok := blob.(string); ok {
-		blob = "0x" + hex.EncodeToString([]byte(b))
+		blob = base64.StdEncoding.EncodeToString([]byte(b))
 	}
 	cols := []sqlsandbox.Column{{Name: "s", Type: "VARCHAR"}, {Name: "b", Type: "BLOB"}, {Name: "n", Type: "BIGINT"}}
 	var rows [][]any
 	for range 50 {
-		rows = append(rows, []any{"plain é", "0x6279746573", "1"})
+		rows = append(rows, []any{"plain é", "Ynl0ZXM=", "1"})
 	}
 	rows = append(rows, []any{text, blob, "2"})
 	for range 50 {

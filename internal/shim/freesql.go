@@ -2,7 +2,7 @@ package shim
 
 import (
 	"context"
-	"encoding/hex"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1738,6 +1738,15 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		// Truncated (sqlsandbox.Session.SelectLimit).
 		return nil, rowCapError(qstr, len(res.Rows), vars.selectLimit)
 	}
+	if res.TruncatedBinary > 0 {
+		// A binary value past the cell cap arrives as its first bytes with
+		// nothing to mark the cut, which a text cell has: a client would
+		// store them as the whole value (#3733). Refused, as a result past
+		// the row cap is. (Under routing MySQL has answered already.)
+		return nil, mysql.NewError(mysql.ER_TOO_BIG_SELECT, fmt.Sprintf("the result holds %d binary value(s) longer than %d bytes, the most "+
+			"this port returns for one value, and is not returned cut; leave that column out of the statement, or read it from MySQL",
+			res.TruncatedBinary, sqlsandbox.MaxCellBytes))
+	}
 	if _, unknown := answerDateDigits(res); unknown >= 0 && h.routed() {
 		// Under routing the client expects MySQL's column definitions: a
 		// date and time whose digits the copy cannot tell is MySQL's to
@@ -1794,7 +1803,7 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	}
 	var warnings []string
 	if res.TruncatedCells > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d cell(s) longer than this server's cap were cut; a text cell ends with a marker", res.TruncatedCells))
+		warnings = append(warnings, fmt.Sprintf("%d cell(s) longer than this server's cap were cut; each ends with a marker", res.TruncatedCells))
 	}
 	code := uint16(mysql.ER_WARN_TOO_MANY_RECORDS)
 	if res.Note != "" {
@@ -2288,25 +2297,25 @@ func freeSQLCellDigits(v any, duckType string, loc *time.Location, binary bool, 
 }
 
 // errBinaryCell: a cell of a binary column the worker sent as something
-// other than "0x" and hexadecimal, which only a bug does.
-var errBinaryCell = errors.New("the copy sent a binary cell that is not hexadecimal")
+// other than base64, which only a bug does.
+var errBinaryCell = errors.New("the copy sent a binary cell that is not base64")
 
 // binaryCellBytes is freeSQLCell for a non-NULL cell of a binary column
 // (sqlsandbox.BinaryType): the bytes themselves, as MySQL sends a BLOB. The
-// worker sends each as "0x" and the bytes in hexadecimal, in every row
-// (Session.MySQLText), because the bytes need not be text and its answer is
-// JSON (#3733).
+// worker sends each in base64, in every row (Session.MySQLText), because
+// the bytes need not be text and its answer is JSON (#3733). No bytes at
+// all is an empty value, not NULL.
 func binaryCellBytes(v any) ([]byte, error) {
 	s, ok := v.(string)
 	if !ok {
 		return nil, fmt.Errorf("%w: it arrived as %T", errBinaryCell, v)
 	}
-	if !strings.HasPrefix(s, "0x") {
-		return nil, fmt.Errorf("%w: it does not start with 0x", errBinaryCell)
-	}
-	b, err := hex.DecodeString(s[2:])
+	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBinaryCell, err)
+	}
+	if b == nil {
+		b = []byte{}
 	}
 	return b, nil
 }
@@ -2420,8 +2429,9 @@ func isInstantType(duckType string) bool {
 // applyDuckType sets the MySQL column type a DuckDB type maps to. Text
 // columns are declared utf8mb4, never binary: a MySQL 8 client shows a
 // binary-charset string column as hex, which would make every VARCHAR
-// unreadable. A binary column (sqlsandbox.BinaryType: a BLOB, a GEOMETRY)
-// is a LONGBLOB in the binary character set, as MySQL declares the bytes
+// unreadable. A binary column (sqlsandbox.BinaryType: a BLOB, which is
+// what the copy holds a BINARY, a VARBINARY, a BIT and a spatial column
+// in, and a GEOMETRY) is a LONGBLOB in the binary character set, as MySQL declares the bytes
 // it sends: a client that reads a text column cuts or converts them
 // (#3733). A GEOMETRY is declared a BLOB too, not MySQL's GEOMETRY, which
 // some connectors return as text in one row and bytes in the next. Numbers, dates and times keep MySQL's own convention

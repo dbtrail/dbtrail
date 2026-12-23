@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -658,7 +659,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		}
 	}
 	res.Rows = [][]any{}
-	rd := renderer{hexBinary: job.BinaryHex}
+	rd := renderer{base64Binary: job.BinaryBase64}
 	var bytesSoFar int64
 	// sp is the file the rows go to once they pass MaxResultBytes, when the
 	// job gave a folder for it (wireJob.SpoolDir); nil while they are held.
@@ -745,6 +746,7 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 		res.Rows = append(res.Rows, row)
 	}
 	res.TruncatedCells = rd.truncated
+	res.TruncatedBinary = rd.binaryCut
 	if err := rows.Err(); err != nil {
 		return wireResult{Error: &wireError{Kind: errQuery, Message: err.Error()}}
 	}
@@ -1509,11 +1511,13 @@ func infinityText(x time.Time, typ string) string {
 }
 
 // renderer turns driver values into cells and counts the ones it cut.
-// hexBinary: a binary column's cells are always "0x" and their bytes in
-// hexadecimal (wireJob.BinaryHex).
+// base64Binary: a binary column's cells are always their bytes in base64
+// (wireJob.BinaryBase64); binaryCut counts the ones of those it cut, which
+// truncated counts too.
 type renderer struct {
-	truncated int
-	hexBinary bool
+	truncated    int
+	binaryCut    int
+	base64Binary bool
 }
 
 // BinaryType says a column of this DuckDB type holds bytes rather than
@@ -1522,8 +1526,7 @@ type renderer struct {
 //
 // The worker and the MySQL port both decide by it (#3733): for a caller
 // that asks (Session.MySQLText), every non-NULL cell of such a column is
-// "0x" followed by its bytes in hexadecimal, and the port turns each back
-// into the bytes.
+// its bytes in base64, and the port turns each back into the bytes.
 func BinaryType(duckType string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(duckType))
 	if strings.HasSuffix(upper, "]") {
@@ -1540,11 +1543,14 @@ func BinaryType(duckType string) bool {
 }
 
 // column renders one value of a result's column: cell, but for a binary
-// column under hexBinary, whose value is always hexadecimal, so that a
-// reader can tell the bytes whatever they are. More bytes than MaxCellBytes
-// are cut there and counted; no marker is added, which would read as data.
+// column under base64Binary, whose value is always base64 (standard, with
+// padding), so that a reader can tell the bytes whatever they are. Base64
+// and not the hexadecimal of a page's cell: the answer's size is counted as
+// it travels, and hexadecimal is twice the bytes. More bytes than
+// MaxCellBytes are cut there and counted apart (binaryCut): no marker is
+// added, which would read as data, so the port does not return the answer.
 func (r *renderer) column(v any, typ string) any {
-	if !r.hexBinary || v == nil || !BinaryType(typ) {
+	if !r.base64Binary || v == nil || !BinaryType(typ) {
 		return r.cell(v, typ)
 	}
 	var b []byte
@@ -1561,8 +1567,9 @@ func (r *renderer) column(v any, typ string) any {
 	if len(b) > MaxCellBytes {
 		b = b[:MaxCellBytes]
 		r.truncated++
+		r.binaryCut++
 	}
-	return "0x" + strings.ToUpper(hex.EncodeToString(b))
+	return base64.StdEncoding.EncodeToString(b)
 }
 
 // cell renders one value as a JSON-shaped cell (see Result). typ is the
