@@ -209,7 +209,8 @@ func forgetMySQLShape(t *testing.T) {
 // (TestBackupScheduler_refusedRebuildFallsBackToAFullBackup).
 func TestWatchScheduled_earlyUpdateFailsWithoutReadingTheSource_3750(t *testing.T) {
 	holdFold(t, func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
-		return nil, nil, errors.New("schema changed since the baseline: a MODIFY COLUMN is recorded in the window")
+		// The refusal an ordinary slot answers with a full read.
+		return nil, nil, errors.New("capture gap in the reconstruction window")
 	})
 	b, reg, sup := newScheduleFixture(t, true)
 	e := addScheduled(t, reg, true)
@@ -226,10 +227,11 @@ func TestWatchScheduled_earlyUpdateFailsWithoutReadingTheSource_3750(t *testing.
 		t.Fatal(err)
 	}
 	b.watch(e, stamp, console.BackupMethodRefresh)
-	st := waitTerminal(t, b, e.ID)
-	if st.Last == nil || st.Last.State != "failed" {
+	if st := waitTerminal(t, b, e.ID); st.Last == nil || st.Last.State != "failed" {
 		t.Fatalf("the early update did not fail as held: %+v", st)
 	}
+	b.watchers.Wait()
+	st := b.ScheduleState(e.ID)
 	if st.LastFallbackAt != "" || st.LastMethod == console.BackupMethodFull {
 		t.Fatalf("a failed early update fell back: %+v", st)
 	}
