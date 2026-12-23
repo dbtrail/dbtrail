@@ -2,6 +2,7 @@ package shim
 
 import (
 	"bytes"
+	"encoding/hex"
 	"slices"
 	"strconv"
 	"testing"
@@ -232,12 +233,17 @@ func TestRoutedSession_utf8mb3PreparedArgument_2917(t *testing.T) {
 	}
 }
 
-// narrowAnswer is a copy answer of many rows: text, a BLOB, a number.
+// narrowAnswer is a copy answer of many rows: text, a BLOB, a number. blob
+// is the bytes of one BLOB cell, written as text here and sent as the
+// worker sends a binary cell to the port, in hexadecimal (#3733).
 func narrowAnswer(text, blob any) sqlsandbox.Result {
+	if b, ok := blob.(string); ok {
+		blob = "0x" + hex.EncodeToString([]byte(b))
+	}
 	cols := []sqlsandbox.Column{{Name: "s", Type: "VARCHAR"}, {Name: "b", Type: "BLOB"}, {Name: "n", Type: "BIGINT"}}
 	var rows [][]any
 	for range 50 {
-		rows = append(rows, []any{"plain é", "bytes", "1"})
+		rows = append(rows, []any{"plain é", "0x6279746573", "1"})
 	}
 	rows = append(rows, []any{text, blob, "2"})
 	for range 50 {
@@ -404,8 +410,8 @@ func TestRoutedSession_utf8mb3ColumnCharset_2917(t *testing.T) {
 				if fs[2].Charset != 63 {
 					t.Errorf("number column charset %d, want 63", fs[2].Charset)
 				}
-				if fs[1].Charset != 255 {
-					t.Errorf("BLOB column charset %d, want the copy's 255 as before", fs[1].Charset)
+				if fs[1].Charset != 63 {
+					t.Errorf("BLOB column charset %d, want the binary 63 under any results", fs[1].Charset)
 				}
 				_, pw := run(t, tc.results, true, prepared)
 				for i, fd := range fs {

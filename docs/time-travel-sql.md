@@ -580,8 +580,9 @@ What to know before relying on it:
   limit, so its error points at `information_schema`, which does. (Under
   Engine Routing a result past the cap is not an error: MySQL answers that
   statement instead.) A cell longer than the cell cap (1 MiB) is cut and
-  marked, and raises a warning the client counts; `SHOW WARNINGS` reports
-  it. The console's SQL card keeps its own behaviour: it returns the first
+  raises a warning the client counts; `SHOW WARNINGS` reports it. A text
+  cell that was cut ends with a mark that says so; a binary one is its first
+  1,048,576 bytes and nothing else. The console's SQL card keeps its own behaviour: it returns the first
   rows up to the cap and says on the page that there were more.
 - **The copy has to be on local disk**, as for the SQL card. A server whose
   snapshots `watch` writes keeps them in its local folder. For a server whose
@@ -608,7 +609,11 @@ What to know before relying on it:
   `DECIMAL(p,s)` as `DECIMAL`, `HUGEINT` (what `SUM` of whole numbers
   returns) as a `DECIMAL` with no fraction, as MySQL types that `SUM`,
   `TIMESTAMP` as `DATETIME`, `BOOLEAN` as 1/0, a `LIST`/`STRUCT` as JSON
-  text, `MAP`/`UUID`/`INTERVAL` as text). A date and time is declared with
+  text, `MAP`/`UUID`/`INTERVAL` as text). A `BLOB` or `VARBINARY` column,
+  and a spatial one, arrives as a `LONGBLOB` in the binary character set
+  and each value is its bytes, the ones MySQL sends, so a connector returns
+  `bytes` (or `byte[]`) in every row (#3733). MySQL declares a spatial
+  column `GEOMETRY` and sends the same bytes. A date and time is declared with
   the fractional seconds MySQL declares and printed with exactly that many
   (a `DATETIME` with none, `12:00:00.120` in a `DATETIME(3)`), and a
   `TIMESTAMP` column as a `TIMESTAMP`, wherever the copy can tell them from
