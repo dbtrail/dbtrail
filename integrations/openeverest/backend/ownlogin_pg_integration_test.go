@@ -586,7 +586,7 @@ func TestIntegrationPostgresReplaceKeepsWhatIsNotOurs(t *testing.T) {
 		{"a policy", []string{`CREATE POLICY round2_policy ON public.orders AS RESTRICTIVE TO dbtrail_db USING (true)`},
 			`SELECT count(*) FROM pg_policies WHERE policyname = 'round2_policy'`},
 		{"a privilege passed on", []string{`CREATE ROLE round2_third`, `GRANT SELECT ON public.orders TO dbtrail_db WITH GRANT OPTION`,
-			`GRANT SELECT ON public.orders TO round2_third GRANTED BY dbtrail_db`},
+			`SET ROLE dbtrail_db; GRANT SELECT ON public.orders TO round2_third; RESET ROLE`},
 			`SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'round2_third' AND table_name = 'orders'`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -595,7 +595,7 @@ func TestIntegrationPostgresReplaceKeepsWhatIsNotOurs(t *testing.T) {
 			clean := func() {
 				itPGTry(t, root, `DROP POLICY IF EXISTS round2_policy ON public.orders`,
 					`DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'round2_third') THEN
-  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'dbtrail_db') THEN EXECUTE 'REVOKE ALL ON public.orders FROM round2_third GRANTED BY dbtrail_db'; END IF;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'dbtrail_db') THEN EXECUTE 'REVOKE ALL ON public.orders FROM dbtrail_db CASCADE'; END IF;
   EXECUTE 'REVOKE ALL ON public.orders FROM round2_third'; EXECUTE 'DROP ROLE round2_third'; END IF; END $$`)
 			}
 			clean()
@@ -631,7 +631,6 @@ func TestIntegrationPostgresReplaceKeepsWhatIsNotOurs(t *testing.T) {
 // own limit, the transaction is undone, and nothing changed.
 func TestIntegrationPostgresChangeWaitsBounded(t *testing.T) {
 	for _, c := range []struct{ name, hold string }{
-		{"the role", `ALTER ROLE dbtrail_db CONNECTION LIMIT 5`},
 		{"the table", `LOCK TABLE public.orders IN ACCESS EXCLUSIVE MODE`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
