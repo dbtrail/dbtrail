@@ -742,7 +742,9 @@ func pgSchemas(tables []pgTable) []string {
 // inside exec's transaction (pg_try_advisory_xact_lock): a lock of the session
 // would stay behind a pgBouncer in transaction mode on a server connection
 // that the pool hands to the database's own clients, until that connection
-// closes.
+// closes. Behind the pgBouncer of a Percona instance the plugin logs in to the
+// primary (ownLoginHost), but a published host may still be a pooler the
+// instance does not declare, so the lock stays a transaction's.
 func (p *pgAdmin) lock(_ context.Context, account string) (bool, error) {
 	p.account = account
 	return true, nil

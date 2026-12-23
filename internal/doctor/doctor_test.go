@@ -337,7 +337,7 @@ func TestCheckBinlogRetention(t *testing.T) {
 				tt.legacy.apply(lexpect, "@@expire_logs_days")
 			}
 
-			got := checkBinlogRetention(t.Context(), db)
+			got := checkBinlogRetention(t.Context(), db, false)
 			if got.Status != tt.wantStatus {
 				t.Errorf("Status = %q, want %q (detail=%q)", got.Status, tt.wantStatus, got.Detail)
 			}
@@ -393,7 +393,7 @@ func TestCheckBinlogRetentionRDS(t *testing.T) {
 			// unexpected one via a leftover, and we register none).
 			mock.ExpectQuery("mysql.rds_configuration").WillReturnRows(rows)
 
-			got := checkBinlogRetention(t.Context(), db)
+			got := checkBinlogRetention(t.Context(), db, false)
 			if got.Status != tt.wantStatus {
 				t.Errorf("Status = %q, want %q (detail=%q)", got.Status, tt.wantStatus, got.Detail)
 			}
@@ -430,7 +430,7 @@ func TestCheckBinlogRetentionRDSProbeError(t *testing.T) {
 	// The server's paths say RDS, so the denial is a real RDS problem (#3452).
 	expectRDSPaths(mock)
 
-	got := checkBinlogRetention(t.Context(), db)
+	got := checkBinlogRetention(t.Context(), db, false)
 	if got.Status != StatusWarn {
 		t.Errorf("Status = %q, want WARN (a permission error must not become a PASS)", got.Status)
 	}
@@ -543,7 +543,7 @@ func TestCheckSyncBinlog(t *testing.T) {
 			exp := mock.ExpectQuery("SELECT @@sync_binlog")
 			tt.resp.apply(exp, "@@sync_binlog")
 
-			got := checkSyncBinlog(t.Context(), db)
+			got := checkSyncBinlog(t.Context(), db, false)
 			if got.Status != tt.wantStatus {
 				t.Errorf("Status = %q, want %q (detail=%q)", got.Status, tt.wantStatus, got.Detail)
 			}
@@ -802,7 +802,7 @@ func TestCheckRowMetadata(t *testing.T) {
 			exp := mock.ExpectQuery("SELECT @@binlog_row_metadata")
 			tt.probe.apply(exp, "@@binlog_row_metadata")
 
-			got := checkRowMetadata(t.Context(), db)
+			got := checkRowMetadata(t.Context(), db, false)
 			if got.Status != tt.wantStatus {
 				t.Errorf("Status = %q, want %q (detail=%q)", got.Status, tt.wantStatus, got.Detail)
 			}

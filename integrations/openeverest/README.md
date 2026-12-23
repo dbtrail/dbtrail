@@ -147,8 +147,12 @@ share a prefix.
 On 2.0.0-alpha.1 with the `provider-percona-xtradb-cluster` chart 0.5.1, the CA the
 instance publishes (from `<name>-ssl`) does not verify the certificate its
 server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
-so. With `databaseTLS: encrypt` the checks use TLS without verifying the
-server.
+so. For XtraDB Cluster, set `databaseTLS=encrypt` (`helm upgrade` with
+`--reuse-values --set databaseTLS=encrypt`): the checks and DBTrail's own
+login then use TLS without verifying the server, for every instance this
+installation connects to. On MySQL a server in the middle can then take the
+passwords they send, the published account's and the new account's (see
+[Limits of the prototype](#limits-of-the-prototype)).
 
 ## History view
 
@@ -476,6 +480,23 @@ on a database DBTrail already has:
   transaction with `search_path` set to `pg_catalog, pg_temp` for that
   transaction only, and its lock is a transaction lock, so a pgBouncer in
   transaction mode keeps nothing of them.
+- **PostgreSQL behind pgBouncer:** on a Percona PostgreSQL instance with a
+  pgBouncer proxy, the plugin reads the plan, creates the role and logs in as
+  it on the primary, `<name>-primary.<namespace>.svc`, the host DBTrail
+  records from, and not through the pooler OpenEverest publishes: the
+  operator's pgBouncer looks roles up with `pgbouncer.get_auth`, which leaves
+  out every role with `REPLICATION` except `postgres`, so the new role cannot
+  log in through it. With `databaseTLS: verify` the primary's certificate is
+  verified against the CA the database publishes, under the primary's name.
+  The plugin refuses, before changing anything, when it cannot tell the
+  primary from a pooler (Turn on DBTrail refuses those instances too), when
+  it cannot form the primary's Service name, when the published address
+  names a Service ending in `-pgbouncer` (also an address that is not
+  `<service>.<namespace>.svc`: its first label is checked), and when the
+  DBTrail server for the database was saved with the address OpenEverest
+  publishes: it then gives the `dbtrail server edit --host=` command that
+  points the server at the primary. The other refusals, and a failed login
+  to the primary, say how to give DBTrail its own login by hand.
 - **A PostgreSQL role that exists is never kept.** Any role with `CREATEROLE`
   can write the plugin's comment on a role it makes, so the plugin takes back
   what it gives, drops the marked role and creates it again, in one
@@ -587,7 +608,8 @@ To do it by hand instead, as DBTrail's Kubernetes docs show:
   operator's Service naming (`<name>-primary`), because the Instance does not
   publish it. The plugin does not read the operator's own Secrets for it: it
   reads only what the user's OpenEverest permissions allow. It is used only to
-  match DBTrail servers and as the address Turn on DBTrail adds, and only for
+  match DBTrail servers, as the address Turn on DBTrail adds and as the host
+  the own-login button logs in to, and only for
   `provider-percona-postgresql`; the
   settings check uses the published host, which works
   through pgBouncer. This stays until OpenEverest publishes the primary

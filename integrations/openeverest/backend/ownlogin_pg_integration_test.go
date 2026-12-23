@@ -7,12 +7,25 @@ package main
 // admin session through a pgBouncer in transaction mode.
 //
 //	OE_TEST_PGBOUNCER  a pgBouncer (pool_mode = transaction, client TLS) in
-//	                   front of OE_TEST_PG's database shop, user postgres
+//	                   front of OE_TEST_PG's database shop, user postgres,
+//	                   with max_prepared_statements above 0: pgx prepares
+//	                   its statements, and with 0 (the default of
+//	                   pgBouncer 1.22) they fail with 42P05
+//	OE_TEST_PGBOUNCER_PUBLISHED  the same pgBouncer by a name, with the
+//	                   Percona operator's auth_query: see
+//	                   TestIntegrationOwnLoginBehindPerconaPgBouncer
+//
+// testdata/pgbouncer-testbed.sh sets up the PostgreSQL and the pgBouncer
+// these need on a disposable machine and writes their variables. GitHub CI
+// does not run these tests (it only vets them), and each one skips when its
+// variable is not set, so a run that matters shows --- PASS for them, not
+// SKIP.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -744,5 +757,143 @@ func TestIntegrationPostgresChangeStatementBounded(t *testing.T) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "57014" || took >= ownLoginDBTimeout {
 		t.Errorf("%v after %s", err, took)
+	}
+}
+
+// The whole click on a Percona instance with pgBouncer (#3761): OpenEverest
+// publishes the pooler, a pgBouncer that looks roles up the way the Percona
+// operator's does (auth_query pgbouncer.get_auth, which leaves out every
+// role with REPLICATION except postgres), so the new role cannot log in
+// through it. The plugin reads the plan, creates the role and checks it on
+// the primary. In this test's /etc/hosts, db-primary.ns.svc must lead to
+// OE_TEST_PG's server and the published name to the pgBouncer, on the same
+// port, each with a certificate for its name signed by OE_TEST_CA:
+//
+//	OE_TEST_PGBOUNCER_PUBLISHED  db-pgbouncer.ns.svc:<port>, that pgBouncer
+func TestIntegrationOwnLoginBehindPerconaPgBouncer(t *testing.T) {
+	published := os.Getenv("OE_TEST_PGBOUNCER_PUBLISHED")
+	if published == "" {
+		t.Skip("OE_TEST_PGBOUNCER_PUBLISHED is not set")
+	}
+	root, in := itPGRoundTwo(t)
+	host, port, err := net.SplitHostPort(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(os.Getenv("OE_TEST_CA"))
+	if err != nil {
+		t.Fatalf("OE_TEST_CA: %v", err)
+	}
+	h, oc, _ := ownHarness(t, "provider-percona-postgresql")
+	h.srv.openAdmin = openAdmin
+	verifyOwnLogin = verifyLogin
+	h.srv.skipCAVerify = false
+	h.ev.conn = map[string]string{"host": host, "port": port, "username": "postgres", "password": root.Password, "database": "shop", "ca.crt": string(ca)}
+	h.ev.components = ownPGProxy("pgbouncer", 1)
+	oc.registrationCore.servers[0]["source_port"] = port
+	oc.registrationCore.servers[0]["source_publication"] = itRoundTwoPub
+	fixedPassword(t, testPassword)
+
+	code, p, body := h.ownPlan(t)
+	if code != http.StatusOK || p.Action != ownCreate {
+		t.Fatalf("plan: %d %s", code, body)
+	}
+	code, res, body := h.ownApply(t, planBody(p))
+	t.Logf("click: %d %s", code, body)
+	if code != http.StatusOK || res.Login != "new" || !res.Created {
+		t.Fatalf("click: %d %s", code, body)
+	}
+	if len(oc.logins) != 1 || oc.logins[0]["user"] != "dbtrail_db" {
+		t.Errorf("DBTrail was sent %v", oc.logins)
+	}
+	if ok, comment := itPGRoleExists(t, root, "dbtrail_db"); !ok || comment == "" {
+		t.Errorf("the role: %t %q", ok, comment)
+	}
+	// The pooler refuses the role still: the check passed only because it
+	// ran on the primary.
+	cfg, err := pgConfig(&connection{Host: host, Port: port, Username: "dbtrail_db", Password: testPassword, Database: "shop", CA: string(ca)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := pgx.ConnectConfig(itContext(t), cfg); err == nil {
+		c.Close(context.Background())
+		t.Error("the new role logged in through the pooler: this pgBouncer does not refuse roles with REPLICATION as the operator's does")
+	} else if !strings.Contains(err.Error(), "no such user") {
+		t.Errorf("through the pooler: %v", err)
+	}
+
+	// The role #3761 left behind: a click before this fix made the role
+	// through the pooler, failed its check there, and DBTrail kept
+	// postgres. Pressed again, the plugin replaces that role on the primary
+	// and DBTrail ends on it.
+	itPGTry(t, root, itPGDropRole("dbtrail_db"))
+	oc.registrationCore.mu.Lock()
+	oc.registrationCore.servers[0]["source_user"] = "postgres"
+	oc.registrationCore.mu.Unlock()
+	ctx := itContext(t)
+	pooler := &connection{Host: host, Port: port, Username: "postgres", Password: root.Password, Database: "shop", CA: string(ca)}
+	old, err := openAdmin(ctx, pooler, false, familyPostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0, f0 := itPlan(t, ctx, old, in, nil)
+	if p0.Action != ownCreate {
+		t.Fatalf("the old click's plan: %+v", p0)
+	}
+	// Another password than the click's, and the role's oid read: a replace
+	// that did nothing would keep both.
+	const oldPassword = "Old-click-pass.word_0123456789"
+	secret, _ := sqlLiteral(oldPassword)
+	verifier, _ := scramVerifier(oldPassword)
+	verifier, _ = sqlLiteral(verifier)
+	_, _ = old.lock(ctx, p0.Account)
+	if err := old.exec(ctx, ownStatements(p0, ownCreate, secret, verifier)); err != nil {
+		t.Fatalf("the old click's statements through the pooler: %v", err)
+	}
+	old.close()
+	oldOID := itPGOID(t, root, "dbtrail_db")
+	oldLogin := *pooler
+	oldLogin.Username, oldLogin.Password = p0.Account, oldPassword
+	if err := verifyLogin(ctx, &oldLogin, false, p0, f0); err == nil || !strings.Contains(err.Error(), "no such user") {
+		t.Fatalf("the old click's check through the pooler: %v", err)
+	}
+
+	code, p, body = h.ownPlan(t)
+	if code != http.StatusOK || p.Action != ownRotate {
+		t.Fatalf("plan after the old click: %d %s", code, body)
+	}
+	code, res, body = h.ownApply(t, planBody(p))
+	t.Logf("click after the old click: %d %s", code, body)
+	if code != http.StatusOK || res.Login != "new" || res.Created {
+		t.Fatalf("click after the old click: %d %s", code, body)
+	}
+	oc.registrationCore.mu.Lock()
+	user := oc.registrationCore.servers[0]["source_user"]
+	oc.registrationCore.mu.Unlock()
+	if user != "dbtrail_db" || len(oc.logins) != 2 || oc.logins[1]["user"] != "dbtrail_db" {
+		t.Errorf("DBTrail ends on %v, sent %v", user, oc.logins)
+	}
+	if ok, comment := itPGRoleExists(t, root, "dbtrail_db"); !ok || comment == "" {
+		t.Errorf("the role after the replace: %t %q", ok, comment)
+	}
+	if oid := itPGOID(t, root, "dbtrail_db"); oid == 0 || oid == oldOID {
+		t.Errorf("the role was not replaced: oid %d before, %d after", oldOID, oid)
+	}
+	direct := func(pw string) error {
+		cfg, err := pgConfig(&connection{Host: "db-primary.ns.svc", Port: port, Username: "dbtrail_db", Password: pw, Database: "shop", CA: string(ca)}, false)
+		if err != nil {
+			return err
+		}
+		c, err := pgx.ConnectConfig(ctx, cfg)
+		if err == nil {
+			c.Close(context.Background())
+		}
+		return err
+	}
+	if err := direct(testPassword); err != nil {
+		t.Errorf("the new password on the primary: %v", err)
+	}
+	if direct(oldPassword) == nil {
+		t.Error("the old click's password still logs in on the primary")
 	}
 }
