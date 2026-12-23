@@ -92,7 +92,7 @@ func TestIntegrationTailChainMerges_3743(t *testing.T) {
 		}
 		longest = max(longest, len(v.Paths))
 	}
-	if longest < tailMaxSegments-1 {
+	if longest < tailMaxSegments {
 		t.Fatalf("the chain never grew past %d files: no merge was needed", longest)
 	}
 }

@@ -8,7 +8,7 @@ import (
 
 // A chain at tailMaxSegments files is shortened by merging its newest files,
 // not by writing the whole tail again (#3081 for PostgreSQL, #3743 for every
-// tail).
+// tail ordered by event id).
 //
 // The whole tail every eight writes was most of what a router wrote: on a
 // table changing 3,000 rows a second, 94 of every 100 rows written (#3738).
@@ -35,7 +35,8 @@ var (
 // chainSegment is what the keeper remembers of one file of a chain.
 type chainSegment struct {
 	// high is, for a PostgreSQL tail, the highest commit LSN among the
-	// file's rows (0: not known, as for any other tail).
+	// file's rows, 1 for a file with none (0: not known, as for any other
+	// tail).
 	high uint64
 	rows int64
 	// lastID is the tail's last event id when the file was written.

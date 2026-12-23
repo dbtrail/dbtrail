@@ -1504,8 +1504,8 @@ func (k *tailKeeper) view(t views.BaselineTable, e *tailEntry) (tailView, bool) 
 // none, when it was written over another cut (a prune, or a tail standing
 // for a newer cut), or when the chain holds past tailMergeRatio times the
 // tail's rows. A chain at tailMaxSegments files has its newest files merged
-// into one (mergeNewest, #3743); only a tail that cannot do that is written
-// whole there. Each version is the whole chain:
+// into one (mergeNewest, #3743), and is written whole only where that
+// declines. Each version is the whole chain:
 // files are only added or retired, so a statement holding an older one reads
 // it until keepOld.
 func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
@@ -1521,7 +1521,7 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 	}
 	k.written++
 	path := filepath.Join(k.dir, fmt.Sprintf("%d-%s.%s.parquet", k.written, url.PathEscape(t.Schema), url.PathEscape(t.Table)))
-	// The whole write below is then for a tail that cannot merge its files.
+	// A chain at tailMaxSegments files, unless mergeNewest declines it.
 	if merged, err := k.mergeNewest(e, path); merged {
 		return err
 	}
