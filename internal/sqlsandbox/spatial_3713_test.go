@@ -132,6 +132,10 @@ func TestDefineSphere_anotherMathLibrary(t *testing.T) {
 		if c.same && (err != nil || d.Float64 != 155940.87212702192) || !c.same && (err == nil || !strings.Contains(err.Error(), spatialRefusalMath)) {
 			t.Errorf("%s: %v, %v", c.name, d, err)
 		}
+		// The formula alone refuses what asin has no value for.
+		if err := conn.QueryRowContext(ctx, "SELECT _bintrail_st_sphere('nan'::DOUBLE, 0e0, 0e0, 0e0, 1e0)").Scan(&d); err == nil || !strings.Contains(err.Error(), spatialRefusalRange) {
+			t.Errorf("%s: the distance from no number is %v, %v; want the refusal", c.name, d, err)
+		}
 		if err := conn.QueryRowContext(ctx, "SELECT _bintrail_st_distance_sphere(NULL::BLOB, NULL::BLOB)").Scan(&d); err != nil || d.Valid {
 			t.Errorf("%s: of NULL, %v, %v", c.name, d, err)
 		}
