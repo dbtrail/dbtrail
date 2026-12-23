@@ -199,6 +199,7 @@ func TestChangesEarly_onInTheDaemonOffAtZero_3737(t *testing.T) {
 // same snapshot.
 func TestChangesEarly_notWhereTheSlotWouldReadInFull_3737(t *testing.T) {
 	b, _, e, now := earlyFixture(t)
+	b.fullBackups = true // a daemon that may not read in full never chooses to
 	swapIndexMark(t, 9_000_000, nil)
 	asked := 0
 	b.window = func(context.Context, console.ServerEntry, time.Time) console.BackupWindow {
