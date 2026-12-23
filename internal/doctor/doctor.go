@@ -343,7 +343,9 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 	}
 	// MariaDB has no SET PERSIST (#3764): the fixes below give it SET GLOBAL
 	// and the configuration file line. An unread version keeps the MySQL text.
-	mariadb := metadata.ClassifyVersion(version) == metadata.FlavorMariaDB
+	// A new check whose fix says SET PERSIST must take this flag too, and get
+	// a row in TestSetPersistFixes_MariaDB_3764.
+	mariadb := isMariaDB(version)
 	for _, check := range []func() CheckResult{
 		func() CheckResult { return checkLogBin(ctx, sourceDB) },
 		func() CheckResult { return checkBinlogFormat(ctx, sourceDB, mariadb) },
@@ -461,13 +463,23 @@ func checkLogBin(ctx context.Context, db *sql.DB) CheckResult {
 	return CheckResult{Name: "log_bin enabled", Status: StatusPass, Detail: "ON"}
 }
 
+// isMariaDB is whether the VERSION() Build read names MariaDB; false when it
+// could not be read.
+func isMariaDB(version string) bool {
+	return metadata.ClassifyVersion(version) == metadata.FlavorMariaDB
+}
+
+// mariadbNoPersist is the one sentence of a MariaDB fix that names SET
+// PERSIST, to say there is none.
+const mariadbNoPersist = "MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):"
+
 // mariadbSetting is how a MariaDB source, which has no SET PERSIST (#3764),
 // changes a global variable for good: SET GLOBAL now, and the line for the
 // server's configuration file so the value survives a restart. sqlValue is the
 // value as SQL writes it, cnfValue as my.cnf does.
 func mariadbSetting(variable, sqlValue, cnfValue string) string {
 	return "  SET GLOBAL " + variable + " = " + sqlValue + ";\n\n" +
-		"MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n" +
+		mariadbNoPersist + "\n\n" +
 		"  [mysqld]\n" +
 		"  " + variable + " = " + cnfValue
 }

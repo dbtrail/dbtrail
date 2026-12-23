@@ -8,9 +8,15 @@ import (
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
-
-	"github.com/dbtrail/dbtrail/internal/metadata"
 )
+
+// suggestsSetPersist is whether a check's fix or detail names SET PERSIST
+// anywhere, inline or on its own line, apart from the one sentence that says
+// MariaDB has none.
+func suggestsSetPersist(c CheckResult) bool {
+	text := strings.ReplaceAll(c.Remediation+"\n"+c.Detail, mariadbNoPersist, "")
+	return strings.Contains(strings.ToUpper(text), "SET PERSIST")
+}
 
 // asMySQL is a check that takes the source's flavor, run as on MySQL.
 func asMySQL(fn func(context.Context, *sql.DB, bool) CheckResult) func(context.Context, *sql.DB) CheckResult {
@@ -158,7 +164,7 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 				want := c.wantMySQL
 				if flavor.mariadb {
 					want = c.wantMariaDB
-					if strings.Contains(got.Remediation, "  SET PERSIST") {
+					if suggestsSetPersist(got) {
 						t.Errorf("a MariaDB fix runs SET PERSIST")
 					}
 				}
@@ -193,7 +199,7 @@ func TestSetPersistFixes_flavorFromVersion_3764(t *testing.T) {
 		"8.0.40":                                false,
 		"":                                      false,
 	} {
-		if got := metadata.ClassifyVersion(version) == metadata.FlavorMariaDB; got != want {
+		if got := isMariaDB(version); got != want {
 			t.Errorf("%q: MariaDB = %v, want %v", version, got, want)
 		}
 	}
