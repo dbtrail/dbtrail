@@ -540,3 +540,41 @@ func TestTableDeltaPairAddsNothing_tellsColumnTypesApart(t *testing.T) {
 		})
 	}
 }
+
+// TestTableDeltaPairAddsNothing_followsTheFiles: the answer is kept per file
+// as it is, not per path. A pair replaced under its name by one of another
+// shape, and then by one of the first, is answered for as each; and an
+// answer already given is given again without the table file being opened.
+func TestTableDeltaPairAddsNothing_followsTheFiles(t *testing.T) {
+	const stamp = "2026-04-30T03-00-00Z"
+	same := "CREATE TABLE `orders` (\n  `id` int NOT NULL,\n  `status` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n);\n"
+	wider := "CREATE TABLE `orders` (\n  `id` int NOT NULL,\n  `status` varchar(32) DEFAULT NULL,\n  `note` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n);\n"
+	base := writeSnapshot(t, t.TempDir(), stamp, true, "a", "b", "c")
+	_, upserts := baseline.TableDeltaPaths(base, 0)
+	for i, c := range []struct {
+		create string
+		want   bool
+	}{{same, true}, {wider, false}, {same, true}} {
+		writePairOf(t, base, c.create)
+		got, err := baseline.TableDeltaPairAddsNothing(base, upserts)
+		if err != nil || got != c.want {
+			t.Fatalf("pair %d: TableDeltaPairAddsNothing = %v, %v; want %v", i, got, err, c.want)
+		}
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file of mode 000")
+	}
+	// Mode 000 changes neither the size nor the modification time.
+	if err := os.Chmod(base, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(base, 0o644) })
+	if got, err := baseline.TableDeltaPairAddsNothing(base, upserts); err != nil || !got {
+		t.Fatalf("asked again: %v, %v; the table file was opened a second time", got, err)
+	}
+	// And a pair it has not answered for does open it.
+	writePairOf(t, base, wider)
+	if _, err := baseline.TableDeltaPairAddsNothing(base, upserts); err == nil {
+		t.Fatal("a pair not answered for before was answered for without reading the table file")
+	}
+}
