@@ -361,7 +361,10 @@ func TestShapeLooks_startTheirUpdateAsEarly_3750(t *testing.T) {
 				_, waiting := b.fullWait[e.ID]
 				b.mu.Unlock()
 				if fails {
-					if st.LastFallbackAt != "" || st.LastMethod == console.BackupMethodFull {
+					// LastSkippedAt too: where the fixture's server cannot
+					// take a full read (the PostgreSQL row), a fallback that
+					// tried ends as a recorded skip, not as a read.
+					if st.LastFallbackAt != "" || st.LastMethod == console.BackupMethodFull || st.LastSkippedAt != "" {
 						t.Fatalf("a failed early update fell back: %+v", st)
 					}
 					if got := sup.Status(e.ID); got.State != "idle" {
