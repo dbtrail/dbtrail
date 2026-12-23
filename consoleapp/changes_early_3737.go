@@ -62,9 +62,17 @@ const earlyUpdateChanges = 250_000
 // earlyUpdateChangesPG is earlyUpdateChanges for a PostgreSQL server: half
 // of the least keys one of its tables' tails holds under a memory bound
 // (console's pgTailDefaultMaxKeys). The daemon's value of
-// backupScheduler.earlyChangesPG. A router that does not know its memory
-// holds its PostgreSQL tails to the common 500,000, which this passes: the
-// slot's update is then what unfreezes them, as before.
+// backupScheduler.earlyChangesPG. Two routers freeze a tail before this
+// many changes, and the slot's update is then what unfreezes it, as before:
+// one with no memory bound (its memory unknown, or BINTRAIL_SQL_TAIL_MAX_BYTES
+// off), which holds PostgreSQL tails to the common 500,000 keys, and one on
+// a small machine (about 4 GiB or less), where the memory bound of all the
+// tails together comes first. watch does not know the router's memory: in
+// the compose stack it is another process.
+//
+// On PostgreSQL the count can be one transaction short of what a tail
+// holds: an update leaves out the newest transaction while capture has not
+// saved its position, and its rows were counted in the mark already.
 const earlyUpdateChangesPG = 1_000_000
 
 // earlyUpdateMinGap is the least time between the end of a server's last

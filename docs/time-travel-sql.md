@@ -1845,7 +1845,8 @@ Two budgets bound the tails, because they live in the router's memory:
   minute `watch` counts the changes indexed since the server's last update,
   and at 250,000 (half of the default) it starts the next update right
   away. For a PostgreSQL server the number is 1,000,000, half of the least
-  its tails hold under a memory bound. The count is of every table of the server and every
+  its tails hold under a memory bound; on a machine of about 4 GiB or less
+  the memory bound can still freeze a tail first. The count is of every table of the server and every
   change of a row, so the update can come before any one tail is half
   full. It starts at most one such update per snapshot, and none within
   five minutes of the end of the server's last update, so the server is
