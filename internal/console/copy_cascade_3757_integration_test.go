@@ -196,6 +196,12 @@ func TestIntegrationNewestCascadeEdges_3757(t *testing.T) {
 	if edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, []string{"absent"}); err != nil || known || len(edges) != 0 {
 		t.Fatalf("a schema no snapshot holds = %+v, %v, %v; want unknown", edges, known, err)
 	}
+	// A table of the size it reaches: 300 snapshots of 100 columns. On a
+	// handful of rows the optimizer scans whatever index is smaller.
+	testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
+		SELECT 10 + i DIV 100, UTC_TIMESTAMP(), 'big', CONCAT('t', i MOD 10), CONCAT('c', i MOD 100), i MOD 100, '', 'int', 'YES' FROM n`)
+	testutil.MustExec(t, r.db, "ANALYZE TABLE schema_snapshots")
 	var id, selType, table, partitions, typ, keys, key, keyLen, ref, rowsN, filtered, extra sql.NullString
 	if err := r.db.QueryRow("EXPLAIN SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name, table_name").
 		Scan(&id, &selType, &table, &partitions, &typ, &keys, &key, &keyLen, &ref, &rowsN, &filtered, &extra); err != nil {
