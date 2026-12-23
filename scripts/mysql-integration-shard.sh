@@ -88,13 +88,18 @@ shard_list() {
 # consoleapp alone reached 550 s of the 600 s a package gets (#2132), most of
 # it tests that start one worker process per SQL statement. In two parts, the
 # SQLCompare and Flashback tests together reached 588 s on their own (#2820),
-# so it now runs in three. Measured on 2026-11-14 (8.0): SQLCompare 394 s,
+# so it was split in three. Measured on 2026-11-14 (8.0): SQLCompare 394 s,
 # Flashback 192 s, the rest 368 s. Keep each part under about 300 s. SQLCompare reached
 # 543 s in main's run of the same day, and one more test of its own took it
 # past the 600 s (#2849), so it runs in two parts: the tests whose name goes
 # on with A to D (about 300 s in that run), and the others with the bare
 # TestIntegrationSQLCompare (about 250 s), which run in the Flashback part
 # (about 440 s together): a shard runs one part of the package.
+#
+# The rest of consoleapp then grew to 803-878 s of its 900 (main's two runs of
+# 2026-12-23), and the ST_Distance_Sphere test (#3713, 44 s) took it past them.
+# The spatial tests, about 210 s of it, run in shard 1 since then. They need
+# nothing but the MySQL every shard has: they download DuckDB's extension.
 #
 # Flashback stays in shard 2: two of its tests need the GTID source, which
 # ci.yml starts only in shard 2 (with internal/streamrun). The rest of
@@ -116,6 +121,7 @@ shard_list() {
 SPLIT_PARTS=(
   'consoleapp:3:^TestIntegrationSQLCompare[A-D]'
   'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-Z]))'
+  'consoleapp:1:^TestIntegration(Spatial|DistanceSphere)'
   'internal/console:1:^TestIntegration'
 )
 SPLIT_REST=(
