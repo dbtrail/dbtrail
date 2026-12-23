@@ -36,6 +36,7 @@ type wireJob struct {
 	Schema        string `json:"schema,omitempty"`
 	TimeZone      string `json:"time_zone,omitempty"`
 	MySQLClock    bool   `json:"mysql_clock,omitempty"`
+	MySQLSpatial  bool   `json:"mysql_spatial,omitempty"`
 	// BinaryBase64: Session.MySQLText. A binary column's cells are always
 	// base64 (BinaryType).
 	BinaryBase64 bool `json:"binary_base64,omitempty"`

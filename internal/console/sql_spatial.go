@@ -15,16 +15,17 @@ import (
 // and the MCP sql tool, on a server whose source is MySQL or MariaDB. The
 // MySQL port's client writes MySQL (Session.MySQLClock), and the functions
 // the extension would add are DuckDB's, with DuckDB's answers under names
-// MySQL has too; until each is checked against the source, that client's
-// spatial statements stay on the source (readrouter's vetoSpatial) and the
-// ones the port runs here keep failing as they do now. A server whose source
+// MySQL has too. The one exception is a statement whose spatial calls the
+// routing port wrote as the copy's own macros, each checked against MySQL
+// (Session.MySQLSpatial, #3711); any other the port runs here keeps failing
+// for want of the function. A server whose source
 // is PostgreSQL (Session.PostgresRules) is left as it is for the same reason.
 //
 // The file is looked for on every statement, never remembered: the probe is
 // a few stats and 512 bytes read, and an extension installed while the
 // console runs is used without a restart.
 func (s *Server) sqlSpatial(sess sqlsandbox.Session) sqlsandbox.SpatialExtension {
-	if sess.MySQLClock || sess.PostgresRules {
+	if sess.MySQLClock && !sess.MySQLSpatial || sess.PostgresRules {
 		return sqlsandbox.SpatialExtension{}
 	}
 	probe := s.spatialProbe
@@ -36,6 +37,13 @@ func (s *Server) sqlSpatial(sess sqlsandbox.Session) sqlsandbox.SpatialExtension
 		return sqlsandbox.SpatialExtension{File: r.Path}
 	}
 	return sqlsandbox.SpatialExtension{Unavailable: r.Summary()}
+}
+
+// SpatialReady says whether DuckDB's spatial extension is on this machine and
+// built for this engine: without it the routing port sends the source a
+// statement whose spatial calls need it.
+func (q *SQLOnCopy) SpatialReady() bool {
+	return q.s.sqlSpatial(sqlsandbox.Session{}).File != ""
 }
 
 // defaultSpatialProbe is the probe of a Server made without

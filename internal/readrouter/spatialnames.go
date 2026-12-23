@@ -21,6 +21,10 @@ import (
 // for those two the copy's failure is the guard, and the integration tests
 // count it, so a copy that gains a function x or y is caught there. It is
 // not relaxed for an expensive statement (heavyRelaxes).
+//
+// The calls whose answer the copy gives as MySQL 8 does, over geometries in
+// SRID 0, are written as macros of its own before this veto reads the
+// statement (CopyOptions.MySQLSpatial, spatialcopy.go, #3711).
 const vetoSpatial = "spatial function or cast to a spatial type (ST_*, Point, MBR*, CAST AS POINT, ...): answered by the source, the copy holds geometry as plain bytes"
 
 // spatialNames are MySQL's spatial functions whose names do not start with

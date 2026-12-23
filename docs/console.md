@@ -2174,8 +2174,9 @@ functions of DuckDB's `spatial` extension runs with it: `ST_Contains`,
 [its functions](https://duckdb.org/docs/stable/core_extensions/spatial/functions).
 The MCP `sql` tool does the same. The functions are DuckDB's, not MySQL's:
 some carry a name MySQL has too and give another answer, which is why a
-client of the MySQL port does not get them and its spatial statements are
-answered by MySQL.
+client of the MySQL port does not get them. Its spatial statements are
+answered by MySQL, except
+[the ones the copy answers as MySQL does](time-travel-sql.md#map-functions-on-the-mysql-port).
 
 The copy holds a spatial column as MySQL stores it, 4 bytes of SRID and then
 the geometry as WKB, in a `BLOB`. To use it, drop the 4 bytes:

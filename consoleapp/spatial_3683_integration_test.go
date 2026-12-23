@@ -27,6 +27,8 @@ import (
 // source's spatial names. A routed statement that calls a spatial function,
 // or casts to a spatial type, must be answered by the source, with the
 // source's own bytes and text, even when its plan would send it to the copy.
+// The table holds rows in two SRIDs, so that goes for the functions the copy
+// answers over SRID 0 (#3711) too.
 // Every name the veto lists must be a function of the source.
 func TestIntegrationSpatialStaysOnMySQL(t *testing.T) {
 	srcDB, srcName := testutil.CreateTestDB(t)
@@ -161,6 +163,9 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		// (copy_refused), which is what keeps it right: a copy that gains a
 		// function of that name shows here.
 		refusedOnMariaDB bool
+		// copyOnMySQL: a MySQL source's copy answers it as MySQL does
+		// (#3711, spatial_3711_integration_test.go), a MariaDB's does not.
+		copyOnMySQL bool
 	}{
 		{stmt: "SELECT side, id, ST_AsText(g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, ST_AsWKB(g) FROM places", by: bySpatial},
@@ -181,7 +186,7 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		{stmt: "SELECT side, id, ST_AsWKB(ST_GeomFromWKB(g)) FROM places", by: bySpatial},
 		// Only rows of SRID 0 read (id + 0 keeps the plan a full scan).
 		{stmt: "SELECT side, id, ST_AsText(ST_GeomFromWKB(g)) FROM places WHERE id + 0 IN (1, 2)", by: bySpatial},
-		{stmt: "SELECT side, id, ST_AsText(ST_GeomFromText('POINT(1 2)')) FROM places", by: bySpatial},
+		{stmt: "SELECT side, id, ST_AsText(ST_GeomFromText('POINT(1 2)')) FROM places", by: bySpatial, copyOnMySQL: true},
 		{stmt: "SELECT side, id, ST_AsText(Point(id, id)) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, MBRContains(g, g) FROM places", by: bySpatial},
 		// Casts to a spatial type: MySQL takes them since 8.0.24, MariaDB
@@ -211,6 +216,12 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		after := reasons()
 		t.Logf("%s\n  source:      %v %v\n  routed port: %v %v %v (veto +%d, copy_refused +%d)", c.stmt, want, wantErr, sides, got, err,
 			after["veto"]-before["veto"], after["copy_refused"]-before["copy_refused"])
+		if c.copyOnMySQL && !mariadb {
+			if err != nil || !sides["copy"] || sides["live"] || strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("%s through the port: %v %v %v, want the copy's answer, %v", c.stmt, sides, got, err, want)
+			}
+			continue
+		}
 		if len(c.args) > 0 && wantErr != nil && !mariadb {
 			// Every prepared statement here runs on MySQL; MariaDB refuses
 			// some of them as it prepares them (a cast to a spatial type).

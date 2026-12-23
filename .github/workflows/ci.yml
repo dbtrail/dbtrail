@@ -445,7 +445,7 @@ jobs:
         run: |
           set -o pipefail
           go test -tags spatial_load ./internal/sqlsandbox/ -run 'Spatial|spatial' -count=1 -v | tee /tmp/spatial-load.log
-          for t in TestRun_loadsTheRealSpatialExtension TestRun_spatialCoordinateSystemCannotNameAFile TestSpatialTextParametersAreKnown TestSpatialTableFunctionsAreRefused; do
+          for t in TestRun_loadsTheRealSpatialExtension TestRun_spatialCoordinateSystemCannotNameAFile TestSpatialTextParametersAreKnown TestSpatialTableFunctionsAreRefused TestRun_spatialPredicateMacros TestSpatialMacros_withoutTheExtension; do
             grep -q -- "--- PASS: $t " /tmp/spatial-load.log || { echo "$t did not run and pass" >&2; exit 1; }
           done
 

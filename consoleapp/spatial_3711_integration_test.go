@@ -1,0 +1,470 @@
+//go:build integration
+
+package consoleapp
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"math/rand"
+	"net"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	gomysqlclient "github.com/go-mysql-org/go-mysql/client"
+	drivermysql "github.com/go-sql-driver/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/duckdbext"
+	"github.com/dbtrail/dbtrail/internal/duckdbext/engine"
+	"github.com/dbtrail/dbtrail/internal/readrouter"
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+// #3711: a routed client's spatial statement over geometries in SRID 0 is
+// answered by the copy, with the source's rows as they are on the wire, byte
+// by byte; and by the source where the two could differ. Against a real
+// MySQL, a real copy and DuckDB's real spatial extension, which it downloads
+// (about 28 MB).
+func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
+	srcDB, srcName := testutil.CreateTestDB(t)
+	sourceDSN := testutil.IntegrationDSN(srcName)
+	var version string
+	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("source: %s", version)
+	extension := downloadSpatial(t)
+
+	r := rand.New(rand.NewSource(3711))
+	pt := func(x, y float64) []byte {
+		b := []byte{0, 0, 0, 0, 1, 1, 0, 0, 0}
+		b = binary.LittleEndian.AppendUint64(b, math.Float64bits(x))
+		return binary.LittleEndian.AppendUint64(b, math.Float64bits(y))
+	}
+	// A double MySQL prints with no exponent: a few decimals, whole, or any.
+	number := func() float64 {
+		switch r.Intn(4) {
+		case 0:
+			return math.Round((r.Float64()-0.5)*1e9) / 1e6
+		case 1:
+			return float64(r.Int63n(2e14) - 1e14)
+		case 2:
+			return math.Copysign(0, float64(r.Intn(2))-0.5)
+		}
+		return math.Copysign(math.Pow(10, r.Float64()*17-3)*0.999, r.Float64()-0.5)
+	}
+	g := func(wkt string) string { return "ST_GeomFromText('" + wkt + "')" }
+	lit := func(b []byte) string { return "0x" + hex.EncodeToString(b) }
+	tables := map[string][]string{}
+	add := func(table string, values ...string) {
+		tables[table] = append(tables[table], fmt.Sprintf("(%d, 'live', %s)", len(tables[table])+1, strings.Join(values, ", ")))
+	}
+	for range 3000 {
+		add("pts", lit(pt(number(), number())), lit(pt(number(), number())))
+		add("near", lit(pt(r.Float64()*120-10, r.Float64()*120-10)))
+	}
+	add("pts", lit(pt(1, 2)), "NULL")
+	add("pts", "NULL", "NULL")
+	add("near", "NULL")
+	for i := range 12 {
+		// A star around its center, never crossing itself.
+		cx, cy, n := r.Float64()*100, r.Float64()*100, 3+r.Intn(20)
+		var corners []string
+		for k := range n {
+			a, d := 2*math.Pi*(float64(k)+0.8*r.Float64())/float64(n), 5+r.Float64()*30
+			corners = append(corners, fmt.Sprintf("%v %v", cx+d*math.Cos(a), cy+d*math.Sin(a)))
+		}
+		if i%2 == 0 {
+			for a, b := 0, len(corners)-1; a < b; a, b = a+1, b-1 {
+				corners[a], corners[b] = corners[b], corners[a]
+			}
+		}
+		add("zones", g("POLYGON(("+strings.Join(append(corners, corners[0]), ",")+"))"))
+	}
+	add("zones", g("POLYGON((0 0,90 0,90 90,0 90,0 0),(30 30,30 60,60 60,60 30,30 30))"))
+	add("zones", g("MULTIPOLYGON(((0 0,20 0,20 20,0 20,0 0)),((50 50,99 50,99 99,50 99,50 50),(60 60,60 70,70 70,60 60)))"))
+	add("zones", "NULL")
+	// Whole numbers: on the sides, the corners and the hole's.
+	for x := range 10 {
+		for y := range 10 {
+			add("grid", g(fmt.Sprintf("POINT(%d %d)", x, y)))
+		}
+	}
+	for _, wkt := range []string{"POINT(1 2)", "POINT(-0 0.1)", "POINT(0.30000000000000004 123456789.123)", "LINESTRING(0 0,1.5 1)",
+		"POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,1 2,2 2,1 1))", "MULTILINESTRING((0 0,1 1),(2 2,3 3,4 4))",
+		"MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((5 5,6 5,6 6,5 5)))", "GEOMETRYCOLLECTION(POINT(1 2),LINESTRING(0 0,1 1))",
+		"GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(1 2)),POLYGON((0 0,1 0,1 1,0 0)))", "GEOMETRYCOLLECTION EMPTY", "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION EMPTY)"} {
+		add("shapes", g(wkt))
+	}
+	add("shapes", "NULL")
+	for _, wkt := range []string{"POINT(0.00001 1)", "POINT(1e300 1)", "POINT(1 -1000000000000000)"} {
+		add("exponents", g(wkt))
+	}
+	add("exponents", g("POINT(3 4)"))
+	add("multipoints", g("MULTIPOINT((1 1),(2 2))"))
+	add("multipoints", g("GEOMETRYCOLLECTION(MULTIPOINT((1 1)))"))
+	add("multipoints", g("POINT(1 1)"))
+	add("mixed", g("POINT(1 2)"))
+	add("mixed", "ST_GeomFromText('POINT(4.6 -74.08)', 4326)")
+	add("mixed", g("POINT(3 4)"))
+	add("wgs", "ST_GeomFromText('POINT(4.6 -74.08)', 4326)")
+	add("wgs", "ST_GeomFromText('POINT(1 2)', 4326)")
+	add("wgs", "NULL")
+	add("crossed", g("POLYGON((0 0,4 4,4 0,0 4,0 0))"))
+	add("crossed", g("POLYGON((0 0,40 0,40 40,0 0))"))
+	columns := map[string]string{
+		"pts": "p POINT NULL SRID 0, q POINT NULL", "near": "p POINT NULL", "zones": "z GEOMETRY NULL SRID 0", "wgs": "g POINT NULL SRID 4326",
+	}
+
+	src := openRaw(t, withZone(sourceDSN, "+00:00"))
+	var snapshot []orderTable
+	for table, rows := range tables {
+		cols := columns[table]
+		if cols == "" {
+			cols = "g GEOMETRY NULL"
+		}
+		if _, err := src.Exec("CREATE TABLE " + table + " (id INT NOT NULL PRIMARY KEY, side VARCHAR(8) NOT NULL, " + cols + ")"); err != nil {
+			t.Fatal(err)
+		}
+		for len(rows) > 0 {
+			n := min(500, len(rows))
+			if _, err := src.Exec("INSERT INTO " + table + " VALUES " + strings.Join(rows[:n], ",")); err != nil {
+				t.Fatalf("%s: %v", table, err)
+			}
+			rows = rows[n:]
+		}
+		if _, err := src.Exec("ANALYZE TABLE " + table); err != nil {
+			t.Fatal(err)
+		}
+		snapshot = append(snapshot, spatialTable(t, src, table))
+	}
+	baseDir := t.TempDir()
+	writeOrderSnapshot(t, baseDir, srcName, snapshot)
+
+	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: seedFlashbackIndex(t, "alice", time.Now().UTC().Truncate(time.Hour)), SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := extension
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg, SpatialProbe: func() duckdbext.Result { return probe },
+		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: 24 * time.Hour, ScanRows: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: 24 * time.Hour, RoutePolicy: readrouter.Policy{ScanRows: 2}})
+		close(served)
+	}()
+	t.Cleanup(func() { cancel(); <-served })
+	cfg, err := drivermysql.ParseDSN(sourceDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := spatialWire(t, cfg.Addr, cfg.User, cfg.Passwd, srcName)
+	port := spatialWire(t, ln.Addr().String(), ent.ID, "tok", srcName)
+	reasons := func() map[string]uint64 { return srv.RouterNumbers().Servers[ent.ID].Reasons }
+
+	const box = "POLYGON((0 0,8 0,8 8,0 8,0 0),(2 2,2 6,6 6,6 2,2 2))"
+	inBox := func(f string) string {
+		if f == "ST_Within" {
+			return "ST_Within(g, " + g(box) + ")"
+		}
+		return f + "(" + g(box) + ", g)"
+	}
+	type spatialCase struct {
+		stmt string
+		copy bool
+	}
+	cases := []spatialCase{
+		// The setup routes a full scan to the copy.
+		{"SELECT side, id FROM pts", true},
+		{"SELECT side, id, ST_AsText(g) FROM shapes", true},
+		{"SELECT side, id, st_astext ( `g` ) AS `g`, ST_AsText(g) FROM `shapes` WHERE id + 0 > 1", true},
+		{"SELECT side, ST_AsText(p), ST_AsText(q) AS t, ST_X(p) AS x, ST_Y(p), ST_X(q), ST_Y(q) FROM pts", true},
+		{"SELECT side, id, ST_Distance(p, q) AS d FROM pts", true},
+		{"SELECT side, id, ST_Distance(p, ST_GeomFromText('POINT(12.5 -3.25)')) FROM pts", true},
+		{"SELECT side, id, ST_Distance(ST_GeomFromText('point( 1e2 +.5 )'), p) FROM pts", true},
+		{"SELECT side, id FROM pts WHERE ST_X(p) > 100.25 AND ST_Y(p) <= -3", true},
+		{"SELECT side, id FROM pts WHERE ST_X(p) = 0", true},
+		{"SELECT side, id FROM near WHERE ST_Distance(p, ST_GeomFromText('POINT(50 50)')) < 10.5", true},
+		{"SELECT side, id, ST_X(p) AS x FROM near ORDER BY x, id", true},
+		{"SELECT side, id FROM near ORDER BY ST_Distance(near.p, ST_GeomFromText('POINT(50 50)')), id", true},
+		{"SELECT side, id FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)", true},
+		{"SELECT side, id, ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p) AS c FROM near", true},
+		{"SELECT MIN(z.side), z.id, COUNT(*) FROM zones z JOIN near n ON ST_Contains(z.z, n.p) GROUP BY z.id", true},
+		{"SELECT z.side, z.id, n.id FROM zones z JOIN near n ON ST_Within(n.p, z.z) WHERE n.id > 1000", true},
+		{"SELECT z.side, z.id, n.id FROM near n, zones z WHERE ST_Intersects(z.z, n.p) AND z.id <> 3", true},
+		{"SELECT z.side, z.id, n.id FROM zones z LEFT JOIN near n ON ST_Intersects(n.p, z.z) AND n.id < 50", true},
+		{"SELECT MIN(side), COUNT(*) FROM (SELECT side, id FROM near WHERE ST_Within(p, ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'))) d", true},
+		{"WITH c AS (SELECT side, id FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)) SELECT side, id FROM c", true},
+		{"SELECT side, id, " + inBox("ST_Contains") + ", " + inBox("ST_Within") + ", " + inBox("ST_Intersects") + " FROM grid", true},
+		{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), true},
+		{"SELECT side, id FROM grid WHERE " + inBox("ST_Intersects"), true},
+		{"SELECT side, id, ST_X(g), ST_Y(g) FROM exponents", true},
+
+		{"SELECT side, id, ST_AsText(g) FROM exponents", false},
+		{"SELECT side, id, ST_AsText(g) FROM multipoints", false},
+		{"SELECT side, id, ST_AsText(g) FROM mixed", false},
+		{"SELECT side, id, ST_X(g) FROM mixed", false},
+		{"SELECT side, id, ST_AsText(g), ST_X(g), ST_Y(g) FROM wgs", false},
+		{"SELECT side, id FROM wgs WHERE ST_Contains(ST_GeomFromText('POLYGON((0 -80,10 -80,10 -70,0 -70,0 -80))', 4326), g)", false},
+		{"SELECT side, id FROM wgs WHERE ST_Contains(ST_GeomFromText('POLYGON((0 -80,10 -80,10 -70,0 -70,0 -80))'), g)", false},
+		// One table in SRID 0 and the other in 4326.
+		{"SELECT pts.side, pts.id, ST_X(p), ST_X(g) FROM pts JOIN wgs ON pts.id = wgs.id", false},
+		{"SELECT side, id, ST_X(g) FROM shapes", false},
+		{"SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(1 1)')) FROM shapes", false},
+		{"SELECT side, id FROM crossed WHERE ST_Contains(g, ST_GeomFromText('POINT(2 1)'))", false},
+		// A point on a side that is not made of whole numbers.
+		{"SELECT side, id FROM grid WHERE ST_Intersects(ST_GeomFromText('POLYGON((0 0.5,8 0,8 8,0 8,0 0.5))'), g)", false},
+		{"SELECT side, id, ST_SRID(g) FROM grid", false},
+		{"SELECT side, id, ST_AsText(ST_Buffer(g, 1)) FROM grid", false},
+		{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains") + " = 1", false},
+		{"SELECT side, ST_AsText(g) AS t FROM shapes ORDER BY t", false},
+		// The source refuses the text: its error is the client's.
+		{"SELECT side, id FROM grid WHERE ST_Contains(ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8))'), g)", false},
+		{"SELECT side, ST_X('x') FROM grid", false},
+	}
+	check := func(c spatialCase) {
+		t.Helper()
+		_, want, wantErr := spatialPackets(source, c.stmt)
+		before := reasons()
+		side, got, err := spatialPackets(port, c.stmt)
+		after := reasons()
+		t.Logf("%s: %d rows from %s (veto +%d) %v", c.stmt, len(got), side, after["veto"]-before["veto"], err)
+		if mysqlErrorText(err) != mysqlErrorText(wantErr) {
+			t.Errorf("%s through the port: %v, want the source's %v", c.stmt, err, wantErr)
+			return
+		}
+		wantSide := "live"
+		if c.copy {
+			wantSide = "copy"
+		}
+		if err == nil && side != wantSide {
+			t.Errorf("%s through the port: answered by %s, want %s; reasons %v, before %v", c.stmt, side, wantSide, after, before)
+		}
+		if after["copy_refused"] != before["copy_refused"] {
+			t.Errorf("%s: counted as a fault of the copy", c.stmt)
+		}
+		if err == nil && len(want) == 0 {
+			t.Errorf("%s: no rows, the case compares nothing", c.stmt)
+		}
+		different := 0
+		for i := range want {
+			if i >= len(got) || got[i] != want[i] {
+				if different++; different <= 3 && i < len(got) {
+					t.Errorf("%s:\n got %q\nwant %q", c.stmt, got[i], want[i])
+				}
+			}
+		}
+		if different > 0 || len(got) != len(want) {
+			t.Errorf("%s: %d of %d rows differ, the port gave %d", c.stmt, different, len(want), len(got))
+		}
+	}
+	for _, c := range cases {
+		check(c)
+	}
+
+	// Prepared, the source answers, with a parameter or none.
+	routed := openRaw(t, withZone(fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", ent.ID, ln.Addr(), srcName), "+00:00"))
+	for _, stmt := range []string{"SELECT side, ST_AsText(p) FROM pts WHERE id <> ?", "SELECT side, id FROM grid WHERE ST_X(g) > 3 AND id <> ?"} {
+		if sides, _, err := spatialAnswer(routed, stmt, 3); err != nil || sides["copy"] || !sides["live"] {
+			t.Errorf("%s (prepared): answered by %v, %v; want the source", stmt, sides, err)
+		}
+	}
+
+	// Without the extension, a predicate is the source's and the rest is not
+	// touched. Built for another DuckDB it does not load, whatever the probe
+	// thinks: the source answers and the client sees no error.
+	probe = duckdbext.Result{Name: "spatial", State: duckdbext.StateMissing, Path: "/nowhere", From: duckdbext.FromSystem}
+	check(spatialCase{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), false})
+	check(spatialCase{"SELECT side, id, ST_AsText(g), ST_X(g) FROM grid", true})
+	probe = duckdbext.Result{Name: "spatial", State: duckdbext.StateFound, Path: t.TempDir() + "/spatial.duckdb_extension", From: duckdbext.FromSystem}
+	stmt := "SELECT side, id FROM grid WHERE " + inBox("ST_Contains")
+	_, want, _ := spatialPackets(source, stmt)
+	if side, got, err := spatialPackets(port, stmt); err != nil || side != "live" || strings.Join(got, "") != strings.Join(want, "") {
+		t.Errorf("an extension that does not load: %d rows from %s, %v; want the source's %d", len(got), side, err, len(want))
+	}
+
+	spatialLiteralsAreMySQLs(t, src, r)
+}
+
+// spatialLiteralsAreMySQLs: the bytes the port writes for a geometry given as
+// text are the ones MySQL stores for it, numbers of up to 17 digits included.
+func spatialLiteralsAreMySQLs(t *testing.T, src *sql.DB, r *rand.Rand) {
+	t.Helper()
+	written := regexp.MustCompile(`from_hex\('([0-9A-F]+)'\)`)
+	num := func() string {
+		digits := strconv.FormatInt(r.Int63n(int64(math.Pow10(1+r.Intn(17)))), 10)
+		if k := r.Intn(len(digits) + 1); r.Intn(4) > 0 {
+			digits = digits[:k] + "." + digits[k:]
+		}
+		if digits == "." {
+			digits = "0"
+		}
+		if r.Intn(3) == 0 {
+			digits += "e" + strconv.Itoa(r.Intn(60)-30)
+		}
+		return []string{"", "-", "+"}[r.Intn(3)] + digits
+	}
+	const n = 5000
+	different := 0
+	for range n / 100 {
+		var texts, exprs []string
+		for range 100 {
+			text := "POINT(" + num() + " " + num() + ")"
+			if r.Intn(10) == 0 {
+				a, b, c := num()+" "+num(), num()+" "+num(), num()+" "+num()
+				text = "MULTIPOLYGON (( ( " + a + ", " + b + "," + c + " ,\n" + a + ") ))"
+			}
+			texts = append(texts, text)
+			exprs = append(exprs, "HEX(ST_GeomFromText('"+text+"'))")
+		}
+		cells, ptrs := make([]string, 100), make([]any, 100)
+		for i := range cells {
+			ptrs[i] = &cells[i]
+		}
+		if err := src.QueryRow("SELECT " + strings.Join(exprs, ", ")).Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		for i, text := range texts {
+			out, why := readrouter.ForCopyOpts("SELECT id FROM t WHERE ST_Contains(ST_GeomFromText('"+text+"'), g)", readrouter.CopyOptions{MySQLSpatial: true})
+			m := written.FindStringSubmatch(out)
+			if why != "" || m == nil || m[1] != cells[i] {
+				if different++; different <= 5 {
+					t.Errorf("%s: the port writes %q (%s), MySQL stores %s", text, out, why, cells[i])
+				}
+			}
+		}
+	}
+	t.Logf("%d of %d geometries written as text differ", different, n)
+}
+
+// downloadSpatial installs DuckDB's spatial extension for the linked engine
+// into a folder of the test's and returns what the program's probe says of it.
+func downloadSpatial(t *testing.T) duckdbext.Result {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for try := 1; ; try++ {
+		if _, err = db.Exec("SET extension_directory = '" + dir + "'; INSTALL spatial"); err == nil {
+			break
+		}
+		if try == 4 {
+			t.Fatalf("download DuckDB's spatial extension: %v", err)
+		}
+		time.Sleep(time.Duration(try) * 5 * time.Second)
+	}
+	t.Setenv(duckdbext.DirEnv, dir)
+	res := duckdbext.Probe("spatial", duckdbext.Options{Engine: engine.Identify()})
+	if res.State != duckdbext.StateFound {
+		t.Fatalf("the probe does not find the file DuckDB just installed: %s", res.Summary())
+	}
+	return res
+}
+
+// spatialTable is a table of the source for the copy: its rows saying "copy",
+// each geometry as the bytes the source stores.
+func spatialTable(t *testing.T, src *sql.DB, table string) orderTable {
+	t.Helper()
+	var name, ddl string
+	if err := src.QueryRow("SHOW CREATE TABLE "+table).Scan(&name, &ddl); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := src.Query("SELECT * FROM " + table + " ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	cols, err := rs.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]string
+	for rs.Next() {
+		cells, ptrs := make([]sql.RawBytes, len(cols)), make([]any, len(cols))
+		for i := range cells {
+			ptrs[i] = &cells[i]
+		}
+		if err := rs.Scan(ptrs...); err != nil {
+			t.Fatal(err)
+		}
+		row := []string{string(cells[0]), "copy"}
+		for _, c := range cells[2:] {
+			if c == nil {
+				row = append(row, `\N`)
+			} else {
+				row = append(row, "0x"+strings.ToUpper(hex.EncodeToString(c)))
+			}
+		}
+		rows = append(rows, row)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return orderTable{name: table, ddl: ddl + ";\n", rows: rows, footer: true}
+}
+
+// spatialWire is a connection that hands back the rows as they came.
+func spatialWire(t *testing.T, addr, user, password, db string) *gomysqlclient.Conn {
+	t.Helper()
+	c, err := gomysqlclient.Connect(addr, user, password, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if _, err := c.Execute("SET time_zone = '+00:00'"); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// spatialPackets runs stmt as text and returns its rows' packets without
+// their first column, which says which side answered, sorted unless the
+// statement sorts them.
+func spatialPackets(c *gomysqlclient.Conn, stmt string) (side string, rows []string, err error) {
+	res, err := c.Execute(stmt)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, p := range res.RowDatas {
+		// "\x04live" or "\x04copy".
+		if len(p) < 5 || p[0] != 4 || side != "" && side != string(p[1:5]) {
+			return "", nil, fmt.Errorf("a row that does not start with one side: %q", []byte(p))
+		}
+		side = string(p[1:5])
+		rows = append(rows, string(p[5:]))
+	}
+	if !strings.Contains(stmt, "ORDER BY") {
+		sort.Strings(rows)
+	}
+	return side, rows, nil
+}
+
+func mysqlErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

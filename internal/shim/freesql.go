@@ -536,6 +536,7 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
 			o := h.copyOpts()
+			o.MySQLSpatial = h.heavy.spatial
 			text, err := copyText(qstr, o)
 			if err != nil {
 				return nil, err
@@ -919,8 +920,15 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// asked for, and a cheap one is MySQL's under the veto, as before.
 	h.heavy = heavyState{}
 	defer func() { h.heavy = heavyState{} }()
-	if v := readrouter.VetoOpts(qstr, h.copyOpts()); v != "" {
-		if !ops.text || readrouter.HardVetoOpts(qstr, h.copyOpts()) != "" {
+	// The spatial calls the copy answers as MySQL 8 does (#3711), for a
+	// statement sent as text. The port may not know yet what the source is:
+	// asked again below, once there is a connection to it.
+	opts := h.copyOpts()
+	if mysql8, known := h.spatialSource(); ops.text && (mysql8 || !known) {
+		opts.MySQLSpatial = true
+	}
+	if v := readrouter.VetoOpts(qstr, opts); v != "" {
+		if !ops.text || readrouter.HardVetoOpts(qstr, opts) != "" {
 			return ops.forward(RouteReasonVeto, "veto: "+v)
 		}
 		h.heavy.relaxed = v
@@ -998,6 +1006,18 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 			return ops.forward(RouteReasonSessionDiffers, "session differs: "+why)
 		}
 	}
+	if opts.MySQLSpatial {
+		if text, why := readrouter.ForCopyOpts(qstr, opts); why == "" && readrouter.CallsSpatialMacro(text) {
+			if mysql8, _ := h.spatialSource(); !mysql8 {
+				return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialSource)
+			}
+			if readrouter.NeedsSpatialExtension(text) && !h.spatialReady() {
+				h.routeWarn("spatial", "Engine Routing: a statement with ST_Contains, ST_Within or ST_Intersects was forwarded to mysql because DuckDB's spatial extension is not on this server; bintrail doctor says where it is looked for", nil)
+				return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialExtension)
+			}
+			h.heavy.spatial = true
+		}
+	}
 	// And the transaction once more (#2607). The port opens its connection to
 	// the source on demand, so the session's first statement was asked above
 	// with no answer from the source yet. A source whose sessions open with
@@ -1009,7 +1029,7 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// Under a session time zone other than UTC, a statement is decided as
 	// before (heavy.go): the veto stands, and the copy is held to every
 	// refusal.
-	h.heavy.on = ops.text && h.sessionInUTC()
+	h.heavy.on = ops.text && h.sessionInUTC() && !h.heavy.spatial
 	if h.heavy.relaxed != "" && !h.heavy.on {
 		return ops.forward(RouteReasonVeto, "veto: "+h.heavy.relaxed+"; the session's time zone is not UTC")
 	}
@@ -1104,6 +1124,11 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		// the copy, and no warning.
 		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoAvgRefused)
 	}
+	if err != nil && strings.Contains(err.Error(), sqlsandbox.SpatialRefusal) {
+		// A row in another SRID, a point on a side of a polygon, ...: known
+		// only by its values. The spatial veto's case, not a fault.
+		return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialValue+": "+shortErr(err))
+	}
 	if err != nil && strings.Contains(err.Error(), sqlsandbox.DivisionRefusal) {
 		// The copy's division refused a side that is not a whole number or
 		// a DECIMAL (a DOUBLE, text, a date), or a quotient past the digits
@@ -1178,6 +1203,24 @@ func (h *Handler) pastMaxCopyAge(at time.Time) (unchangedWithin time.Duration, t
 func (h *Handler) resultFileRoom() bool {
 	r, ok := h.freeSQL.(interface{ ResultFileRoom() bool })
 	return ok && r.ResultFileRoom()
+}
+
+// spatialSource says whether the source is a MySQL whose spatial functions
+// the copy's macros answer as (readrouter.Forwarder.SpatialSource): a router
+// that cannot say has another source.
+func (h *Handler) spatialSource() (mysql8, known bool) {
+	r, ok := h.router.(interface{ SpatialSource() (mysql8, known bool) })
+	if !ok {
+		return false, true
+	}
+	return r.SpatialSource()
+}
+
+// spatialReady says whether the copy has DuckDB's spatial extension: a
+// FreeSQL that cannot say does not.
+func (h *Handler) spatialReady() bool {
+	r, ok := h.freeSQL.(interface{ SpatialReady() bool })
+	return ok && r.SpatialReady()
 }
 
 // resultOverRowCap says why an expensive statement is not worth trying on
@@ -1638,6 +1681,8 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
 	sess.HeavyOnCopy = h.routed() && h.heavy.on
+	// Its spatial calls are the copy's macros (the ladder's, #3711).
+	sess.MySQLSpatial = h.routed() && h.heavy.spatial
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.

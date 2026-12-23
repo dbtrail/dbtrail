@@ -171,6 +171,12 @@ type CopyOptions struct {
 	// MySQL for it (DivisionLeft), unless it is expensive. Only the routing
 	// port sets it; off, every / is the veto list's, as before.
 	MySQLDivision bool
+	// MySQLSpatial writes the spatial calls the copy answers as MySQL does as
+	// its _bintrail_st_* macros (wrapSpatial, #3711), which sqlsandbox defines
+	// under Session.MySQLSpatial, and keeps on MySQL a statement with any
+	// other. The routing port sets it, for a statement sent as text whose
+	// source may be MySQL 8. Off, every spatial call is the veto list's.
+	MySQLSpatial bool
 }
 
 // ForCopy returns the statement the copy is sent: every backtick-quoted name
@@ -203,6 +209,13 @@ func ForCopy(stmt string) (text, refusal string) {
 func ForCopyOpts(stmt string, o CopyOptions) (text, refusal string) {
 	if hintComment.MatchString(stmt) {
 		return stmt, vetoHintComment
+	}
+	if o.MySQLSpatial {
+		wrapped, ok := wrapSpatial(stmt)
+		if !ok {
+			return stmt, vetoSpatial
+		}
+		stmt = wrapped
 	}
 	sc := scan(stmt)
 	if why := sc.literalVeto(); why != "" {

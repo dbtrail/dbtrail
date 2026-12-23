@@ -737,7 +737,9 @@ The decision, in order, for every statement:
    `GeometryCollection`, MariaDB's names without a prefix such as `AsText`,
    `Contains` or `GLength`, but not `X`, `Y` or `LENGTH`) and a `CAST` or
    `CONVERT` to a spatial type (the copy holds a spatial column as the
-   source's stored bytes in a plain `BLOB`), a backslash inside a string
+   source's stored bytes in a plain `BLOB`; see
+   [Map functions on the MySQL port](#map-functions-on-the-mysql-port) for
+   the ones it does answer), a backslash inside a string
    literal, optimizer hints), and a backtick-quoted name the port will not
    rewrite for the copy (see "Two things are translated" below): **MySQL**.
    So are three spellings the copy always refuses, so that it is not tried
@@ -1112,7 +1114,8 @@ The decision, in order, for every statement:
    string, a backslash in a string, `||`, `^`, `--`, `#`, `$...$`, a word the
    copy reserves, a variable, `USER()` and the other session functions,
    `FOUND_ROWS`, the clock forms above, `RAND`, a locking read, `INTO`, the
-   system schemas, `WITH RECURSIVE`, JSON, spatial functions and casts, `MATCH`, `REGEXP`, `SOUNDS LIKE`,
+   system schemas, `WITH RECURSIVE`, JSON, spatial functions and casts (but the
+   [ones the copy answers](#map-functions-on-the-mysql-port)), `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
    functions the copy is not sent as its own. So is an `AVG`, anywhere in
@@ -3989,6 +3992,60 @@ own flag for whether a transaction is open:
 - With autocommit on and no transaction open, nothing of this applies: a
   write is committed when MySQL answers it, and the copy shows it once it
   has caught up, within the lag limit.
+
+#### Map functions on the MySQL port
+
+Over a MySQL 8 or 9 source, the copy answers these functions for geometries in
+SRID 0, with the bytes MySQL returns:
+
+| Function | Over | Where in the statement |
+|---|---|---|
+| `ST_AsText(g)` | any geometry but `MULTIPOINT` | a column of the select list |
+| `ST_X(g)`, `ST_Y(g)` | a point | a column of the select list, a whole `ORDER BY` item, or compared with a number in `WHERE` or `ON` |
+| `ST_Distance(a, b)` | two points | the same |
+| `ST_Contains(area, p)`, `ST_Within(p, area)`, `ST_Intersects(a, b)` | a polygon or multipolygon, and a point | a condition of `WHERE` or `ON`, alone or joined with `AND`, or a column of the select list |
+
+Each argument is a column, or a geometry written in the statement:
+
+```sql
+SELECT z.name, COUNT(*)
+FROM zones z JOIN trips t ON ST_Contains(z.area, t.pickup)
+GROUP BY z.name;
+
+SELECT id, ST_AsText(pickup)
+FROM trips
+WHERE ST_Within(pickup, ST_GeomFromText('POLYGON((0 0,40 0,40 25,0 25,0 0))'));
+```
+
+`ST_GeomFromText` is read there and nowhere else, with one argument, a
+`POINT`, a `POLYGON` or a `MULTIPOLYGON`. These go to the copy by the rules
+above, so a cheap one is still MySQL's.
+
+MySQL keeps the SRID with each value, and the copy reads it there. A statement
+that meets a value in another SRID is answered by MySQL, whether the column
+declares an SRID or holds several. So is one that meets:
+
+- For `ST_AsText`, a number other than 0 below 0.0001 or with 16 digits or more
+  before the point, which MySQL prints its own way.
+- For the three predicates, a point on a side of the polygon or within
+  0.0000001 of it, unless the polygon and the point are whole numbers of up to
+  six digits; a polygon that crosses itself; a side shorter than a ten-millionth
+  of the polygon's width (or than 0.0000001); a coordinate past 100,000,000.
+
+One such value is enough to send the whole statement to MySQL.
+
+MySQL also answers, without trying the copy: any other spatial function, alone
+or inside one of these; `ST_GeomFromText` with an SRID; a predicate written
+`= 1`, under `NOT` or joined with `OR`; a value inside another expression or an
+aggregate, or beside `DISTINCT`, `GROUP BY`, `HAVING`, `UNION` or a window; one
+in the select list of a subquery or a `WITH`; `ST_AsText` sorted or compared; a
+prepared statement; and everything spatial on MariaDB.
+
+The predicates run on DuckDB's `spatial` extension
+([where it is looked for](rotation-and-status.md)). Without it they are MySQL's,
+and the log says so. The other four do not need it. With `@copy`, or the
+`DBTRAIL_COPY` hint, a statement is in the copy's own SQL and none of this
+applies.
 
 #### Finding where the copy answers differently: `sql-compare`
 Before turning routing on for a workload, play that workload through both
