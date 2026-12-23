@@ -98,6 +98,29 @@ helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
   --set dbtrail.portHost=dbtrail-mysql.dbtrail.svc.cluster.local
 ```
 
+The plugin connects to the database over TLS, and by default
+(`databaseTLS=verify`) checks the server's certificate against the CA that
+OpenEverest publishes for the instance. On OpenEverest 2.0.0-alpha.1 with
+`provider-percona-xtradb-cluster` 0.5.1, that CA does not verify the XtraDB
+Cluster server's certificate, so the plugin does not connect and the tab says
+it cannot confirm the database's identity. If the databases include Percona
+XtraDB Cluster instances, run this after the install:
+
+```bash
+helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
+  --version 0.174.0 \
+  --namespace everest-system \
+  --reuse-values \
+  --set databaseTLS=encrypt
+```
+
+With `encrypt` the connection is still encrypted, but the server's
+certificate is not checked: a host on the cluster's network that poses as the
+database can take the passwords the plugin sends. Those are the password of
+the account OpenEverest publishes and, when you use DBTrail's own login, the
+new account's password. The setting covers every instance this plugin
+installation connects to.
+
 ## History, Turn on DBTrail and DBTrail's own login
 
 Each one is off until its token is in a Secret of `everest-system` and the
