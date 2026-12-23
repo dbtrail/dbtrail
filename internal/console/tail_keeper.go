@@ -226,9 +226,9 @@ type tailEntry struct {
 	// goes on only over that copy (a prune drops keys an older file still
 	// carries, reconstruct.Tail.WriteDelta).
 	fileCut string
-	// segHigh is, for a PostgreSQL tail only, the highest position and the
-	// rows of each file of segs (pg_tail_chain.go); nil for any other.
-	segHigh map[string]pgSegment
+	// segHigh is what is remembered of each file of segs, for a tail that
+	// can merge its files (tail_chain_merge.go); nil for any other.
+	segHigh map[string]chainSegment
 	// pgFile is, for a PostgreSQL tail only, the identity (baseFileID) of the
 	// file it was built over; "" for any other tail, or when it could not be
 	// read (pg_run_cut.go, pgSameFloorStands). Not moved by a prune: a newer
@@ -1501,8 +1501,10 @@ func (k *tailKeeper) view(t views.BaselineTable, e *tailEntry) (tailView, bool) 
 // the end of its chain (#2495), so a cycle costs what changed and not the
 // whole tail; the whole tail is written, starting a new chain, when there is
 // none, when it was written over another cut (a prune, or a tail standing
-// for a newer cut), or when the chain has grown past tailMaxSegments files or
-// tailMergeRatio times the tail's rows. Each version is the whole chain:
+// for a newer cut), or when the chain holds past tailMergeRatio times the
+// tail's rows. A chain at tailMaxSegments files has its newest files merged
+// into one (mergeNewest, #3743); only a tail that cannot do that is written
+// whole there. Each version is the whole chain:
 // files are only added or retired, so a statement holding an older one reads
 // it until keepOld.
 func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
@@ -1518,8 +1520,8 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 	}
 	k.written++
 	path := filepath.Join(k.dir, fmt.Sprintf("%d-%s.%s.parquet", k.written, url.PathEscape(t.Schema), url.PathEscape(t.Table)))
-	// A PostgreSQL tail only (pg_tail_chain.go); for any other, no step.
-	if merged, err := k.pgMergeNewest(e, path); merged {
+	// The whole write below is then for a tail that cannot merge its files.
+	if merged, err := k.mergeNewest(e, path); merged {
 		return err
 	}
 	if !whole {
@@ -1532,7 +1534,7 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 		e.segs = append(slices.Clip(e.segs), path)
 		e.segRows += n
 		e.dirty = false
-		k.pgNoteSegment(e, path, n)
+		k.noteSegment(e, path, n)
 		return nil
 	}
 	n, err := e.tail.WriteFile(path)
@@ -1542,7 +1544,7 @@ func (k *tailKeeper) write(t views.BaselineTable, e *tailEntry) error {
 	k.rowsWritten += n
 	k.retire(e)
 	e.segs, e.segRows, e.dirty, e.fileCut = []string{path}, n, false, e.cut
-	k.pgNoteSegment(e, path, n)
+	k.noteSegment(e, path, n)
 	return nil
 }
 

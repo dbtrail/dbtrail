@@ -51,7 +51,8 @@ const (
 	// at once.
 	tailMaxBuilds = 2
 	// tailMaxSegments bounds the files of a table's tail chain, and
-	// tailMergeRatio the rows they hold against the tail's keys: past either,
+	// tailMergeRatio the rows they hold against the tail's keys: at the
+	// first the newest files are merged into one (#3743), past the second
 	// the next write is the whole tail (#2495). A statement reads every file
 	// of the chain.
 	tailMaxSegments = 8
