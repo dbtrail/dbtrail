@@ -340,6 +340,31 @@ It works in two steps. The first reads the database and DBTrail and shows the
 plan: the account, the SQL, and why. The second runs it, and only if nothing
 in the plan changed since it was read.
 
+In the tab it is the section **DBTrail's own login**, under the DBTrail card,
+on a database DBTrail already has:
+
+- The section reads the plan once when it opens, to say which account DBTrail
+  connects with now. A user who may not update the database, or a database
+  behind ProxySQL or MySQL Router, reads the plugin's reason there instead.
+- **Show what it would do** reads the plan again and shows it: the login it
+  would create or replace, the SQL with the password left out (with a Copy
+  button), and the plugin's notes. Nothing is changed by it.
+- **Confirm and create the login** (or **replace**) sends the hash of the plan
+  on screen. A plan that only has SQL to run by hand, that is already done or
+  that the plugin refuses has no such button.
+- When the plugin refuses the click (the plan changed, another click is
+  running, the database or DBTrail said no), the tab shows its answer, reads
+  the plan again and shows it again. Only a new confirmation runs it.
+- While it runs the button is disabled and the tab says it can take up to two
+  minutes. The tab waits 120 seconds for the answer, longer than the plugin's
+  100.
+- The result is the plugin's own text. It is shown as success only when
+  DBTrail answers that it uses the new login, that its capture runs, and
+  nothing else came with it; DBTrail's failed checks and warnings are listed
+  under it.
+- When no answer arrives, the tab says the result is not known and asks to
+  wait a minute and reload the page. It does not send the click again.
+
 - **The account DBTrail uses now is never changed.** The new one is named
   after the instance (`dbtrail_<instance>`, cut to 32 characters on MySQL and
   63 on PostgreSQL) and is marked as the plugin's: on MySQL 8.0.21 and later

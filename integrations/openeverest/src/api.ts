@@ -659,3 +659,269 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
     'the checks below failed. Fix them on the database and press Turn on DBTrail again.'
   );
 };
+
+// DBTrail's own login: a login on the database with only what DBTrail reads,
+// in place of the account OpenEverest publishes. The plugin answers a plan
+// first (GET /api/own-login), and runs it only when it is sent the hash of
+// that plan (POST /api/own-login). Every text about the database or DBTrail is
+// the plugin's: the tab shows it as it came.
+
+export interface OwnLoginPlan {
+  // create, rotate, manual, already or refused. Another one is a newer
+  // plugin's, and the tab offers nothing to confirm for it.
+  action: string;
+  engine: string;
+  server: string;
+  // The account DBTrail connects with now, and the one the plan is about.
+  current_user: string;
+  account: string;
+  host?: string;
+  schemas?: string[];
+  database?: string;
+  publication?: string;
+  tables?: number;
+  // The SQL the plugin would run, the password left out; for manual, the SQL
+  // to run by hand.
+  statements?: string[];
+  notes?: string[];
+  reason?: string;
+  next_step?: string;
+  hash: string;
+}
+
+export interface OwnLoginResult {
+  account: string;
+  server: string;
+  created: boolean;
+  // DBTrail's: the login it has saved now (new, old or other), whether its
+  // capture runs with it, and what went wrong ("" when nothing did).
+  login: string;
+  capturing: boolean;
+  state?: string;
+  error_code?: string;
+  // What happened, in the plugin's words.
+  message: string;
+  checks?: FailedCheck[];
+  warnings?: FailedCheck[];
+  forwarding_off?: boolean;
+}
+
+// OwnLoginError is a request that did not end in a plan or a result. status
+// is the HTTP status when there was an answer; lost, a click whose outcome is
+// not known.
+export class OwnLoginError extends Error {
+  status?: number;
+  lost: boolean;
+  // The text is the plugin's own answer, not something in front of it.
+  own: boolean;
+  constructor(message: string, status?: number, lost = false, own = false) {
+    super(message);
+    this.status = status;
+    this.lost = lost;
+    this.own = own;
+  }
+}
+
+// A click runs up to 100 seconds in the plugin, which gives its answer 5
+// more. The tab waits longer than that, so it never gives up on a click the
+// plugin is still answering.
+export const OWN_LOGIN_APPLY_TIMEOUT_MS = 120_000;
+// The plan is read within 20 seconds in the plugin.
+export const OWN_LOGIN_PLAN_TIMEOUT_MS = 40_000;
+
+// within runs work, which is given a signal that aborts after ms, and fails
+// after ms even when what work waits for ignores the signal.
+const within = <T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      stop.abort();
+      reject(new Error('no answer in time'));
+    }, ms);
+  });
+  return Promise.race([work(stop.signal), late]).finally(() => clearTimeout(timer));
+};
+
+const ownLoginPath = (ref: InstanceRef): string =>
+  `/api/own-login?${new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance })}`;
+
+const pluginError = (body: unknown): string => {
+  const e = (body as { error?: unknown } | null)?.error;
+  return typeof e === 'string' ? e : '';
+};
+
+export const ownLoginPlanNoAnswerText = 'the request for it got no answer. Nothing was changed.';
+
+export const ownLoginPlanUnreadableText = (status: number): string =>
+  `the answer was not the plugin's (HTTP ${status}). Nothing was changed.`;
+
+export const ownLoginDeniedText = (status: number): string =>
+  `The request about DBTrail's own login was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
+
+// texts and listed keep a list the plugin answered only when it is one, so
+// an answer of another shape shows without it and does not break the tab.
+const texts = (v: unknown): string[] | undefined =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+
+const listed = (v: unknown): FailedCheck[] | undefined =>
+  Array.isArray(v)
+    ? v.filter((x): x is FailedCheck => !!x && typeof x === 'object' && typeof (x as FailedCheck).name === 'string')
+    : undefined;
+
+// getOwnLoginPlan reads what creating DBTrail's own login would do. It
+// changes nothing.
+export const getOwnLoginPlan = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<OwnLoginPlan> => {
+  let answer: { response: Response; body: unknown };
+  try {
+    answer = await within(OWN_LOGIN_PLAN_TIMEOUT_MS, async (signal) => {
+      const response = await pluginFetch(ownLoginPath(ref), { signal });
+      return { response, body: await response.json().catch(() => null) };
+    });
+  } catch {
+    throw new OwnLoginError(ownLoginPlanNoAnswerText);
+  }
+  const { response, body } = answer;
+  if (response.ok) {
+    const plan = body as Partial<OwnLoginPlan> | null;
+    if (plan && typeof plan.action === 'string' && plan.action && typeof plan.hash === 'string' && plan.hash) {
+      return { ...plan, statements: texts(plan.statements), notes: texts(plan.notes) } as OwnLoginPlan;
+    }
+    throw new OwnLoginError(ownLoginPlanUnreadableText(response.status), response.status);
+  }
+  const own = pluginError(body);
+  if (own) throw new OwnLoginError(own, response.status, false, true);
+  if (response.status === 401 || response.status === 403) {
+    throw new OwnLoginError(ownLoginDeniedText(response.status), response.status);
+  }
+  throw new OwnLoginError(ownLoginPlanUnreadableText(response.status), response.status);
+};
+
+// ownLoginLostText is a click whose answer is not the plugin's: the plugin
+// may have done all of it, part of it, or nothing.
+export const ownLoginLostText =
+  'The answer to the click did not arrive, so how it ended is not known: the login may have been created and ' +
+  'DBTrail may be using it, or not. Wait a minute, then reload this page: this section then says which account ' +
+  'DBTrail connects with. Do not confirm again before that.';
+
+// applyOwnLogin runs the plan of that hash. It is sent once: an answer that
+// does not arrive is not asked for again.
+export const applyOwnLogin = async (pluginFetch: PluginFetch, ref: InstanceRef, hash: string): Promise<OwnLoginResult> => {
+  let answer: { response: Response; body: unknown };
+  try {
+    answer = await within(OWN_LOGIN_APPLY_TIMEOUT_MS, async (signal) => {
+      const response = await pluginFetch(ownLoginPath(ref), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan: hash }),
+        signal,
+      });
+      return { response, body: await response.json().catch(() => null) };
+    });
+  } catch {
+    throw new OwnLoginError(ownLoginLostText, undefined, true);
+  }
+  const { response, body } = answer;
+  if (response.ok) {
+    const result = body as Partial<OwnLoginResult> | null;
+    if (result && typeof result.login === 'string' && typeof result.message === 'string' && result.message) {
+      return { ...result, checks: listed(result.checks), warnings: listed(result.warnings) } as OwnLoginResult;
+    }
+    throw new OwnLoginError(ownLoginLostText, response.status, true);
+  }
+  const own = pluginError(body);
+  if (own) throw new OwnLoginError(own, response.status, false, true);
+  // Not the plugin's own answer: something in front of it.
+  if (response.status === 401 || response.status === 403) {
+    throw new OwnLoginError(ownLoginDeniedText(response.status), response.status);
+  }
+  throw new OwnLoginError(`${ownLoginLostText} (HTTP ${response.status})`, response.status, true);
+};
+
+// ownLoginOffered: the section shows once DBTrail has this database as one
+// server, the only time the plugin has a plan for it.
+export const ownLoginOffered = (status: StatusResponse): boolean => {
+  const d = status.dbtrail;
+  return status.supported && d.configured && d.registered && !!d.server && !d.ambiguous && !d.other_family && !d.other_cluster;
+};
+
+// ownLoginCanRun: the plans a confirmation runs.
+export const ownLoginCanRun = (plan: OwnLoginPlan): boolean => plan.action === 'create' || plan.action === 'rotate';
+
+export const ownLoginAccountText = (plan: OwnLoginPlan): string =>
+  plan.current_user ? `DBTrail connects to this database as ${plan.current_user}.` : '';
+
+export const ownLoginIntroText =
+  'DBTrail can have a login of its own on this database, with only what it reads. The button reads what creating ' +
+  'it would do and shows it. Nothing is changed until you confirm.';
+
+// ownLoginPlanText is the first line of a plan: what it would do, or the
+// plugin's reason for doing nothing.
+export const ownLoginPlanText = (plan: OwnLoginPlan): string => {
+  const reason = plan.reason ?? '';
+  switch (plan.action) {
+    case 'create':
+      return `This would create the login ${plan.account} on the database and make DBTrail (server ${plan.server}) connect with it.`;
+    case 'rotate':
+      return (
+        `This would replace the login ${plan.account}, which exists already, and make DBTrail (server ${plan.server}) ` +
+        'connect with it. The notes below say what is replaced.'
+      );
+    case 'manual':
+      return `The plugin does not create the login ${plan.account} here: ${reason}`;
+    case 'already':
+      return reason;
+    case 'refused':
+      return `Nothing would be created: ${reason}`;
+    default:
+      return (
+        `This tab does not know the plan the plugin answered (${plan.action}), so there is nothing to confirm here.` +
+        (reason ? ` The plugin's reason: ${reason}` : '')
+      );
+  }
+};
+
+export const ownLoginSQLText = (plan: OwnLoginPlan): string =>
+  plan.action === 'manual'
+    ? 'The SQL to run by hand. The plugin ran none of it.'
+    : ownLoginCanRun(plan)
+      ? 'The SQL it would run, with the password left out. None of it was run yet.'
+      : 'The SQL of the plan. None of it was run.';
+
+export const ownLoginConfirmLabel = (plan: OwnLoginPlan): string =>
+  plan.action === 'rotate' ? 'Confirm and replace the login' : 'Confirm and create the login';
+
+export const ownLoginRunningText =
+  'The plugin is changing the login and DBTrail is checking it. This can take up to two minutes: keep this page open.';
+
+export const ownLoginReadingText = 'Reading from the database and from DBTrail what this would do.';
+
+export const ownLoginRereadText =
+  'The plan was read again after that answer, and it may have changed. Read it before you confirm.';
+
+// ownLoginPlanErrorText is a plan that was not read, with the plugin's
+// reason.
+export const ownLoginPlanErrorText = (why: string): string => `The plan was not read: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
+
+type Severity = 'success' | 'info' | 'warning' | 'error';
+
+// ownLoginSeverity says how a click the plugin answered ended, from DBTrail's
+// own fields: success only when DBTrail uses the new login, its capture runs,
+// and nothing was reported next to it.
+export const ownLoginSeverity = (r: OwnLoginResult): Severity => {
+  if (r.login === 'old') return 'error';
+  if (r.login !== 'new') return 'warning';
+  if (r.error_code || !r.capturing || r.forwarding_off || r.checks?.length || r.warnings?.length) return 'warning';
+  return 'success';
+};
+
+// ownLoginFailureSeverity: a click the plugin refused because something else
+// holds the database or the plan changed (409), or whose outcome is not
+// known, is a warning; any other failure an error.
+export const ownLoginFailureSeverity = (e: OwnLoginError): Severity => (e.lost || e.status === 409 ? 'warning' : 'error');
+
+// ownLoginPlanErrorSeverity: the plugin's refusals to plan at all (no
+// permission, a database it does not do this for, no token) are information;
+// a plan it could not read is a warning.
+export const ownLoginPlanErrorSeverity = (e: OwnLoginError): Severity =>
+  e.own && e.status !== undefined && [403, 404, 422, 503].includes(e.status) ? 'info' : 'warning';

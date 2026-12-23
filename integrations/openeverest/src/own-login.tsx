@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert, Box, Button, Card, CardContent, Stack, Typography } from '@mui/material';
+import {
+  applyOwnLogin,
+  getOwnLoginPlan,
+  InstanceRef,
+  ownLoginAccountText,
+  ownLoginCanRun,
+  ownLoginConfirmLabel,
+  OwnLoginError,
+  ownLoginFailureSeverity,
+  ownLoginIntroText,
+  OwnLoginPlan,
+  ownLoginPlanErrorSeverity,
+  ownLoginPlanErrorText,
+  ownLoginPlanText,
+  ownLoginReadingText,
+  ownLoginRereadText,
+  OwnLoginResult,
+  ownLoginRunningText,
+  ownLoginSeverity,
+  ownLoginSQLText,
+} from './api';
+import { CopyBox } from './history-view';
+import { CheckList } from './turn-on';
+
+const pre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
+
+type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
+
+interface Said {
+  text: string;
+  severity: 'success' | 'info' | 'warning' | 'error';
+  // A click whose outcome is not known: it stays on screen until a click ends.
+  lost?: boolean;
+}
+
+interface State {
+  // The last plan read, and why the last read gave none.
+  plan?: OwnLoginPlan;
+  planError?: Said;
+  reading: boolean;
+  // The plan is on screen, to confirm or to close.
+  open: boolean;
+  // The plan on screen was read again after a click that failed.
+  reread: boolean;
+  running: boolean;
+  // How the last click ended: the plugin's result, or why there is none.
+  result?: OwnLoginResult;
+  failure?: Said;
+}
+
+export interface OwnLoginHandle extends State {
+  offered: boolean;
+  show: () => void;
+  close: () => void;
+  confirm: () => void;
+}
+
+// asError: an error that is not the request's own leaves the outcome unknown.
+const asError = (e: unknown): OwnLoginError => (e instanceof OwnLoginError ? e : new OwnLoginError(String(e), undefined, true));
+
+// useOwnLogin holds the section's plan and click. The tab holds it, so a
+// click that runs for two minutes and its result outlive a visit to the
+// History view. offered turns it on, and it stays on: a status that fails to
+// load for a moment does not take a running click off the screen.
+export const useOwnLogin = (pluginFetch: PluginFetch, ref: InstanceRef, offered: boolean, onClick: () => void): OwnLoginHandle => {
+  const [state, setState] = useState<State>({ reading: false, open: false, reread: false, running: false });
+  const [on, setOn] = useState(false);
+  // What is on screen, for a click to read: never a plan from an older render.
+  const shown = useRef(state);
+  shown.current = state;
+  // One click at a time, also for two clicks before the button is disabled.
+  const busy = useRef(false);
+  // Only the latest read of the plan counts.
+  const reads = useRef(0);
+  const { k8sCluster, namespace, instance } = ref;
+
+  const read = useCallback(
+    async (then: Partial<State>) => {
+      const mine = ++reads.current;
+      setState((s) => ({ ...s, reading: true }));
+      try {
+        const plan = await getOwnLoginPlan(pluginFetch, { k8sCluster, namespace, instance });
+        if (mine !== reads.current) return;
+        setState((s) => ({ ...s, reading: false, plan, planError: undefined, ...then }));
+      } catch (e) {
+        if (mine !== reads.current) return;
+        const err = asError(e);
+        setState((s) => ({
+          ...s,
+          reading: false,
+          plan: undefined,
+          planError: { text: ownLoginPlanErrorText(err.message), severity: ownLoginPlanErrorSeverity(err) },
+          open: false,
+          reread: false,
+        }));
+      }
+    },
+    [pluginFetch, k8sCluster, namespace, instance]
+  );
+
+  useEffect(() => {
+    if (!offered || on) return;
+    setOn(true);
+    // The account DBTrail uses now is part of the plan: read once, not shown.
+    void read({});
+  }, [offered, on, read]);
+
+  const show = () => {
+    if (busy.current) return;
+    setState((s) => ({ ...s, result: undefined, failure: s.failure?.lost ? s.failure : undefined }));
+    void read({ open: true, reread: false });
+  };
+
+  const close = () => setState((s) => ({ ...s, open: false, reread: false }));
+
+  const confirm = () => {
+    const now = shown.current;
+    if (busy.current || !now.open || now.reading || !now.plan || !ownLoginCanRun(now.plan)) return;
+    busy.current = true;
+    // The hash of the plan on screen, and of no other.
+    const hash = now.plan.hash;
+    setState((s) => ({ ...s, running: true, result: undefined, failure: undefined }));
+    void (async () => {
+      try {
+        const result = await applyOwnLogin(pluginFetch, { k8sCluster, namespace, instance }, hash);
+        setState((s) => ({ ...s, running: false, open: false, reread: false, result }));
+        // The account DBTrail uses now, said by the plugin.
+        void read({});
+      } catch (e) {
+        const err = asError(e);
+        const failure = { text: err.message, severity: ownLoginFailureSeverity(err), lost: err.lost };
+        if (err.lost) {
+          // Nothing is known: no plan is shown, and none is asked for.
+          reads.current++;
+          setState((s) => ({ ...s, running: false, reading: false, open: false, reread: false, plan: undefined, planError: undefined, failure }));
+        } else {
+          setState((s) => ({ ...s, running: false, failure }));
+          // The plugin's answer: the plan is read again and shown again, and
+          // only a new confirmation runs it.
+          void read({ open: true, reread: true });
+        }
+      } finally {
+        busy.current = false;
+        onClick();
+      }
+    })();
+  };
+
+  return { ...state, offered: on, show, close, confirm };
+};
+
+// PlanView is the plan as the plugin answered it. Its texts are the plugin's.
+const PlanView = ({ plan }: { plan: OwnLoginPlan }) => {
+  const statements = plan.statements ?? [];
+  const notes = plan.notes ?? [];
+  return (
+    <>
+      <Typography variant="body2" sx={pre}>
+        {ownLoginPlanText(plan)}
+      </Typography>
+      {statements.length ? (
+        <>
+          <Typography variant="body2">{ownLoginSQLText(plan)}</Typography>
+          <CopyBox text={statements.join('\n')} label="SQL of the plan" />
+        </>
+      ) : null}
+      {plan.next_step ? (
+        <Typography variant="body2" sx={pre}>
+          {plan.next_step}
+        </Typography>
+      ) : null}
+      {notes.length ? (
+        <Box component="ul" aria-label="What the plan does" sx={{ m: 0, pl: 3 }}>
+          {notes.map((n, i) => (
+            <Typography component="li" variant="body2" sx={pre} key={`${i} ${n}`}>
+              {n}
+            </Typography>
+          ))}
+        </Box>
+      ) : null}
+    </>
+  );
+};
+
+// OwnLoginResultView is how a click the plugin answered ended, in the
+// plugin's words and DBTrail's.
+export const OwnLoginResultView = ({ result }: { result: OwnLoginResult }) => {
+  const checks = result.checks ?? [];
+  const warnings = result.warnings ?? [];
+  return (
+    <Stack spacing={1}>
+      <Alert severity={ownLoginSeverity(result)} sx={pre}>
+        {result.message}
+      </Alert>
+      {checks.length ? (
+        <>
+          <Typography variant="body2">DBTrail's checks that failed with the new login:</Typography>
+          <CheckList checks={checks} />
+        </>
+      ) : null}
+      {warnings.length ? (
+        <>
+          <Typography variant="body2">DBTrail's checks gave these warnings with the new login:</Typography>
+          <CheckList checks={warnings} />
+        </>
+      ) : null}
+    </Stack>
+  );
+};
+
+export const OwnLogin = ({ login }: { login: OwnLoginHandle }) => {
+  const { plan, planError, reading, open, reread, running, result, failure } = login;
+  const outcome = useRef<HTMLDivElement>(null);
+  const planBox = useRef<HTMLDivElement>(null);
+  const planOnScreen = open && !reading && !!plan;
+
+  // Focus follows what the last press brought: its outcome first, else the
+  // plan it asked for.
+  // Not what was there already when the section came back on screen (a
+  // return from the History view): that would take the focus from the tabs.
+  const outcomeSeen = useRef<unknown>(result ?? failure);
+  const planSeen = useRef(planOnScreen);
+  useEffect(() => {
+    const now = result ?? failure;
+    if (now && now !== outcomeSeen.current && !running) outcome.current?.focus();
+    outcomeSeen.current = now;
+  }, [running, result, failure]);
+  useEffect(() => {
+    if (planOnScreen && !planSeen.current && !reread) planBox.current?.focus();
+    planSeen.current = planOnScreen;
+  }, [planOnScreen, reread]);
+
+  if (!login.offered) return null;
+  const account = plan ? ownLoginAccountText(plan) : '';
+  const progress = running ? ownLoginRunningText : reading ? ownLoginReadingText : '';
+  return (
+    <Card variant="outlined">
+      <CardContent>
+        <Typography variant="h6" sx={{ mb: 1 }}>
+          DBTrail's own login
+        </Typography>
+        <Stack spacing={1} alignItems="stretch">
+          {account ? <Typography variant="body1">{account}</Typography> : null}
+          <Typography variant="body2" color="text.secondary">
+            {ownLoginIntroText}
+          </Typography>
+          <Box ref={outcome} tabIndex={-1} sx={{ outline: 'none' }}>
+            {result ? <OwnLoginResultView result={result} /> : null}
+            {failure ? (
+              <Alert severity={failure.severity} sx={pre}>
+                {failure.text}
+              </Alert>
+            ) : null}
+          </Box>
+          {planError && !reading ? (
+            <Alert severity={planError.severity} role="status" sx={pre}>
+              {planError.text}
+            </Alert>
+          ) : null}
+          {/* Always there, so a screen reader hears it change. */}
+          <Typography variant="body2" role="status" aria-live="polite">
+            {progress}
+          </Typography>
+          {planOnScreen ? (
+            <Stack
+              spacing={1}
+              alignItems="stretch"
+              role="group"
+              aria-label="Plan for DBTrail's own login"
+              ref={planBox}
+              tabIndex={-1}
+              sx={{ outline: 'none' }}
+            >
+              {reread ? <Alert severity="info">{ownLoginRereadText}</Alert> : null}
+              <PlanView plan={plan} />
+              <Stack direction="row" spacing={1}>
+                {ownLoginCanRun(plan) ? (
+                  <>
+                    <Button variant="contained" size="small" disabled={running} onClick={login.confirm}>
+                      {running ? 'Working on it' : ownLoginConfirmLabel(plan)}
+                    </Button>
+                    <Button size="small" disabled={running} onClick={login.close}>
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="small" variant="outlined" onClick={login.close}>
+                    Close
+                  </Button>
+                )}
+              </Stack>
+            </Stack>
+          ) : (
+            <Box>
+              <Button variant="contained" size="small" disabled={reading || running} onClick={login.show}>
+                {reading ? 'Reading the plan' : 'Show what it would do'}
+              </Button>
+            </Box>
+          )}
+        </Stack>
+      </CardContent>
+    </Card>
+  );
+};

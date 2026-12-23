@@ -26,6 +26,7 @@ import {
   notRecordedText,
   otherClusterText,
   otherFamilyText,
+  ownLoginOffered,
   poolerUnknownText,
   stateWords,
   StatusResponse,
@@ -33,6 +34,7 @@ import {
   unsupportedText,
 } from './api';
 import { HistoryView } from './history-view';
+import { OwnLogin, useOwnLogin } from './own-login';
 import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
@@ -302,6 +304,14 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
     onSettled: () => void query.refetch(),
   });
 
+  // Held here for the same reason: a click of it runs up to two minutes.
+  const ownLogin = useOwnLogin(
+    pluginFetch,
+    { k8sCluster, namespace, instance: instanceName },
+    query.data ? ownLoginOffered(query.data) : false,
+    () => void query.refetch()
+  );
+
   if (query.isPending) {
     return (
       <Box sx={{ p: 2 }}>
@@ -342,6 +352,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
             status={status}
             action={<TurnOn status={status} click={click} reading={query.isFetching} />}
           />
+          <OwnLogin login={ownLogin} />
         </Stack>
       ) : (
         <HistoryView
