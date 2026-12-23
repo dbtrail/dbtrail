@@ -625,6 +625,9 @@ type Server struct {
 	// copyCuts memoizes snapshot files' footers for the read router's
 	// "unchanged since the snapshot" question (#2085, copy_unchanged.go).
 	copyCuts copyCutMemo
+	// copyCascades memoizes, per index, the tables capture's record names
+	// as the child of a cascading foreign key (#3757, copy_cascade_3757.go).
+	copyCascades cascadeMemo
 	// pgKeys memoizes, per index, the newest shape of each PostgreSQL table,
 	// for the tables with no primary key the PostgreSQL port lists
 	// (pg_nokey_shapes.go).
