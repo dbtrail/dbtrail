@@ -2038,7 +2038,7 @@ func (h *Handler) freeSQLError(err error) error {
 		// the same code as the row cap, and its number. No command line
 		// sets it, so the sandbox's default is the one in force.
 		return mysql.NewError(mysql.ER_TOO_BIG_SELECT, fmt.Sprintf("the result is larger than %d MB, the most one statement returns on this port, "+
-			"and is not returned cut; add a LIMIT, select fewer columns, or narrow the statement", sqlsandbox.DefaultLimits().MaxResultBytes>>20))
+			"and is not returned cut (a binary value counts for a third more than its bytes); add a LIMIT, select fewer columns, or narrow the statement", sqlsandbox.DefaultLimits().MaxResultBytes>>20))
 	case errors.Is(err, context.DeadlineExceeded) && h.cfg.QueryTimeout > 0:
 		// This connection's own cap (shorter than the sandbox's), not a cancel.
 		return mysql.NewError(mysql.ER_QUERY_INTERRUPTED,
