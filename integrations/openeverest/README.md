@@ -312,7 +312,8 @@ is added.
   records one database per server, and the slot is named after it. The tab
   then shows the server of that database as the one that records the
   instance, and reads its settings in that database; when DBTrail also has a
-  server of `postgres` there, that one is.
+  server of `postgres` there, that one is. DBTrail's own login gets its
+  grants in that database and is checked there.
 - A database is not offered, and the tab names it and says why, when DBTrail's
   list of databases cannot hold its name as it is: a comma, a line break, a
   control character such as a tab, or a space at the start or the end; a name
@@ -483,7 +484,9 @@ on a database DBTrail already has:
 - **PostgreSQL behind pgBouncer:** on a Percona PostgreSQL instance with a
   pgBouncer proxy, the plugin reads the plan, creates the role and logs in as
   it on the primary, `<name>-primary.<namespace>.svc`, the host DBTrail
-  records from, and not through the pooler OpenEverest publishes: the
+  records from, and not through the pooler OpenEverest publishes, in the
+  database DBTrail records (the one chosen in the tab when OpenEverest
+  publishes no database name): the
   operator's pgBouncer looks roles up with `pgbouncer.get_auth`, which leaves
   out every role with `REPLICATION` except `postgres`, so the new role cannot
   log in through it. With `databaseTLS: verify` the primary's certificate is
