@@ -1,0 +1,131 @@
+package consoleapp
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/console"
+)
+
+// An update as soon as enough changes are recorded (#3737).
+//
+// In fresh mode the SQL port lays each table's changes since its snapshot
+// over it (its tail), and a tail holds a bounded number of keys (500,000 by
+// default): a table that changes more than that between two updates stops
+// showing its newest changes until the next one. The schedule starts an
+// update on a clock only, so on a source that writes fast the clock is what
+// decides whether the port stays fresh. The schedule loop therefore also
+// looks, once a minute, at how many changes capture has indexed since the
+// server's last update, and starts one right away at half of that bound.
+//
+// The count is the index's own (every table of the server, every change of
+// a key), so it is never below the keys any one tail holds: it can start an
+// update a tail did not need yet, never miss one that did. What it costs is
+// bounded by what follows:
+//
+//   - only an update, never a full read, and only when the server is idle;
+//   - one per published snapshot: an early update that fails leaves the
+//     snapshot as it was, and the next one is the slot's, with the slot's own
+//     handling of a failure, not another try every minute;
+//   - not within earlyUpdateMinGap of the snapshot's instant;
+//   - only from a base this daemon recorded itself (its last update's mark):
+//     after a restart, or after a full read, the slot's update comes first.
+//
+// Not looked at: a server saved as Fast (no tails), a PostgreSQL server (its
+// tails have another bound and another cut), a schedule with no updates,
+// and a server that sends every update to S3 (an early one would be one more
+// upload; with an upload interval the grid decides, as for any update).
+
+// earlyUpdateChanges is the number of changes indexed since a server's last
+// update at which the next one starts without waiting for its slot: half of
+// the keys one table's tail holds by default (console's tailDefaultMaxKeys).
+const earlyUpdateChanges = 250_000
+
+// earlyUpdateMinGap is the least time between a snapshot's instant and an
+// early update over it.
+const earlyUpdateMinGap = time.Minute
+
+var (
+	earlyUpdateMu sync.Mutex
+	// earlyUpdateOver is, by server ID, the instant of the snapshot the last
+	// early update was started over.
+	earlyUpdateOver = map[string]time.Time{}
+)
+
+// earlyUpdateLook is what one look at a server finds.
+type earlyUpdateLook struct {
+	// base and cur are the index's event counter at the last update and now.
+	base, cur uint64
+	// published is the instant of the snapshot the last update published;
+	// over, of the one the last early update was started over.
+	published, over time.Time
+	now             time.Time
+}
+
+// earlyUpdateDue says whether l calls for an update now.
+func earlyUpdateDue(l earlyUpdateLook) bool {
+	if l.published.IsZero() || l.published.Equal(l.over) || l.now.Sub(l.published) < earlyUpdateMinGap {
+		return false
+	}
+	// A counter below the base is an index rebuilt or replaced since: the
+	// slot's update finds that out, with its own words for it.
+	return l.cur >= l.base && l.cur-l.base >= earlyUpdateChanges
+}
+
+// changesEarly starts an update of e now when enough changes were indexed
+// since its last one; reports whether it started one. Asked by tick for a
+// scheduled server whose slot did not come this minute.
+func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntry, p console.ParsedBackupSchedule, now time.Time) bool {
+	if p.Every <= 0 || e.Flavor == console.FlavorPostgres || !e.SQLFreshOn() || (e.BaselineS3 != "" && p.UploadEvery <= 0) {
+		return false
+	}
+	b.sup.mu.Lock()
+	memo, seen := b.sup.foldedMarks[e.ID]
+	busy := b.sup.busyLocked(e.ID)
+	b.sup.mu.Unlock()
+	if !seen || busy || memo.indexDSN != e.DSN {
+		return false
+	}
+	earlyUpdateMu.Lock()
+	over := earlyUpdateOver[e.ID]
+	earlyUpdateMu.Unlock()
+	l := earlyUpdateLook{base: memo.mark.events, cur: memo.mark.events, published: memo.publishedAt, over: over, now: now}
+	// What needs no read of the index is asked first: with nothing indexed
+	// since the update (cur == base) the answer is the clock's alone.
+	l.cur += earlyUpdateChanges
+	if !earlyUpdateDue(l) {
+		return false
+	}
+	rctx, cancel := context.WithTimeout(ctx, windowProbeTimeout)
+	cur, err := readIndexMark(rctx, probeDSN(e.DSN))
+	cancel()
+	if err != nil {
+		slog.Debug("snapshot schedule: could not count the changes indexed since the last update", "server", e.Name, "error", err)
+		return false
+	}
+	l.cur = cur.events
+	if !earlyUpdateDue(l) {
+		return false
+	}
+	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, b.gates()); err != nil {
+		return false
+	}
+	// Recorded before the start: a start that fails is not tried again over
+	// this snapshot either.
+	earlyUpdateMu.Lock()
+	earlyUpdateOver[e.ID] = memo.publishedAt
+	earlyUpdateMu.Unlock()
+	why := "many changes were recorded since the last update; the copy is updated now instead of at the next slot, so the SQL port keeps showing the newest ones"
+	if err := b.startRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
+		if !errors.Is(err, console.ErrBaselineRunning) {
+			slog.Warn("snapshot schedule: could not start the update for the changes recorded since the last one", "server", e.Name, "error", err)
+		}
+		return false
+	}
+	b.watch(e, now.Format(time.RFC3339), console.BackupMethodRefresh)
+	slog.Info("snapshot schedule: "+why, "server", e.Name, "id", e.ID, "changes", l.cur-l.base, "at_least", earlyUpdateChanges)
+	return true
+}
