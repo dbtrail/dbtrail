@@ -442,10 +442,10 @@ func TestRebuildRequestAs_earlyPlansNoFullReadForNewTables_3750(t *testing.T) {
 		t.Fatal(err)
 	}
 	action, reason := b.rebuildRequestAs(e, p, true).PlanNewTables([]string{"shop.fresh"})
-	if action != console.NewTablesActionNotPossible || reason != earlyNewTablesReason {
+	if action != console.NewTablesActionNotPossible || reason != console.EarlyUpdateNewTablesReason {
 		t.Fatalf("early: %q %q", action, reason)
 	}
-	if _, reason := b.rebuildRequestAs(e, p, false).PlanNewTables([]string{"shop.fresh"}); reason == earlyNewTablesReason {
+	if _, reason := b.rebuildRequestAs(e, p, false).PlanNewTables([]string{"shop.fresh"}); reason == console.EarlyUpdateNewTablesReason {
 		t.Fatal("an ordinary update lost the schedule's planner")
 	}
 }
@@ -454,6 +454,23 @@ func TestRebuildRequestAs_earlyPlansNoFullReadForNewTables_3750(t *testing.T) {
 // then fails, the slot is not lost: the failure gets the slot's usual
 // handling, here the fallback full read.
 func TestWatchScheduled_earlyUpdateThatDisplacedASlotFallsBack_3750(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		busy     bool
+		after    time.Duration
+		fallBack bool
+	}{
+		{"a busy slot after it started", true, 10 * time.Minute, true},
+		// A slot skipped for another reason was not displaced by it.
+		{"a slot skipped as quiet", false, 10 * time.Minute, false},
+		// busySkipped keeps the last one: an older busy skip is not this one.
+		{"a busy slot before it started", true, -10 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { displacedSlotCase(t, tc.busy, tc.after, tc.fallBack) })
+	}
+}
+
+func displacedSlotCase(t *testing.T, busy bool, after time.Duration, fallBack bool) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	holdFold(t, func(context.Context, reconstruct.FullTableConfig) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
@@ -481,14 +498,22 @@ func TestWatchScheduled_earlyUpdateThatDisplacedASlotFallsBack_3750(t *testing.T
 	}
 	b.watch(e, stamp, console.BackupMethodRefresh)
 	<-started
-	// The 10:00 slot found the server busy.
-	b.mu.Lock()
-	b.skipped[e.ID] = scheduledSkip{at: early.Add(10 * time.Minute).Format(time.RFC3339), reason: "another snapshot job was running"}
-	b.mu.Unlock()
-	close(release)
-	st := waitTerminalMethod(t, b, e.ID, console.BackupMethodFull)
-	if st.LastFallbackAt == "" {
-		t.Fatalf("the displaced slot got no fallback: %+v", st)
+	if busy {
+		b.skipBusy(e, early.Add(after), "another snapshot job was running for this server at the scheduled time")
+	} else {
+		b.skipQuietly(e, early.Add(after), "nothing had been indexed since the last snapshot")
 	}
+	close(release)
+	if fallBack {
+		if st := waitTerminalMethod(t, b, e.ID, console.BackupMethodFull); st.LastFallbackAt == "" {
+			t.Fatalf("the displaced slot got no fallback: %+v", st)
+		}
+		b.watchers.Wait()
+		return
+	}
+	waitTerminal(t, b, e.ID)
 	b.watchers.Wait()
+	if st := b.ScheduleState(e.ID); st.LastFallbackAt != "" || st.LastMethod == console.BackupMethodFull {
+		t.Fatalf("a slot the update did not displace fell back: %+v", st)
+	}
 }

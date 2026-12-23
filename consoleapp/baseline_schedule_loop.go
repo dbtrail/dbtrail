@@ -87,6 +87,10 @@ type backupScheduler struct {
 	// The history has the durable copy; this one is what the page gets when
 	// the history is unavailable.
 	skipped map[string]scheduledSkip
+	// busySkipped: per server, when a slot of its ordinary timetable was
+	// last skipped because another snapshot job was running. Only that
+	// skip: slotSkippedSince reads it as "a slot an early update displaced".
+	busySkipped map[string]time.Time
 	// fullMissed is the last slot per server of the full-backup timetable
 	// that did not start (#1564), for the page when the history is
 	// unavailable; dropped when a full backup of the timetable starts.
@@ -242,6 +246,7 @@ func newBackupScheduler(sup *baselineSupervisor, reg *console.Registry, fullBack
 		newTablesTried:   make(map[string]newTablesTry),
 		newTablesPending: make(map[string]newTablesTry),
 		rereadTried:      make(map[string]map[string]bool),
+		busySkipped:      make(map[string]time.Time),
 		fullWait:         make(map[string]console.FullReadWait),
 		warned:           make(map[string]bool),
 	}
@@ -1229,7 +1234,7 @@ func (b *backupScheduler) fire(e console.ServerEntry, p console.ParsedBackupSche
 		case err == nil:
 			b.watch(e, stamp, method)
 		case errors.Is(err, console.ErrBaselineRunning):
-			b.skip(e, now, "another snapshot job was running for this server at the scheduled time")
+			b.skipBusy(e, now, "another snapshot job was running for this server at the scheduled time")
 		default:
 			// TriggerRefresh has no other error today; defensive, so a
 			// future one is a recorded skip rather than a silent miss.
@@ -1296,7 +1301,7 @@ func (b *backupScheduler) rebuildRequestAs(e console.ServerEntry, p console.Pars
 		// decides there. Not a nil planner, which the page reads as "no
 		// schedule".
 		req.PlanNewTables = func([]string) (string, string) {
-			return console.NewTablesActionNotPossible, earlyNewTablesReason
+			return console.NewTablesActionNotPossible, console.EarlyUpdateNewTablesReason
 		}
 	}
 	return req
@@ -1327,10 +1332,6 @@ func (b *backupScheduler) rebuildRequest(e console.ServerEntry, p console.Parsed
 func (b *backupScheduler) startRebuild(e console.ServerEntry, p console.ParsedBackupSchedule, stamp, updateWhy string) error {
 	return b.startRebuildAs(e, p, stamp, updateWhy, false)
 }
-
-// earlyNewTablesReason is why an early update takes no full read for new
-// tables (startRebuildAs).
-const earlyNewTablesReason = "this update was started between slots for a change of a table's columns; the next slot decides the full read for these tables"
 
 // startEarlyRebuild is startRebuild for an update a look started between
 // slots (scheduledStart.early).
@@ -1410,7 +1411,7 @@ func (b *backupScheduler) startFullBackup(e console.ServerEntry, stamp string, n
 			b.skip(e, now, skipText(prefix+"another snapshot job was running for this server "+when))
 			return false
 		}
-		b.skip(e, now, skipText(prefix+"another snapshot job was running for this server "+when))
+		b.skipBusy(e, now, skipText(prefix+"another snapshot job was running for this server "+when))
 	default:
 		b.skip(e, now, skipText(prefix+err.Error()))
 	}
@@ -1609,21 +1610,27 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 	}
 }
 
-// slotSkippedSince reports whether a slot of serverID was skipped after the
-// job started at stamp: a slot that found that job running.
+// slotSkippedSince reports whether a slot of serverID was skipped as busy
+// after the job started at stamp: a slot that found that job running. A
+// slot skipped for any other reason is not one the job displaced.
 func (b *backupScheduler) slotSkippedSince(serverID, stamp string) bool {
 	started, err := time.Parse(time.RFC3339, stamp)
 	if err != nil {
 		return false
 	}
 	b.mu.Lock()
-	sk, ok := b.skipped[serverID]
+	at, ok := b.busySkipped[serverID]
 	b.mu.Unlock()
-	if !ok {
-		return false
-	}
-	at, err := time.Parse(time.RFC3339, sk.at)
-	return err == nil && at.After(started)
+	return ok && at.After(started)
+}
+
+// skipBusy is skip for a slot of the ordinary timetable that found another
+// snapshot job running (busySkipped).
+func (b *backupScheduler) skipBusy(e console.ServerEntry, now time.Time, reason string) {
+	b.mu.Lock()
+	b.busySkipped[e.ID] = now
+	b.mu.Unlock()
+	b.skip(e, now, reason)
 }
 
 // fullReadStandsIn reports whether a failed update is one a full read can
@@ -1826,6 +1833,7 @@ func (b *backupScheduler) Forget(serverID string) {
 	delete(b.fallback, serverID)
 	delete(b.rereadTried, serverID)
 	delete(b.fullWait, serverID)
+	delete(b.busySkipped, serverID)
 	delete(b.windows, serverID)
 	b.mu.Unlock()
 	// The schedule is gone, and so is the bound of its reads of some tables.
