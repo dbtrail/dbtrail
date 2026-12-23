@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -346,6 +347,80 @@ func probeMySQL(ctx context.Context, conn *connection, encrypt bool) (map[string
 	return vars, rows.Err()
 }
 
+// listDatabases reads the names of the databases the instance has, for Turn
+// on DBTrail to offer (databaseOffer): on MySQL and MariaDB every schema but
+// the system ones, on PostgreSQL every database the published account may
+// connect to, templates left out. It connects as the checks do. Read only.
+func listDatabases(ctx context.Context, conn *connection, encrypt bool, family string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	var names []string
+	if family == familyPostgres {
+		cfg, err := pgConfig(conn, encrypt)
+		if err != nil {
+			return nil, err
+		}
+		pg, err := pgConnect(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), time.Second)
+			defer ccancel()
+			_ = pg.Close(cctx)
+		}()
+		tx, err := pgBegin(ctx, pg)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
+		rows, err := tx.Query(ctx, `
+SELECT d.datname::pg_catalog.text FROM pg_catalog.pg_database d
+WHERE NOT d.datistemplate AND d.datallowconn AND pg_catalog.has_database_privilege(d.oid, 'CONNECT')
+ORDER BY 1`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			names = append(names, name)
+		}
+		return names, rows.Err()
+	}
+	dsn, tlsName, err := mysqlDSN(conn, encrypt)
+	if err != nil {
+		return nil, err
+	}
+	if tlsName != "" {
+		defer mysql.DeregisterTLSConfig(tlsName)
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		if !slices.Contains(mysqlSystemSchemas, strings.ToLower(name)) {
+			names = append(names, name)
+		}
+	}
+	return names, rows.Err()
+}
+
 // pgURL builds the connection URL for conn, on database: verify-full, or
 // require when encrypted, and never clear-text password authentication.
 func pgURL(conn *connection, database string, encrypt bool) string {
@@ -379,11 +454,20 @@ func pgURL(conn *connection, database string, encrypt bool) string {
 	return u.String()
 }
 
+// publishedDatabase is the database name OpenEverest publishes for the
+// instance, "" when it publishes none or only spaces.
+func publishedDatabase(conn *connection) string {
+	if strings.TrimSpace(conn.Database) == "" {
+		return ""
+	}
+	return conn.Database
+}
+
 // pgDatabase is the database the PostgreSQL checks run in: the one the
 // instance publishes, else postgres. Publications live in one database.
 func pgDatabase(conn *connection) string {
-	if conn.Database != "" {
-		return conn.Database
+	if d := publishedDatabase(conn); d != "" {
+		return d
 	}
 	return "postgres"
 }

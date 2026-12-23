@@ -60,7 +60,6 @@ export interface StatusResponse {
     primary_address?: string;
     pooler_unknown?: boolean;
     database?: string;
-    database_assumed?: boolean;
     other_databases?: string[];
     primary_other_databases?: string[];
     registered: boolean;
@@ -131,7 +130,6 @@ export interface NotRecordedMore {
   // instead on the published address (otherDatabases) and on the primary
   // (primaryOtherDatabases), each as the backend found them.
   database?: string;
-  databaseAssumed?: boolean;
   otherDatabases?: string[];
   primaryOtherDatabases?: string[];
 }
@@ -153,9 +151,6 @@ export const notRecordedText = (
   }
   if (onPublished.length > 0) {
     text += `DBTrail records ${published} for ${databasesWord(onPublished)}; not for ${more.database}. `;
-  }
-  if (text !== '' && more.databaseAssumed) {
-    text += `OpenEverest publishes no database name for this instance, so ${more.database} was assumed. `;
   }
   if (more.poolerUnknown) {
     if (text === '') text = `No DBTrail server records ${published}. `;
@@ -521,6 +516,18 @@ export interface TurnOnState {
   // PostgreSQL: the slot DBTrail creates there, and the publication it needs.
   slot?: string;
   publication?: string;
+  // The databases the tab offers to record, for a database DBTrail does not
+  // have yet: on MySQL and MariaDB the ones DBTrail's list names, all chosen
+  // at first; on PostgreSQL, when OpenEverest publishes no database name, the
+  // ones to choose one from, each with its slot. databases_left_out are the
+  // instance's databases whose names DBTrail's list cannot hold.
+  databases?: OfferedDatabase[];
+  databases_left_out?: string[];
+}
+
+export interface OfferedDatabase {
+  name: string;
+  slot?: string;
 }
 
 export interface FailedCheck {
@@ -553,11 +560,18 @@ export const turnOnLostText =
 export const turnOnDeniedText = (status: number): string =>
   `The request to turn on DBTrail was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
 
-export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<TurnOnResponse> => {
+// turnOn sends the click with the databases chosen. The plugin checks them
+// against the instance, and reads them only for a database DBTrail does not
+// have yet.
+export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef, databases: string[]): Promise<TurnOnResponse> => {
   const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
   let response: Response;
   try {
-    response = await pluginFetch(`/api/turn-on?${params}`, { method: 'POST' });
+    response = await pluginFetch(`/api/turn-on?${params}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ databases }),
+    });
   } catch {
     throw new Error(turnOnLostText);
   }
@@ -604,10 +618,29 @@ export const turnOnNotAllowedText = (why: string): string => `You cannot turn on
 
 export const turnOnRefusedText = (refusal: string): string => `This database cannot be added from here: ${refusal}.`;
 
+// turnOnFirstChoice is what the database list starts with: every database on
+// MySQL and MariaDB, the only one on PostgreSQL when there is one, else none.
+export const turnOnFirstChoice = (status: StatusResponse): string[] => {
+  const dbs = (status.turn_on?.databases ?? []).map((d) => d.name);
+  if (status.family === 'postgres') return dbs.length === 1 ? dbs : [];
+  return dbs;
+};
+
+// turnOnPickLabel names the database list.
+export const turnOnPickLabel = (family: string): string =>
+  family === 'postgres'
+    ? 'The database DBTrail records. DBTrail records one database per server.'
+    : 'The databases DBTrail records';
+
+// turnOnLeftOutText names the databases the list leaves out, and why.
+export const turnOnLeftOutText = (names: string[]): string =>
+  `Not offered: ${names.map((n) => JSON.stringify(n)).join(', ')}. ` +
+  "DBTrail's settings cannot hold a database name with a comma, a line break, or a space at either end.";
+
 // turnOnConfirmText is what the user reads before the click that does it:
 // which account DBTrail connects with, and that it keeps the password. Each
-// line is one paragraph.
-export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'): string[] => {
+// line is one paragraph. chosen are the databases chosen in the list.
+export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start', chosen: string[] = []): string[] => {
   const t = status.turn_on;
   if (offer === 'start') {
     const server = status.dbtrail.server;
@@ -624,10 +657,22 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
       'and will keep its password. The plugin does not store it.',
     "It connects over TLS only, and does not check the server's certificate.",
   ];
+  const offered = t?.databases ?? [];
   if (status.family === 'postgres') {
+    const picked = offered.length ? offered.find((d) => d.name === chosen[0]) : undefined;
+    const slot = offered.length ? picked?.slot : t?.slot;
     lines.push(
-      `DBTrail creates the replication slot ${t?.slot} on the database. The publication ${t?.publication} must already exist: DBTrail does not create it. ` +
+      (picked
+        ? `DBTrail records the database ${picked.name}, and creates the replication slot ${slot} on it. `
+        : slot
+          ? `DBTrail creates the replication slot ${slot} on the database. `
+          : 'Choose the database DBTrail records below: DBTrail creates a replication slot named after it. ') +
+        `The publication ${t?.publication} must already exist${offered.length ? ' in that database' : ''}: DBTrail does not create it. ` +
         'If this database is already saved in DBTrail under another address, start it there instead: both would use the same slot.'
+    );
+  } else if (offered.length) {
+    lines.push(
+      'DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.'
     );
   }
   lines.push('It then checks the database and records its changes from that moment on.');

@@ -217,7 +217,6 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
           {notRecordedText(d.address, d.primary_address, {
             poolerUnknown: d.pooler_unknown,
             database: d.database,
-            databaseAssumed: d.database_assumed,
             otherDatabases: d.other_databases,
             primaryOtherDatabases: d.primary_other_databases,
           })}{' '}
@@ -298,7 +297,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   // Held here, so its result stays through the History view and a status
   // that fails to load.
   const click = useMutation({
-    mutationFn: () => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+    mutationFn: (databases: string[]) => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }, databases),
     // Offline it fails at once: paused, it would be sent later by itself.
     networkMode: 'always',
     // Not awaited: the result shows at once.

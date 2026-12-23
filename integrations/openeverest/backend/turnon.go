@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,9 @@ const (
 	// to run, so they are longer than consoleMessage's.
 	turnOnMaxMessage = 1500
 	turnOnMaxCheck   = 4000
+	// turnOnMaxRequest bounds the body of a click: the names of the
+	// databases to record. DBTrail takes a body of up to 1 MiB.
+	turnOnMaxRequest = 1 << 20
 )
 
 // turnOnAgain ends every message after which the click can be repeated.
@@ -77,11 +81,28 @@ type turnOnView struct {
 	// creates there, and the publication it needs to find.
 	Slot        string `json:"slot,omitempty"`
 	Publication string `json:"publication,omitempty"`
+	// Databases are the databases the tab offers to record (databaseOffer):
+	// on MySQL and MariaDB the ones the click names in DBTrail's list, on
+	// PostgreSQL, when OpenEverest publishes no database name, the ones to
+	// choose one from. LeftOut are databases of the instance whose names
+	// DBTrail's list cannot hold. Both are read only for a database DBTrail
+	// does not have yet.
+	Databases []offeredDatabase `json:"databases,omitempty"`
+	LeftOut   []string          `json:"databases_left_out,omitempty"`
+}
+
+// offeredDatabase is one database the tab offers, and on PostgreSQL the
+// replication slot DBTrail creates for it.
+type offeredDatabase struct {
+	Name string `json:"name"`
+	Slot string `json:"slot,omitempty"`
 }
 
 // turnOnState is the button's part of the status answer. conn is nil when
 // the user may not read the connection details, or they could not be read.
-func (s *server) turnOnState(ctx context.Context, token string, ref instanceRef, provider, family string, in *instance, conn *connection) turnOnView {
+// registered: DBTrail has a server for the instance, which the button starts
+// with its saved settings, so no database is listed.
+func (s *server) turnOnState(ctx context.Context, token string, ref instanceRef, provider, family string, in *instance, conn *connection, registered bool) turnOnView {
 	v := turnOnView{Configured: s.registration != nil, Problem: s.registrationProblem}
 	if s.registration == nil || s.dbtrail == nil || conn == nil || ref.k8sCluster != s.k8sCluster || (s.family != "" && s.family != family) {
 		return v
@@ -95,9 +116,119 @@ func (s *server) turnOnState(ctx context.Context, token string, ref instanceRef,
 		v.Refusal = refusal
 		return v
 	}
+	if !registered {
+		offered, leftOut, refusal := s.databaseOffer(ctx, family, conn)
+		if refusal != "" {
+			v.Refusal = refusal
+			return v
+		}
+		for _, name := range offered {
+			d := offeredDatabase{Name: name}
+			if family == familyPostgres {
+				d.Slot = slotName(name)
+			}
+			v.Databases = append(v.Databases, d)
+		}
+		v.LeftOut = leftOut
+	}
 	v.Account, v.Address = reg.User, net.JoinHostPort(reg.Host, reg.Port)
 	v.Slot, v.Publication = reg.Slot, reg.Publication
 	return v
+}
+
+// listableDatabase: DBTrail's list of databases, comma-separated and
+// trimmed on both sides (splitSchemas in internal/console, recordedSchemas
+// here), can hold the name as it is. On PostgreSQL the name is one value,
+// and a line break or a space at either end is left out the same way, so
+// the two families offer by one rule.
+func listableDatabase(name string) bool {
+	return name != "" && name == strings.TrimSpace(name) && len(name) <= 64 &&
+		!strings.ContainsFunc(name, func(r rune) bool { return r == ',' || r < ' ' || r == 0x7f })
+}
+
+// databaseOffer is which databases the button offers for an instance DBTrail
+// does not have, read from the instance now: the status answer and the click
+// both use it. It offers none, and refuses nothing, on PostgreSQL when
+// OpenEverest publishes a database name: that one is recorded. Else a list
+// that cannot be read, or that has nothing to offer, is a refusal: on MySQL
+// and MariaDB a server added with no list records every database, and
+// DBTrail's own login could then not be created from the tab.
+func (s *server) databaseOffer(ctx context.Context, family string, conn *connection) (offered, leftOut []string, refusal string) {
+	if family == familyPostgres && publishedDatabase(conn) != "" {
+		return nil, nil, ""
+	}
+	have, err := s.listDatabases(ctx, conn, s.skipCAVerify, family)
+	if err != nil {
+		return nil, nil, "the plugin could not read which databases this instance has, which it needs to offer them here: " + databasesUnread(ctx, err, !s.skipCAVerify, conn.Password)
+	}
+	for _, name := range have {
+		switch {
+		case !listableDatabase(name):
+			leftOut = append(leftOut, name)
+		case !slices.Contains(offered, name):
+			offered = append(offered, name)
+		}
+	}
+	if len(offered) > 0 {
+		return offered, leftOut, ""
+	}
+	if family == familyPostgres {
+		return nil, leftOut, "OpenEverest publishes no database name for this instance, and DBTrail records one PostgreSQL database per server, " +
+			"but the account OpenEverest publishes may connect to no database here that the plugin can offer. Add it with dbtrail server add -d <database>"
+	}
+	return nil, leftOut, "this instance has no database of its own yet (the system schemas are not recorded). Create one, and the tab offers it"
+}
+
+// databasesUnread is why the list of databases could not be read, without
+// the password.
+func databasesUnread(ctx context.Context, err error, verifying bool, password string) string {
+	switch {
+	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
+		return fmt.Sprintf("the database did not answer within %s", probeTimeout)
+	case verifying && certFailure(err):
+		return "the CA certificate OpenEverest publishes does not verify the certificate its server presents. " +
+			"Set databaseTLS: encrypt in the plugin's values to read it over TLS without checking the server's identity"
+	}
+	return redact(err, password)
+}
+
+// chosenDatabases checks the databases a click names against offered, what
+// databaseOffer read from the instance at the click: the browser's list is
+// never trusted. Names match exactly, as DBTrail's capture compares them;
+// a name sent twice counts once. picked is in offered's order. MySQL and
+// MariaDB need at least one, PostgreSQL exactly one. status is the refusal's:
+// 409 for a name the instance does not offer now, 400 for a wrong count.
+func chosenDatabases(family string, offered, chosen []string) (picked []string, status int, refusal string) {
+	var missing []string
+	for _, name := range chosen {
+		if !slices.Contains(offered, name) && !slices.Contains(missing, name) {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		quoted := make([]string, len(missing))
+		for i, m := range missing {
+			quoted[i] = strconv.Quote(m)
+		}
+		what := "the database " + quoted[0] + " is not one"
+		if len(quoted) > 1 {
+			what = "the databases " + strings.Join(quoted, ", ") + " are not ones"
+		}
+		return nil, http.StatusConflict, what + " this instance has now that the plugin can offer, so nothing was added. " +
+			"The tab reads the list again: choose again from it"
+	}
+	for _, name := range offered {
+		if slices.Contains(chosen, name) {
+			picked = append(picked, name)
+		}
+	}
+	switch {
+	case family == familyPostgres && len(picked) != 1:
+		return nil, http.StatusBadRequest, "choose the one database DBTrail records: it records one PostgreSQL database per server"
+	case len(picked) == 0:
+		return nil, http.StatusBadRequest, "choose at least one database for DBTrail to record"
+	}
+	return picked, 0, ""
 }
 
 // registrationToken checks the registration token the plugin was given, as
@@ -296,6 +427,9 @@ type registration struct {
 	Slot        string `json:"source_slot,omitempty"`
 	Publication string `json:"source_publication,omitempty"`
 	SSLMode     string `json:"ssl_mode,omitempty"`
+	// Schemas are the MySQL or MariaDB databases DBTrail records, comma
+	// separated; never sent empty, which DBTrail reads as every database.
+	Schemas string `json:"schemas,omitempty"`
 }
 
 // registrationFor is what the plugin adds to DBTrail for an instance, or why
@@ -342,13 +476,13 @@ func (s *server) registrationFor(ref instanceRef, provider, family string, in *i
 			return refuse("OpenEverest publishes the address %q for this database, which looks like a pgBouncer pooler, and DBTrail does not record through a pooler. "+
 				"Add it with dbtrail server add and the primary's address", conn.Host)
 		}
-		if strings.TrimSpace(conn.Database) == "" {
-			return refuse("OpenEverest publishes no database name for this instance, and DBTrail records one PostgreSQL database per server. " +
-				"Add it with dbtrail server add -d <database>")
-		}
 		// No ssl_mode: DBTrail refuses it for PostgreSQL, and requires TLS
 		// for every PostgreSQL source its registration token adds.
-		r.Flavor, r.Database, r.Slot, r.Publication = "postgres", conn.Database, slotName(conn.Database), s.publication
+		r.Flavor, r.Publication = "postgres", s.publication
+		if d := publishedDatabase(conn); d != "" {
+			r.Database, r.Slot = d, slotName(d)
+		}
+		// Else the click names the database (chosenDatabases).
 	default:
 		if proxy := mysqlProxy(in, service); proxy != "" {
 			return refuse("OpenEverest publishes an address behind %s. DBTrail records a cluster through HAProxy or from the server itself; "+
@@ -644,7 +778,8 @@ type turnOnResponse struct {
 // POST /api/turn-on?k8sCluster=&namespace=&instance=
 //
 // Adds the instance to DBTrail when it is not there, and starts its capture.
-// The request body is not read.
+// The body may name the databases to record, {"databases": [...]}, checked
+// against the instance (chosenDatabases); nothing else in it is read.
 func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 	// Not the request's context: a closed browser tab must not cut DBTrail's
 	// work off between the add and the start.
@@ -660,8 +795,15 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	var body struct {
+		Databases []string `json:"databases"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, turnOnMaxRequest)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, &statusError{status: http.StatusBadRequest, message: "the request body is not the plugin's: reload the tab and press again"})
+		return
+	}
 	user := "a user OpenEverest did not confirm"
-	resp, err := s.turnOn(ctx, token, ref, &user)
+	resp, err := s.turnOn(ctx, token, ref, body.Databases, &user)
 	where := fmt.Sprintf("turn on: %s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, user)
 	if err != nil {
 		// Worded for the tab, without the password.
@@ -681,8 +823,10 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// turnOn runs one click. It sets user once OpenEverest accepted the token.
-func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user *string) (turnOnResponse, error) {
+// turnOn runs one click. chosen are the databases the browser names, used
+// only for a database DBTrail does not have yet. It sets user once
+// OpenEverest accepted the token.
+func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chosen []string, user *string) (turnOnResponse, error) {
 	var none turnOnResponse
 	fail := func(status int, format string, a ...any) (turnOnResponse, error) {
 		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
@@ -708,6 +852,23 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, user
 		reg, refusal := s.registrationFor(ref, provider, family, in, conn)
 		if refusal != "" {
 			return fail(http.StatusUnprocessableEntity, "%s", refusal)
+		}
+		// Read again under the instance's turn: what the tab offered may
+		// have changed since.
+		offered, _, refusal := s.databaseOffer(ctx, family, conn)
+		if refusal != "" {
+			return fail(http.StatusUnprocessableEntity, "%s", refusal)
+		}
+		if offered != nil {
+			picked, status, refusal := chosenDatabases(family, offered, chosen)
+			if refusal != "" {
+				return fail(status, "%s", refusal)
+			}
+			if family == familyPostgres {
+				reg.Database, reg.Slot = picked[0], slotName(picked[0])
+			} else {
+				reg.Schemas = strings.Join(picked, ",")
+			}
 		}
 		created, err := s.registration.add(ctx, reg)
 		switch {

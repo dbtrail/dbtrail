@@ -109,6 +109,7 @@ func config() (*server, error) {
 		release:       strings.TrimSpace(os.Getenv("DBTRAIL_RELEASE")),
 		probeMySQL:    probeMySQL,
 		probePostgres: probePostgres,
+		listDatabases: listDatabases,
 		openAdmin:     openAdmin,
 	}
 	if s.k8sCluster == "" {

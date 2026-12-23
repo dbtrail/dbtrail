@@ -955,7 +955,7 @@ func TestOwnLoginLostAnswer(t *testing.T) {
 	if code, _, body := h.ownApply(t, planBody(p)); code != http.StatusConflict || !strings.Contains(body, "may still be running in DBTrail") {
 		t.Errorf("again at once: %d %s", code, body)
 	}
-	if code, _, body := h.turnOn(t, instanceQuery, "tok", ""); code != http.StatusConflict || !strings.Contains(body, "may still be running in DBTrail") {
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusConflict || !strings.Contains(body, "may still be running in DBTrail") {
 		t.Errorf("turn on meanwhile: %d %s", code, body)
 	}
 	h.srv.turnOns.hold(ownRef, 0)
@@ -981,7 +981,7 @@ func TestOwnLoginConcurrent(t *testing.T) {
 		}()
 	}
 	time.Sleep(100 * time.Millisecond)
-	code, _, body := h.turnOn(t, instanceQuery, "tok", "")
+	code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 	wg.Wait()
 	slices.Sort(codes)
 	if !slices.Equal(codes, []int{http.StatusOK, http.StatusConflict}) {

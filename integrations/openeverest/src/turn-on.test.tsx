@@ -27,7 +27,7 @@ const absent = (family: 'mysql' | 'postgres' = 'mysql'): StatusResponse => ({
   dbtrail: { configured: true, registered: false, address: family === 'mysql' ? 'db-haproxy.ns.svc:3306' : 'db-rw.ns.svc:5432' },
   turn_on:
     family === 'mysql'
-      ? { configured: true, account: 'root', address: 'db-haproxy.ns.svc:3306' }
+      ? { configured: true, account: 'root', address: 'db-haproxy.ns.svc:3306', databases: [{ name: 'shop' }] }
       : { configured: true, account: 'postgres', address: 'db-rw.ns.svc:5432', slot: 'bintrail_shop', publication: 'bintrail_pub' },
 });
 
@@ -141,7 +141,7 @@ describe('Turn on DBTrail', () => {
 
     await t.click('Confirm and turn on');
     expect(confirm).not.toHaveBeenCalled();
-    expect(t.posts()).toEqual([{ path: '/api/turn-on?k8sCluster=main&namespace=ns&instance=db', method: 'POST', body: undefined }]);
+    expect(t.posts()).toEqual([{ path: '/api/turn-on?k8sCluster=main&namespace=ns&instance=db', method: 'POST', body: '{"databases":["shop"]}' }]);
     // The status was read again, and the button is gone.
     expect(t.calls.filter((c) => c.path.startsWith('/api/status')).length).toBe(2);
     expect(t.el.textContent).toContain('starting to record this database as db.ns');
@@ -435,5 +435,107 @@ describe('Turn on DBTrail', () => {
     }
     await settle();
     expect(t.posts().length).toBe(1);
+  });
+
+  // The second time it is there: started with what is saved, no list.
+  it('a saved server is started with no list and no choice', async () => {
+    const t = await open([{ ...present('stopped'), turn_on: { configured: true, databases: [{ name: 'shop' }] } }], started);
+    await t.click('Turn on DBTrail');
+    expect(t.el.querySelector('fieldset')).toBeNull();
+    await t.click('Confirm and turn on');
+    expect(t.posts()[0].body).toBe('{"databases":[]}');
+  });
+});
+
+describe('Turn on DBTrail: the databases it records', () => {
+  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'dbtrail snapshot run db.ns' };
+  const box = (el: HTMLElement, name: string) =>
+    [...el.querySelectorAll('label')].find((l) => l.textContent === name)?.querySelector('input') as HTMLInputElement | undefined;
+  const toggle = async (el: HTMLElement, name: string) => {
+    const input = box(el, name);
+    expect(input, `${name} in: ${el.textContent}`).toBeTruthy();
+    await act(async () => input?.click());
+  };
+  const mysql = (names: string[], leftOut?: string[]): StatusResponse => {
+    const s = absent();
+    return { ...s, turn_on: { ...s.turn_on, configured: true, databases: names.map((name) => ({ name })), databases_left_out: leftOut } };
+  };
+  const pg = (dbs: { name: string; slot: string }[]): StatusResponse => {
+    const s = absent('postgres');
+    return { ...s, provider: 'provider-percona-postgresql', turn_on: { configured: true, account: 'postgres', address: 'db-primary.ns.svc:5432', publication: 'bintrail_pub', databases: dbs } };
+  };
+
+  it('MySQL: every database is chosen at first, the click sends what stays chosen', async () => {
+    const t = await open([mysql(['app', 'Shop', 'we`ird_%'], ['a,b', ' lead']), present('pending')], started);
+    await t.click('Turn on DBTrail');
+    const text = t.el.textContent ?? '';
+    console.log(`mysql choose: ${text}`);
+    expect(text).toContain('The databases DBTrail records');
+    expect(text).toContain('DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.');
+    expect(text).toContain('Not offered: "a,b", " lead". DBTrail\'s settings cannot hold a database name with a comma, a line break, or a space at either end.');
+    for (const name of ['app', 'Shop', 'we`ird_%']) expect(box(t.el, name)?.checked).toBe(true);
+    await toggle(t.el, 'Shop');
+    expect(box(t.el, 'Shop')?.checked).toBe(false);
+    await toggle(t.el, 'Shop');
+    await toggle(t.el, 'app');
+    await t.click('Confirm and turn on');
+    expect(t.posts()[0].body).toBe('{"databases":["Shop","we`ird_%"]}');
+  });
+
+  it('MySQL: with none chosen there is nothing to confirm', async () => {
+    const t = await open([mysql(['app', 'shop'])]);
+    await t.click('Turn on DBTrail');
+    await toggle(t.el, 'app');
+    await toggle(t.el, 'shop');
+    expect(t.button('Confirm and turn on')?.disabled).toBe(true);
+    await toggle(t.el, 'shop');
+    expect(t.button('Confirm and turn on')?.disabled).toBe(false);
+    // Cancel and press again: the list starts over, all chosen.
+    await t.click('Cancel');
+    await t.click('Turn on DBTrail');
+    expect(box(t.el, 'app')?.checked).toBe(true);
+  });
+
+  it('MySQL: a database dropped before the click is the plugin\'s refusal, shown as it came', async () => {
+    const t = await open([mysql(['app', 'shop'])], new Error('the database "shop" is not one this instance has now that the plugin can offer, so nothing was added. The tab reads the list again: choose again from it.'));
+    await t.click('Turn on DBTrail');
+    await t.click('Confirm and turn on');
+    expect(t.el.querySelector('.MuiAlert-standardError')?.textContent).toContain('"shop" is not one this instance has now');
+  });
+
+  it('PostgreSQL with no published name: one database to choose, its slot named', async () => {
+    const t = await open(
+      [pg([{ name: 'app', slot: 'bintrail_app' }, { name: 'My-Shop', slot: 'bintrail_my_shop' }, { name: 'postgres', slot: 'bintrail_postgres' }])],
+      started
+    );
+    await t.click('Turn on DBTrail');
+    const before = t.el.textContent ?? '';
+    console.log(`postgres choose, before: ${before}`);
+    expect(before).toContain('The database DBTrail records. DBTrail records one database per server.');
+    expect(before).toContain('Choose the database DBTrail records below: DBTrail creates a replication slot named after it.');
+    expect(before).toContain('The publication bintrail_pub must already exist in that database: DBTrail does not create it.');
+    expect(t.button('Confirm and turn on')?.disabled).toBe(true);
+    await toggle(t.el, 'My-Shop');
+    const after = t.el.textContent ?? '';
+    console.log(`postgres choose, after: ${after}`);
+    expect(after).toContain('DBTrail records the database My-Shop, and creates the replication slot bintrail_my_shop on it.');
+    await t.click('Confirm and turn on');
+    expect(t.posts()[0].body).toBe('{"databases":["My-Shop"]}');
+    expect(before + after + (t.el.textContent ?? '')).not.toMatch(/mysql/i);
+  });
+
+  it('PostgreSQL with one database: it is chosen already', async () => {
+    const t = await open([pg([{ name: 'postgres', slot: 'bintrail_postgres' }])]);
+    await t.click('Turn on DBTrail');
+    expect(box(t.el, 'postgres')?.checked).toBe(true);
+    expect(t.el.textContent).toContain('DBTrail records the database postgres, and creates the replication slot bintrail_postgres on it.');
+    expect(t.button('Confirm and turn on')?.disabled).toBe(false);
+  });
+
+  it('PostgreSQL with a published name: no list, the slot as before', async () => {
+    const t = await open([absent('postgres')]);
+    await t.click('Turn on DBTrail');
+    expect(t.el.querySelector('fieldset')).toBeNull();
+    expect(t.el.textContent).toContain('DBTrail creates the replication slot bintrail_shop on the database. The publication bintrail_pub must already exist: DBTrail does not create it.');
   });
 });
