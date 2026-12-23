@@ -530,9 +530,9 @@ func ExplainVersionDefaultsToTwo(version string) bool {
 // SpatialSource reports whether the source is a MySQL of version 8 or later,
 // the only one whose spatial functions the copy's macros were compared with
 // (#3711), by what it greeted with; known is false before there is a
-// connection to it, or when its greeting does not parse. A MariaDB behind a
-// proxy that greets as MySQL is taken for MySQL, here as everywhere in this
-// file.
+// connection to it, or when its greeting does not parse. A proxy greets with a
+// version of its own, so a true here is not the last word: the port asks the
+// server itself (SpatialVersion) before the copy answers.
 func (f *Forwarder) SpatialSource() (mysql8, known bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -540,6 +540,12 @@ func (f *Forwarder) SpatialSource() (mysql8, known bool) {
 		return false, false
 	}
 	return spatialSource(f.conn.GetServerVersion())
+}
+
+// SpatialVersion is SpatialSource's reading of a version the source gave.
+func SpatialVersion(version string) bool {
+	mysql8, _ := spatialSource(version)
+	return mysql8
 }
 
 func spatialSource(version string) (mysql8, known bool) {

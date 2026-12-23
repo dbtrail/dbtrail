@@ -3793,7 +3793,10 @@ The router does the counting, so the numbers are read from the router:
   stopping, while the statement waited its turn or ran on the copy; it is
   not handed to MySQL), `copy_results_held` (the port was still
   sending as many results as it keeps in memory at once, and MySQL
-  answered), `copy_columns_differ`
+  answered), `copy_spatial_value` (a [map
+  function](#map-functions-on-the-mysql-port) met a value the copy does not
+  answer as MySQL does, in this statement or in one of its shape earlier on that
+  connection, and MySQL answered), `copy_columns_differ`
   (the copy works and declined a `SELECT *` or a `NATURAL JOIN` over a table
   whose columns there are not MySQL's, a statement that names a column
   the copy does not hold, one that does arithmetic on a date column, or one
@@ -4047,19 +4050,32 @@ declares an SRID or holds several. So is one that meets:
 
 - For `ST_AsText`, a number other than 0 below 0.0001 or with 16 digits or more
   before the point, which MySQL prints its own way.
+- For any of them, a coordinate that is not a finite number.
 - For the three predicates, a point on a side of the polygon or within
   0.0000001 of it, unless the polygon and the point are whole numbers of up to
   six digits; a polygon that crosses itself; a side shorter than a ten-millionth
   of the polygon's width (or than 0.0000001); a coordinate past 25,000,000.
 
-One such value is enough to send the whole statement to MySQL.
+One such value is enough to send the whole statement to MySQL, and the copy
+finds it only by running the statement. That time counts against the
+statement's time limit, and is spent once: from then on, a statement that
+differs from it at most in the numbers and texts written in it goes straight to
+MySQL until the client connects again. The log gives the reason once per
+connection, and both are counted as `copy_spatial_value`.
+
+A statement MySQL fails with an error can get an answer from the copy, when
+another condition leaves out the row that fails: with a line in row 7,
+`WHERE ST_X(g) > 0 AND id + 0 < 5` is an error on MySQL, which reads the
+conditions in that order, and the copy may read `id` first.
 
 MySQL also answers, without trying the copy: any other spatial function, alone
 or inside one of these; `ST_GeomFromText` with an SRID; a predicate written
 `= 1`, under `NOT` or joined with `OR`; a value inside another expression or an
 aggregate, or beside `DISTINCT`, `GROUP BY`, `HAVING`, `UNION` or a window; one
 in the select list of a subquery or a `WITH`; `ST_AsText` sorted or compared; a
-prepared statement; and everything spatial on MariaDB.
+prepared statement; and everything spatial on MariaDB or on MySQL 5.7. The port
+asks the server for its version, so a proxy in front of one is not taken for
+MySQL 8 by the version the proxy announces.
 
 The predicates run on DuckDB's `spatial` extension
 ([where it is looked for](rotation-and-status.md)). Without it they are MySQL's,

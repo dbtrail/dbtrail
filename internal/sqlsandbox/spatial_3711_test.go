@@ -48,24 +48,28 @@ func TestSpatialMacros_withoutTheExtension(t *testing.T) {
 		}
 		return spatialCell(res.Rows[0][0]), nil
 	}
+	point := func(x, y string) string { return "000000000101000000" + x + y }
 	bits := func(d float64) string { return fmt.Sprintf("%016x", math.Float64bits(d)) }
 	for expr, want := range map[string]string{
-		"_bintrail_st_astext(" + srid0("POINT(1 2)") + ")":                                                     "POINT(1 2)",
-		"_bintrail_st_astext(" + srid0("POINT(-0.1 123456789012345)") + ")":                                    "POINT(-0.1 123456789012345)",
-		"_bintrail_st_astext(" + srid0("POINT(0.0001 0.30000000000000004)") + ")":                              "POINT(0.0001 0.30000000000000004)",
-		"_bintrail_st_astext(" + srid0("LINESTRING(0 0, 1 1)") + ")":                                           "LINESTRING(0 0,1 1)",
-		"_bintrail_st_astext(" + srid0("POLYGON((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))") + ")":            "POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1))",
-		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION EMPTY") + ")":                                       "GEOMETRYCOLLECTION EMPTY",
-		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION(POINT(1 2), GEOMETRYCOLLECTION(POINT(3 4)))") + ")": "GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION(POINT(3 4)))",
-		"_bintrail_st_astext(NULL::BLOB)":                                                                      "<nil>",
-		"_bintrail_st_x(" + srid0("POINT(0.1 1e300)") + ")":                                                    bits(0.1),
-		"_bintrail_st_y(" + srid0("POINT(0.1 1e300)") + ")":                                                    bits(1e300),
-		"_bintrail_st_x(" + srid0("POINT(-0 5e-324)") + ")":                                                    bits(math.Copysign(0, -1)),
-		"_bintrail_st_y(" + srid0("POINT(-0 5e-324)") + ")":                                                    bits(5e-324),
-		"_bintrail_st_x(NULL::BLOB)":                                                                           "<nil>",
-		"_bintrail_st_distance(" + srid0("POINT(0 0)") + ", " + srid0("POINT(3 4)") + ")":                      bits(5),
-		"_bintrail_st_distance(" + srid0("POINT(1 1)") + ", " + srid0("POINT(1 1)") + ")":                      bits(0),
-		"_bintrail_st_distance(" + srid0("POINT(1 1)") + ", NULL::BLOB)":                                       "<nil>",
+		"_bintrail_st_astext(" + srid0("POINT(1 2)") + ")":                                                                            "POINT(1 2)",
+		"_bintrail_st_astext(" + srid0("POINT(-0.1 123456789012345)") + ")":                                                           "POINT(-0.1 123456789012345)",
+		"_bintrail_st_astext(" + srid0("POINT(0.0001 0.30000000000000004)") + ")":                                                     "POINT(0.0001 0.30000000000000004)",
+		"_bintrail_st_astext(" + srid0("LINESTRING(0 0, 1 1)") + ")":                                                                  "LINESTRING(0 0,1 1)",
+		"_bintrail_st_astext(" + srid0("POLYGON((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))") + ")":                                   "POLYGON((0 0,4 0,4 4,0 0),(1 1,2 1,2 2,1 1))",
+		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION EMPTY") + ")":                                                              "GEOMETRYCOLLECTION EMPTY",
+		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION(POINT(1 2), GEOMETRYCOLLECTION(POINT(3 4)))") + ")":                        "GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION(POINT(3 4)))",
+		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION(GEOMETRYCOLLECTION EMPTY, MULTILINESTRING((0 0, 1 1), (2 2, 3 3)))") + ")": "GEOMETRYCOLLECTION(GEOMETRYCOLLECTION EMPTY,MULTILINESTRING((0 0,1 1),(2 2,3 3)))",
+		// The square of the difference is 0 to a DOUBLE, on MySQL too.
+		"_bintrail_st_distance(" + srid0("POINT(0 0)") + ", " + srid0("POINT(1e-170 0)") + ")": bits(0),
+		"_bintrail_st_astext(NULL::BLOB)":                                                 "<nil>",
+		"_bintrail_st_x(" + srid0("POINT(0.1 1e300)") + ")":                               bits(0.1),
+		"_bintrail_st_y(" + srid0("POINT(0.1 1e300)") + ")":                               bits(1e300),
+		"_bintrail_st_x(" + srid0("POINT(-0 5e-324)") + ")":                               bits(math.Copysign(0, -1)),
+		"_bintrail_st_y(" + srid0("POINT(-0 5e-324)") + ")":                               bits(5e-324),
+		"_bintrail_st_x(NULL::BLOB)":                                                      "<nil>",
+		"_bintrail_st_distance(" + srid0("POINT(0 0)") + ", " + srid0("POINT(3 4)") + ")": bits(5),
+		"_bintrail_st_distance(" + srid0("POINT(1 1)") + ", " + srid0("POINT(1 1)") + ")": bits(0),
+		"_bintrail_st_distance(" + srid0("POINT(1 1)") + ", NULL::BLOB)":                  "<nil>",
 	} {
 		if got, err := run(expr); err != nil || got != want {
 			t.Errorf("%s = %s, %v; want %s", expr, got, err, want)
@@ -83,6 +87,21 @@ func TestSpatialMacros_withoutTheExtension(t *testing.T) {
 		"_bintrail_st_astext(" + srid0("POINT(1 -1000000000000000)") + ")",
 		"_bintrail_st_astext(" + srid0("MULTIPOINT(1 1, 2 2)") + ")",
 		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION(MULTIPOINT(1 1, 2 2))") + ")",
+		// Bytes MySQL stores (NaN, infinity: its ST_AsText is NULL and its
+		// ST_X and ST_Y fail, on either coordinate) and bytes it does not.
+		"_bintrail_st_astext(from_hex('" + point("000000000000F87F", "000000000000F87F") + "'))",
+		"_bintrail_st_x(from_hex('" + point("000000000000F87F", "000000000000F87F") + "'))",
+		"_bintrail_st_x(from_hex('" + point("000000000000F03F", "000000000000F87F") + "'))",
+		"_bintrail_st_y(from_hex('" + point("000000000000F07F", "000000000000F03F") + "'))",
+		"_bintrail_st_y(from_hex('" + point("000000000000F03F", "000000000000F0FF") + "'))",
+		"_bintrail_st_distance(" + srid0("POINT(3 4)") + ", from_hex('" + point("000000000000F87F", "000000000000F03F") + "'))",
+		"_bintrail_st_astext(from_hex('00000000010700000001000000" + point("000000000000F87F", "000000000000F87F")[8:] + "'))",
+		"_bintrail_st_astext(" + srid0("LINESTRING EMPTY") + ")",
+		"_bintrail_st_astext(" + srid0("POLYGON EMPTY") + ")",
+		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION(GEOMETRYCOLLECTION EMPTY, LINESTRING EMPTY)") + ")",
+		"_bintrail_st_astext(" + srid0("POINT Z(1 2 3)") + ")",
+		"_bintrail_st_astext(" + srid0("LINESTRING M(1 2 3, 4 5 6)") + ")",
+		"_bintrail_st_astext(" + srid0("GEOMETRYCOLLECTION ZM(POINT ZM(1 2 3 4))") + ")",
 		// Not a point: an error on MySQL.
 		"_bintrail_st_x(" + srid0("LINESTRING(0 0, 1 1)") + ")",
 		"_bintrail_st_y(" + srid0("GEOMETRYCOLLECTION EMPTY") + ")",
@@ -106,7 +125,7 @@ func TestSpatialMacros_withoutTheExtension(t *testing.T) {
 		t.Errorf("rows in two SRIDs: %v, want the refusal", err)
 	}
 	// Without the extension a predicate fails: the port asks first
-	// (SpatialReady), and this is what is left when the file does not load.
+	// (SpatialUnready), and this is what is left when the file does not load.
 	bad := t.TempDir() + "/spatial.duckdb_extension"
 	_, err = r.Run(context.Background(), spatialMacroJob(f, "SELECT _bintrail_st_contains("+srid0("POLYGON((0 0, 4 0, 4 4, 0 0))")+", "+srid0("POINT(1 2)")+")", bad))
 	var qe *QueryError

@@ -33,8 +33,8 @@ func TestSQLSpatial(t *testing.T) {
 	if got := s.sqlSpatial(sqlsandbox.Session{MySQLClock: true, MySQLText: true, StrictStar: true, MySQLSpatial: true}); got.File != file {
 		t.Errorf("a routed statement whose spatial calls are the copy's macros (#3711): %+v", got)
 	}
-	if !(&SQLOnCopy{s: s}).SpatialReady() {
-		t.Error("SpatialReady with the file found: false")
+	if why := (&SQLOnCopy{s: s}).SpatialUnready(); why != "" {
+		t.Errorf("SpatialUnready with the file found: %q", why)
 	}
 	calls = 0
 	for name, sess := range map[string]sqlsandbox.Session{
@@ -56,8 +56,8 @@ func TestSQLSpatial(t *testing.T) {
 		if got.File != "" || got.Unavailable != r.Summary() || got.Unavailable == "" {
 			t.Errorf("%s: %+v, want the reason doctor prints (%q)", r.State, got, r.Summary())
 		}
-		if (&SQLOnCopy{s: s}).SpatialReady() {
-			t.Errorf("%s: SpatialReady is true", r.State)
+		if why := (&SQLOnCopy{s: s}).SpatialUnready(); why != r.Summary() {
+			t.Errorf("%s: SpatialUnready = %q, want what doctor prints (%q)", r.State, why, r.Summary())
 		}
 	}
 

@@ -154,6 +154,7 @@ func TestRouter_busyRefusesOnlyABusyCopy(t *testing.T) {
 	}{
 		{"a fault of the copy", errors.New("Binder Error"), "mysql/copy_refused"},
 		{"the port holds its results", &ResultsHeldError{}, "mysql/copy_results_held"},
+		{"the spatial refusal's words, with no spatial call", errors.New(sqlsandbox.SpatialRefusal), "mysql/copy_refused"},
 		{"the copy's columns differ", &sqlsandbox.ColumnsDifferError{Reason: "a star"}, "mysql/copy_columns_differ"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

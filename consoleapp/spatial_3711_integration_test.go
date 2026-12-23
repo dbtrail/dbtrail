@@ -129,6 +129,40 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	}
 	add("lone", g("GEOMETRYCOLLECTION EMPTY"))
 	add("lone", g("GEOMETRYCOLLECTION EMPTY"))
+	// Points beside every side of a polygon with a hole and a second polygon,
+	// none of whose corners is whole, at a third of the side and two thirds.
+	const sided = "MULTIPOLYGON(((0.5 0.5,8.25 0.5,8.25 8.75,0.5 8.75,0.5 0.5),(2.5 2.5,2.5 6.5,6.5 6.75,6.5 2.5,2.5 2.5)),((20.5 0.5,30.5 3.25,22 9.5,20.5 0.5)))"
+	for _, ring := range [][][2]float64{
+		{{0.5, 0.5}, {8.25, 0.5}, {8.25, 8.75}, {0.5, 8.75}, {0.5, 0.5}},
+		{{2.5, 2.5}, {2.5, 6.5}, {6.5, 6.75}, {6.5, 2.5}, {2.5, 2.5}},
+		{{20.5, 0.5}, {30.5, 3.25}, {22, 9.5}, {20.5, 0.5}},
+	} {
+		for k := range len(ring) - 1 {
+			a, dx, dy := ring[k], ring[k+1][0]-ring[k][0], ring[k+1][1]-ring[k][1]
+			for table, distances := range map[string][]float64{"besides": {2e-7, 1e-6, 1e-3}, "onside": {0}, "nearest": {1e-9}, "nearer": {5e-8}} {
+				for _, d := range distances {
+					for _, d := range []float64{d, -d} {
+						for _, at := range []float64{1. / 3, 2. / 3} {
+							l := math.Hypot(dx, dy)
+							add(table, lit(pt(a[0]+at*dx-d*dy/l, a[1]+at*dy+d*dx/l)))
+						}
+					}
+				}
+			}
+		}
+	}
+	// Differences whose square is 0 to a DOUBLE, or barely not.
+	for _, x := range []float64{1e-170, -3e-162, 2e-162, 3e-155, 1e-154, 1e-146, 1e-100, 1e153} {
+		add("tiny", lit(pt(x, 0)))
+		add("tiny", lit(pt(x, x/3)))
+	}
+	add("strays", g("POINT(3 3)"))
+	add("strays", "ST_GeomFromText('POINT(0 5)', 4326)")
+	add("strays", g("POINT(20 20)"))
+	// MySQL stores these when it is given their bytes.
+	add("notnumbers", lit(pt(1, 2)))
+	add("notnumbers", lit(pt(math.NaN(), math.NaN())))
+	add("notnumbers", lit(pt(math.Inf(1), 1)))
 	columns := map[string]string{
 		"pts": "p POINT NULL SRID 0, q POINT NULL", "near": "p POINT NULL", "zones": "z GEOMETRY NULL SRID 0", "wgs": "g POINT NULL SRID 4326",
 	}
@@ -200,64 +234,95 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	}
 	type spatialCase struct {
 		stmt string
-		copy bool
+		// by: who answers. "copy"; or the source, for a "value" the copy met
+		// and refused, or by a "veto", the copy not tried.
+		by string
 	}
+	// What a client is told each column holds, with a name of its own and
+	// without one.
+	const described = "SELECT side, ST_AsText(p) AS t, ST_X(p) AS x, ST_Distance(p, ST_GeomFromText('POINT(50 50)')) AS d, ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p) AS c FROM near"
+	const unnamed = "SELECT side, ST_X(p), st_astext( p ), ST_Distance(p, ST_GeomFromText('POINT(50 50)')) FROM near"
 	cases := []spatialCase{
 		// The setup routes a full scan to the copy.
-		{"SELECT side, id FROM pts", true},
-		{"SELECT side, id, ST_AsText(g) FROM shapes", true},
-		{"SELECT side, id, st_astext ( `g` ) AS `g`, ST_AsText(g) FROM `shapes` WHERE id + 0 > 1", true},
-		{"SELECT side, ST_AsText(p), ST_AsText(q) AS t, ST_X(p) AS x, ST_Y(p), ST_X(q), ST_Y(q) FROM pts", true},
-		{"SELECT side, id, ST_Distance(p, q) AS d FROM pts", true},
-		{"SELECT side, id, ST_Distance(p, ST_GeomFromText('POINT(12.5 -3.25)')) FROM pts", true},
-		{"SELECT side, id, ST_Distance(ST_GeomFromText('point( 1e2 +.5 )'), p) FROM pts", true},
-		{"SELECT side, id FROM pts WHERE ST_X(p) > 100.25 AND ST_Y(p) <= -3", true},
-		{"SELECT side, id FROM pts WHERE ST_X(p) = 0", true},
-		{"SELECT side, id FROM near WHERE ST_Distance(p, ST_GeomFromText('POINT(50 50)')) < 10.5", true},
-		{"SELECT side, id, ST_X(p) AS x FROM near ORDER BY x, id", true},
-		{"SELECT side, id FROM near ORDER BY ST_Distance(near.p, ST_GeomFromText('POINT(50 50)')), id", true},
-		{"SELECT side, id FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)", true},
-		{"SELECT side, id, ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p) AS c FROM near", true},
-		{"SELECT MIN(z.side), z.id, COUNT(*) FROM zones z JOIN near n ON ST_Contains(z.z, n.p) GROUP BY z.id", true},
-		{"SELECT z.side, z.id, n.id FROM zones z JOIN near n ON ST_Within(n.p, z.z) WHERE n.id > 1000", true},
-		{"SELECT z.side, z.id, n.id FROM near n, zones z WHERE ST_Intersects(z.z, n.p) AND z.id <> 3", true},
-		{"SELECT z.side, z.id, n.id FROM zones z LEFT JOIN near n ON ST_Intersects(n.p, z.z) AND n.id < 50", true},
-		{"SELECT MIN(side), COUNT(*) FROM (SELECT side, id FROM near WHERE ST_Within(p, ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'))) d", true},
-		{"WITH c AS (SELECT side, id FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)) SELECT side, id FROM c", true},
-		{"SELECT side, id, " + inBox("ST_Contains") + ", " + inBox("ST_Within") + ", " + inBox("ST_Intersects") + " FROM grid", true},
-		{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), true},
-		{"SELECT side, id FROM grid WHERE " + inBox("ST_Intersects"), true},
-		{"SELECT side, id, ST_X(g), ST_Y(g) FROM exponents", true},
+		{"SELECT side, id FROM pts", "copy"},
+		{"SELECT side, id, ST_AsText(g) FROM shapes", "copy"},
+		{"SELECT side, id, st_astext ( `g` ) AS `g`, ST_AsText(g) FROM `shapes` WHERE id + 0 > 1", "copy"},
+		{"SELECT side, ST_AsText(p), ST_AsText(q) AS t, ST_X(p) AS x, ST_Y(p), ST_X(q), ST_Y(q) FROM pts", "copy"},
+		{"SELECT side, id, ST_Distance(p, q) AS d FROM pts", "copy"},
+		{"SELECT side, id, ST_Distance(p, ST_GeomFromText('POINT(12.5 -3.25)')) FROM pts", "copy"},
+		{"SELECT side, id, ST_Distance(ST_GeomFromText('point( 1e2 +.5 )'), p) FROM pts", "copy"},
+		{"SELECT side, id FROM pts WHERE ST_X(p) > 100.25 AND ST_Y(p) <= -3", "copy"},
+		{"SELECT side, id FROM pts WHERE ST_X(p) = 0", "copy"},
+		{"SELECT side, id FROM near WHERE ST_Distance(p, ST_GeomFromText('POINT(50 50)')) < 10.5", "copy"},
+		{"SELECT side, id, ST_X(p) AS x FROM near ORDER BY x, id", "copy"},
+		{"SELECT side, id FROM near ORDER BY ST_Distance(near.p, ST_GeomFromText('POINT(50 50)')), id", "copy"},
+		{"SELECT side, id FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)", "copy"},
+		{"SELECT side, id, ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p) AS c FROM near", "copy"},
+		{"SELECT MIN(z.side), z.id, COUNT(*) FROM zones z JOIN near n ON ST_Contains(z.z, n.p) GROUP BY z.id", "copy"},
+		{"SELECT z.side, z.id, n.id FROM zones z JOIN near n ON ST_Within(n.p, z.z) WHERE n.id > 1000", "copy"},
+		{"SELECT z.side, z.id, n.id FROM near n, zones z WHERE ST_Intersects(z.z, n.p) AND z.id <> 3", "copy"},
+		{"SELECT z.side, z.id, n.id FROM zones z LEFT JOIN near n ON ST_Intersects(n.p, z.z) AND n.id < 50", "copy"},
+		{"SELECT MIN(side), COUNT(*) FROM (SELECT side, id FROM near WHERE ST_Within(p, ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'))) d", "copy"},
+		{"WITH c AS (SELECT side, id FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)) SELECT side, id FROM c", "copy"},
+		{"SELECT side, id, " + inBox("ST_Contains") + ", " + inBox("ST_Within") + ", " + inBox("ST_Intersects") + " FROM grid", "copy"},
+		{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), "copy"},
+		{"SELECT side, id FROM grid WHERE " + inBox("ST_Intersects"), "copy"},
+		{"SELECT side, id, ST_X(g), ST_Y(g) FROM exponents", "copy"},
 
-		{"SELECT side, id, ST_AsText(g) FROM exponents", false},
-		{"SELECT side, id, ST_AsText(g) FROM multipoints", false},
-		{"SELECT side, id, ST_AsText(g) FROM mixed", false},
-		{"SELECT side, id, ST_X(g) FROM mixed", false},
-		{"SELECT side, id, ST_AsText(g), ST_X(g), ST_Y(g) FROM wgs", false},
-		{"SELECT side, id FROM wgs WHERE ST_Contains(ST_GeomFromText('POLYGON((0 -80,10 -80,10 -70,0 -70,0 -80))', 4326), g)", false},
-		{"SELECT side, id FROM wgs WHERE ST_Contains(ST_GeomFromText('POLYGON((0 -80,10 -80,10 -70,0 -70,0 -80))'), g)", false},
+		// Values and a predicate in one statement: with the extension loaded
+		// the engine has more forms of the functions the values are made of.
+		{described, "copy"},
+		{unnamed, "copy"},
+		{"SELECT side, id, ST_AsText(p), ST_X(p), ST_Y(p) FROM near WHERE ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p)", "copy"},
+		{"SELECT s.side, s.id, ST_AsText(s.g) FROM shapes s JOIN near n ON n.id + 0 = s.id WHERE ST_Intersects(ST_GeomFromText('POLYGON((-50 -50,150 -50,150 150,-50 150,-50 -50))'), n.p)", "copy"},
+		// Not whole numbers, 2e-7 to 1e-3 from a side, a corner's two, a hole's
+		// or the second polygon's, inside and out.
+		{"SELECT side, id, ST_Contains(" + g(sided) + ", g), ST_Within(g, " + g(sided) + "), ST_Intersects(" + g(sided) + ", g) FROM besides", "copy"},
+		{"SELECT side, id FROM besides WHERE ST_Intersects(g, " + g(sided) + ")", "copy"},
+		{"SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(0 0)')) FROM tiny", "copy"},
+
+		// On a side, and nearer than that to it.
+		{"SELECT side, id, ST_Contains(" + g(sided) + ", g) FROM onside", "value"},
+		{"SELECT side, id, ST_Contains(" + g(sided) + ", g) FROM nearest", "value"},
+		{"SELECT side, id, ST_Contains(" + g(sided) + ", g) FROM nearer", "value"},
+		// A point in SRID 4326 whose numbers are on a side: an error on MySQL
+		// (3033), and never a row left out.
+		{"SELECT side, id FROM strays WHERE ST_Contains(ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8,0 0))'), g)", "value"},
+		{"SELECT side, id FROM strays WHERE ST_Within(g, ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8,0 0))'))", "value"},
+		// A polygon that crosses itself, and a point where it does.
+		{"SELECT side, id FROM crossed WHERE ST_Intersects(g, ST_GeomFromText('POINT(2 2)'))", "value"},
+		{"SELECT side, id, ST_Contains(g, ST_GeomFromText('POINT(1 1)')) FROM shapes", "value"},
+		{"SELECT side, id, ST_AsText(g) FROM notnumbers", "value"},
+		{"SELECT side, id, ST_Y(g) FROM notnumbers", "value"},
+		{"SELECT side, id, ST_AsText(g) FROM exponents", "value"},
+		{"SELECT side, id, ST_AsText(g) FROM multipoints", "value"},
+		{"SELECT side, id, ST_AsText(g) FROM mixed", "value"},
+		{"SELECT side, id, ST_X(g) FROM mixed", "value"},
+		{"SELECT side, id, ST_AsText(g), ST_X(g), ST_Y(g) FROM wgs", "value"},
+		{"SELECT side, id FROM wgs WHERE ST_Contains(ST_GeomFromText('POLYGON((0 -80,10 -80,10 -70,0 -70,0 -80))', 4326), g)", "veto"},
+		{"SELECT side, id FROM wgs WHERE ST_Contains(ST_GeomFromText('POLYGON((0 -80,10 -80,10 -70,0 -70,0 -80))'), g)", "value"},
 		// One table in SRID 0 and the other in 4326.
-		{"SELECT pts.side, pts.id, ST_X(p), ST_X(g) FROM pts JOIN wgs ON pts.id = wgs.id", false},
-		{"SELECT side, id, ST_X(g) FROM shapes", false},
-		{"SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(1 1)')) FROM shapes", false},
-		{"SELECT side, id, " + inBox("ST_Contains") + " FROM empties", false},
-		{"SELECT side, id, " + inBox("ST_Within") + " FROM empties", false},
-		{"SELECT side, id, " + inBox("ST_Intersects") + " FROM empties", false},
-		{"SELECT side, id, ST_Intersects(g, " + g(box) + ") FROM lone", false},
-		{"SELECT side, id, " + inBox("ST_Contains") + " FROM lone", false},
-		{"SELECT side, id FROM empties WHERE " + inBox("ST_Contains"), false},
-		{"SELECT side, id FROM empties WHERE " + inBox("ST_Within"), false},
-		{"SELECT side, id FROM empties WHERE " + inBox("ST_Intersects"), false},
-		{"SELECT side, id FROM crossed WHERE ST_Contains(g, ST_GeomFromText('POINT(2 1)'))", false},
+		{"SELECT pts.side, pts.id, ST_X(p), ST_X(g) FROM pts JOIN wgs ON pts.id = wgs.id", "value"},
+		{"SELECT side, id, ST_X(g) FROM shapes", "value"},
+		{"SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(1 1)')) FROM shapes", "value"},
+		{"SELECT side, id, " + inBox("ST_Contains") + " FROM empties", "value"},
+		{"SELECT side, id, " + inBox("ST_Within") + " FROM empties", "value"},
+		{"SELECT side, id, " + inBox("ST_Intersects") + " FROM empties", "value"},
+		{"SELECT side, id, ST_Intersects(g, " + g(box) + ") FROM lone", "value"},
+		{"SELECT side, id, " + inBox("ST_Contains") + " FROM lone", "value"},
+		{"SELECT side, id FROM empties WHERE " + inBox("ST_Contains"), "value"},
+		{"SELECT side, id FROM empties WHERE " + inBox("ST_Within"), "value"},
+		{"SELECT side, id FROM empties WHERE " + inBox("ST_Intersects"), "value"},
+		{"SELECT side, id FROM crossed WHERE ST_Contains(g, ST_GeomFromText('POINT(2 1)'))", "value"},
 		// A point on a side that is not made of whole numbers.
-		{"SELECT side, id FROM grid WHERE ST_Intersects(ST_GeomFromText('POLYGON((0 0.5,8 0,8 8,0 8,0 0.5))'), g)", false},
-		{"SELECT side, id, ST_SRID(g) FROM grid", false},
-		{"SELECT side, id, ST_AsText(ST_Buffer(g, 1)) FROM grid", false},
-		{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains") + " = 1", false},
-		{"SELECT side, ST_AsText(g) AS t FROM shapes ORDER BY t", false},
+		{"SELECT side, id FROM grid WHERE ST_Intersects(ST_GeomFromText('POLYGON((0 0.5,8 0,8 8,0 8,0 0.5))'), g)", "value"},
+		{"SELECT side, id, ST_SRID(g) FROM grid", "veto"},
+		{"SELECT side, id, ST_AsText(ST_Buffer(g, 1)) FROM grid", "veto"},
+		{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains") + " = 1", "veto"},
+		{"SELECT side, ST_AsText(g) AS t FROM shapes ORDER BY t", "veto"},
 		// The source refuses the text: its error is the client's.
-		{"SELECT side, id FROM grid WHERE ST_Contains(ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8))'), g)", false},
-		{"SELECT side, ST_X('x') FROM grid", false},
+		{"SELECT side, id FROM grid WHERE ST_Contains(ST_GeomFromText('POLYGON((0 0,8 0,8 8,0 8))'), g)", "veto"},
+		{"SELECT side, ST_X('x') FROM grid", "veto"},
 	}
 	check := func(c spatialCase) {
 		t.Helper()
@@ -265,20 +330,23 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 		before := reasons()
 		side, got, err := spatialPackets(port, c.stmt)
 		after := reasons()
-		t.Logf("%s: %d rows from %s (veto +%d) %v", c.stmt, len(got), side, after["veto"]-before["veto"], err)
+		t.Logf("%s: %d rows from %s (refused +%d) %v", c.stmt, len(got), side, after["copy_spatial_value"]-before["copy_spatial_value"], err)
 		if mysqlErrorText(err) != mysqlErrorText(wantErr) {
 			t.Errorf("%s through the port: %v, want the source's %v", c.stmt, err, wantErr)
 			return
 		}
 		wantSide := "live"
-		if c.copy {
+		if c.by == "copy" {
 			wantSide = "copy"
 		}
 		if err == nil && side != wantSide {
 			t.Errorf("%s through the port: answered by %s, want %s; reasons %v, before %v", c.stmt, side, wantSide, after, before)
 		}
-		if after["copy_refused"] != before["copy_refused"] {
-			t.Errorf("%s: counted as a fault of the copy", c.stmt)
+		reason := map[string]string{"copy": "expensive_plan", "value": "copy_spatial_value", "veto": "veto"}[c.by]
+		for name, n := range after {
+			if added := n - before[name]; name == reason && added != 1 || name != reason && added != 0 {
+				t.Errorf("%s: counted %d as %s, want 1 as %s alone", c.stmt, added, name, reason)
+			}
 		}
 		if err == nil && len(want) == 0 {
 			t.Errorf("%s: no rows, the case compares nothing", c.stmt)
@@ -299,15 +367,30 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 		check(c)
 	}
 
-	// What a client is told each column holds: a number, text or bytes.
-	const described = "SELECT side, ST_AsText(p) AS t, ST_X(p) AS x, ST_Distance(p, ST_GeomFromText('POINT(50 50)')) AS d, ST_Contains(ST_GeomFromText('POLYGON((10.5 10.5,70.25 20,60 80.125,10.5 10.5))'), p) AS c FROM near"
-	fromSource, fromPort := spatialColumns(t, source, described), spatialColumns(t, port, described)
-	t.Logf("columns: source %v, port %v", fromSource, fromPort)
-	if side, _, err := spatialPackets(port, described); err != nil || side != "copy" {
-		t.Errorf("%s: answered by %s, %v; want the copy", described, side, err)
+	for stmt, want := range map[string][]string{
+		described: {"side text", "t text", "x double", "d double", "c integer"},
+		unnamed:   {"side text", "ST_X(p) double", "st_astext( p ) text", "ST_Distance(p, ST_GeomFromText('POINT(50 50)')) double"},
+	} {
+		fromSource, fromPort := spatialColumns(t, source, stmt), spatialColumns(t, port, stmt)
+		t.Logf("columns: source %v, port %v", fromSource, fromPort)
+		if !slices.Equal(fromSource, want) || !slices.Equal(fromPort, want) {
+			t.Errorf("columns: source %v, port %v, want %v", fromSource, fromPort, want)
+		}
 	}
-	if want := []string{"side text", "t text", "x double", "d double", "c integer"}; !slices.Equal(fromSource, want) || !slices.Equal(fromPort, want) {
-		t.Errorf("columns: source %v, port %v, want %v", fromSource, fromPort, want)
+
+	// Two conditions in the order written: MySQL reads ST_X of a row the
+	// second one leaves out and fails, the copy may leave it out first and
+	// answer. In the other order both answer.
+	for stmt, fails := range map[string]bool{
+		"SELECT side, id FROM shapes WHERE ST_X(g) > 0 AND id + 0 <= 3": true,
+		"SELECT side, id FROM shapes WHERE id + 0 <= 3 AND ST_X(g) > 0": false,
+	} {
+		_, fromSource, sourceErr := spatialPackets(source, stmt)
+		side, fromPort, err := spatialPackets(port, stmt)
+		t.Logf("%s: source %q %v, port %s %q %v", stmt, fromSource, sourceErr, side, fromPort, err)
+		if (sourceErr != nil) != fails || err != nil || side != "copy" || len(fromPort) != 2 || !fails && !slices.Equal(fromSource, fromPort) {
+			t.Errorf("%s: source %q %v, port %s %q %v", stmt, fromSource, sourceErr, side, fromPort, err)
+		}
 	}
 
 	// Prepared, the source answers, with a parameter or none.
@@ -322,8 +405,8 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	// touched. Built for another DuckDB it does not load, whatever the probe
 	// thinks: the source answers and the client sees no error.
 	probe = duckdbext.Result{Name: "spatial", State: duckdbext.StateMissing, Path: "/nowhere", From: duckdbext.FromSystem}
-	check(spatialCase{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), false})
-	check(spatialCase{"SELECT side, id, ST_AsText(g), ST_X(g) FROM grid", true})
+	check(spatialCase{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), "veto"})
+	check(spatialCase{"SELECT side, id, ST_AsText(g), ST_X(g) FROM grid", "copy"})
 	probe = duckdbext.Result{Name: "spatial", State: duckdbext.StateFound, Path: t.TempDir() + "/spatial.duckdb_extension", From: duckdbext.FromSystem}
 	stmt := "SELECT side, id FROM grid WHERE " + inBox("ST_Contains")
 	_, want, _ := spatialPackets(source, stmt)

@@ -357,11 +357,18 @@ func TestRun_spatialPredicateMacros(t *testing.T) {
 		{"POLYGON((0 0, 26000000 0, 26000000 4, 0 0))", "POINT(3 1)", no, no},
 		{square, "POINT(24000000 1)", "false", "false"},
 		{square, "POINT(1 -26000000)", no, no},
+		// Whole numbers of seven digits, which the port does not send on.
+		{"POLYGON((0 0, 4000000 0, 4000000 4, 0 4, 0 0))", "POINT(4000000 2)", no, no},
+		{"POLYGON((0 0, 400000 0, 400000 4, 0 4, 0 0))", "POINT(400000 2)", "false", "true"},
+		// A side of 0.01, long enough by itself and not for a polygon this wide.
+		{"POLYGON((0 0, 1000000 0, 1000000 1000000, 0.01 1000000, 0 1000000, 0 0))", "POINT(500000 1.5)", no, no},
+		{"POLYGON((0 0, 1000000 0, 1000000 1000000, 1 1000000, 0 1000000, 0 0))", "POINT(500000 1.5)", "true", "true"},
 		{square, square, no, no},
 		{"POINT(1 1)", "POINT(1 1)", no, no},
 		{"LINESTRING(0 0, 4 4)", "POINT(1 1)", no, no},
 		{square, "LINESTRING(1 1, 2 2)", no, no},
 		{"GEOMETRYCOLLECTION EMPTY", "POINT(1 1)", no, no},
+		{"GEOMETRYCOLLECTION(POLYGON((0 0, 4 0, 4 4, 0 4, 0 0)))", "POINT(1 1)", no, no},
 		{"", "POINT(1 1)", "<nil>", "<nil>"},
 		{square, "", "<nil>", "<nil>"},
 	} {
@@ -405,6 +412,24 @@ func TestRun_spatialPredicateMacros(t *testing.T) {
 	if err != nil || len(res.Rows) != 1 || res.Rows[0][0] != int64(1) && fmt.Sprint(res.Rows[0][0]) != "1" {
 		t.Errorf("rows with a NULL: %v, %v; want the first alone", res.Rows, err)
 	}
+	// Each predicate is two conditions and the engine may run either first.
+	// The second one alone refuses what the first does: with values it would
+	// otherwise say FALSE for, a point on a side in another SRID and a polygon
+	// that crosses itself.
+	for _, c := range [][2]string{
+		{srid0(square), mysqlGeom("E6100000", "POINT(0 2)")},
+		{mysqlGeom("E6100000", square), srid0("POINT(0 2)")},
+		{srid0(bowtie), srid0("POINT(4 4)")},
+		{srid0(square), srid0("POINT(200000000 2)")},
+	} {
+		for _, call := range []string{"_bintrail_st_inside(a, p)", "_bintrail_st_meet(a, p)", "_bintrail_st_meet(p, a)", "_bintrail_st_contains(a, p)", "_bintrail_st_within(p, a)", "_bintrail_st_intersects(a, p)"} {
+			// The macros are made for a statement that calls a predicate.
+			sqlText := "SELECT i FROM (SELECT i, " + c[0] + " AS a, " + c[1] + " AS p FROM range(3) r(i)) WHERE " + call + " UNION ALL SELECT 9 WHERE _bintrail_st_contains(NULL::BLOB, NULL::BLOB)"
+			if _, err := r.Run(context.Background(), spatialMacroJob(f, sqlText, probe.Path)); err == nil || !strings.Contains(err.Error(), SpatialRefusal) {
+				t.Errorf("WHERE %s over %.60s and %.60s: %v, want the refusal", call, c[0], c[1], err)
+			}
+		}
+	}
 	// In a join each side is still checked, an empty geometry too, which is
 	// near nothing.
 	for _, bad := range []string{srid0("GEOMETRYCOLLECTION EMPTY"), srid0(bowtie), mysqlGeom("E6100000", square)} {
@@ -421,5 +446,32 @@ func TestRun_spatialPredicateMacros(t *testing.T) {
 		if _, err := r.Run(context.Background(), spatialMacroJob(f, sqlText, probe.Path)); !errors.As(err, &qe) || !strings.Contains(qe.Message, `"st_area" is not in the catalog`) {
 			t.Errorf("%s on the port: %v, want no such function", sqlText, err)
 		}
+	}
+}
+
+// The routing port's worker answers statement after statement in one process:
+// one that loads the extension leaves nothing of it to the next.
+func TestRun_spatialPredicatesInOneWorker(t *testing.T) {
+	probe := installSpatial(t)
+	f := newCopyFixture(t)
+	r := newReuseRunner(t, Config{MaxInFlight: 1})
+	const square = "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))"
+	_, first := mustRun(t, r, f.job("SELECT 1"))
+	for point, want := range map[string]string{"POINT(1 1)": "true", "POINT(5 1)": "false"} {
+		res, pid := mustRun(t, r, spatialMacroJob(f, "SELECT _bintrail_st_contains("+srid0(square)+", "+srid0(point)+")", probe.Path))
+		if got := spatialCell(res.Rows[0][0]); got != want || pid != first {
+			t.Errorf("%s: %s in worker %d, want %s in %d", point, got, pid, want, first)
+		}
+	}
+	for _, sqlText := range []string{"SELECT ST_Area('" + square + "'::GEOMETRY)", "SELECT _bintrail_st_contains(NULL::BLOB, NULL::BLOB)"} {
+		job := spatialMacroJob(f, sqlText, probe.Path)
+		job.Session.MySQLSpatial = false
+		var qe *QueryError
+		if _, err := r.Run(context.Background(), job); !errors.As(err, &qe) || !strings.Contains(strings.ToLower(qe.Message), "exist") && !strings.Contains(qe.Message, "not in the catalog") {
+			t.Errorf("%s from a client, after them: %v, want no such function", sqlText, err)
+		}
+	}
+	if _, pid := mustRun(t, r, f.job("SELECT 1")); pid != first {
+		t.Errorf("worker %d at the end, want %d: they did not share a process", pid, first)
 	}
 }

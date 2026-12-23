@@ -3,10 +3,12 @@
 package consoleapp
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strconv"
@@ -15,6 +17,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/readrouter"
@@ -44,6 +48,61 @@ func TestIntegrationSpatialStaysOnSourceMariaDB(t *testing.T) {
 	spatialStaysOnSource(t, srcDB, srcName, testutil.MariaDBBaseDSN()+"/"+srcName+"?parseTime=true", true)
 }
 
+// greetedAs is dsn through a relay that changes the version in the server's
+// greeting and nothing else.
+func greetedAs(t *testing.T, dsn, version string) string {
+	t.Helper()
+	cfg, err := drivermysql.ParseDSN(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	server := cfg.Addr
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				up, err := net.Dial("tcp", server)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				// A packet is 3 bytes of length, its number and its content:
+				// here the protocol, the version and a zero byte.
+				head := make([]byte, 4)
+				if _, err := io.ReadFull(up, head); err != nil {
+					return
+				}
+				body := make([]byte, int(head[0])|int(head[1])<<8|int(head[2])<<16)
+				if _, err := io.ReadFull(up, body); err != nil {
+					return
+				}
+				end := bytes.IndexByte(body, 0)
+				if end < 1 {
+					return
+				}
+				body = append(append(body[:1:1], version...), body[end:]...)
+				head[0], head[1], head[2] = byte(len(body)), byte(len(body)>>8), byte(len(body)>>16)
+				if _, err := client.Write(append(head, body...)); err != nil {
+					return
+				}
+				go func() { _, _ = io.Copy(up, client); up.Close() }()
+				_, _ = io.Copy(client, up)
+			}()
+		}
+	}()
+	cfg.Addr = ln.Addr().String()
+	return cfg.FormatDSN()
+}
+
 func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mariadb bool) {
 	var version string
 	if err := srcDB.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
@@ -70,7 +129,11 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		 (3, 'live', ST_GeomFromText('POINT(4.6 -74.08)', 4326)),
 		 (4, 'live', ST_GeomFromText('POINT(10 20)', 4326)),
 		 (5, 'live', NULL)`,
-		"ANALYZE TABLE places",
+		// Every row in SRID 0, where the copy could answer: only what the
+		// source is keeps it from it.
+		"CREATE TABLE plain (id INT NOT NULL PRIMARY KEY, side VARCHAR(8) NOT NULL, g GEOMETRY NULL)",
+		"INSERT INTO plain SELECT * FROM places WHERE id NOT IN (3, 4)",
+		"ANALYZE TABLE places, plain",
 	} {
 		if _, err := src.Exec(q); err != nil {
 			t.Fatalf("%.60s: %v", q, err)
@@ -78,32 +141,36 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 	}
 	// The copy: the same rows saying "copy", each geometry as the bytes the
 	// source stores (HEX(g)), as a --hex-blob dump carries them.
-	var copyRows [][]string
-	hexRows, err := src.Query("SELECT id, HEX(g) FROM places ORDER BY id")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for hexRows.Next() {
-		var id int
-		var h sql.NullString
-		if err := hexRows.Scan(&id, &h); err != nil {
+	var tables []orderTable
+	for _, table := range []string{"places", "plain"} {
+		var copyRows [][]string
+		hexRows, err := src.Query("SELECT id, HEX(g) FROM " + table + " ORDER BY id")
+		if err != nil {
 			t.Fatal(err)
 		}
-		g := `\N`
-		if h.Valid {
-			g = "0x" + h.String
+		for hexRows.Next() {
+			var id int
+			var h sql.NullString
+			if err := hexRows.Scan(&id, &h); err != nil {
+				t.Fatal(err)
+			}
+			g := `\N`
+			if h.Valid {
+				g = "0x" + h.String
+			}
+			copyRows = append(copyRows, []string{strconv.Itoa(id), "copy", g})
 		}
-		copyRows = append(copyRows, []string{strconv.Itoa(id), "copy", g})
-	}
-	if err := hexRows.Close(); err != nil {
-		t.Fatal(err)
-	}
-	var name, ddl string
-	if err := src.QueryRow("SHOW CREATE TABLE places").Scan(&name, &ddl); err != nil {
-		t.Fatal(err)
+		if err := hexRows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var name, ddl string
+		if err := src.QueryRow("SHOW CREATE TABLE "+table).Scan(&name, &ddl); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, orderTable{name: table, ddl: ddl + ";\n", rows: copyRows, footer: true})
 	}
 	baseDir := t.TempDir()
-	writeOrderSnapshot(t, baseDir, srcName, []orderTable{{name: "places", ddl: ddl + ";\n", rows: copyRows, footer: true}})
+	writeOrderSnapshot(t, baseDir, srcName, tables)
 
 	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
 	if err != nil {
@@ -132,6 +199,27 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 	}()
 	t.Cleanup(func() { cancel(); <-served })
 	addr := ln.Addr().String()
+	if mariadb {
+		// Greeted as MySQL 8, as a proxy does whatever is behind it: the
+		// spatial statement is the source's still, and the rest the copy's.
+		proxied, err := reg.Add(console.ServerEntry{Name: "proxied", DSN: indexDSN, SourceDSN: sourceDSN, RouteDSN: greetedAs(t, routeAccountDSN(t, sourceDSN), "8.0.30"), BaselineDir: baseDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := openRaw(t, withZone(fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", proxied.ID, addr, srcName), "+00:00"))
+		for stmt, want := range map[string]string{
+			"SELECT side, id FROM plain":                        "copy",
+			"SELECT side, id, ST_AsText(g), ST_X(g) FROM plain": "live",
+		} {
+			before := srv.RouterNumbers().Servers[proxied.ID].Reasons
+			sides, rows, err := spatialAnswer(conn, stmt)
+			after := srv.RouterNumbers().Servers[proxied.ID].Reasons
+			t.Logf("%s behind a proxy: %v, %d rows, %v, reasons %v", stmt, sides, len(rows), err, after)
+			if err != nil || len(sides) != 1 || !sides[want] || (after["veto"]-before["veto"] == 1) != (want == "live") {
+				t.Errorf("%s behind a proxy that greets as MySQL 8: %v %v, reasons %v, before %v; want %s", stmt, sides, err, after, before, want)
+			}
+		}
+	}
 	routed := openRaw(t, withZone(fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", ent.ID, addr, srcName), "+00:00"))
 	only := openRaw(t, withZone(fmt.Sprintf("%s@copy:tok@tcp(%s)/%s?parseTime=true&timeout=5s", ent.ID, addr, srcName), "+00:00"))
 	reasons := func() map[string]uint64 { return srv.RouterNumbers().Servers[ent.ID].Reasons }
@@ -166,12 +254,15 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		// copyOnMySQL: a MySQL source's copy answers it as MySQL does
 		// (#3711, spatial_3711_integration_test.go), a MariaDB's does not.
 		copyOnMySQL bool
+		// byValue: on a MySQL source the copy is tried and refuses the rows
+		// in a SRID other than 0; on a MariaDB it is a veto as the others.
+		byValue bool
 	}{
-		{stmt: "SELECT side, id, ST_AsText(g) FROM places", by: bySpatial},
+		{stmt: "SELECT side, id, ST_AsText(g) FROM places", by: bySpatial, byValue: true},
 		{stmt: "SELECT side, id, ST_AsWKB(g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, ST_SRID(g) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, ST_GeomFromWKB(ST_AsWKB(g)) FROM places", by: bySpatial},
-		{stmt: "SELECT side, id, st_astext(g) FROM places", by: bySpatial},
+		{stmt: "SELECT side, id, st_astext(g) FROM places", by: bySpatial, byValue: true},
 		// Quoted, the name is still the source's function (MySQL 8.0.46 and
 		// 8.4.13 answer it): held by the veto on any quoted name before a
 		// parenthesis, which the router reads before the spatial one.
@@ -187,6 +278,9 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		// Only rows of SRID 0 read (id + 0 keeps the plan a full scan).
 		{stmt: "SELECT side, id, ST_AsText(ST_GeomFromWKB(g)) FROM places WHERE id + 0 IN (1, 2)", by: bySpatial},
 		{stmt: "SELECT side, id, ST_AsText(ST_GeomFromText('POINT(1 2)')) FROM places", by: bySpatial, copyOnMySQL: true},
+		{stmt: "SELECT side, id, ST_AsText(g), ST_X(g) FROM plain", by: bySpatial, copyOnMySQL: true},
+		{stmt: "SELECT side, id FROM plain WHERE ST_Y(g) > 0", by: bySpatial, copyOnMySQL: true},
+		{stmt: "SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(4 6)')) FROM plain", by: bySpatial, copyOnMySQL: true},
 		{stmt: "SELECT side, id, ST_AsText(Point(id, id)) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, MBRContains(g, g) FROM places", by: bySpatial},
 		// Casts to a spatial type: MySQL takes them since 8.0.24, MariaDB
@@ -239,8 +333,12 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 			// the same list. The copy that fails on a call and hands it to
 			// the source would answer the same today, and stop doing so the
 			// day it has a function of that name that runs.
-			if after["veto"]-before["veto"] != 1 || after["copy_refused"] != before["copy_refused"] {
-				t.Errorf("%s through the port: reasons %v, before %v; want one more veto and no copy refusal", c.stmt, after, before)
+			reason := "veto"
+			if c.byValue && !mariadb {
+				reason = "copy_spatial_value"
+			}
+			if after[reason]-before[reason] != 1 || after["copy_refused"] != before["copy_refused"] {
+				t.Errorf("%s through the port: reasons %v, before %v; want one more %s and no copy refusal", c.stmt, after, before, reason)
 			}
 		}
 		// A connection that asked for the copy is still the copy's: those

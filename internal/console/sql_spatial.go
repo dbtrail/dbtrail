@@ -39,11 +39,12 @@ func (s *Server) sqlSpatial(sess sqlsandbox.Session) sqlsandbox.SpatialExtension
 	return sqlsandbox.SpatialExtension{Unavailable: r.Summary()}
 }
 
-// SpatialReady says whether DuckDB's spatial extension is on this machine and
-// built for this engine: without it the routing port sends the source a
+// SpatialUnready is why DuckDB's spatial extension cannot be used here, in the
+// words doctor prints (not installed, built for another version, not
+// readable), or "" when it can: without it the routing port sends the source a
 // statement whose spatial calls need it.
-func (q *SQLOnCopy) SpatialReady() bool {
-	return q.s.sqlSpatial(sqlsandbox.Session{}).File != ""
+func (q *SQLOnCopy) SpatialUnready() string {
+	return q.s.sqlSpatial(sqlsandbox.Session{}).Unavailable
 }
 
 // defaultSpatialProbe is the probe of a Server made without

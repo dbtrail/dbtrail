@@ -61,6 +61,10 @@ var (
 // its spatial macros.
 func CallsSpatialMacro(text string) bool { return spatialMacroCall.MatchString(text) }
 
+// CallsSpatial reports whether stmt, MySQL's text, calls a function MySQL or
+// MariaDB has for geometry (vetoSpatial's list).
+func CallsSpatial(stmt string) bool { return spatialCall.MatchString(scan(stmt).blankedCopy) }
+
 // NeedsSpatialExtension reports whether one of them needs DuckDB's spatial
 // extension.
 func NeedsSpatialExtension(text string) bool { return spatialPredicateCall.MatchString(text) }
@@ -70,8 +74,8 @@ func NeedsSpatialExtension(text string) bool { return spatialPredicateCall.Match
 // is, whether the extension is here, and the values.
 const (
 	VetoSpatialSource    = vetoSpatial + " (the source is not known to be MySQL 8 or later)"
-	VetoSpatialExtension = "ST_Contains, ST_Within and ST_Intersects need DuckDB's spatial extension on the copy, and it is not on this server (bintrail doctor says where it is looked for): answered by the source"
-	VetoSpatialValue     = "spatial value the copy does not answer as the source does (a SRID other than 0, another shape, or a point on or beside a side)"
+	VetoSpatialExtension = "ST_Contains, ST_Within and ST_Intersects need DuckDB's spatial extension on the copy, and there is no usable file of it on this server (bintrail doctor says where it is looked for): answered by the source"
+	VetoSpatialValue     = "spatial value the copy does not answer as the source does (a SRID other than 0, another shape, a number it prints otherwise, or a point on or beside a side)"
 )
 
 const spatialName = "(?:`[^`]+`|[\\pL_$][\\pL\\pN_$]*)"
