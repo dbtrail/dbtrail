@@ -253,6 +253,12 @@ type Session struct {
 	// client writes MySQL: the MySQL port, routed or not. The SQL card's
 	// reader writes the copy's dialect and keeps DuckDB's.
 	MySQLClock bool
+	// MySQLSpatial, with MySQLClock, says the routing port wrote the
+	// statement's spatial calls as the copy's _bintrail_st_* macros (#3711):
+	// they are defined for it, and DuckDB's spatial extension is loaded when
+	// one of them needs it. A client that names a function of the extension
+	// itself never gets it on the port.
+	MySQLSpatial bool
 	// MySQLText says the answer leaves as MySQL's text, on the MySQL port,
 	// routed or not (#2829). Over a FLOAT or DOUBLE column MySQL prints with
 	// fixed decimals or zero padding, which the copy cannot print as MySQL
@@ -2010,7 +2016,7 @@ func marshalJob(job Job, limits Limits, spill spillSpec, spool string, more bool
 	}
 	return json.Marshal(wireJob{
 		CopyDirs: allowedDirs(job.CopyDirs), ViewsSQL: viewsSQL, AskViews: asking, SQL: job.SQL, NoFileReaders: job.NoFileReaders, Schema: job.Schema,
-		TimeZone: job.Session.TimeZone, MySQLClock: job.Session.MySQLClock, BinaryBase64: job.Session.MySQLText, SelectLimit: job.Session.SelectLimit, KeepJoinOrder: job.Session.KeepJoinOrder, PostgresRules: job.Session.PostgresRules, PostgresNames: job.Session.PostgresNames,
+		TimeZone: job.Session.TimeZone, MySQLClock: job.Session.MySQLClock, MySQLSpatial: job.Session.MySQLSpatial, BinaryBase64: job.Session.MySQLText, SelectLimit: job.Session.SelectLimit, KeepJoinOrder: job.Session.KeepJoinOrder, PostgresRules: job.Session.PostgresRules, PostgresNames: job.Session.PostgresNames,
 		MaxCells: job.Session.MaxCells, CellsFloorRows: job.Session.CellsFloorRows,
 		JoinNDV: job.Session.joinNDV(), SkipCommonSubplan: job.Session.SkipCommonSubplan, TryConnectedJoinOrder: job.Session.TryConnectedJoinOrder, JoinOrderByShape: job.Session.JoinOrderByShape,
 		ImpliedInFilters: job.Session.ImpliedInFilters, Threads: limits.Threads, MemoryLimit: limits.MemoryLimit, MaxRows: limits.MaxRows,

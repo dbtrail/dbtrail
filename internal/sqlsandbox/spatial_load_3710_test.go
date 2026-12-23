@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -309,5 +310,168 @@ func TestSpatialTableFunctionsAreRefused(t *testing.T) {
 	}
 	if added == 0 {
 		t.Error("the extension added no table function: the comparison is not looking at the right thing (it added 10 on DuckDB 1.5.6)")
+	}
+}
+
+// The predicates the routing port writes as macros (#3711), with the real
+// extension: MySQL 8's 0, 1 and NULL (the integration test in consoleapp asks
+// a real one), and a refusal where the two may differ.
+func TestRun_spatialPredicateMacros(t *testing.T) {
+	probe := installSpatial(t)
+	f := newCopyFixture(t)
+	r := newTestRunner(t, testLimits())
+	const (
+		square = "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))"
+		holed  = "POLYGON((0 0, 9 0, 9 9, 0 9, 0 0), (3 3, 3 6, 6 6, 6 3, 3 3))"
+		multi  = "MULTIPOLYGON(((0 0, 1 0, 1 1, 0 1, 0 0)), ((5 5, 6 5, 6 6, 5 6, 5 5)))"
+		half   = "POLYGON((0.5 0.5, 4 0, 4 4, 0 4, 0.5 0.5))"
+		bowtie = "POLYGON((0 0, 4 4, 4 0, 0 4, 0 0))"
+		no     = "refused"
+	)
+	for _, c := range []struct {
+		area, point          string
+		contains, intersects string
+	}{
+		{square, "POINT(1 1)", "true", "true"},
+		{square, "POINT(1.5 1.25)", "true", "true"},
+		{square, "POINT(5 1)", "false", "false"},
+		{square, "POINT(4 2)", "false", "true"}, // on a side
+		{square, "POINT(0 0)", "false", "true"}, // on a corner
+		{square, "POINT(4 2.5)", no, no},        // on a side, not whole numbers
+		{square, "POINT(4.00000001 2)", no, no}, // beside one
+		{square, "POINT(3.999999 2)", "true", "true"},
+		{holed, "POINT(1 1)", "true", "true"},
+		{holed, "POINT(4 4)", "false", "false"},
+		{holed, "POINT(3 4)", "false", "true"},
+		{holed, "POINT(3 4.5)", no, no},
+		{multi, "POINT(5.5 5.5)", "true", "true"},
+		{multi, "POINT(3 3)", "false", "false"},
+		{multi, "POINT(5 5)", "false", "true"},
+		{half, "POINT(2 2)", "true", "true"},
+		{half, "POINT(4 2)", no, no}, // the point is whole, the polygon is not
+		{bowtie, "POINT(1 2)", no, no},
+		{"POLYGON((0 0, 0.00000001 0, 4 0, 4 4, 0 0))", "POINT(3 1)", no, no}, // a side too short
+		{"POLYGON((0 0, 200000000 0, 200000000 4, 0 0))", "POINT(3 1)", no, no},
+		{square, "POINT(200000000 1)", no, no},
+		{"POLYGON((0 0, 24000000 0, 24000000 24000000, 0 0))", "POINT(20000000.5 1.5)", "true", "true"},
+		{"POLYGON((0 0, 26000000 0, 26000000 4, 0 0))", "POINT(3 1)", no, no},
+		{square, "POINT(24000000 1)", "false", "false"},
+		{square, "POINT(1 -26000000)", no, no},
+		// Whole numbers of seven digits, which the port does not send on.
+		{"POLYGON((0 0, 4000000 0, 4000000 4, 0 4, 0 0))", "POINT(4000000 2)", no, no},
+		{"POLYGON((0 0, 400000 0, 400000 4, 0 4, 0 0))", "POINT(400000 2)", "false", "true"},
+		// A side of 0.01, long enough by itself and not for a polygon this wide.
+		{"POLYGON((0 0, 1000000 0, 1000000 1000000, 0.01 1000000, 0 1000000, 0 0))", "POINT(500000 1.5)", no, no},
+		{"POLYGON((0 0, 1000000 0, 1000000 1000000, 1 1000000, 0 1000000, 0 0))", "POINT(500000 1.5)", "true", "true"},
+		{square, square, no, no},
+		{"POINT(1 1)", "POINT(1 1)", no, no},
+		{"LINESTRING(0 0, 4 4)", "POINT(1 1)", no, no},
+		{square, "LINESTRING(1 1, 2 2)", no, no},
+		{"GEOMETRYCOLLECTION EMPTY", "POINT(1 1)", no, no},
+		{"GEOMETRYCOLLECTION(POLYGON((0 0, 4 0, 4 4, 0 4, 0 0)))", "POINT(1 1)", no, no},
+		{"", "POINT(1 1)", "<nil>", "<nil>"},
+		{square, "", "<nil>", "<nil>"},
+	} {
+		geom := func(wkt string) string {
+			if wkt == "" {
+				return "NULL::BLOB"
+			}
+			return srid0(wkt)
+		}
+		// Read from rows, as a table's are, and not from constants, whose
+		// distance the engine works out from their extents.
+		from := " FROM (VALUES (1, " + geom(c.area) + ", " + geom(c.point) + "), (2, NULL, NULL)) v(i, a, p) ORDER BY i"
+		for _, call := range []struct{ expr, want string }{
+			{"_bintrail_st_contains(a, p)", c.contains},
+			{"_bintrail_st_within(p, a)", c.contains},
+			{"_bintrail_st_intersects(a, p)", c.intersects},
+			{"_bintrail_st_intersects(p, a)", c.intersects},
+		} {
+			got := ""
+			res, err := r.Run(context.Background(), spatialMacroJob(f, "SELECT "+call.expr+" AS v"+from, probe.Path))
+			switch {
+			case err == nil:
+				got = spatialCell(res.Rows[0][0])
+			case strings.Contains(err.Error(), SpatialRefusal):
+				got = no
+			default:
+				got = err.Error()
+			}
+			if got != call.want {
+				t.Errorf("%.24s of %s and %s = %s, want %s", call.expr, c.area, c.point, got, call.want)
+			}
+		}
+	}
+	// Another SRID on either side, and rows: a NULL is not a refusal of the
+	// others, and a condition keeps the rows MySQL keeps.
+	_, err := r.Run(context.Background(), spatialMacroJob(f, "SELECT _bintrail_st_contains("+mysqlGeom("E6100000", square)+", "+srid0("POINT(9 9)")+")", probe.Path))
+	if err == nil || !strings.Contains(err.Error(), SpatialRefusal) {
+		t.Errorf("a polygon in SRID 4326: %v, want the refusal", err)
+	}
+	res, err := r.Run(context.Background(), spatialMacroJob(f, "SELECT i FROM (VALUES (1, "+srid0("POINT(1 1)")+"), (2, NULL::BLOB), (3, "+srid0("POINT(4 1)")+"), (4, "+srid0("POINT(9.5 1)")+")) v(i, g) WHERE _bintrail_st_contains("+srid0(square)+", g)", probe.Path))
+	if err != nil || len(res.Rows) != 1 || res.Rows[0][0] != int64(1) && fmt.Sprint(res.Rows[0][0]) != "1" {
+		t.Errorf("rows with a NULL: %v, %v; want the first alone", res.Rows, err)
+	}
+	// Each predicate is two conditions and the engine may run either first.
+	// The second one alone refuses what the first does: with values it would
+	// otherwise say FALSE for, a point on a side in another SRID and a polygon
+	// that crosses itself.
+	for _, c := range [][2]string{
+		{srid0(square), mysqlGeom("E6100000", "POINT(0 2)")},
+		{mysqlGeom("E6100000", square), srid0("POINT(0 2)")},
+		{srid0(bowtie), srid0("POINT(4 4)")},
+		{srid0(square), srid0("POINT(200000000 2)")},
+	} {
+		for _, call := range []string{"_bintrail_st_inside(a, p)", "_bintrail_st_meet(a, p)", "_bintrail_st_meet(p, a)", "_bintrail_st_contains(a, p)", "_bintrail_st_within(p, a)", "_bintrail_st_intersects(a, p)"} {
+			// The macros are made for a statement that calls a predicate.
+			sqlText := "SELECT i FROM (SELECT i, " + c[0] + " AS a, " + c[1] + " AS p FROM range(3) r(i)) WHERE " + call + " UNION ALL SELECT 9 WHERE _bintrail_st_contains(NULL::BLOB, NULL::BLOB)"
+			if _, err := r.Run(context.Background(), spatialMacroJob(f, sqlText, probe.Path)); err == nil || !strings.Contains(err.Error(), SpatialRefusal) {
+				t.Errorf("WHERE %s over %.60s and %.60s: %v, want the refusal", call, c[0], c[1], err)
+			}
+		}
+	}
+	// In a join each side is still checked, an empty geometry too, which is
+	// near nothing.
+	for _, bad := range []string{srid0("GEOMETRYCOLLECTION EMPTY"), srid0(bowtie), mysqlGeom("E6100000", square)} {
+		_, err := r.Run(context.Background(), spatialMacroJob(f, "SELECT z.i, count(*) FROM (VALUES (1, "+srid0(square)+"), (2, "+bad+")) z(i, g) JOIN (SELECT i, "+srid0("POINT(1 1)")+" AS g FROM range(5000) r(i)) p ON _bintrail_st_contains(z.g, p.g) GROUP BY z.i", probe.Path))
+		if err == nil || !strings.Contains(err.Error(), SpatialRefusal) {
+			t.Errorf("a join over %s: %v, want the refusal", bad, err)
+		}
+	}
+	// A function of the extension a client of the port names itself is not
+	// there, with the file at hand and in a statement that loads it for
+	// nothing else.
+	for _, sqlText := range []string{"SELECT ST_Area('" + square + "'::GEOMETRY)", "SELECT _bintrail_st_x(" + srid0("POINT(1 1)") + "), ST_Area('" + square + "'::GEOMETRY)"} {
+		var qe *QueryError
+		if _, err := r.Run(context.Background(), spatialMacroJob(f, sqlText, probe.Path)); !errors.As(err, &qe) || !strings.Contains(qe.Message, `"st_area" is not in the catalog`) {
+			t.Errorf("%s on the port: %v, want no such function", sqlText, err)
+		}
+	}
+}
+
+// The routing port's worker answers statement after statement in one process:
+// one that loads the extension leaves nothing of it to the next.
+func TestRun_spatialPredicatesInOneWorker(t *testing.T) {
+	probe := installSpatial(t)
+	f := newCopyFixture(t)
+	r := newReuseRunner(t, Config{MaxInFlight: 1})
+	const square = "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))"
+	_, first := mustRun(t, r, f.job("SELECT 1"))
+	for point, want := range map[string]string{"POINT(1 1)": "true", "POINT(5 1)": "false"} {
+		res, pid := mustRun(t, r, spatialMacroJob(f, "SELECT _bintrail_st_contains("+srid0(square)+", "+srid0(point)+")", probe.Path))
+		if got := spatialCell(res.Rows[0][0]); got != want || pid != first {
+			t.Errorf("%s: %s in worker %d, want %s in %d", point, got, pid, want, first)
+		}
+	}
+	for _, sqlText := range []string{"SELECT ST_Area('" + square + "'::GEOMETRY)", "SELECT _bintrail_st_contains(NULL::BLOB, NULL::BLOB)"} {
+		job := spatialMacroJob(f, sqlText, probe.Path)
+		job.Session.MySQLSpatial = false
+		var qe *QueryError
+		if _, err := r.Run(context.Background(), job); !errors.As(err, &qe) || !strings.Contains(strings.ToLower(qe.Message), "exist") && !strings.Contains(qe.Message, "not in the catalog") {
+			t.Errorf("%s from a client, after them: %v, want no such function", sqlText, err)
+		}
+	}
+	if _, pid := mustRun(t, r, f.job("SELECT 1")); pid != first {
+		t.Errorf("worker %d at the end, want %d: they did not share a process", pid, first)
 	}
 }

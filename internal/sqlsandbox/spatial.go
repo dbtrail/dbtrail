@@ -24,7 +24,8 @@ import (
 // some give another answer than the source's function of the same name
 // (ST_Distance_Sphere reads latitude first where MySQL reads longitude
 // first), so a caller whose client writes the source's dialect leaves this
-// zero.
+// zero, but for a statement whose calls the routing port wrote as macros
+// checked against MySQL (Session.MySQLSpatial, spatialmacros.go).
 type SpatialExtension struct {
 	// File is the extension file, an absolute path, as the parent found it
 	// (duckdbext.Probe): the worker's environment does not say where it is.
@@ -254,6 +255,19 @@ func crsArgumentAllowed(arg any) bool {
 	return ty["id"] == "VARCHAR" && crsCode.MatchString(text)
 }
 
+// spatialPredicate finds a call of one of spatialPredicateMacros.
+var spatialPredicate = regexp.MustCompile(`\b_bintrail_st_(?:contains|within|intersects)\(`)
+
+// wantsSpatial: the statement is one the extension is loaded for. On the
+// MySQL port that is one whose macros need it (Session.MySQLSpatial), never
+// one that names a function of the extension itself.
+func wantsSpatial(job wireJob, stmt any) bool {
+	if job.MySQLClock {
+		return job.MySQLSpatial && spatialPredicate.MatchString(job.SQL)
+	}
+	return callsSpatial(stmt)
+}
+
 // loadSpatial loads the job's spatial extension when stmt calls one of its
 // ST_ functions, and returns why the statement runs without it, "" when it was
 // loaded or the statement does not need it; or, second, why the statement is
@@ -272,7 +286,7 @@ func crsArgumentAllowed(arg any) bool {
 // outside them are refused, and so is every /vsi path), and its table
 // functions are refused before that by name (allowedTableFunctions).
 func loadSpatial(ctx context.Context, conn *sql.Conn, job wireJob, stmt any) (note, refusal string) {
-	if (job.SpatialFile == "" && job.SpatialUnavailable == "") || !callsSpatial(stmt) {
+	if (job.SpatialFile == "" && job.SpatialUnavailable == "") || !wantsSpatial(job, stmt) {
 		return "", ""
 	}
 	if job.SpatialFile == "" {

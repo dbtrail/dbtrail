@@ -37,6 +37,10 @@ type heavyState struct {
 	// waived is the first refusal the copy let the statement past
 	// (sqlsandbox.Result.Waived), "" for none.
 	waived string
+	// spatial: the statement's spatial calls are written as the copy's macros
+	// (readrouter.CopyOptions.MySQLSpatial, #3711). It is never on: its answer
+	// is to be MySQL's to the byte.
+	spatial bool
 }
 
 // why is what the answer may differ for: the veto, or the copy's refusal.

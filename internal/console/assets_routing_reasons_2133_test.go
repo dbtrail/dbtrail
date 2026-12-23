@@ -30,7 +30,7 @@ func TestRoutingBlockNamesTheColumnTypeRefusal(t *testing.T) {
 	view, err := json.Marshal(routerViewDTO{Configured: true, URL: "http://router:9091/status", ReadAt: "2026-10-11T14:31:00Z",
 		Status: &RouterStatusDoc{Version: 1, Listen: "127.0.0.1:3309", CostThreshold: 10000, ScanRows: 100000,
 			RouterNumbers: RouterNumbers{CountingSince: "2026-10-04T12:00:00Z", Servers: map[string]RouterServerNumbers{
-				"s1": {Copy: 3, MySQL: 4, Reasons: map[string]uint64{"expensive_plan": 3, "copy_columns_differ": 4}},
+				"s1": {Copy: 3, MySQL: 6, Reasons: map[string]uint64{"expensive_plan": 3, "copy_columns_differ": 4, "copy_spatial_value": 2}},
 			}}}})
 	if err != nil {
 		t.Fatal(err)
@@ -59,12 +59,13 @@ console.log(why ? flat(why).join(" ").replace(/\s+/g, " ") : "<no Why each side>
 	text := string(raw)
 	t.Logf("drawn: %s", text)
 	for _, want := range []string{"Why each side", "3 × an expensive plan: the copy answered", "4 × the copy declined it", "SELECT *", "NATURAL JOIN", "a column the copy lacks", "+ or -, or AVG, on a date column or one of unknown type", "anywhere beside a subquery over such a table",
-		"a TIME or YEAR column named", "a column's name right before a string", "a date column named that holds a zero date (0000-00-00)", "ROUND of a FLOAT, a DOUBLE or an expression", "no table definition", "take a new full snapshot"} {
+		"a TIME or YEAR column named", "a column's name right before a string", "a date column named that holds a zero date (0000-00-00)", "ROUND of a FLOAT, a DOUBLE or an expression", "no table definition", "take a new full snapshot",
+		"2 × a map function met a value the copy does not answer as MySQL does"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in: %s", want, text)
 		}
 	}
-	if strings.Contains(text, "—") || strings.Contains(text, "undefined") || strings.Contains(text, "copy_columns_differ") {
+	if strings.Contains(text, "—") || strings.Contains(text, "undefined") || strings.Contains(text, "copy_columns_differ") || strings.Contains(text, "copy_spatial_value") {
 		t.Errorf("holds an em dash, undefined or the raw reason: %s", text)
 	}
 }

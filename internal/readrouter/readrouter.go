@@ -362,6 +362,18 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		// to be held by the spatial veto, as a spatial call is.
 		return vetoSpatial
 	}
+	// The client's own _bintrail_ calls, read before any is written here.
+	macros := copyMacroVeto(sc.blankedCopy)
+	if o.MySQLSpatial && macros == "" && spatialCall.MatchString(sc.blankedCopy) {
+		// Read on as the copy is sent it, with its spatial calls written as
+		// the macros, and held to every veto whatever its plan: its answer is
+		// to be MySQL's (#3711).
+		wrapped, ok := wrapSpatial(stmt)
+		if !ok {
+			return vetoSpatial
+		}
+		stmt, sc, heavy = wrapped, scan(wrapped), false
+	}
 	for _, v := range vetoes {
 		if heavy && heavyRelaxes[v.name] {
 			continue
@@ -395,8 +407,8 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 			return v.name
 		}
 	}
-	if why := copyMacroVeto(sc.blankedCopy); why != "" {
-		return why
+	if macros != "" {
+		return macros
 	}
 	if why := nowVeto(sc.blankedCopy); why != "" {
 		return why

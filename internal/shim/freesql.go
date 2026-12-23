@@ -233,6 +233,13 @@ const RouteReasonPinned RouteReason = "connection_pinned"
 // under RouteReasonCopyRefused.
 const RouteReasonCopyColumnsDiffer RouteReason = "copy_columns_differ"
 
+// RouteReasonCopySpatialValue: the copy met a geometry it does not answer as
+// MySQL does (#3711: another SRID, a point on a side of a polygon, a number
+// MySQL prints otherwise), or did for a statement of the same shape earlier on
+// the connection. MySQL answered. Apart from veto, which costs the copy
+// nothing, and from copy_refused, which counts faults.
+const RouteReasonCopySpatialValue RouteReason = "copy_spatial_value"
+
 // RouteReasonTablesUnchanged is the copy answering an expensive statement
 // although its snapshot is older than MaxCopyAge, because every table the
 // statement reads has had no change since its snapshot and capture is known
@@ -479,6 +486,9 @@ var errCopyTruncated = errors.New("the copy's result exceeded the port's row or 
 type routeOps struct {
 	// forward runs the statement on the source and observes the decision.
 	forward func(reason RouteReason, detail string) (*mysql.Result, error)
+	// forwardAnew is forward with the whole time limit ahead of it, for a
+	// statement the copy ran and handed back. Set for one sent as text.
+	forwardAnew func(reason RouteReason, detail string) (*mysql.Result, error)
 	// decide asks the source for the plan and applies the policy.
 	decide func() (readrouter.Decision, error)
 	// runCopy runs the statement on the copy; reason is the decision's.
@@ -533,9 +543,17 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		forward: func(reason RouteReason, detail string) (*mysql.Result, error) {
 			return h.forward(ctx, qstr, reason, detail)
 		},
+		forwardAnew: func(reason RouteReason, detail string) (*mysql.Result, error) {
+			// Of the connection's context, as ctx: a client that leaves
+			// still ends it.
+			anew, done := h.queryContext()
+			defer done()
+			return h.forward(anew, qstr, reason, detail)
+		},
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
 			o := h.copyOpts()
+			o.MySQLSpatial = h.heavy.spatial
 			text, err := copyText(qstr, o)
 			if err != nil {
 				return nil, err
@@ -919,8 +937,15 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// asked for, and a cheap one is MySQL's under the veto, as before.
 	h.heavy = heavyState{}
 	defer func() { h.heavy = heavyState{} }()
-	if v := readrouter.VetoOpts(qstr, h.copyOpts()); v != "" {
-		if !ops.text || readrouter.HardVetoOpts(qstr, h.copyOpts()) != "" {
+	// The spatial calls the copy answers as MySQL 8 does (#3711), for a
+	// statement sent as text. The port may not know yet what the source is:
+	// asked again below, once there is a connection to it.
+	opts := h.copyOpts()
+	if mysql8, known := h.spatialSource(); ops.text && (mysql8 || !known) {
+		opts.MySQLSpatial = true
+	}
+	if v := readrouter.VetoOpts(qstr, opts); v != "" {
+		if !ops.text || readrouter.HardVetoOpts(qstr, opts) != "" {
 			return ops.forward(RouteReasonVeto, "veto: "+v)
 		}
 		h.heavy.relaxed = v
@@ -998,6 +1023,32 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 			return ops.forward(RouteReasonSessionDiffers, "session differs: "+why)
 		}
 	}
+	spatialFP := ""
+	if opts.MySQLSpatial {
+		text, spatial, why := spatialCopyText(qstr, opts)
+		if why != "" {
+			return ops.forward(RouteReasonVeto, "veto: "+why)
+		}
+		if spatial {
+			if mysql8, _ := h.spatialSource(); !mysql8 {
+				return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialSource)
+			}
+			spatialFP = readrouter.Fingerprint(qstr)
+			if h.spatialRemembered(spatialFP) {
+				return ops.forward(RouteReasonCopySpatialValue, "the copy refused a spatial value of a statement of this shape earlier on this connection")
+			}
+			if why := h.spatialSourceAsked(ctx); why != "" {
+				return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialSource+": "+why)
+			}
+			if readrouter.NeedsSpatialExtension(text) {
+				if why := h.spatialUnready(); why != "" {
+					h.routeWarn("spatial", "Engine Routing: a statement with ST_Contains, ST_Within or ST_Intersects was forwarded to mysql because the copy cannot use DuckDB's spatial extension: "+why, nil)
+					return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialExtension)
+				}
+			}
+			h.heavy.spatial = true
+		}
+	}
 	// And the transaction once more (#2607). The port opens its connection to
 	// the source on demand, so the session's first statement was asked above
 	// with no answer from the source yet. A source whose sessions open with
@@ -1009,7 +1060,7 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// Under a session time zone other than UTC, a statement is decided as
 	// before (heavy.go): the veto stands, and the copy is held to every
 	// refusal.
-	h.heavy.on = ops.text && h.sessionInUTC()
+	h.heavy.on = ops.text && h.sessionInUTC() && !h.heavy.spatial
 	if h.heavy.relaxed != "" && !h.heavy.on {
 		return ops.forward(RouteReasonVeto, "veto: "+h.heavy.relaxed+"; the session's time zone is not UTC")
 	}
@@ -1087,6 +1138,17 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		}
 		h.routeWarn("busy", "Engine Routing: the copy was busy (every slot taken, and the line for one full or the wait over), an expensive statement forwarded to mysql", err)
 		return ops.forward(reason, detail+err.Error())
+	}
+	if err != nil && h.heavy.spatial && strings.Contains(err.Error(), sqlsandbox.SpatialRefusal) && !errors.Is(ctx.Err(), context.Canceled) {
+		// A row in another SRID, a point on a side of a polygon, ...: known
+		// only by its values, once the copy has run the statement, perhaps
+		// all of it. Not a fault, and not to be paid for again. MySQL gets the
+		// whole time limit, as if the statement had gone to it first, so this
+		// is read before the limit is: the copy may have spent all of it.
+		h.rememberSpatial(spatialFP)
+		h.routeWarn("spatial-value", "Engine Routing: the copy started an expensive spatial statement and met a value it does not answer as MySQL does, so MySQL answered it; "+
+			"statements of the same shape go straight to MySQL for the rest of this connection", err, "statement", spatialFP)
+		return ops.forwardAnew(RouteReasonCopySpatialValue, readrouter.VetoSpatialValue+": "+shortErr(err))
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (err != nil && ctx.Err() != nil) {
 		// The statement ended, in the line or on the copy, before the copy
@@ -1259,8 +1321,8 @@ func refusalDiagnostics(msg string) (*mysql.Result, error) {
 // routeWarn logs a fallback that hides an operational problem (the feature
 // is on, yet the copy never answers) once per key per connection, so a
 // broken copy path is visible without debug logging and without a line per
-// statement.
-func (h *Handler) routeWarn(key, msg string, err error) {
+// statement. attrs are more keys and values for the line.
+func (h *Handler) routeWarn(key, msg string, err error, attrs ...any) {
 	h.mu.Lock()
 	if h.routeWarned == nil {
 		h.routeWarned = map[string]bool{}
@@ -1272,10 +1334,9 @@ func (h *Handler) routeWarn(key, msg string, err error) {
 		return
 	}
 	if err != nil {
-		h.logger.Warn(msg, "err", err, "note", "logged once per connection")
-		return
+		attrs = append(attrs, "err", err)
 	}
-	h.logger.Warn(msg, "note", "logged once per connection")
+	h.logger.Warn(msg, append(attrs, "note", "logged once per connection")...)
 }
 
 // forward sends the statement to MySQL and hands its result back as is. A
@@ -1638,6 +1699,8 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	// An expensive statement sent as text, decided by the routing ladder
 	// (heavy.go).
 	sess.HeavyOnCopy = h.routed() && h.heavy.on
+	// Its spatial calls are the copy's macros (the ladder's, #3711).
+	sess.MySQLSpatial = h.routed() && h.heavy.spatial
 	sess.Types = types
 	// The client wrote STRAIGHT_JOIN, which qstr no longer holds (copyText
 	// rewrote it): the copy makes the joins in the order written, as MySQL.
