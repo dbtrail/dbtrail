@@ -2,6 +2,7 @@ package shim
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1737,6 +1738,15 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 		// Truncated (sqlsandbox.Session.SelectLimit).
 		return nil, rowCapError(qstr, len(res.Rows), vars.selectLimit)
 	}
+	if res.TruncatedBinary > 0 {
+		// A binary value past the cell cap arrives as its first bytes with
+		// nothing to mark the cut, which a text cell has: a client would
+		// store them as the whole value (#3733). Refused, as a result past
+		// the row cap is. (Under routing MySQL has answered already.)
+		return nil, mysql.NewError(mysql.ER_TOO_BIG_SELECT, fmt.Sprintf("the result holds %d binary value(s) longer than %d bytes, the most "+
+			"this port returns for one value, and is not returned cut; leave that column out of the statement, or read it from MySQL",
+			res.TruncatedBinary, sqlsandbox.MaxCellBytes))
+	}
 	if _, unknown := answerDateDigits(res); unknown >= 0 && h.routed() {
 		// Under routing the client expects MySQL's column definitions: a
 		// date and time whose digits the copy cannot tell is MySQL's to
@@ -2028,7 +2038,7 @@ func (h *Handler) freeSQLError(err error) error {
 		// the same code as the row cap, and its number. No command line
 		// sets it, so the sandbox's default is the one in force.
 		return mysql.NewError(mysql.ER_TOO_BIG_SELECT, fmt.Sprintf("the result is larger than %d MB, the most one statement returns on this port, "+
-			"and is not returned cut; add a LIMIT, select fewer columns, or narrow the statement", sqlsandbox.DefaultLimits().MaxResultBytes>>20))
+			"and is not returned cut (a binary value counts for a third more than its bytes); add a LIMIT, select fewer columns, or narrow the statement", sqlsandbox.DefaultLimits().MaxResultBytes>>20))
 	case errors.Is(err, context.DeadlineExceeded) && h.cfg.QueryTimeout > 0:
 		// This connection's own cap (shorter than the sandbox's), not a cancel.
 		return mysql.NewError(mysql.ER_QUERY_INTERRUPTED,
@@ -2249,6 +2259,9 @@ func freeSQLCellDigits(v any, duckType string, loc *time.Location, binary bool, 
 			return floatCellText(v, single, binary)
 		}
 	}
+	if v != nil && sqlsandbox.BinaryType(duckType) {
+		return binaryCellBytes(v)
+	}
 	switch x := v.(type) {
 	case nil:
 		return nil, nil
@@ -2281,6 +2294,27 @@ func freeSQLCellDigits(v any, duckType string, loc *time.Location, binary bool, 
 	default:
 		return []byte(fmt.Sprint(x)), nil
 	}
+}
+
+// errBinaryCell: a cell of a binary column the worker sent as something
+// other than base64, which only a bug does.
+var errBinaryCell = errors.New("the copy sent a binary cell that is not base64")
+
+// binaryCellBytes is freeSQLCell for a non-NULL cell of a binary column
+// (sqlsandbox.BinaryType): the bytes themselves, as MySQL sends a BLOB. The
+// worker sends each in base64, in every row (Session.MySQLText), because
+// the bytes need not be text and its answer is JSON (#3733). No bytes at
+// all is an empty value, not NULL.
+func binaryCellBytes(v any) ([]byte, error) {
+	s, ok := v.(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: it arrived as %T", errBinaryCell, v)
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errBinaryCell, err)
+	}
+	return b, nil
 }
 
 // errNotFinite: the copy computed NaN or an infinity for a FLOAT or DOUBLE
@@ -2392,7 +2426,12 @@ func isInstantType(duckType string) bool {
 // applyDuckType sets the MySQL column type a DuckDB type maps to. Text
 // columns are declared utf8mb4, never binary: a MySQL 8 client shows a
 // binary-charset string column as hex, which would make every VARCHAR
-// unreadable. Numbers, dates and times keep MySQL's own convention
+// unreadable. A binary column (sqlsandbox.BinaryType: a BLOB, which is
+// what the copy holds a BINARY, a VARBINARY, a BIT and a spatial column
+// in, and a GEOMETRY) is a LONGBLOB in the binary character set, as MySQL declares the bytes
+// it sends: a client that reads a text column cuts or converts them
+// (#3733). A GEOMETRY is declared a BLOB too, not MySQL's GEOMETRY, which
+// some connectors return as text in one row and bytes in the next. Numbers, dates and times keep MySQL's own convention
 // (charset 63, binary flag). A HUGEINT is a DECIMAL with no fraction: it is
 // what the copy's SUM of whole numbers returns, and MySQL types that SUM as
 // a DECIMAL (#2806; the cell is already the number's digits). What has no
@@ -2416,6 +2455,11 @@ func applyDuckType(f *mysql.Field, duckType string) {
 	switch {
 	case nested:
 		text(mysql.MYSQL_TYPE_JSON)
+	case sqlsandbox.BinaryType(duckType):
+		f.Type = mysql.MYSQL_TYPE_BLOB
+		f.Charset = 63
+		f.Flag |= mysql.BLOB_FLAG | mysql.BINARY_FLAG
+		f.ColumnLength = longBlobLength
 	case base == "TINYINT", base == "SMALLINT", base == "INTEGER", base == "BIGINT":
 		numeric(mysql.MYSQL_TYPE_LONGLONG, false)
 	case base == "UTINYINT", base == "USMALLINT", base == "UINTEGER", base == "UBIGINT":
@@ -2448,6 +2492,10 @@ func applyDuckType(f *mysql.Field, duckType string) {
 		text(mysql.MYSQL_TYPE_VAR_STRING)
 	}
 }
+
+// longBlobLength is the length MySQL declares a LONGBLOB (and a GEOMETRY)
+// column with.
+const longBlobLength = 4294967295
 
 // notFixedDecimals is MySQL's NOT_FIXED_DEC (31), the decimals it sends for
 // a FLOAT or DOUBLE column whose digits are not declared.

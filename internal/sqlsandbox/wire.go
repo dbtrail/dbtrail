@@ -36,7 +36,10 @@ type wireJob struct {
 	Schema        string `json:"schema,omitempty"`
 	TimeZone      string `json:"time_zone,omitempty"`
 	MySQLClock    bool   `json:"mysql_clock,omitempty"`
-	SelectLimit   int    `json:"select_limit,omitempty"`
+	// BinaryBase64: Session.MySQLText. A binary column's cells are always
+	// base64 (BinaryType).
+	BinaryBase64 bool `json:"binary_base64,omitempty"`
+	SelectLimit  int  `json:"select_limit,omitempty"`
 	// SpatialFile, SpatialUnavailable: see SpatialExtension.
 	SpatialFile        string `json:"spatial_file,omitempty"`
 	SpatialUnavailable string `json:"spatial_unavailable,omitempty"`
@@ -105,6 +108,8 @@ type wireResult struct {
 	Rows           [][]any  `json:"rows,omitempty"`
 	Truncated      bool     `json:"truncated"`
 	TruncatedCells int      `json:"truncated_cells"`
+	// TruncatedBinary: see Result.TruncatedBinary.
+	TruncatedBinary int `json:"truncated_binary,omitempty"`
 	// CutByCells: see Result.CutByCells.
 	CutByCells bool `json:"cut_by_cells,omitempty"`
 	// Spooled: the rows are in the job's SpoolDir, SpoolRows of them, not in
