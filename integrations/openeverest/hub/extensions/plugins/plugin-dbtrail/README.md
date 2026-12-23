@@ -5,11 +5,18 @@ database instance. The tab shows whether [DBTrail](https://dbtrail.com)
 records that database, the state of that capture, and which database
 settings capture needs.
 
-By default it only reads. In releases after 0.173.0, with DBTrail's optional
-registration token, it also has a button that adds the database to DBTrail and
-starts recording it, with the account OpenEverest publishes for that database.
-The plugin changes nothing in the database, and its pod holds no Kubernetes
-credentials.
+With its default values it only reads. Three more things are off until you
+give the plugin the DBTrail token each one needs:
+
+| In the tab | What it does | Token |
+| --- | --- | --- |
+| **History** | Lists the database's recent changes, with the row before and after, and writes the SQL that undoes the ones you select. It never runs that SQL. | history |
+| **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. | registration |
+| **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. | registration |
+
+Creating DBTrail's own login is the one thing that changes something in the
+database. The plugin never changes a database's settings, and its pod holds
+no Kubernetes credentials.
 
 > Prototype for OpenEverest 2.0.0-alpha.1, whose plugin API can still change.
 
@@ -27,6 +34,8 @@ published with.
 - OpenEverest 2.0.0-alpha.1.
 - For the capture state: DBTrail 0.172.0 or later, installed with its Helm
   chart. Without it, the tab only checks the database's settings.
+- For History: DBTrail 0.173.0 or later.
+- For Turn on DBTrail and DBTrail's own login: DBTrail 0.174.0 or later.
 
 ## Permissions
 
@@ -35,9 +44,16 @@ published with.
   connection details they may read (`read-connection`).
 - It reads DBTrail with DBTrail's read-only monitoring token, on two GET
   requests: the server list and one server's capture state.
-- Turn on DBTrail is off unless `dbtrail.registrationTokenSecret` is set. Then
-  a user who may read an instance's connection details and update it can turn on
-  its capture, and DBTrail stores that account's password.
+- History is shown to a user who may read the instance's connection details.
+  There is one history token for the whole plugin, and it reads the change
+  history, row values included, of every database DBTrail records. The plugin
+  sends each request for the one DBTrail server that records the database
+  being viewed.
+- Turn on DBTrail and DBTrail's own login need a user who may read the
+  instance's connection details and update it. After Turn on DBTrail, DBTrail
+  stores the password of the account OpenEverest publishes. DBTrail's own
+  login replaces it in DBTrail with an account that has only the privileges
+  DBTrail needs; the published account itself is not changed.
 
 ## Install
 
@@ -61,7 +77,7 @@ tables.
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.173.0 \
+  --version 0.174.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
@@ -75,13 +91,44 @@ For DBTrail installed with its `dbtrail` chart. The tab checks `log_bin`,
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.173.0 \
+  --version 0.174.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
   --set dbtrail.portHost=dbtrail-mysql.dbtrail.svc.cluster.local
 ```
 
-Every setting, how a database is matched to a DBTrail server, and the
-prototype's limits are in the plugin's
-[README](https://github.com/dbtrail/dbtrail/blob/main/integrations/openeverest/README.md).
+## History, Turn on DBTrail and DBTrail's own login
+
+Each one is off until its token is in a Secret of `everest-system` and the
+chart names that Secret. Copy the token through a pipe, so it never appears
+on a command line.
+
+History:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
+  | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
+helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
+  --version 0.174.0 \
+  --namespace everest-system --reuse-values \
+  --set dbtrail.historyTokenSecret.name=dbtrail-history
+```
+
+Turn on DBTrail and DBTrail's own login, which share the registration token:
+
+```bash
+kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
+  | kubectl -n everest-system create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
+helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
+  --version 0.174.0 \
+  --namespace everest-system --reuse-values \
+  --set dbtrail.registrationTokenSecret.name=dbtrail-registration
+```
+
+Create each Secret before the upgrade that names it: without it the plugin's
+new pod does not start. Read what each token can do, outside the plugin too,
+before you set it: it is in the plugin's README, with every setting, how a
+database is matched to a DBTrail server, and the prototype's limits.
+
+[Plugin README](https://github.com/dbtrail/dbtrail/blob/main/integrations/openeverest/README.md)
