@@ -1844,6 +1844,26 @@ Two budgets bound the tails, because they live in the router's memory:
   router logs it as "a table's tail is over its budget" with the reason. A
   source that changes more keys than that inside one refresh interval wants
   a higher value, or a shorter interval.
+  A scheduled server does not wait for its slot in that case: once a
+  minute `watch` counts the changes indexed since the server's last update,
+  and at 250,000 (half of the default) it starts the next update right
+  away. For a PostgreSQL server the number is 1,000,000, half of the least
+  its tails hold under a memory bound; on a machine of about 4 GiB or less
+  the memory bound can still freeze a tail first. The count is of every table of the server and every
+  change of a row, so the update can come before any one tail is half
+  full. It starts at most one such update per snapshot, and none within
+  five minutes of the end of the server's last update, so the server is
+  free in between for a restore or an export. It counts only for a server
+  whose newest snapshot this `watch` made itself with an update: after a
+  restart, and after a full read, the slot's update comes first. What it
+  starts is an update, and one that fails is not followed by a full read:
+  the slot decides. Where the slot would take a full read instead of an
+  update, nothing starts early. An update that is still running when its
+  slot comes takes the slot's place: the slot is recorded as skipped
+  because a job was running, and if that update then fails it is handled
+  as the slot's own would be. A server saved as Fast is not counted, and neither is
+  one whose every update is sent to S3, where an update before its slot
+  would be one more upload; with an upload interval set, it is counted.
 - `BINTRAIL_SQL_TAIL_MAX_BYTES` is the most memory every tail of one
   server together may hold, by the router's own estimate: one fifth of the
   memory the process plans with when unset (the machine's, or the share of
