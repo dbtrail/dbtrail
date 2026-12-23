@@ -43,6 +43,21 @@ func CurrentBinlogPosition(db *sql.DB) (file string, pos uint32, err error) {
 
 // CurrentBinlogPositionContext is CurrentBinlogPosition bounded by ctx.
 func CurrentBinlogPositionContext(ctx context.Context, db *sql.DB) (file string, pos uint32, err error) {
+	return currentBinlogPosition(ctx, db)
+}
+
+// CurrentBinlogPositionConn is CurrentBinlogPositionContext on one
+// connection: the position of the server a read just before it was made on.
+func CurrentBinlogPositionConn(ctx context.Context, conn *sql.Conn) (file string, pos uint32, err error) {
+	return currentBinlogPosition(ctx, conn)
+}
+
+// queryer is what scanBinlogStatus needs of a *sql.DB or a *sql.Conn.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func currentBinlogPosition(ctx context.Context, db queryer) (file string, pos uint32, err error) {
 	file, pos, err = scanBinlogStatus(ctx, db, "SHOW BINARY LOG STATUS")
 	if err == nil {
 		return file, pos, nil
@@ -67,7 +82,7 @@ func CurrentBinlogPositionContext(ctx context.Context, db *sql.DB) (file string,
 // An empty resultset (log_bin=OFF) surfaces as sql.ErrNoRows so the caller's
 // OFF-detection keeps working unchanged; statement-not-found surfaces as the
 // driver's syntax error (1064).
-func scanBinlogStatus(ctx context.Context, db *sql.DB, stmt string) (file string, pos uint32, err error) {
+func scanBinlogStatus(ctx context.Context, db queryer, stmt string) (file string, pos uint32, err error) {
 	rows, err := db.QueryContext(ctx, stmt)
 	if err != nil {
 		return "", 0, err

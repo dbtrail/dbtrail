@@ -3715,12 +3715,14 @@ func oneRun(ctx context.Context, cfg Config) error {
 
 		// Read as close to the statement as capture gets: right after the
 		// snapshot, before anything is written.
-		_, notFollowed := newResolver.Resolve(ev.Schema, ev.Table)
-		def, haveDef := definitions.readFor(ev, notFollowed == nil)
+		defs := definitions.readFor(ctx, ev, func(schema, table string) bool {
+			_, err := newResolver.Resolve(schema, table)
+			return err == nil && filters.Matches(schema, table)
+		})
 		if err := cfg.Deps.InsertSchemaChange(indexDB, ev, snapID); err != nil {
 			slog.Warn("failed to record schema change", "error", err)
-		} else if haveDef {
-			definitions.store(ev, def)
+		} else {
+			definitions.store(ev, defs)
 		}
 		// After the schema change is recorded: a warning must not delay what
 		// the copy's checks read.

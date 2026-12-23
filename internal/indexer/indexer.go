@@ -1378,21 +1378,38 @@ func capDDLQuery(s string) string {
 	return s[:cut] + event.QueryTextTruncationMarker
 }
 
-// RecordTableDefinition stores, on the schema_changes row of an ALTER TABLE
-// of schema.table at file:pos, the table's definition as capture read it and
-// the source's binlog position right after that read (#3757). Its reader
-// trusts the text for the state right after the statement only when no other
-// change of the table falls between the statement and the read position, so
-// the position is not optional: a definition without one is not stored.
-func RecordTableDefinition(db *sql.DB, ev event.Event, definition, readFile string, readPos uint64) error {
+// RecordTableDefinition stores, on the schema_changes row of schema.table
+// for the DDL ev, the table's definition as capture read it and the source's
+// binlog position right after that read (#3757). Its reader trusts the text
+// for the state right after the statement only when no other change of the
+// table falls between the statement and the read position, so the position
+// is not optional: a definition without one is not stored. A row capture
+// recorded twice (the same statement read again after a restart) gets the
+// later read on both, which is the more cautious of the two.
+//
+// No row to write on is an error: the definition would be lost unsaid.
+func RecordTableDefinition(db *sql.DB, ev event.Event, schema, table, definition, readFile string, readPos uint64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), WriteTimeout)
 	defer cancel()
-	_, err := db.ExecContext(ctx, `UPDATE schema_changes
-		SET table_definition = ?, definition_read_file = ?, definition_read_pos = ?
-		WHERE binlog_file = ? AND binlog_pos = ? AND schema_name = ? AND table_name = ? AND ddl_type = ?`,
-		definition, readFile, readPos, ev.BinlogFile, ev.EndPos, ev.Schema, ev.Table, event.DDLAlterTable)
+	where := `binlog_file = ? AND binlog_pos = ? AND schema_name = ? AND table_name = ? AND ddl_type = ?`
+	args := []any{ev.BinlogFile, ev.EndPos, schema, table, ev.DDLType}
+	res, err := db.ExecContext(ctx, `UPDATE schema_changes
+		SET table_definition = ?, definition_read_file = ?, definition_read_pos = ? WHERE `+where,
+		append([]any{definition, readFile, readPos}, args...)...)
 	if err != nil {
-		return fmt.Errorf("record the definition of %s.%s read after the ALTER TABLE at %s:%d: %w", ev.Schema, ev.Table, ev.BinlogFile, ev.EndPos, err)
+		return fmt.Errorf("record the definition of %s.%s read after the %s at %s:%d: %w", schema, table, ev.DDLType, ev.BinlogFile, ev.EndPos, err)
+	}
+	// Affected counts rows CHANGED: a row already holding these values
+	// counts zero, so zero is checked against the row's presence.
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		var one int
+		err := db.QueryRowContext(ctx, `SELECT 1 FROM schema_changes WHERE `+where+` LIMIT 1`, args...).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("record the definition of %s.%s read after the %s at %s:%d: no schema_changes row for it", schema, table, ev.DDLType, ev.BinlogFile, ev.EndPos)
+		}
+		if err != nil {
+			return fmt.Errorf("check the schema_changes row of %s.%s at %s:%d: %w", schema, table, ev.BinlogFile, ev.EndPos, err)
+		}
 	}
 	return nil
 }
