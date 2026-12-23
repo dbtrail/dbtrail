@@ -661,7 +661,12 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 
 	admin, err := s.openAdmin(ctx, db, encrypt, t.family)
 	if err != nil {
-		return fail(http.StatusBadGateway, "the plugin could not log in to the database as %s, the account OpenEverest publishes: %s", conn.Username, ownDBError(err, ctx, conn.Password))
+		where := ""
+		if normHost(db.Host, ref.namespace) != normHost(conn.Host, ref.namespace) {
+			// An address the user never saw: say where it comes from.
+			where = fmt.Sprintf(" on its primary, %s, which the plugin derives from the address OpenEverest publishes (%s)", db.Host, conn.Host)
+		}
+		return fail(http.StatusBadGateway, "the plugin could not log in to the database%s as %s, the account OpenEverest publishes: %s", where, conn.Username, ownDBError(err, ctx, conn.Password))
 	}
 	defer admin.close()
 	if want != "" {
@@ -689,10 +694,12 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 	}
 	if normHost(db.Host, ref.namespace) != normHost(conn.Host, ref.namespace) &&
 		len(s.matchInstance([]dbtrailServer{*saved}, ref, t.family, db, "").found) == 0 {
-		// Saved with the pooler's address: the role would be checked on the
-		// primary while DBTrail logs in through the pooler, which refuses it.
-		return fail(http.StatusConflict, "the DBTrail server %s records this database through %s, a connection pooler, and not from its primary %s, where the plugin creates the role and checks it, so the plugin changed nothing",
-			saved.Name, saved.SourceHost, db.Host)
+		// Saved with the published address: the role would be checked on the
+		// primary while DBTrail logs in somewhere else, maybe a pooler that
+		// refuses it.
+		return fail(http.StatusConflict, "the DBTrail server %s records this database from %s, the address OpenEverest publishes, and not from its primary, %s, "+
+			"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with %s in the DBTrail pod, then press the button again",
+			saved.Name, saved.SourceHost, db.Host, serverCommand("server edit --host "+shellWord(db.Host), saved.Name))
 	}
 	publication := saved.SourcePublication
 	if publication == "" {
@@ -732,23 +739,37 @@ func ownLoginHost(provider, family string, in *instance, ref instanceRef, conn *
 	if family != familyPostgres {
 		return conn.Host, ""
 	}
+	const why = ", so the plugin creates no login for it: it creates the role and checks it on the primary, which DBTrail records from. " + ownByHand
 	host = conn.Host
 	primary, unknown := pgPrimaryHost(provider, in, ref)
+	pooler := in.pgBouncer()
 	switch {
-	case unknown, primary == "" && in.pgBouncer() != poolerNo:
-		return "", "the plugin cannot tell this database's primary from a connection pooler, so it creates no login for it: " +
-			"it creates the role and checks it on the primary, which DBTrail records from"
+	case unknown:
+		return "", "the plugin cannot tell this database's primary from a connection pooler" + why
+	case primary == "" && pooler != poolerNo && provider == "provider-percona-postgresql":
+		return "", fmt.Sprintf("this database runs behind pgBouncer, and the name of its primary's Service, %s-primary, is longer than 63 characters "+
+			"or not a valid Service name. The plugin cannot form the primary's address from it and creates no login for it: "+
+			"it creates the role and checks it on the primary, which DBTrail records from. %s", ref.name, ownByHand)
+	case primary == "" && pooler != poolerNo:
+		return "", "this database runs behind pgBouncer, and the plugin knows the address of the primary behind it only on Percona PostgreSQL" + why
 	case primary != "":
 		host = primary
 	}
+	// The first label names the Service, whatever follows it: a host that is
+	// not <service>.<namespace>.svc is no less a pooler.
+	service, _, _ := strings.Cut(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), "."), ".")
 	if svc, err := clusterServiceHost(host, ref.namespace); err == nil {
-		if service, _, _ := strings.Cut(svc, "."); strings.HasSuffix(service, "-pgbouncer") {
-			return "", fmt.Sprintf("OpenEverest publishes the address %q for this database, which looks like a pgBouncer pooler, so the plugin creates no login for it: "+
-				"it creates the role and checks it on the primary, which DBTrail records from", conn.Host)
-		}
+		service, _, _ = strings.Cut(svc, ".")
+	}
+	if strings.HasSuffix(service, "-pgbouncer") {
+		return "", fmt.Sprintf("OpenEverest publishes the address %q for this database, which looks like a pgBouncer pooler%s", conn.Host, why)
 	}
 	return host, ""
 }
+
+// ownByHand is where a refusal of the button sends a user who wants the
+// login anyway: the README section that ends with the steps to do it by hand.
+const ownByHand = `To give DBTrail a login of its own by hand, follow "DBTrail's login on a database" in the plugin's README`
 
 // ownDBError is a database error for the tab, without the password.
 func ownDBError(err error, ctx context.Context, password string) string {
