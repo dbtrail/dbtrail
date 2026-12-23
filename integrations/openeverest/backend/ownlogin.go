@@ -218,6 +218,11 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 	if !accountName.MatchString(p.Account) || !ownerMark.MatchString(ownerOf(in.ref)) {
 		return done(ownRefused, "the plugin could not make an account name out of this instance's name")
 	}
+	if pg && in.srv.SourceDatabase != "" && f.database != in.srv.SourceDatabase {
+		// Grants and the check would land in a database DBTrail does not
+		// connect to.
+		return done(ownRefused, fmt.Sprintf("the plugin read the database %q, but DBTrail records %q on this server, so it grants nothing. Read the plan again.", f.database, in.srv.SourceDatabase))
+	}
 	if strings.TrimSpace(in.srv.SourceUser) == "" {
 		return done(ownRefused, "DBTrail's list does not say which account it connects to this database with, so the plugin cannot tell whether it would change the account in use. Upgrade DBTrail.")
 	}
@@ -647,6 +652,20 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 		defer s.turnOns.end(ref)
 	}
 
+	if t.family == familyPostgres && publishedDatabase(conn) == "" {
+		// OpenEverest publishes no database name: the one DBTrail records
+		// was chosen at Turn on and is the saved server's. The session, its
+		// reads and the new role's check go there, not to postgres.
+		servers, err := s.dbtrail.servers(ctx)
+		if err != nil {
+			return fail(http.StatusBadGateway, "%s", err.Error())
+		}
+		if saved, err := s.findSavedIn(servers, ref, t.provider, t.family, t.in, conn); err == nil && saved != nil && saved.SourceDatabase != "" {
+			c := *conn
+			c.Database = saved.SourceDatabase
+			conn = &c
+		}
+	}
 	admin, err := s.openAdmin(ctx, conn, encrypt, t.family)
 	if err != nil {
 		return fail(http.StatusBadGateway, "the plugin could not log in to the database as %s, the account OpenEverest publishes: %s", conn.Username, ownDBError(err, ctx, conn.Password))
