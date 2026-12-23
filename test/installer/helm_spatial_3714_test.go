@@ -539,7 +539,7 @@ func TestChartSpatial_theDocsCommands(t *testing.T) {
 		".github/workflows/ci.yml":                   "              - 'deploy/helm/dbtrail/templates/**'\n              - 'docs/kubernetes.md'\n",
 		"deploy/helm/dbtrail/templates/_helpers.tpl": "mkdir -p " + folder + " ||",
 		"deploy/helm/dbtrail/templates/server.yaml":  `"BINTRAIL_DUCKDB_EXTENSION_DIR" "` + folder + `"`,
-		chartSpatialFile: "'rm -rf " + folder + "/v*'",
+		chartSpatialFile:                             "'rm -rf " + folder + "/v*'",
 	} {
 		if !strings.Contains(read(p), want) {
 			t.Errorf("%s does not have %s", p, want)
