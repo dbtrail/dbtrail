@@ -49,10 +49,13 @@ func expectSnapshotLoad(mock sqlmock.Sqlmock, id int, tables ...string) {
 // every other rule (#3757), on an index with no schema snapshot to read
 // foreign keys from: it answers nothing beyond the footer.
 func expectNoCascadeRecord(mock sqlmock.Sqlmock) {
-	mock.ExpectQuery(cascadeNewestRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "id"}))
+	mock.ExpectQuery(cascadeLatestRE).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(nil))
 }
 
-const cascadeNewestRE = `SELECT schema_name, MAX\(snapshot_id\) FROM schema_snapshots GROUP BY schema_name, table_name`
+const (
+	cascadeLatestRE = `SELECT MAX\(snapshot_id\) FROM schema_snapshots`
+	cascadeNewestRE = `SELECT schema_name, MAX\(snapshot_id\) FROM schema_snapshots GROUP BY schema_name`
+)
 
 // A read of capture's foreign keys that fails is an error, never "no
 // cascade" (#3757): Start gives no tail, Broken fails the whole check, and
@@ -63,12 +66,14 @@ func TestIndexTailSource_cascadeReadFails_3757(t *testing.T) {
 	tb := table("sbtest", "sbtest1")
 	expectLatest(mock, 12)
 	expectSnapshotLoad(mock, 12, "sbtest.sbtest1")
+	mock.ExpectQuery(cascadeLatestRE).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(12))
 	mock.ExpectQuery(cascadeNewestRE).WillReturnError(errors.New("connection reset"))
 	if tail, why, err := x.Start(ctx, tb); err == nil || why != "" || tail != nil {
 		t.Fatalf("Start with the record unreadable = %v, %q, %v; want an error and no tail", tail, why, err)
 	}
 	// Read again, not remembered: this time it names the table.
 	expectLatest(mock, 12)
+	mock.ExpectQuery(cascadeLatestRE).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(12))
 	mock.ExpectQuery(cascadeNewestRE).WillReturnRows(sqlmock.NewRows([]string{"schema_name", "id"}).AddRow("sbtest", 12))
 	mock.ExpectQuery(`FROM fk_constraints`).WithArgs(int64(12)).WillReturnRows(sqlmock.NewRows(
 		[]string{"snapshot_id", "schema_name", "table_name", "column_name", "referenced_schema_name", "referenced_table_name", "delete_rule", "update_rule"}).

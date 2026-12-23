@@ -4,9 +4,9 @@ package console
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -139,6 +139,21 @@ func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T
 		testutil.MustExec(t, r.db, "ALTER TABLE fk_constraints DROP COLUMN delete_rule, DROP COLUMN update_rule")
 		r.wantUnchanged(tb)
 	})
+	t.Run("a snapshot that commits after a higher id is read within the memo's lifetime", func(t *testing.T) {
+		// Ids can commit out of order: 3 (another schema) first, then 2,
+		// which read shop after the key was added.
+		r := newUnchangedRig(t)
+		now := time.Now()
+		r.s.copyCascades.now = func() time.Time { return now }
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "")
+		snapshotFK(t, r, 3, "other", "x", "")
+		r.wantUnchanged(tb)
+		snapshotFK(t, r, 2, "shop", tb.Table, "CASCADE")
+		r.wantUnchanged(tb) // remembered under 3: the newest id did not move
+		now = now.Add(cascadeMemoTTL)
+		r.wantNot(cascadeWords, tb)
+	})
 	t.Run("a newer snapshot after the remembered one is read again", func(t *testing.T) {
 		r := newUnchangedRig(t)
 		tb := r.table(nil)
@@ -178,9 +193,7 @@ func TestIntegrationTailSource_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
 	}
 }
 
-// The reader itself: its schemas filter and its "cannot say", and that its
-// first read is one probe per table of the index, not a scan of every
-// snapshot row.
+// The reader itself: its schemas filter and its "cannot say".
 func TestIntegrationNewestCascadeEdges_3757(t *testing.T) {
 	ctx := context.Background()
 	r := newUnchangedRig(t)
@@ -195,21 +208,5 @@ func TestIntegrationNewestCascadeEdges_3757(t *testing.T) {
 	}
 	if edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, []string{"absent"}); err != nil || known || len(edges) != 0 {
 		t.Fatalf("a schema no snapshot holds = %+v, %v, %v; want unknown", edges, known, err)
-	}
-	// A table of the size it reaches: 300 snapshots of 100 columns. On a
-	// handful of rows the optimizer scans whatever index is smaller.
-	testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
-		WITH d(x) AS (SELECT 0 UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
-			UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9),
-		n(i) AS (SELECT a.x + 10*b.x + 100*c.x + 1000*e.x + 10000*f.x FROM d a, d b, d c, d e, d f WHERE f.x < 3)
-		SELECT 10 + i DIV 100, UTC_TIMESTAMP(), 'big', CONCAT('t', i MOD 10), CONCAT('c', i MOD 100), i MOD 100, '', 'int', 'YES' FROM n`)
-	testutil.MustExec(t, r.db, "ANALYZE TABLE schema_snapshots")
-	var id, selType, table, partitions, typ, keys, key, keyLen, ref, rowsN, filtered, extra sql.NullString
-	if err := r.db.QueryRow("EXPLAIN SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name, table_name").
-		Scan(&id, &selType, &table, &partitions, &typ, &keys, &key, &keyLen, &ref, &rowsN, &filtered, &extra); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(extra.String, "Using index for group-by") {
-		t.Errorf("first read's plan: key %q, extra %q; want a loose index scan (Using index for group-by)", key.String, extra.String)
 	}
 }

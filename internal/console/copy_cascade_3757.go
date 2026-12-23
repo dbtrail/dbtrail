@@ -3,8 +3,13 @@ package console
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
 )
@@ -34,22 +39,76 @@ func (c cascadingChildren) has(schema, table string) bool {
 	return c[cascadeChildKey(schema, table)]
 }
 
-// cascadeChildrenOf reads the cascading children of the index at db, at
-// every ask: two index probes (metadata.NewestCascadeEdges). Not
-// remembered, because snapshot ids can commit out of order, and an answer
-// remembered under the newest id would stay wrong after an older id
-// committed. An index that cannot say (no snapshot, no table, rule columns
-// older than cascade recovery) gives nil: the footer check alone, as before
-// #3757. A key whose rules an older build left empty does not match.
-func cascadeChildrenOf(ctx context.Context, db *sql.DB) (cascadingChildren, error) {
+// cascadeMemo keeps, per index, the set read under its newest snapshot id,
+// for at most cascadeMemoTTL: the read scans schema_snapshots, and fresh mode
+// asks it for every statement. Read again when the newest id moves, and at the
+// latest after cascadeMemoTTL, because snapshot ids can commit out of order:
+// an id below the remembered newest that commits later moves nothing the key
+// sees, and would otherwise stay unread until the next snapshot.
+type cascadeMemo struct {
+	mu   sync.Mutex
+	byDB map[*sql.DB]cascadeSeen
+	now  func() time.Time // nil: time.Now
+}
+
+type cascadeSeen struct {
+	snapshotID int64
+	at         time.Time
+	children   cascadingChildren
+}
+
+const (
+	cascadeMemoTTL = 30 * time.Second
+	// cascadeMemoMax bounds the memo: one entry per index this daemon reads.
+	cascadeMemoMax = 64
+)
+
+// children reads the cascading children of the index at db
+// (metadata.NewestCascadeEdges). An index that cannot say (no snapshot, no
+// table, rule columns older than cascade recovery) gives nil: the footer
+// check alone, as before #3757. A key whose rules an older build left empty
+// does not match. An error is not remembered.
+func (m *cascadeMemo) children(ctx context.Context, db *sql.DB) (cascadingChildren, error) {
+	var id sql.NullInt64
+	err := db.QueryRowContext(ctx, `SELECT MAX(snapshot_id) FROM schema_snapshots`).Scan(&id)
+	var me *mysql.MySQLError
+	if errors.As(err, &me) && me.Number == 1146 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the newest schema snapshot: %w", err)
+	}
+	if !id.Valid {
+		return nil, nil
+	}
+	clock := m.now
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock()
+	m.mu.Lock()
+	seen, ok := m.byDB[db]
+	m.mu.Unlock()
+	if ok && seen.snapshotID == id.Int64 && now.Sub(seen.at) < cascadeMemoTTL {
+		return seen.children, nil
+	}
 	edges, known, err := metadata.NewestCascadeEdges(ctx, db, nil)
-	if err != nil || !known {
+	if err != nil {
 		return nil, err
 	}
-	out := cascadingChildren{}
-	for _, e := range edges {
-		out[cascadeChildKey(e.Schema, e.Table)] = true
+	var out cascadingChildren
+	if known {
+		out = cascadingChildren{}
+		for _, e := range edges {
+			out[cascadeChildKey(e.Schema, e.Table)] = true
+		}
 	}
+	m.mu.Lock()
+	if m.byDB == nil || len(m.byDB) >= cascadeMemoMax {
+		m.byDB = map[*sql.DB]cascadeSeen{}
+	}
+	m.byDB[db] = cascadeSeen{snapshotID: id.Int64, at: now, children: out}
+	m.mu.Unlock()
 	return out, nil
 }
 

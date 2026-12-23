@@ -32,11 +32,11 @@ import (
 // caller then knows what it knew before this record existed, and nothing
 // more. Any other failure is an error.
 func NewestCascadeEdges(ctx context.Context, db *sql.DB, schemas []string) (edges []FKCascadeEdge, known bool, err error) {
-	// Grouped by table, not by schema: MAX of the column right after the
-	// grouped ones in idx_table_snapshot (schema_name, table_name,
-	// snapshot_id) is one index probe per table, where a GROUP BY schema_name
-	// alone reads every row of a table that grows with every DDL snapshot.
-	rows, err := db.QueryContext(ctx, `SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name, table_name`)
+	// This reads every row of schema_snapshots (one per column per snapshot,
+	// never pruned): MySQL 8.0 did not take a loose index scan for it on
+	// 30,000 rows. Callers bound how often they ask: capture once per DDL,
+	// next to a snapshot that costs more; the console remembers the answer.
+	rows, err := db.QueryContext(ctx, `SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name`)
 	if indexCannotSay(err) {
 		return nil, false, nil
 	}

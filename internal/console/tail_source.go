@@ -182,7 +182,7 @@ func (x *indexTailSource) Start(ctx context.Context, t views.BaselineTable) (tai
 	}
 	// A cascading key the footer may not hold (#3757): capture's record of
 	// the source's foreign keys. Last, once every other rule passed.
-	cascades, err := cascadeChildrenOf(ctx, x.b.db)
+	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
 	if err != nil {
 		return nil, "", err
 	}
@@ -576,7 +576,7 @@ func (x *indexTailSource) Broken(ctx context.Context, tables []views.BaselineTab
 	// The check Start makes (#3757), again here: a schema change since the
 	// cut already breaks a tail below, and this one holds should a key appear
 	// without one the cut can see.
-	cascades, err := cascadeChildrenOf(ctx, x.b.db)
+	cascades, err := x.s.copyCascades.children(ctx, x.b.db)
 	if err != nil {
 		return nil, err
 	}
