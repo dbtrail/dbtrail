@@ -16,9 +16,12 @@ import (
 func itOffer(t *testing.T, conn *connection, family string) (offered, leftOut []string) {
 	t.Helper()
 	s := &server{listDatabases: listDatabases, skipCAVerify: true}
-	offered, leftOut, refusal := s.databaseOffer(itContext(t), family, conn)
+	offered, out, refusal, _ := s.databaseOffer(itContext(t), family, conn)
 	if refusal != "" {
 		t.Fatalf("refused: %s", refusal)
+	}
+	for _, d := range out {
+		leftOut = append(leftOut, d.Name)
 	}
 	return offered, leftOut
 }

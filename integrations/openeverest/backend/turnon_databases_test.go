@@ -42,17 +42,73 @@ func offeredNames(v turnOnView) []string {
 	return out
 }
 
-// A name DBTrail's comma-separated list can hold as it is, and one it
-// cannot.
-func TestListableDatabase(t *testing.T) {
-	for _, name := range []string{"shop", "Shop", "my shop", "we`ird", "o'brien", `dq"x`, "a_b%", "caf\u00e9", strings.Repeat("a", 64), "-x"} {
-		if !listableDatabase(name) {
-			t.Errorf("%q left out", name)
+// Why a name DBTrail's comma-separated list cannot hold as it is, per
+// family: MySQL and MariaDB count 64 characters, PostgreSQL 63 bytes.
+func TestUnlistedReason(t *testing.T) {
+	e64 := strings.Repeat("\u00e9", 64) // 64 characters, 128 bytes
+	for _, c := range []struct{ family, name, want string }{
+		{familyMySQL, "shop", ""}, {familyMySQL, "Shop", ""}, {familyMySQL, "my shop", ""}, {familyMySQL, "we`ird", ""},
+		{familyMySQL, "o'brien", ""}, {familyMySQL, `dq"x`, ""}, {familyMySQL, "a_b%", ""}, {familyMySQL, "-x", ""},
+		{familyMySQL, strings.Repeat("a", 64), ""}, {familyMySQL, e64, ""},
+		{familyMySQL, strings.Repeat("a", 65), unlistedTooLong}, {familyMySQL, e64 + "a", unlistedTooLong},
+		{familyPostgres, strings.Repeat("a", 63), ""}, {familyPostgres, strings.Repeat("a", 64), unlistedTooLong},
+		{familyPostgres, strings.Repeat("\u00e9", 31), ""}, {familyPostgres, strings.Repeat("\u00e9", 32), unlistedTooLong},
+		{familyMySQL, "", unlistedEmpty}, {familyMySQL, " ", unlistedEdgeSpace}, {familyMySQL, " shop", unlistedEdgeSpace},
+		{familyPostgres, "shop ", unlistedEdgeSpace}, {familyMySQL, "a,b", unlistedComma}, {familyPostgres, "a,b", unlistedComma},
+		{familyMySQL, "a\nb", unlistedLineBreak}, {familyMySQL, "a\rb", unlistedLineBreak}, {familyMySQL, "shop\n", unlistedLineBreak},
+		{familyMySQL, "a\tb", unlistedControl}, {familyMySQL, "shop\t", unlistedControl}, {familyMySQL, "a\x00b", unlistedControl},
+		{familyMySQL, "a\x7fb", unlistedControl}, {familyPostgres, "caf\xe9", unlistedNotUTF8}, {familyMySQL, "\xff", unlistedNotUTF8},
+	} {
+		if got := unlistedReason(c.family, c.name); got != c.want {
+			t.Errorf("%s %q: %q, want %q", c.family, c.name, got, c.want)
 		}
 	}
-	for _, name := range []string{"", " ", " shop", "shop ", "a,b", "a\nb", "a\rb", "a\tb", "a\x00b", "a\x7fb", strings.Repeat("a", 65)} {
-		if listableDatabase(name) {
-			t.Errorf("%q offered", name)
+}
+
+// leftOutNames is LeftOut as name:reason, for comparing.
+func leftOutNames(v turnOnView) string {
+	var out []string
+	for _, d := range v.LeftOut {
+		out = append(out, d.Name+":"+d.Reason)
+	}
+	return strings.Join(out, "|")
+}
+
+// The filters of what listDatabases reads, without a server: the system
+// schemas in any case, and templates, closed databases and those the
+// account may not connect to.
+func TestListFilters(t *testing.T) {
+	if got := mysqlUserSchemas([]string{"mysql", "SYS", "Information_Schema", "performance_schema", "shop", "mysql2", "Sys_x"}); strings.Join(got, "|") != "shop|mysql2|Sys_x" {
+		t.Errorf("mysql: %q", got)
+	}
+	got := pgListable([]pgCatalogDatabase{
+		{"app", false, true, true}, {"template1", true, true, true}, {"closed", false, false, true}, {"noconnect", false, true, false}, {"postgres", false, true, true},
+	})
+	if strings.Join(got, "|") != "app|postgres" {
+		t.Errorf("postgres: %q", got)
+	}
+}
+
+// consoleSplitSchemas is a copy of splitSchemas in
+// internal/console/baseline_trigger.go, how DBTrail reads a server's list.
+// A copy: this module does not import the core.
+func consoleSplitSchemas(s string) []string {
+	var out []string
+	for part := range strings.SplitSeq(s, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Every name the tab offers is read whole by DBTrail's rule, and every name
+// left out for a comma or an edge space would not be.
+func TestOfferedNamesSurviveTheList(t *testing.T) {
+	for _, name := range []string{"shop", "my shop", "we`ird_%", "o'brien", "a,b", " lead", "tail ", "a, b"} {
+		whole := slices.Equal(consoleSplitSchemas(name), []string{name})
+		if offered := unlistedReason(familyMySQL, name) == ""; offered != whole {
+			t.Errorf("%q: offered %t, DBTrail reads %q", name, offered, consoleSplitSchemas(name))
 		}
 	}
 }
@@ -78,6 +134,7 @@ func TestChosenDatabases(t *testing.T) {
 		{"two not there", familyMySQL, []string{"gone", "SHOP", "gone"}, "", 409, `the databases "gone", "SHOP" are not ones`},
 		{"an empty name", familyMySQL, []string{""}, "", 409, `the database "" is not one`},
 		{"a name with spaces around", familyMySQL, []string{" app"}, "", 409, `" app"`},
+		{"many not there", familyMySQL, []string{"g1", "g2", "g3", "g4", "g5", "g6", "g7"}, "", 409, `the databases "g1", "g2", "g3", "g4", "g5" and 2 more are not ones`},
 		{"postgres one", familyPostgres, []string{"app"}, "app", 0, ""},
 		{"postgres twice counts once", familyPostgres, []string{"app", "app"}, "app", 0, ""},
 		{"postgres none", familyPostgres, nil, "", 400, "the one database"},
@@ -100,7 +157,7 @@ func TestStatusTurnOnMySQLDatabases(t *testing.T) {
 	reads := withDatabases(h, "app", "Shop", "a,b", " lead", "shop", "shop")
 	_, st, body := h.status(t, instanceQuery, "tok")
 	v := st.TurnOn
-	if strings.Join(offeredNames(v), "|") != "app|Shop|shop" || strings.Join(v.LeftOut, "|") != "a,b| lead" || v.Refusal != "" || v.Account != "root" {
+	if strings.Join(offeredNames(v), "|") != "app|Shop|shop" || leftOutNames(v) != "a,b:comma| lead:edge_space" || v.Refusal != "" || v.Account != "root" {
 		t.Fatalf("%+v", v)
 	}
 	for _, d := range v.Databases {
@@ -116,6 +173,17 @@ func TestStatusTurnOnMySQLDatabases(t *testing.T) {
 	n := reads.Load()
 	if _, st, _ = h.status(t, instanceQuery, "tok"); st.TurnOn.Databases != nil || reads.Load() != n {
 		t.Errorf("registered: %+v, %d reads", st.TurnOn, reads.Load()-n)
+	}
+	// It saves no list: every database. With a list: the list, and the
+	// command that saves it with one more.
+	if sv := st.DBTrail.Server; sv == nil || !sv.RecordsEvery || sv.Schemas != nil || sv.SchemasCommand != "" {
+		t.Errorf("no list: %+v", sv)
+	}
+	c.servers[0]["schemas"] = "app, my shop"
+	if _, st, _ = h.status(t, instanceQuery, "tok"); st.DBTrail.Server == nil || st.DBTrail.Server.RecordsEvery ||
+		strings.Join(st.DBTrail.Server.Schemas, "|") != "app|my shop" ||
+		st.DBTrail.Server.SchemasCommand != "dbtrail server edit --schemas='app,my shop,<database>' db.ns" {
+		t.Errorf("list: %+v", st.DBTrail.Server)
 	}
 	// Not allowed: nothing is read from the database for the button.
 	c.servers = nil
@@ -137,23 +205,34 @@ func TestTurnOnNoDatabaseToOffer(t *testing.T) {
 		says, not      string
 	}{
 		{"mysql, only system schemas", "percona-xtradb-cluster", nil, nil, "no database of its own yet", ""},
-		{"mysql, only names the list cannot hold", "percona-xtradb-cluster", []string{"a,b"}, nil, "no database of its own yet", ""},
+		{"mysql, only names the list cannot hold", "percona-xtradb-cluster", []string{"a,b", "x\ty"}, nil, "none of the databases of this instance has a name", "no database of its own"},
+		{"postgres, only names the list cannot hold", "provider-percona-postgresql", []string{"a,b"}, nil, "none of the databases of this instance has a name", "MySQL"},
+		{"mysql, no CA under verify", "percona-xtradb-cluster", nil, errNoCA, "so the plugin does not read its databases", "settings were not read"},
+		{"postgres, md5 under encrypt", "provider-percona-postgresql", nil, errors.New("server requested md5 authentication"), "move the role to SCRAM", "MySQL"},
+		{"postgres, channel binding under encrypt", "provider-percona-postgresql", nil, errors.New("channel binding required"), "does not offer SCRAM with channel binding", "MySQL"},
 		{"mysql, unreadable", "percona-xtradb-cluster", nil, errors.New("dial tcp: secret-pw refused"), "could not read which databases", "secret-pw"},
 		{"mysql, CA does not verify", "percona-xtradb-cluster", nil, certErr, "databaseTLS: encrypt", ""},
 		{"mariadb, unreadable", "mariadb", nil, errors.New("boom"), "could not read which databases", ""},
 		{"postgres, none", "provider-percona-postgresql", nil, nil, "may connect to no database here", "MySQL"},
 		{"postgres, unreadable", "provider-percona-postgresql", nil, errors.New("password authentication failed for pg-secret-pw"), "could not read which databases", "pg-secret-pw"},
-		{"postgres, timeout", "provider-percona-postgresql", nil, context.DeadlineExceeded, "did not answer within", "MySQL"},
+		{"postgres, timeout", "provider-percona-postgresql", nil, context.DeadlineExceeded, "the time the plugin gives it to list its databases", "MySQL"},
 	} {
 		h, c := turnOnHarness(t, tc.provider)
 		if providerFamily(tc.provider) == familyPostgres {
 			delete(h.ev.conn, "database")
 		}
 		h.srv.listDatabases = func(context.Context, *connection, bool, string) ([]string, error) { return tc.list, tc.err }
+		h.srv.skipCAVerify = strings.Contains(tc.name, "under encrypt")
 		_, st, sbody := h.status(t, instanceQuery, "tok")
 		code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		if code != http.StatusUnprocessableEntity || !strings.Contains(body, tc.says) || st.TurnOn.Refusal != errorOf(t, body) || st.TurnOn.Databases != nil {
 			t.Errorf("%s: status %+v, click %d %s", tc.name, st.TurnOn, code, body)
+		}
+		if tc.err != nil && !strings.Contains(body, "Or add it in the DBTrail pod with dbtrail server add") {
+			t.Errorf("%s: no other way in: %s", tc.name, body)
+		}
+		if len(st.TurnOn.LeftOut) != len(tc.list) {
+			t.Errorf("%s: left out %+v", tc.name, st.TurnOn.LeftOut)
 		}
 		if tc.not != "" && (strings.Contains(body, tc.not) || strings.Contains(sbody, tc.not)) {
 			t.Errorf("%s: %q in %s", tc.name, tc.not, body)
@@ -210,13 +289,16 @@ func TestTurnOnMySQLDatabases(t *testing.T) {
 		t.Errorf("schemas %q", got)
 	}
 	// Pressed again: found, nothing read from the database or added.
-	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pick("other")); code != 200 || !resp.AlreadyOn || reads.Load() != 1 {
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pick("other")); code != 200 || !resp.AlreadyOn || !resp.ChoiceUnused || reads.Load() != 1 {
 		t.Errorf("again: %d %s", code, body)
 	}
-	// What DBTrail saves is what the own-login button reads.
-	schemas, bad := recordedSchemas(fmt.Sprint(c.bodies[0]["schemas"]))
-	if bad != "" || strings.Join(schemas, "|") != "app|shop|we`ird_%" {
-		t.Errorf("read back %q %q", schemas, bad)
+	// The list the click sends, read by DBTrail's rule (a copy of
+	// splitSchemas, consoleSplitSchemas) and by the own-login button's
+	// (recordedSchemas): both read the same names.
+	sent := fmt.Sprint(c.bodies[0]["schemas"])
+	schemas, bad := recordedSchemas(sent)
+	if bad != "" || strings.Join(schemas, "|") != "app|shop|we`ird_%" || strings.Join(consoleSplitSchemas(sent), "|") != "app|shop|we`ird_%" {
+		t.Errorf("read back %q %q %q", schemas, bad, consoleSplitSchemas(sent))
 	}
 }
 
@@ -241,7 +323,7 @@ func TestTurnOnPostgresChooseDatabase(t *testing.T) {
 	_, st, body := h.status(t, instanceQuery, "tok")
 	v := st.TurnOn
 	if v.Refusal != "" || v.Account != "postgres" || v.Slot != "" || v.Publication != "bintrail_pub" ||
-		fmt.Sprint(v.Databases) != "[{app bintrail_app} {My-Shop bintrail_my_shop} {postgres bintrail_postgres}]" || strings.Join(v.LeftOut, "|") != "two\nlines" {
+		fmt.Sprint(v.Databases) != "[{app bintrail_app} {My-Shop bintrail_my_shop} {postgres bintrail_postgres}]" || leftOutNames(v) != "two\nlines:line_break" {
 		t.Fatalf("%+v", v)
 	}
 	if strings.Contains(body, "MySQL") || strings.Contains(body, "pg-secret-pw") {

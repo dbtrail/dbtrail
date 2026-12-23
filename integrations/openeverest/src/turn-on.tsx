@@ -29,6 +29,7 @@ import {
   turnOnRefusedText,
   TurnOnResponse,
   turnOnResultText,
+  turnOnSent,
 } from './api';
 import { CopyBox } from './history-view';
 
@@ -181,10 +182,18 @@ export const TurnOn = ({ status, click, reading }: Props) => {
       </Typography>
     );
   } else if (offer === 'refused') {
+    const leftOut = status.turn_on?.databases_left_out ?? [];
     action = (
-      <Typography variant="body2" color="text.secondary">
-        {turnOnRefusedText(status.turn_on?.refusal ?? '')}
-      </Typography>
+      <Stack spacing={1}>
+        <Typography variant="body2" color="text.secondary">
+          {turnOnRefusedText(status.turn_on?.refusal ?? '')}
+        </Typography>
+        {leftOut.length ? (
+          <Typography variant="body2" color="text.secondary" sx={pre}>
+            {turnOnLeftOutText(leftOut, status.family)}
+          </Typography>
+        ) : null}
+      </Stack>
     );
   } else if (running) {
     action = (
@@ -198,17 +207,20 @@ export const TurnOn = ({ status, click, reading }: Props) => {
     // started with its own.
     const databases = offer === 'add' ? (status.turn_on?.databases ?? []) : [];
     const leftOut = offer === 'add' ? (status.turn_on?.databases_left_out ?? []) : [];
+    // The status is read again while the dialog is open: only what is
+    // offered now is shown as chosen, sent and confirmed.
+    const sent = databases.length ? turnOnSent(status, chosen) : [];
     action = confirming ? (
       <Stack spacing={1} alignItems="flex-start" role="group" aria-label="Turn on DBTrail">
-        {turnOnConfirmText(status, offer, chosen).map((line) => (
+        {turnOnConfirmText(status, offer, sent).map((line) => (
           <Typography variant="body2" key={line}>
             {line}
           </Typography>
         ))}
-        {databases.length ? <DatabasePicker family={status.family} databases={databases} chosen={chosen} onChange={setChosen} /> : null}
+        {databases.length ? <DatabasePicker family={status.family} databases={databases} chosen={sent} onChange={setChosen} /> : null}
         {leftOut.length ? (
           <Typography variant="body2" color="text.secondary" sx={pre}>
-            {turnOnLeftOutText(leftOut)}
+            {turnOnLeftOutText(leftOut, status.family)}
           </Typography>
         ) : null}
         <Stack direction="row" spacing={1}>
@@ -216,9 +228,9 @@ export const TurnOn = ({ status, click, reading }: Props) => {
             'Confirm and turn on',
             () => {
               setConfirming(false);
-              click.mutate(databases.length ? chosen : []);
+              click.mutate(sent);
             },
-            databases.length > 0 && chosen.length === 0
+            databases.length > 0 && sent.length === 0
           )}
           <Button size="small" onClick={() => setConfirming(false)}>
             Cancel

@@ -50,6 +50,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -182,7 +183,7 @@ func recordedSchemas(list string) (schemas []string, bad string) {
 			continue
 		case strings.EqualFold(name, "information_schema"), strings.EqualFold(name, "performance_schema"):
 			continue
-		case len(name) > 64 || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }):
+		case utf8.RuneCountInString(name) > 64 || !utf8.ValidString(name) || strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }):
 			return nil, name
 		}
 		schemas = append(schemas, name)

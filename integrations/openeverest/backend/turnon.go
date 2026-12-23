@@ -85,10 +85,11 @@ type turnOnView struct {
 	// on MySQL and MariaDB the ones the click names in DBTrail's list, on
 	// PostgreSQL, when OpenEverest publishes no database name, the ones to
 	// choose one from. LeftOut are databases of the instance whose names
-	// DBTrail's list cannot hold. Both are read only for a database DBTrail
-	// does not have yet.
+	// DBTrail's list cannot hold, each with why, sent with a Refusal too when
+	// they are all the instance has. Both are read only for a database
+	// DBTrail does not have yet.
 	Databases []offeredDatabase `json:"databases,omitempty"`
-	LeftOut   []string          `json:"databases_left_out,omitempty"`
+	LeftOut   []leftOutDatabase `json:"databases_left_out,omitempty"`
 }
 
 // offeredDatabase is one database the tab offers, and on PostgreSQL the
@@ -97,6 +98,25 @@ type offeredDatabase struct {
 	Name string `json:"name"`
 	Slot string `json:"slot,omitempty"`
 }
+
+// leftOutDatabase is a database the tab does not offer, and why: one of the
+// unlisted* words. A name that is not valid UTF-8 reaches the tab with
+// U+FFFD in place of its bad bytes.
+type leftOutDatabase struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// Why a name is left out (unlistedReason).
+const (
+	unlistedNotUTF8   = "not_utf8"
+	unlistedEmpty     = "empty"
+	unlistedLineBreak = "line_break"
+	unlistedComma     = "comma"
+	unlistedControl   = "control"
+	unlistedEdgeSpace = "edge_space"
+	unlistedTooLong   = "too_long"
+)
 
 // turnOnState is the button's part of the status answer. conn is nil when
 // the user may not read the connection details, or they could not be read.
@@ -117,9 +137,12 @@ func (s *server) turnOnState(ctx context.Context, token string, ref instanceRef,
 		return v
 	}
 	if !registered {
-		offered, leftOut, refusal := s.databaseOffer(ctx, family, conn)
+		offered, leftOut, refusal, unread := s.databaseOffer(ctx, family, conn)
+		if unread != nil {
+			log.Printf("databases of %s/%s/%s: %s", ref.k8sCluster, ref.namespace, ref.name, redact(unread, conn.Password))
+		}
 		if refusal != "" {
-			v.Refusal = refusal
+			v.Refusal, v.LeftOut = refusal, leftOut
 			return v
 		}
 		for _, name := range offered {
@@ -136,14 +159,32 @@ func (s *server) turnOnState(ctx context.Context, token string, ref instanceRef,
 	return v
 }
 
-// listableDatabase: DBTrail's list of databases, comma-separated and
+// unlistedReason says why DBTrail's list of databases, comma-separated and
 // trimmed on both sides (splitSchemas in internal/console, recordedSchemas
-// here), can hold the name as it is. On PostgreSQL the name is one value,
-// and a line break or a space at either end is left out the same way, so
-// the two families offer by one rule.
-func listableDatabase(name string) bool {
-	return name != "" && name == strings.TrimSpace(name) && len(name) <= 64 &&
-		!strings.ContainsFunc(name, func(r rune) bool { return r == ',' || r < ' ' || r == 0x7f })
+// here), cannot hold the name as it is: one of the unlisted* words, "" when
+// it can. On PostgreSQL the name is one value, and is left out by the same
+// rule, so the two families offer alike. A name that is not valid UTF-8
+// (a SQL_ASCII PostgreSQL database can have one) comes back from the
+// browser changed and could never match. MySQL and MariaDB names are at most
+// 64 characters, PostgreSQL's 63 bytes.
+func unlistedReason(family, name string) string {
+	switch {
+	case !utf8.ValidString(name):
+		return unlistedNotUTF8
+	case name == "":
+		return unlistedEmpty
+	case strings.ContainsAny(name, "\n\r"):
+		return unlistedLineBreak
+	case strings.Contains(name, ","):
+		return unlistedComma
+	case strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }):
+		return unlistedControl
+	case name != strings.TrimSpace(name):
+		return unlistedEdgeSpace
+	case family == familyPostgres && len(name) > 63, family != familyPostgres && utf8.RuneCountInString(name) > 64:
+		return unlistedTooLong
+	}
+	return ""
 }
 
 // databaseOffer is which databases the button offers for an instance DBTrail
@@ -152,44 +193,82 @@ func listableDatabase(name string) bool {
 // OpenEverest publishes a database name: that one is recorded. Else a list
 // that cannot be read, or that has nothing to offer, is a refusal: on MySQL
 // and MariaDB a server added with no list records every database, and
-// DBTrail's own login could then not be created from the tab.
-func (s *server) databaseOffer(ctx context.Context, family string, conn *connection) (offered, leftOut []string, refusal string) {
+// DBTrail's own login could then not be created from the tab. unread is why
+// the list could not be read, for the log; refusal already says it.
+func (s *server) databaseOffer(ctx context.Context, family string, conn *connection) (offered []string, leftOut []leftOutDatabase, refusal string, unread error) {
 	if family == familyPostgres && publishedDatabase(conn) != "" {
-		return nil, nil, ""
+		return nil, nil, "", nil
 	}
 	have, err := s.listDatabases(ctx, conn, s.skipCAVerify, family)
 	if err != nil {
-		return nil, nil, "the plugin could not read which databases this instance has, which it needs to offer them here: " + databasesUnread(ctx, err, !s.skipCAVerify, conn.Password)
+		return nil, nil, "the plugin could not read which databases this instance has, which it needs to offer them here: " +
+			databasesUnread(ctx, err, !s.skipCAVerify, conn.Password, family), err
 	}
 	for _, name := range have {
-		switch {
-		case !listableDatabase(name):
-			leftOut = append(leftOut, name)
-		case !slices.Contains(offered, name):
+		if why := unlistedReason(family, name); why != "" {
+			leftOut = append(leftOut, leftOutDatabase{Name: name, Reason: why})
+		} else if !slices.Contains(offered, name) {
 			offered = append(offered, name)
 		}
 	}
-	if len(offered) > 0 {
-		return offered, leftOut, ""
+	switch {
+	case len(offered) > 0:
+		return offered, leftOut, "", nil
+	case len(leftOut) > 0:
+		return nil, leftOut, "none of the databases of this instance has a name DBTrail's list of databases can hold as it is, so none is offered. " +
+			"Rename one, or add it in the DBTrail pod with dbtrail server add" + addDatabaseFlag(family), nil
+	case family == familyPostgres:
+		return nil, nil, "OpenEverest publishes no database name for this instance, and DBTrail records one PostgreSQL database per server, " +
+			"but the account OpenEverest publishes may connect to no database here that the plugin can offer. Add it with dbtrail server add -d <database>", nil
 	}
+	return nil, nil, "this instance has no database of its own yet (the system schemas are not recorded). Create one, and the tab offers it", nil
+}
+
+// addDatabaseFlag is what dbtrail server add needs to name the database, on
+// PostgreSQL.
+func addDatabaseFlag(family string) string {
 	if family == familyPostgres {
-		return nil, leftOut, "OpenEverest publishes no database name for this instance, and DBTrail records one PostgreSQL database per server, " +
-			"but the account OpenEverest publishes may connect to no database here that the plugin can offer. Add it with dbtrail server add -d <database>"
+		return " -d <database>"
 	}
-	return nil, leftOut, "this instance has no database of its own yet (the system schemas are not recorded). Create one, and the tab offers it"
+	return ""
 }
 
 // databasesUnread is why the list of databases could not be read, without
-// the password.
-func databasesUnread(ctx context.Context, err error, verifying bool, password string) string {
+// the password, and the other way to add the database.
+func databasesUnread(ctx context.Context, err error, verifying bool, password, family string) string {
+	var why string
 	switch {
-	case ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded):
-		return fmt.Sprintf("the database did not answer within %s", probeTimeout)
+	case ctx.Err() != nil:
+		why = errPluginTimeout.Error() + " (it was reading the list of databases)"
+	case errors.Is(err, context.DeadlineExceeded):
+		why = fmt.Sprintf("the database did not answer within %s, the time the plugin gives it to list its databases", probeTimeout)
+	case errors.Is(err, errNoCA), errors.Is(err, errBadCA):
+		why = strings.Replace(err.Error(), "so its settings were not read", "so the plugin does not read its databases", 1)
 	case verifying && certFailure(err):
-		return "the CA certificate OpenEverest publishes does not verify the certificate its server presents. " +
+		why = "the CA certificate OpenEverest publishes does not verify the certificate its server presents. " +
 			"Set databaseTLS: encrypt in the plugin's values to read it over TLS without checking the server's identity"
+	default:
+		why = strings.TrimSuffix(authRemedy(err, verifying), ".")
+		if why == "" {
+			why = redact(err, password)
+		}
 	}
-	return redact(err, password)
+	return why + ". Or add it in the DBTrail pod with dbtrail server add" + addDatabaseFlag(family)
+}
+
+// quoteFew quotes the first names, and counts the rest: a refusal and its
+// log line stay short however many names a request sends.
+func quoteFew(names []string) string {
+	const few = 5
+	quoted := make([]string, 0, min(len(names), few))
+	for _, n := range names[:min(len(names), few)] {
+		quoted = append(quoted, strconv.Quote(n))
+	}
+	s := strings.Join(quoted, ", ")
+	if len(names) > few {
+		s += fmt.Sprintf(" and %d more", len(names)-few)
+	}
+	return s
 }
 
 // chosenDatabases checks the databases a click names against offered, what
@@ -206,13 +285,9 @@ func chosenDatabases(family string, offered, chosen []string) (picked []string, 
 		}
 	}
 	if len(missing) > 0 {
-		quoted := make([]string, len(missing))
-		for i, m := range missing {
-			quoted[i] = strconv.Quote(m)
-		}
-		what := "the database " + quoted[0] + " is not one"
-		if len(quoted) > 1 {
-			what = "the databases " + strings.Join(quoted, ", ") + " are not ones"
+		what := "the database " + quoteFew(missing) + " is not one"
+		if len(missing) > 1 {
+			what = "the databases " + quoteFew(missing) + " are not ones"
 		}
 		return nil, http.StatusConflict, what + " this instance has now that the plugin can offer, so nothing was added. " +
 			"The tab reads the list again: choose again from it"
@@ -757,6 +832,10 @@ type turnOnResponse struct {
 	Started bool `json:"started"`
 	// AlreadyOn: it was running, or DBTrail was retrying it by itself.
 	AlreadyOn bool `json:"already_on,omitempty"`
+	// ChoiceUnused: the click named databases, but DBTrail had the server
+	// already (another click, or someone, added it), so it records the
+	// ones saved in it.
+	ChoiceUnused bool `json:"choice_unused,omitempty"`
 	// Added: this click added the server.
 	Added  bool   `json:"added"`
 	Server string `json:"server"`
@@ -855,7 +934,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 		}
 		// Read again under the instance's turn: what the tab offered may
 		// have changed since.
-		offered, _, refusal := s.databaseOffer(ctx, family, conn)
+		offered, _, refusal, _ := s.databaseOffer(ctx, family, conn)
 		if refusal != "" {
 			return fail(http.StatusUnprocessableEntity, "%s", refusal)
 		}
@@ -903,6 +982,8 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 	}
 
 	resp := turnOnResponse{Added: added, Server: saved.Name}
+	// A server DBTrail had already keeps its own list: the choice is not used.
+	resp.ChoiceUnused = !added && len(chosen) > 0
 	if !added {
 		st, err := s.dbtrail.monitor(ctx, saved.ID)
 		if err != nil {

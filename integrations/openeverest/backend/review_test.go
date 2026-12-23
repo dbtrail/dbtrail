@@ -292,10 +292,31 @@ func TestStatusPGDatabaseAssumed(t *testing.T) {
 	if !d.Registered || !d.Ambiguous || strings.Join(d.Candidates, ",") != "billing,audit,audit-2" || d.Database != "" || d.OtherDatabases != nil {
 		t.Fatalf("dbtrail: %s", body)
 	}
-	// One of them: that one, whatever its database.
+	// One of them: that one, whatever its database, and the checks read
+	// its database, assumed no more.
+	var checked []string
+	h.srv.probePostgres = func(_ context.Context, c *connection, _ string, _ bool) (pgProbe, error) {
+		checked = append(checked, pgDatabase(c))
+		return pgProbe{}, nil
+	}
 	h.dt.servers = h.dt.servers[:1]
 	if _, resp, body = h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.Server == nil || resp.DBTrail.Server.Name != "billing" || resp.DBTrail.Ambiguous {
 		t.Fatalf("one: %s", body)
+	}
+	if c := resp.Capture; c.Database != "billing" || c.DatabaseAssumed || strings.Join(checked, ",") != "billing" {
+		t.Fatalf("one, capture: %+v, checked %q", c, checked)
+	}
+	if h.ev.conn["database"] != "" {
+		t.Errorf("the published connection was changed: %v", h.ev.conn)
+	}
+	// Ambiguous again: postgres, assumed, as before.
+	checked = nil
+	h.dt.servers = []dbtrailServer{
+		{ID: "1", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "billing"},
+		{ID: "3", Name: "audit-2", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "audit"},
+	}
+	if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); resp.Capture.Database != "postgres" || !resp.Capture.DatabaseAssumed || strings.Join(checked, ",") != "postgres" {
+		t.Fatalf("ambiguous, capture: %+v, checked %q", resp.Capture, checked)
 	}
 	h.dt.servers = []dbtrailServer{
 		{ID: "1", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432", SourceDatabase: "billing"},

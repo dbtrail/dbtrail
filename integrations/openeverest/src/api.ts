@@ -22,6 +22,12 @@ export interface ServerState {
   retrying?: boolean;
   phase?: string;
   phase_detail?: string;
+  // MySQL and MariaDB: DBTrail saves no list of databases, so it records
+  // every one; else schemas, the list, and schemas_command, which saves it
+  // with one more in place of <database>.
+  records_every?: boolean;
+  schemas?: string[];
+  schemas_command?: string;
 }
 
 export interface StatusResponse {
@@ -520,9 +526,16 @@ export interface TurnOnState {
   // have yet: on MySQL and MariaDB the ones DBTrail's list names, all chosen
   // at first; on PostgreSQL, when OpenEverest publishes no database name, the
   // ones to choose one from, each with its slot. databases_left_out are the
-  // instance's databases whose names DBTrail's list cannot hold.
+  // instance's databases whose names DBTrail's list cannot hold, each with
+  // why; they come with a refusal too when they are all there is.
   databases?: OfferedDatabase[];
-  databases_left_out?: string[];
+  databases_left_out?: LeftOutDatabase[];
+}
+
+export interface LeftOutDatabase {
+  name: string;
+  // not_utf8, empty, line_break, comma, control, edge_space or too_long.
+  reason: string;
 }
 
 export interface OfferedDatabase {
@@ -540,6 +553,9 @@ export interface TurnOnResponse {
   started: boolean;
   already_on?: boolean;
   added: boolean;
+  // The click named databases, but DBTrail had the server already, so it
+  // records the ones saved in it.
+  choice_unused?: boolean;
   server: string;
   state?: string;
   checks?: FailedCheck[];
@@ -632,10 +648,49 @@ export const turnOnPickLabel = (family: string): string =>
     ? 'The database DBTrail records. DBTrail records one database per server.'
     : 'The databases DBTrail records';
 
+// leftOutWhy says why DBTrail's list cannot hold a name, for each reason
+// the plugin gives. A reason this tab does not know is said as it came.
+const leftOutWhy = (reason: string, family: string): string =>
+  ({
+    comma: 'a comma',
+    line_break: 'a line break',
+    control: 'a control character such as a tab',
+    edge_space: 'a space at the start or the end',
+    empty: 'an empty name',
+    too_long: family === 'postgres' ? 'longer than 63 bytes' : 'longer than 64 characters',
+    not_utf8: 'not valid UTF-8, shown here with \uFFFD in place of the bytes that are not',
+  })[reason] ?? reason;
+
 // turnOnLeftOutText names the databases the list leaves out, and why.
-export const turnOnLeftOutText = (names: string[]): string =>
-  `Not offered: ${names.map((n) => JSON.stringify(n)).join(', ')}. ` +
-  "DBTrail's settings cannot hold a database name with a comma, a line break, or a space at either end.";
+export const turnOnLeftOutText = (left: LeftOutDatabase[], family: string): string =>
+  `Not offered, because DBTrail's list of databases cannot hold the name as it is: ${left
+    .map((d) => `${JSON.stringify(d.name)} (${leftOutWhy(d.reason, family)})`)
+    .join(', ')}. Rename one to record it.`;
+
+// turnOnSent is what a click sends: the databases chosen that the tab offers
+// now (the status is read again while the dialog is open), one at most on
+// PostgreSQL. What is shown, sent and confirmed is this one value.
+export const turnOnSent = (status: StatusResponse, chosen: string[]): string[] => {
+  const offered = (status.turn_on?.databases ?? []).map((d) => d.name);
+  const sent = chosen.filter((n, i) => offered.includes(n) && chosen.indexOf(n) === i);
+  return status.family === 'postgres' ? sent.slice(0, 1) : sent;
+};
+
+// recordedDatabasesText says which databases DBTrail records on a MySQL or
+// MariaDB server, and how one created later is added. null on PostgreSQL,
+// and when the plugin could not read the list.
+export const recordedDatabasesText = (family: string, server: ServerState): string | null => {
+  if (family === 'postgres') return null;
+  if (server.records_every) {
+    return 'DBTrail records every database of this server, those created later too.';
+  }
+  if (!server.schemas?.length) return null;
+  return (
+    `DBTrail records ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
+    'A database created later is not recorded until it is added to this list: in the DBTrail pod, run the command below ' +
+    'with its name in place of <database>. The command replaces the saved list.'
+  );
+};
 
 // turnOnConfirmText is what the user reads before the click that does it:
 // which account DBTrail connects with, and that it keeps the password. Each
@@ -682,6 +737,11 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
 // turnOnIsOn: an already_on capture that records, or is about to.
 export const turnOnIsOn = (r: TurnOnResponse): boolean => r.state === 'running' || r.state === 'pending';
 
+// choiceUnusedText ends a click that found the server saved already: the
+// databases chosen in the dialog were not sent to DBTrail.
+const choiceUnusedText =
+  ' DBTrail had this database already, added by another click or by hand, so the databases chosen here were not used: it records the ones saved in it.';
+
 // turnOnResultText says how a click ended, for the three ways it can.
 export const turnOnResultText = (r: TurnOnResponse): string => {
   if (r.started) {
@@ -692,19 +752,24 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
         : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
       'The state above says how that goes. ' +
       'The copy that reports read needs a first full read, which this does not take: ' +
-      `run ${r.snapshot_command} in the DBTrail pod.`
+      `run ${r.snapshot_command} in the DBTrail pod.` +
+      (r.choice_unused ? choiceUnusedText : '')
     );
   }
   if (r.already_on) {
     // The plugin answers already_on to a failed capture only when DBTrail
     // retries it by itself.
-    return turnOnIsOn(r)
-      ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
-      : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`;
+    return (
+      (turnOnIsOn(r)
+        ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
+        : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`) +
+      (r.choice_unused ? choiceUnusedText : '')
+    );
   }
   return (
     (r.added ? `The database was added to DBTrail as ${r.server}, but it is not being recorded: ` : `DBTrail has this database as ${r.server}, and it is not being recorded: `) +
-    'the checks below failed. Fix them on the database and press Turn on DBTrail again.'
+    'the checks below failed. Fix them on the database and press Turn on DBTrail again.' +
+    (r.choice_unused ? choiceUnusedText : '')
   );
 };
 

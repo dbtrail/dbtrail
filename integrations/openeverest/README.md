@@ -291,24 +291,53 @@ is added.
 - On MySQL and MariaDB the tab lists every database but `mysql`, `sys`,
   `information_schema` and `performance_schema`, all chosen at first. DBTrail
   records the ones chosen and no other: a database created later is not
-  recorded until it is added to the server in DBTrail. The list is also what
-  DBTrail's own login gets its grants on (see
+  recorded until it is added to the list. Once recorded, the tab names the
+  list and gives the command that saves it with one more,
+  `dbtrail server edit --schemas='<the list>,<database>' <server>`, to run in
+  the DBTrail pod with the new name in place of `<database>` (the command
+  replaces the saved list). The list is also what DBTrail's own login gets its
+  grants on (see
   [DBTrail's login on a database](#dbtrails-login-on-a-database)). An instance
-  with no database of its own yet is refused: create one, and the tab offers
-  it.
+  with no database of its own yet gets no button: create one, and the tab
+  offers it. Before, Turn on added such an instance with no list, which
+  records every database.
 - On PostgreSQL, when OpenEverest publishes a database name, that one is
   recorded and nothing is listed. When it publishes none (Percona PostgreSQL
   publishes only a URL that ends in `/postgres`), the tab lists the databases
   the account may connect to, templates left out, and you choose one: DBTrail
   records one database per server, and the slot is named after it. The tab
   then shows the server of that database as the one that records the
-  instance; when DBTrail also has a server of `postgres` there, that one is.
-- A database whose name has a comma, a line break or a space at either end is
-  not offered, and the tab names it: DBTrail's list of databases cannot hold
-  it.
-- When the plugin cannot read the list (the database does not answer, or its
-  CA does not verify its server under `databaseTLS: verify`), the tab says why
-  and offers no button, and the click is refused for the same reason.
+  instance, and reads its settings in that database; when DBTrail also has a
+  server of `postgres` there, that one is.
+- A database is not offered, and the tab names it and says why, when DBTrail's
+  list of databases cannot hold its name as it is: a comma, a line break, a
+  control character such as a tab, or a space at the start or the end; a name
+  longer than 64 characters on MySQL and MariaDB or 63 bytes on PostgreSQL;
+  or a name that is not valid UTF-8 (a `SQL_ASCII` PostgreSQL database can
+  have one). When every database is left out, the tab offers no button.
+- If DBTrail already has the database when the click arrives (another click,
+  or someone, added it), the click starts it with its saved settings, and the
+  tab says the databases chosen were not used.
+
+Because the button now reads the list of databases first, it is not offered,
+and the tab says why, in each case where that read fails:
+
+- the CA certificate OpenEverest publishes does not verify the server's
+  certificate under `databaseTLS: verify`, the default. This is the case on
+  XtraDB Cluster (provider-percona-xtradb-cluster 0.5.1): install the plugin
+  with `databaseTLS: encrypt`;
+  on Percona PostgreSQL (provider-percona-postgresql 0.7.3) the published CA
+  verifies the server, so the list is read with the default install;
+- the instance publishes no CA certificate, under `databaseTLS: verify`;
+- the plugin pod cannot reach the database;
+- the database does not answer within 5 seconds;
+- the database refuses the account, or asks for password or md5
+  authentication under `databaseTLS: encrypt`.
+
+Before, a MySQL or MariaDB instance in one of these cases was offered the
+button and added with no list. On PostgreSQL with a published database name
+nothing is read, so nothing changes. Each refusal also names the other way
+in: `dbtrail server add` in the DBTrail pod.
 
 **What it does not do.** Reports read DBTrail's copy, and the copy needs a
 first full read: `dbtrail snapshot run <server>` in the DBTrail pod. On

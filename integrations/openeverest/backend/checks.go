@@ -375,21 +375,21 @@ func listDatabases(ctx context.Context, conn *connection, encrypt bool, family s
 		}
 		defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // read only
 		rows, err := tx.Query(ctx, `
-SELECT d.datname::pg_catalog.text FROM pg_catalog.pg_database d
-WHERE NOT d.datistemplate AND d.datallowconn AND pg_catalog.has_database_privilege(d.oid, 'CONNECT')
-ORDER BY 1`)
+SELECT d.datname::pg_catalog.text, d.datistemplate, d.datallowconn, pg_catalog.has_database_privilege(d.oid, 'CONNECT')
+FROM pg_catalog.pg_database d ORDER BY 1`)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
+		var all []pgCatalogDatabase
 		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
+			var d pgCatalogDatabase
+			if err := rows.Scan(&d.name, &d.template, &d.allowConn, &d.connect); err != nil {
 				return nil, err
 			}
-			names = append(names, name)
+			all = append(all, d)
 		}
-		return names, rows.Err()
+		return pgListable(all), rows.Err()
 	}
 	dsn, tlsName, err := mysqlDSN(conn, encrypt)
 	if err != nil {
@@ -414,11 +414,39 @@ ORDER BY 1`)
 		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
+		names = append(names, name)
+	}
+	return mysqlUserSchemas(names), rows.Err()
+}
+
+// pgCatalogDatabase is one row of pg_database as listDatabases reads it.
+type pgCatalogDatabase struct {
+	name                         string
+	template, allowConn, connect bool
+}
+
+// pgListable are the databases a PostgreSQL account may record: not a
+// template, open to connections, and with CONNECT for the account.
+func pgListable(all []pgCatalogDatabase) []string {
+	var names []string
+	for _, d := range all {
+		if !d.template && d.allowConn && d.connect {
+			names = append(names, d.name)
+		}
+	}
+	return names
+}
+
+// mysqlUserSchemas are the schemas of a MySQL or MariaDB server but the
+// system ones, whatever their case.
+func mysqlUserSchemas(all []string) []string {
+	var names []string
+	for _, name := range all {
 		if !slices.Contains(mysqlSystemSchemas, strings.ToLower(name)) {
 			names = append(names, name)
 		}
 	}
-	return names, rows.Err()
+	return names
 }
 
 // pgURL builds the connection URL for conn, on database: verify-full, or

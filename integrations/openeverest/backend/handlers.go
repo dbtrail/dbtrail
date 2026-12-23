@@ -110,6 +110,15 @@ type serverView struct {
 	Retrying    bool   `json:"retrying,omitempty"`
 	Phase       string `json:"phase,omitempty"`
 	PhaseDetail string `json:"phase_detail,omitempty"`
+	// RecordsEvery, on MySQL and MariaDB: DBTrail saves no list of databases
+	// for the server, so it records every one, those created later too.
+	// Schemas: the databases it records otherwise, none when the saved list
+	// holds a name the plugin cannot read. SchemasCommand saves them with one more,
+	// to paste in the DBTrail pod with the new name in place of <database>:
+	// the list replaces the saved one.
+	RecordsEvery   bool     `json:"records_every,omitempty"`
+	Schemas        []string `json:"schemas,omitempty"`
+	SchemasCommand string   `json:"schemas_command,omitempty"`
 }
 
 type dbtrailView struct {
@@ -159,6 +168,9 @@ type dbtrailView struct {
 	// PortRefused is DBTrail's reason for not serving this server on its
 	// PostgreSQL port, in place of a line that would be refused.
 	PortRefused string `json:"port_refused,omitempty"`
+
+	// sourceDatabase is Server's PostgreSQL database (checksConn).
+	sourceDatabase string
 }
 
 type statusResponse struct {
@@ -263,9 +275,13 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := s.everest.getConnection(ctx, token, ref)
+	// DBTrail first: the server that records the instance names the database
+	// the checks read when OpenEverest publishes none (checksConn).
+	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
+	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
 	switch {
 	case err == nil:
-		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, conn)
+		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, checksConn(resp.Family, conn, resp.DBTrail))
 	case isStatus(err, http.StatusForbidden):
 		// The one reason that is not a problem: the user's own permissions.
 		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
@@ -278,8 +294,6 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		log.Printf("connection details of %s/%s/%s: %v", ref.k8sCluster, ref.namespace, ref.name, err)
 		resp.Capture.Reason = "the connection details could not be read: " + err.Error()
 	}
-	primary, poolerUnknown := pgPrimaryHost(resp.Provider, in, ref)
-	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
 	resp.TurnOn = s.turnOnState(ctx, token, ref, resp.Provider, resp.Family, in, conn, resp.DBTrail.Registered)
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -407,6 +421,16 @@ func probeFailureDetail(err error, verifying bool, password string) (reason, det
 
 // probeFailureText is the rest of probeFailureDetail's sentences.
 func probeFailureText(err error, verifying bool, msg string) string {
+	if r := authRemedy(err, verifying); r != "" {
+		return r
+	}
+	return "its settings could not be read: " + msg
+}
+
+// authRemedy is what to change when the database's authentication refused
+// databaseTLS: encrypt, "" for another error. The settings checks and the
+// list of databases say it alike.
+func authRemedy(err error, verifying bool) string {
 	switch {
 	case !verifying && strings.Contains(err.Error(), "server requested md5 authentication"),
 		!verifying && strings.Contains(err.Error(), "server requested password authentication"):
@@ -418,12 +442,25 @@ func probeFailureText(err error, verifying bool, msg string) string {
 		return "the database (or a pooler in front of it, such as pgBouncer) does not offer SCRAM with channel binding, which databaseTLS: encrypt requires. " +
 			"Publish a CA for it and use databaseTLS: verify."
 	}
-	return "its settings could not be read: " + msg
+	return ""
 }
 
 func isStatus(err error, status int) bool {
 	var se *statusError
 	return errors.As(err, &se) && se.status == status
+}
+
+// checksConn is the connection the settings checks use: conn, but on
+// PostgreSQL with no published database name and one server that records
+// the instance, that server's database (the one Turn on DBTrail added), as
+// the own-login button does. postgres is assumed only when none is known.
+func checksConn(family string, conn *connection, d dbtrailView) *connection {
+	if conn == nil || family != familyPostgres || publishedDatabase(conn) != "" || d.Server == nil || d.sourceDatabase == "" {
+		return conn
+	}
+	c := *conn
+	c.Database = d.sourceDatabase
+	return &c
 }
 
 // capture runs the read-only checks of the instance's settings.
@@ -540,6 +577,14 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	only := found[0]
 	v.Server = &serverView{ID: only.ID, Name: only.Name}
+	v.sourceDatabase = only.SourceDatabase
+	if family == familyMySQL {
+		v.Server.RecordsEvery = strings.TrimSpace(only.Schemas) == ""
+		v.Server.Schemas, _ = recordedSchemas(only.Schemas)
+		if len(v.Server.Schemas) > 0 {
+			v.Server.SchemasCommand = serverEdit(only.Name, "--schemas="+shellWord(strings.Join(v.Server.Schemas, ",")+",<database>"))
+		}
+	}
 	v.SourceUser = strings.TrimSpace(only.SourceUser)
 	st, err := s.dbtrail.monitor(ctx, only.ID)
 	if err != nil {

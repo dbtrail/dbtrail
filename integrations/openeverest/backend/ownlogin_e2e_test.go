@@ -15,6 +15,12 @@ package main
 //	                        the plugin checked it: on PostgreSQL DBTrail's checks
 //	                        pass and the capture's start is refused (rolled_back),
 //	                        on MySQL its checks fail (checks_failed)
+//	OE_E2E_PG_NO_NAME       set, on PostgreSQL: OpenEverest publishes no database
+//	                        name; the tab offers oe_e2e_app, the click adds it,
+//	                        and the settings checks and the own login go there
+//	OE_E2E_ODD_NAMES        set, on MySQL: databases named with a space, a
+//	                        backtick, a % and an apostrophe are chosen too, and
+//	                        a row written in each is captured
 //
 // The names OpenEverest publishes (db-haproxy.ns.svc.cluster.local, db-rw)
 // must lead to the source, in this test's /etc/hosts and the console's.
@@ -50,7 +56,29 @@ func TestE2EOwnLogin(t *testing.T) {
 		provider = "provider-cloudnative-pg"
 		published = map[string]string{"host": "db-rw", "port": srcPort, "username": "postgres", "password": "testpg", "database": "shop"}
 	}
+	noName := family == familyPostgres && os.Getenv("OE_E2E_PG_NO_NAME") != ""
+	choose := []string{"shop"}
+	if noName {
+		// What Percona PostgreSQL publishes: no database name, its primary.
+		provider = "provider-percona-postgresql"
+		published["host"] = "db-primary.ns.svc"
+		delete(published, "database")
+		choose = []string{"oe_e2e_app"}
+		pg := &connection{Host: srcHost, Port: srcPort, Username: "postgres", Password: published["password"], Database: "postgres"}
+		itPGTry(t, &connection{Host: srcHost, Port: srcPort, Username: "postgres", Password: published["password"], Database: "shop"}, itPGDropRole("dbtrail_db"))
+		itPGTry(t, pg, `SELECT pg_catalog.pg_drop_replication_slot(slot_name) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'bintrail_oe_e2e_app' AND NOT active`)
+		itPGTry(t, pg, `DROP DATABASE IF EXISTS oe_e2e_app WITH (FORCE)`)
+		itPG(t, pg, `CREATE DATABASE oe_e2e_app`)
+	}
+	odd := []string{"oe odd sp", "oe_odd`bt", "oe_odd%", "oe_odd'ap"}
+	oddNames := family == familyMySQL && os.Getenv("OE_E2E_ODD_NAMES") != ""
+	if oddNames {
+		choose = append(choose, odd...)
+	}
 	direct := &connection{Host: srcHost, Port: srcPort, Username: published["username"], Password: published["password"], Database: published["database"]}
+	if noName {
+		direct.Database = "oe_e2e_app"
+	}
 
 	// The table the writes go to, published for PostgreSQL.
 	if family == familyPostgres {
@@ -58,6 +86,13 @@ func TestE2EOwnLogin(t *testing.T) {
 		itPG(t, direct, `CREATE TABLE public.e2e_t (id bigint PRIMARY KEY)`, `ALTER TABLE public.e2e_t REPLICA IDENTITY FULL`, `CREATE PUBLICATION bintrail_pub FOR TABLE public.e2e_t`)
 	} else {
 		itMySQL(t, direct, "DROP USER IF EXISTS 'dbtrail_db'@'%'", "CREATE DATABASE IF NOT EXISTS shop", "DROP TABLE IF EXISTS shop.e2e_t", "CREATE TABLE shop.e2e_t (id BIGINT PRIMARY KEY)")
+		for _, d := range odd {
+			q := "`" + strings.ReplaceAll(d, "`", "``") + "`"
+			itMySQL(t, direct, "DROP DATABASE IF EXISTS "+q)
+			if oddNames {
+				itMySQL(t, direct, "CREATE DATABASE "+q, "CREATE TABLE "+q+".e2e_t (id BIGINT PRIMARY KEY)")
+			}
+		}
 	}
 
 	h := newHarness(t, provider)
@@ -73,18 +108,43 @@ func TestE2EOwnLogin(t *testing.T) {
 	// The tab offers the databases the instance has, and the click names
 	// shop: on MySQL DBTrail saves it as the server's list, which the plan
 	// then grants on, with no edit by hand in between.
-	if _, st, body := h.status(t, instanceQuery, "tok"); family == familyMySQL && !slices.ContainsFunc(st.TurnOn.Databases, func(d offeredDatabase) bool { return d.Name == "shop" }) {
-		t.Fatalf("status offers no shop: %s", body)
+	_, st, body := h.status(t, instanceQuery, "tok")
+	t.Logf("status before: databases %+v, left out %+v, refusal %q", st.TurnOn.Databases, st.TurnOn.LeftOut, st.TurnOn.Refusal)
+	if family == familyMySQL || noName {
+		for _, want := range choose {
+			if !slices.ContainsFunc(st.TurnOn.Databases, func(d offeredDatabase) bool { return d.Name == want }) {
+				t.Fatalf("status offers no %q: %s", want, body)
+			}
+		}
 	}
-	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != 200 || !(resp.Started || resp.AlreadyOn) {
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pick(choose...)); code != 200 || !(resp.Started || resp.AlreadyOn) {
 		t.Fatalf("turn on: %d %s", code, body)
 	}
 	waitCapturing(t, h, "root", "postgres")
-	if family == familyMySQL {
-		servers, err := h.srv.dbtrail.servers(context.Background())
-		if err != nil || len(servers) != 1 || servers[0].Schemas != "shop" {
-			t.Fatalf("saved: %+v %v", servers, err)
+	servers, err := h.srv.dbtrail.servers(context.Background())
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("saved: %+v %v", servers, err)
+	}
+	t.Logf("saved: schemas %q, database %q", servers[0].Schemas, servers[0].SourceDatabase)
+	switch {
+	case family == familyMySQL:
+		if got := sortedCopy(consoleSplitSchemas(servers[0].Schemas)); !slices.Equal(got, sortedCopy(choose)) {
+			t.Fatalf("saved schemas %q, want %q", got, sortedCopy(choose))
 		}
+	case noName:
+		if servers[0].SourceDatabase != "oe_e2e_app" {
+			t.Fatalf("saved database %q", servers[0].SourceDatabase)
+		}
+		var slot string
+		if err := itPGQuery(direct, `SELECT slot_name FROM pg_catalog.pg_replication_slots WHERE database = 'oe_e2e_app'`, &slot); err != nil || slot != "bintrail_oe_e2e_app" {
+			t.Fatalf("slot in oe_e2e_app: %q %v", slot, err)
+		}
+		// The tab finds the server it added, and checks its database.
+		_, st, body = h.status(t, instanceQuery, "tok")
+		if st.DBTrail.Server == nil || st.Capture.Database != "oe_e2e_app" || st.Capture.DatabaseAssumed || !st.Capture.Checked {
+			t.Fatalf("status after: %s", body)
+		}
+		t.Logf("status after: server %s, settings read in %s", st.DBTrail.Server.Name, st.Capture.Database)
 	}
 
 	// Writes, one row every 10 ms, through the whole change.
@@ -128,7 +188,7 @@ func TestE2EOwnLogin(t *testing.T) {
 		t.Cleanup(func() { verifyOwnLogin = verifyLogin })
 	}
 	_, p, body := h.ownPlan(t)
-	if p.Action != ownCreate {
+	if p.Action != ownCreate || (noName && p.Database != "oe_e2e_app") {
 		t.Fatalf("plan: %s", body)
 	}
 	t.Logf("plan: %s", body)
@@ -162,6 +222,45 @@ func TestE2EOwnLogin(t *testing.T) {
 	if got != n || distinct != n {
 		t.Errorf("lost or doubled: %d written, %d events, %d keys", n, got, distinct)
 	}
+	if noName {
+		var granted bool
+		if err := itPGQuery(direct, `SELECT pg_catalog.has_table_privilege('dbtrail_db', 'public.e2e_t', 'SELECT')`, &granted); err != nil || !granted {
+			t.Errorf("dbtrail_db cannot read oe_e2e_app's table: %t %v", granted, err)
+		}
+	}
+	// A row in each oddly named database, captured as the new login.
+	for i, d := range odd {
+		if !oddNames {
+			break
+		}
+		itMySQL(t, direct, fmt.Sprintf("INSERT INTO `%s`.e2e_t VALUES (%d)", strings.ReplaceAll(d, "`", "``"), i+1))
+		if got, _ := waitIndexedIn(t, d, 1); got != 1 {
+			t.Errorf("%q: %d events indexed", d, got)
+		} else {
+			t.Logf("%q: its row is captured", d)
+		}
+	}
+}
+
+func sortedCopy(s []string) []string {
+	c := slices.Clone(s)
+	slices.Sort(c)
+	return c
+}
+
+// itPGQuery reads one value as conn, over TLS.
+func itPGQuery(conn *connection, q string, into any) error {
+	ctx := context.Background()
+	cfg, err := pgConfig(conn, true)
+	if err != nil {
+		return err
+	}
+	pg, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer pg.Close(ctx)
+	return pg.QueryRow(ctx, q).Scan(into)
 }
 
 // waitCapturing waits until DBTrail lists the server captured with one of
@@ -236,15 +335,21 @@ func writer(t *testing.T, family string, conn *connection) func(int64) error {
 // the index server, until there are want or a minute passed.
 func waitIndexed(t *testing.T, family string, want int64) (int64, int64) {
 	t.Helper()
+	schema := "shop"
+	if family == familyPostgres {
+		schema = "public"
+	}
+	return waitIndexedIn(t, schema, want)
+}
+
+// waitIndexedIn is waitIndexed for e2e_t of one schema.
+func waitIndexedIn(t *testing.T, schema string, want int64) (int64, int64) {
+	t.Helper()
 	db, err := sql.Open("mysql", os.Getenv("OE_E2E_INDEX"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	schema := "shop"
-	if family == familyPostgres {
-		schema = "public"
-	}
 	var got, distinct int64
 	for range 60 {
 		got, distinct = 0, 0

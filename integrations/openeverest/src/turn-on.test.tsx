@@ -2,9 +2,11 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { StatusResponse, TurnOnResponse } from './api';
+import type { UseMutationResult } from '@tanstack/react-query';
+import type { LeftOutDatabase, StatusResponse, TurnOnResponse } from './api';
 import { turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
-import { DBTrailTab } from './dbtrail-tab';
+import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
+import { TurnOn } from './turn-on';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -456,7 +458,7 @@ describe('Turn on DBTrail: the databases it records', () => {
     expect(input, `${name} in: ${el.textContent}`).toBeTruthy();
     await act(async () => input?.click());
   };
-  const mysql = (names: string[], leftOut?: string[]): StatusResponse => {
+  const mysql = (names: string[], leftOut?: LeftOutDatabase[]): StatusResponse => {
     const s = absent();
     return { ...s, turn_on: { ...s.turn_on, configured: true, databases: names.map((name) => ({ name })), databases_left_out: leftOut } };
   };
@@ -466,13 +468,13 @@ describe('Turn on DBTrail: the databases it records', () => {
   };
 
   it('MySQL: every database is chosen at first, the click sends what stays chosen', async () => {
-    const t = await open([mysql(['app', 'Shop', 'we`ird_%'], ['a,b', ' lead']), present('pending')], started);
+    const t = await open([mysql(['app', 'Shop', 'we`ird_%'], [{ name: 'a,b', reason: 'comma' }, { name: ' lead', reason: 'edge_space' }]), present('pending')], started);
     await t.click('Turn on DBTrail');
     const text = t.el.textContent ?? '';
     console.log(`mysql choose: ${text}`);
     expect(text).toContain('The databases DBTrail records');
     expect(text).toContain('DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.');
-    expect(text).toContain('Not offered: "a,b", " lead". DBTrail\'s settings cannot hold a database name with a comma, a line break, or a space at either end.');
+    expect(text).toContain('Not offered, because DBTrail\'s list of databases cannot hold the name as it is: "a,b" (a comma), " lead" (a space at the start or the end). Rename one to record it.');
     for (const name of ['app', 'Shop', 'we`ird_%']) expect(box(t.el, name)?.checked).toBe(true);
     await toggle(t.el, 'Shop');
     expect(box(t.el, 'Shop')?.checked).toBe(false);
@@ -537,5 +539,116 @@ describe('Turn on DBTrail: the databases it records', () => {
     await t.click('Turn on DBTrail');
     expect(t.el.querySelector('fieldset')).toBeNull();
     expect(t.el.textContent).toContain('DBTrail creates the replication slot bintrail_shop on the database. The publication bintrail_pub must already exist: DBTrail does not create it.');
+  });
+
+  // The dialog drawn on its own, so the status can change under it as the
+  // 30 s refresh does.
+  const dialog = async (first: StatusResponse) => {
+    const mutate = vi.fn();
+    const click = { isPending: false, isIdle: true, isError: false, isSuccess: false, mutate, reset: vi.fn() } as unknown as UseMutationResult<
+      TurnOnResponse,
+      Error,
+      string[]
+    >;
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const el = host;
+    const draw = (s: StatusResponse) => act(async () => root?.render(<TurnOn status={s} click={click} reading={false} />));
+    await draw(first);
+    const button = (text: string) => [...el.querySelectorAll('button')].find((b) => b.textContent === text);
+    const press = async (text: string) => act(async () => button(text)?.click());
+    return { el, draw, button, press, mutate };
+  };
+
+  it('MySQL: a database gone from the list while the dialog is open is not sent', async () => {
+    const d = await dialog(mysql(['app', 'shop']));
+    await d.press('Turn on DBTrail');
+    await d.draw(mysql(['app']));
+    expect(box(d.el, 'shop')).toBeUndefined();
+    await d.press('Confirm and turn on');
+    expect(d.mutate).toHaveBeenCalledWith(['app']);
+  });
+
+  it('MySQL: when every chosen database is gone, there is nothing to confirm', async () => {
+    const d = await dialog(mysql(['shop']));
+    await d.press('Turn on DBTrail');
+    await d.draw(mysql(['other']));
+    expect(box(d.el, 'other')?.checked).toBe(false);
+    expect(d.button('Confirm and turn on')?.disabled).toBe(true);
+  });
+
+  it('PostgreSQL: the database chosen is gone, so none is chosen and the text says to choose', async () => {
+    const d = await dialog(pg([{ name: 'app', slot: 'bintrail_app' }, { name: 'shop', slot: 'bintrail_shop' }]));
+    await d.press('Turn on DBTrail');
+    await act(async () => box(d.el, 'shop')?.click());
+    expect(d.el.textContent).toContain('DBTrail records the database shop');
+    await d.draw(pg([{ name: 'app', slot: 'bintrail_app' }]));
+    const text = d.el.textContent ?? '';
+    console.log(`postgres, chosen gone: ${text}`);
+    expect(text).toContain('Choose the database DBTrail records below');
+    expect(text).not.toContain('DBTrail records the database shop');
+    expect(d.button('Confirm and turn on')?.disabled).toBe(true);
+  });
+
+  it('every database left out: the refusal, and which ones and why', async () => {
+    const s = absent();
+    const t = await open([
+      {
+        ...s,
+        turn_on: {
+          configured: true,
+          refusal: 'none of the databases of this instance has a name DBTrail\'s list of databases can hold as it is, so none is offered. Rename one, or add it in the DBTrail pod with dbtrail server add',
+          databases_left_out: [{ name: 'a\tb', reason: 'control' }, { name: 'x'.repeat(70), reason: 'too_long' }, { name: 'caf\uFFFD', reason: 'not_utf8' }],
+        },
+      },
+    ]);
+    const text = t.el.textContent ?? '';
+    console.log(`all left out: ${text}`);
+    expect(text).toContain('This database cannot be added from here: none of the databases of this instance has a name');
+    expect(text).toContain('"a\\tb" (a control character such as a tab)');
+    expect(text).toContain('(longer than 64 characters)');
+    expect(text).toContain('"caf\uFFFD" (not valid UTF-8, shown here with \uFFFD in place of the bytes that are not)');
+    expect(t.button('Turn on DBTrail')).toBeUndefined();
+  });
+
+  it('the server was saved already: the result says the choice was not used', async () => {
+    const t = await open([mysql(['app']), present('running')], { started: false, already_on: true, added: false, server: 'db.ns', state: 'running', choice_unused: true });
+    await t.click('Turn on DBTrail');
+    await t.click('Confirm and turn on');
+    const text = t.el.textContent ?? '';
+    console.log(`choice unused: ${text}`);
+    expect(text).toContain('DBTrail had this database already, added by another click or by hand, so the databases chosen here were not used: it records the ones saved in it.');
+  });
+});
+
+describe('DBTrail card: the databases a MySQL server records', () => {
+  const card = async (s: StatusResponse) => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<DBTrailCard status={s} />));
+    return host.textContent ?? '';
+  };
+  const with_ = (server: Partial<NonNullable<StatusResponse['dbtrail']['server']>>, family: 'mysql' | 'postgres' = 'mysql'): StatusResponse => {
+    const s = absent(family);
+    return { ...s, dbtrail: { configured: true, registered: true, server: { id: '1', name: 'db.ns', state: 'running', ...server } } };
+  };
+
+  it('a list: which ones, that the list is fixed, and the command that adds one', async () => {
+    const text = await card(with_({ schemas: ['app', 'my shop'], schemas_command: "dbtrail server edit --schemas='app,my shop,<database>' db.ns" }));
+    console.log(`card, list: ${text}`);
+    expect(text).toContain('DBTrail records the databases app, my shop, and no other. A database created later is not recorded until it is added to this list');
+    expect(text).toContain("dbtrail server edit --schemas='app,my shop,<database>' db.ns");
+  });
+
+  it('no list: every database, those created later too', async () => {
+    expect(await card(with_({ records_every: true }))).toContain('DBTrail records every database of this server, those created later too.');
+  });
+
+  it('PostgreSQL: nothing about a list', async () => {
+    const text = await card(with_({ schemas: ['x'], schemas_command: 'dbtrail server edit x' }, 'postgres'));
+    expect(text).not.toContain('DBTrail records the database');
+    expect(text).not.toContain('dbtrail server edit');
   });
 });
