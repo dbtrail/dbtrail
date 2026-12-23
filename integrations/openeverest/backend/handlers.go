@@ -291,8 +291,9 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // derives it from the Percona operator's Service naming. It is a stopgap
 // until OpenEverest publishes the primary endpoint
 // (openeverest/openeverest#3493), and it stays this narrow on purpose: one
-// provider, one derived name, used only to match DBTrail servers. The
-// settings check keeps the published host, which works through pgBouncer.
+// provider, one derived name, used to match DBTrail servers, as the address
+// Turn on DBTrail adds, and where the own-login button logs in (ownLoginHost).
+// The settings check keeps the published host, which works through pgBouncer.
 //
 // unknown is true when the instance's spec.components cannot be read, so
 // whether the published host is a pooler is not known. The primary is
