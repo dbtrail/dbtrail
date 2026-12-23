@@ -467,11 +467,10 @@ repository, `https://extensions.duckdb.org` (27 to 29 MB, 73 to 81 MB once
 unpacked), for the DuckDB version of the image, and keeps it only when its
 SHA-256 is the one the chart has. A restart finds it there and downloads
 nothing; an upgrade to an image with another DuckDB downloads that one and
-removes the old one. How it ended, and what DBTrail finds:
+removes the old one. How it ended:
 
 ```bash
 kubectl -n dbtrail logs dbtrail-0 -c duckdb-spatial
-kubectl -n dbtrail exec dbtrail-0 -- dbtrail doctor | grep spatial
 ```
 
 When the download fails, the pod starts without the extension and the next
@@ -484,14 +483,15 @@ duckdbSpatial:
   download: false
 ```
 
-and put the file there by hand if you want those functions. The `doctor` line
-above names the DuckDB version and the platform (`v1.5.6` and `linux_amd64`
-here). On a machine with internet:
+and put the file there by hand if you want those functions. The chart's own
+lines name the DuckDB version and the platform: `v1_5_6_linux_amd64` is
+`v1.5.6` for x86 nodes, `linux_arm64` is for ARM ones. Take the newest version.
+On a machine with internet:
 
 ```bash
+grep ^SPATIAL_SHA_ "dbtrail-$tag/deploy/helm/dbtrail/files/duckdb-spatial.sh"
 curl -fsSLO https://extensions.duckdb.org/v1.5.6/linux_amd64/spatial.duckdb_extension.gz
 gzip -dc spatial.duckdb_extension.gz | sha256sum
-grep ^SPATIAL_SHA_ "dbtrail-$tag/deploy/helm/dbtrail/files/duckdb-spatial.sh"
 ```
 
 The sum has to be the one the chart has for that version and platform: with

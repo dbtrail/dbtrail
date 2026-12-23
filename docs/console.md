@@ -2212,7 +2212,8 @@ When the extension file is missing or was built for another DuckDB, the
 statement fails on the function it calls and the error ends by saying the
 extension could not be loaded. The console's log says why, once an hour, and
 `bintrail doctor` on the server says where the file is looked for. The installers put the file in
-place ([without Docker](install.md), [with Docker](docker.md#duckdbs-spatial-extension)).
+place ([without Docker](install.md), [with Docker](docker.md#duckdbs-spatial-extension),
+[on Kubernetes](kubernetes.md#duckdbs-spatial-extension)).
 
 #### SQL on a server whose snapshots are only on S3
 
