@@ -96,7 +96,7 @@ func TestCheckBinlogRetentionDeniedOffRDS(t *testing.T) {
 					WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow("604800"))
 			}
 
-			got := checkBinlogRetention(t.Context(), db)
+			got := checkBinlogRetention(t.Context(), db, false)
 			t.Logf("%s: %s\n%s", got.Status, got.Detail, got.Remediation)
 			mentions := strings.Contains(got.Detail+got.Remediation, "rds_configuration")
 			if c.silent {

@@ -166,7 +166,7 @@ func TestRetentionQuickStartGrantsNoRDSWarning(t *testing.T) {
 		t.Fatalf("a self-hosted MySQL (basedir=%q datadir=%q) was not recognized as not RDS", basedir, datadir)
 	}
 
-	got := checkBinlogRetention(ctx, db)
+	got := checkBinlogRetention(ctx, db, false)
 	t.Logf("%s: %s\n%s", got.Status, got.Detail, got.Remediation)
 	if strings.Contains(got.Detail+got.Remediation, "rds_configuration") {
 		t.Errorf("RDS warning on a self-hosted MySQL: %+v", got)
