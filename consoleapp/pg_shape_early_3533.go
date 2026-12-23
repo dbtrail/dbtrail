@@ -117,7 +117,7 @@ func (b *backupScheduler) pgShapeEarly(ctx context.Context, e console.ServerEntr
 		return false
 	}
 	why := "capture recorded a change of a table's columns; the copy is updated now instead of at the next slot"
-	if err := b.startRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
+	if err := b.startEarlyRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
 		if !errors.Is(err, console.ErrBaselineRunning) {
 			slog.Warn("snapshot schedule: could not start the update for a change of a table's columns", "server", e.Name, "error", err)
 		}
