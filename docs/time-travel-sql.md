@@ -1829,6 +1829,18 @@ Two budgets bound the tails, because they live in the router's memory:
   router logs it as "a table's tail is over its budget" with the reason. A
   source that changes more keys than that inside one refresh interval wants
   a higher value, or a shorter interval.
+  A scheduled MySQL or MariaDB server does not wait for its slot in that
+  case: once a minute `watch` counts the changes indexed since the server's
+  last update, and at 250,000 (half of the default) it starts the next
+  update right away. The count is of every table of the server and every
+  change of a row, so the update can come before any one tail is half
+  full. It starts at most one such update per snapshot and none within a
+  minute of the last, only an update and never a full read, and only for a
+  server whose last update this `watch` made itself: after a restart the
+  slot's update comes first. A server saved as Fast is not counted, and
+  neither is one whose every update is sent to S3, where an update before
+  its slot would be one more upload; with an upload interval set, it is
+  counted.
 - `BINTRAIL_SQL_TAIL_MAX_BYTES` is the most memory every tail of one
   server together may hold, by the router's own estimate: one fifth of the
   memory the process plans with when unset (the machine's, or the share of
