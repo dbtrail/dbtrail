@@ -769,7 +769,7 @@ func (s *Server) copyUnchangedAt(ctx context.Context, b *bundle, id string, tabl
 		return "too many schema changes since the snapshot to check each one"
 	}
 	// A cascading key the copy's footer may not hold (#3757).
-	cascades, err := s.copyCascades.children(ctx, b.db)
+	cascades, err := cascadeChildrenOf(ctx, b.db)
 	if err != nil {
 		return unreadable("the foreign keys capture recorded", err)
 	}

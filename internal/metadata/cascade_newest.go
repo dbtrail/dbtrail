@@ -18,13 +18,25 @@ import (
 // no foreign key left writes no fk_constraints row: the newest snapshot with
 // any such row (CascadeConstraintsInIndex) still names a key dropped since.
 //
+// Limits, said so a caller does not lean on more: "newest" is the highest
+// id, and two snapshots taken at once can commit their ids out of the order
+// they read the source in, so a key can be read from the older reading until
+// the next snapshot (as the schema resolver is). Schema names are folded, so
+// two schemas whose names differ only in case (lower_case_table_names=0)
+// share one newest snapshot, and a key of the one last read in an older one
+// is not seen.
+//
 // schemas narrows the result (folded; nil: every schema). known is false when
 // the index cannot say: no snapshot yet, no schema_snapshots or fk_constraints
 // table (1146), or an fk_constraints older than its rule columns (1054). The
 // caller then knows what it knew before this record existed, and nothing
 // more. Any other failure is an error.
 func NewestCascadeEdges(ctx context.Context, db *sql.DB, schemas []string) (edges []FKCascadeEdge, known bool, err error) {
-	rows, err := db.QueryContext(ctx, `SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name`)
+	// Grouped by table, not by schema: MAX of the column right after the
+	// grouped ones in idx_table_snapshot (schema_name, table_name,
+	// snapshot_id) is one index probe per table, where a GROUP BY schema_name
+	// alone reads every row of a table that grows with every DDL snapshot.
+	rows, err := db.QueryContext(ctx, `SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name, table_name`)
 	if indexCannotSay(err) {
 		return nil, false, nil
 	}

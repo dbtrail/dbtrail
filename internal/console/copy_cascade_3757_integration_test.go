@@ -4,9 +4,11 @@ package console
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 
+	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 	"github.com/dbtrail/dbtrail/internal/views"
 )
@@ -22,6 +24,12 @@ import (
 // still exists, with no foreign key of the table).
 func snapshotFK(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule string) {
 	t.Helper()
+	snapshotFKRules(t, r, id, schema, table, deleteRule, "RESTRICT")
+}
+
+// snapshotFKRules is snapshotFK with the update rule too.
+func snapshotFKRules(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule, updateRule string) {
+	t.Helper()
 	testutil.MustExec(t, r.db, `INSERT INTO schema_snapshots (snapshot_id, snapshot_time, schema_name, table_name, column_name, ordinal_position, column_key, data_type, is_nullable)
 		VALUES (?, UTC_TIMESTAMP(), ?, ?, 'id', 1, 'PRI', 'int', 'NO')`, id, schema, table)
 	if deleteRule == "" {
@@ -29,7 +37,7 @@ func snapshotFK(t *testing.T, r *unchangedRig, id int, schema, table, deleteRule
 	}
 	testutil.MustExec(t, r.db, `INSERT INTO fk_constraints (snapshot_id, constraint_name, schema_name, table_name, column_name, ordinal_position,
 		referenced_schema_name, referenced_table_name, referenced_column_name, delete_rule, update_rule)
-		VALUES (?, 'fk_parent', ?, ?, 'id', 1, 'shop', 'parent', 'id', ?, 'RESTRICT')`, id, schema, table, deleteRule)
+		VALUES (?, 'fk_parent', ?, ?, 'id', 1, 'shop', 'parent', 'id', ?, ?)`, id, schema, table, deleteRule, updateRule)
 }
 
 const cascadeWords = "has a foreign key that changes its rows when another table changes"
@@ -56,6 +64,23 @@ func TestIntegrationCopyUnchanged_cascadeAddedAfterTheSnapshot_3757(t *testing.T
 		tb := r.table(nil)
 		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
 		r.wantNot(cascadeWords, tb)
+		snapshotFK(t, r, 2, "shop", tb.Table, "")
+		r.wantUnchanged(tb)
+	})
+	t.Run("ON UPDATE CASCADE alone changes the child's rows too", func(t *testing.T) {
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFKRules(t, r, 1, "shop", tb.Table, "RESTRICT", "CASCADE")
+		r.wantNot(cascadeWords, tb)
+	})
+	t.Run("a stale key of a schema in a snapshot newest for another one", func(t *testing.T) {
+		// Snapshot 1 read both schemas and shop.t had the key; snapshot 2
+		// read shop again after the key was dropped. Snapshot 1 is still
+		// other's newest, so it is read, and its shop row must not count.
+		r := newUnchangedRig(t)
+		tb := r.table(nil)
+		snapshotFK(t, r, 1, "shop", tb.Table, "CASCADE")
+		snapshotFK(t, r, 1, "other", "x", "")
 		snapshotFK(t, r, 2, "shop", tb.Table, "")
 		r.wantUnchanged(tb)
 	})
@@ -150,5 +175,33 @@ func TestIntegrationTailSource_cascadeAddedAfterTheSnapshot_3757(t *testing.T) {
 	broken, err = x.Broken(ctx, []views.BaselineTable{tb})
 	if err != nil || !strings.Contains(broken[tailKey(tb.Schema, tb.Table)], cascadeWords) {
 		t.Errorf("Broken after the key = %v, %v; want the tail broken saying %q", broken, err, cascadeWords)
+	}
+}
+
+// The reader itself: its schemas filter and its "cannot say", and that its
+// first read is one probe per table of the index, not a scan of every
+// snapshot row.
+func TestIntegrationNewestCascadeEdges_3757(t *testing.T) {
+	ctx := context.Background()
+	r := newUnchangedRig(t)
+	snapshotFK(t, r, 1, "shop", "items", "CASCADE")
+	snapshotFK(t, r, 1, "other", "lines", "CASCADE")
+	edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, []string{"SHOP"})
+	if err != nil || !known || len(edges) != 1 || edges[0].Schema != "shop" || edges[0].Table != "items" {
+		t.Fatalf("schemas [SHOP] = %+v, %v, %v; want only shop.items, known", edges, known, err)
+	}
+	if edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, nil); err != nil || !known || len(edges) != 2 {
+		t.Fatalf("every schema = %+v, %v, %v; want both keys", edges, known, err)
+	}
+	if edges, known, err := metadata.NewestCascadeEdges(ctx, r.db, []string{"absent"}); err != nil || known || len(edges) != 0 {
+		t.Fatalf("a schema no snapshot holds = %+v, %v, %v; want unknown", edges, known, err)
+	}
+	var id, selType, table, partitions, typ, keys, key, keyLen, ref, rowsN, filtered, extra sql.NullString
+	if err := r.db.QueryRow("EXPLAIN SELECT schema_name, MAX(snapshot_id) FROM schema_snapshots GROUP BY schema_name, table_name").
+		Scan(&id, &selType, &table, &partitions, &typ, &keys, &key, &keyLen, &ref, &rowsN, &filtered, &extra); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(extra.String, "Using index for group-by") {
+		t.Errorf("first read's plan: key %q, extra %q; want a loose index scan (Using index for group-by)", key.String, extra.String)
 	}
 }

@@ -3710,11 +3710,13 @@ func oneRun(ctx context.Context, cfg Config) error {
 			"snapshot_id", stats.SnapshotID,
 			"tables", stats.TableCount,
 			"columns", stats.ColumnCount)
-		cascades.check(ev)
 
 		if err := cfg.Deps.InsertSchemaChange(indexDB, ev, snapID); err != nil {
 			slog.Warn("failed to record schema change", "error", err)
 		}
+		// After the schema change is recorded: a warning must not delay what
+		// the copy's checks read.
+		cascades.check(ev)
 		return nil
 	})
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/parser"
@@ -26,7 +27,11 @@ func TestCascadeWatch_3757(t *testing.T) {
 	added := metadata.FKCascadeEdge{Schema: "shop", Table: "items", Column: "id", ReferencedSchema: "shop", ReferencedTable: "orders", DeleteRule: "CASCADE"}
 	var edges []metadata.FKCascadeEdge
 	var readErr error
-	read := func(context.Context, *sql.DB, []string) ([]metadata.FKCascadeEdge, bool, error) {
+	read := func(ctx context.Context, _ *sql.DB, _ []string) ([]metadata.FKCascadeEdge, bool, error) {
+		// Every read is bounded: the DDL hook holds the parser.
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > cascadeWatchTimeout {
+			t.Errorf("read without the watch's deadline (ok %v, %v left)", ok, time.Until(dl))
+		}
 		return edges, len(edges) > 0, readErr
 	}
 	said := func() int { return strings.Count(buf.String(), "foreign key that cascades, recorded after a DDL") }
