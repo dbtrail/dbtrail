@@ -1835,9 +1835,10 @@ Two budgets bound the tails, because they live in the router's memory:
   update right away. The count is of every table of the server and every
   change of a row, so the update can come before any one tail is half
   full. It starts at most one such update per snapshot and none within a
-  minute of the last, only an update and never a full read, and only for a
-  server whose last update this `watch` made itself: after a restart the
-  slot's update comes first. A server saved as Fast is not counted, and
+  minute of the last, and only for a server whose newest snapshot this
+  `watch` made itself with an update: after a restart, and after a full
+  read, the slot's update comes first. It is always an update, and one that
+  fails is not followed by a full read: the slot decides. A server saved as Fast is not counted, and
   neither is one whose every update is sent to S3, where an update before
   its slot would be one more upload; with an upload interval set, it is
   counted.

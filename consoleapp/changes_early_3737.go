@@ -2,12 +2,12 @@ package consoleapp
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/console"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
 
 // An update as soon as enough changes are recorded (#3737).
@@ -26,15 +26,17 @@ import (
 // update a tail did not need yet, never miss one that did. What it costs is
 // bounded by what follows:
 //
-//   - only an update, never a full read, only when the server is idle, and
-//     only where the slot's own choice (console.ChooseBackupMethod) would be
-//     an update: so many changes that a full read is cheaper are the slot's;
-//   - one per published snapshot: an early update that fails leaves the
-//     snapshot as it was, and the next one is the slot's, with the slot's own
-//     handling of a failure, not another try every minute;
+//   - only an update, only when the server is idle, and only where the
+//     slot's own choice (console.ChooseBackupMethod) would be an update: so
+//     many changes that a full read is cheaper are the slot's;
+//   - no full read in its place when it fails (scheduledStart.early): the
+//     snapshot stays as it was and the slot's update is next, with the slot's
+//     own handling of a failure;
+//   - one per published snapshot, not another try every minute;
 //   - not within earlyUpdateMinGap of the snapshot's instant;
-//   - only from a base this daemon recorded itself (its last update's mark):
-//     after a restart, or after a full read, the slot's update comes first.
+//   - only from a base this daemon recorded itself for the newest snapshot
+//     (its last update's mark): after a restart, and after a full read, whose
+//     snapshot has no mark, the slot's update comes first.
 //
 // Not looked at: a server saved as Fast (no tails), a PostgreSQL server (its
 // tails have another bound and another cut), a schedule with no updates,
@@ -119,23 +121,41 @@ func (b *backupScheduler) changesEarly(ctx context.Context, e console.ServerEntr
 	if err := console.CheckBackupSchedule(e, *e.BackupSchedule, gates); err != nil {
 		return false
 	}
+	// The mark counts from the snapshot the last update published. A full
+	// read since published a newer one and left the mark as it was: what the
+	// count holds is then in that snapshot already.
+	newest, _, err := newestSnapshotTables(ctx, e.BaselineDir)
+	if err != nil || reconstruct.SnapshotDirName(newest) != reconstruct.SnapshotDirName(memo.publishedAt) {
+		slog.Debug("snapshot schedule: the newest snapshot is not the one the last update made here; the changes since it are not counted",
+			"server", e.Name, "newest", newest, "last_update", memo.publishedAt, "error", err)
+		return false
+	}
 	// Recorded before the choice and the start: neither a choice that is not
 	// an update nor a start that fails is tried again over this snapshot.
 	earlyUpdateMu.Lock()
 	earlyUpdateOver[e.ID] = memo.publishedAt
 	earlyUpdateMu.Unlock()
-	if method, choiceWhy, err := console.ChooseBackupMethodAt(ctx, e, gates, now); err != nil || method != console.BackupMethodRefresh {
-		slog.Debug("snapshot schedule: many changes were recorded since the last update, and the next slot's choice is not an update; left to the slot",
-			"server", e.Name, "method", method, "reason", choiceWhy, "error", err)
+	method, choiceWhy, err := console.ChooseBackupMethodAt(ctx, e, gates, now)
+	if err != nil {
+		slog.Warn("snapshot schedule: many changes were recorded since the last update, and what the next slot would run could not be decided; the update waits for the slot",
+			"server", e.Name, "id", e.ID, "changes", l.cur-l.base, "error", err)
+		return false
+	}
+	if method != console.BackupMethodRefresh {
+		slog.Info("snapshot schedule: many changes were recorded since the last update, and the next slot's choice is not an update; left to the slot",
+			"server", e.Name, "id", e.ID, "changes", l.cur-l.base, "method", method, "reason", choiceWhy)
 		return false
 	}
 	why := "many changes were recorded since the last update; the copy is updated now instead of at the next slot, so the SQL port keeps showing the newest ones"
 	if err := b.startRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
-		if !errors.Is(err, console.ErrBaselineRunning) {
-			slog.Warn("snapshot schedule: could not start the update for the changes recorded since the last one", "server", e.Name, "error", err)
-		}
+		slog.Warn("snapshot schedule: could not start the update for the changes recorded since the last one; it waits for the slot", "server", e.Name, "error", err)
 		return false
 	}
+	b.mu.Lock()
+	st := b.started[e.ID]
+	st.early = true
+	b.started[e.ID] = st
+	b.mu.Unlock()
 	b.watch(e, now.Format(time.RFC3339), console.BackupMethodRefresh)
 	slog.Info("snapshot schedule: "+why, "server", e.Name, "id", e.ID, "changes", l.cur-l.base, "at_least", l.atLeast)
 	return true

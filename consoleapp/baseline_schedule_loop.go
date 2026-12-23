@@ -194,6 +194,11 @@ type scheduledStart struct {
 	// about a path this schedule no longer takes, and a full backup that
 	// went through does end it; otherwise nothing ever would.
 	noUpdates bool
+	// early: this is an update started before its slot for the changes
+	// recorded since the last one (#3737). When it fails, no full read is
+	// started in its place: the slot's update is next, and a full read of
+	// the source at a time nobody scheduled is not what it was started for.
+	early bool
 	// rereadFor: this is the update that reads some tables again (#2640),
 	// started for the update whose failed status it holds. When it fails,
 	// that update's full read is taken, with that update's refusal.
@@ -1535,7 +1540,7 @@ func (b *backupScheduler) watchScheduled(e console.ServerEntry, stamp, method st
 			b.afterReread(e, own, *st.Last)
 			return
 		}
-		if method == console.BackupMethodRefresh && fullReadStandsIn(*st.Last) {
+		if method == console.BackupMethodRefresh && fullReadStandsIn(*st.Last) && !own.early {
 			if !b.fullReadCannotCure(e, *st.Last) {
 				b.fallBack(e, *st.Last, false)
 			}

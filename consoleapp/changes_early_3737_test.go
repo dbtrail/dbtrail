@@ -82,8 +82,8 @@ func TestChangesEarly_notLookedAt_3737(t *testing.T) {
 	}
 }
 
-// earlyFixture is a scheduled server whose last update this daemon recorded
-// two minutes ago, at event 100.
+// earlyFixture is a scheduled server whose newest snapshot (the fixture's,
+// at snapshotAnchor) this daemon's last update published, at event 100.
 func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.ServerEntry, time.Time) {
 	t.Helper()
 	b, reg, sup := newScheduleFixture(t, false)
@@ -94,7 +94,7 @@ func earlyFixture(t *testing.T) (*backupScheduler, *baselineSupervisor, console.
 	t.Cleanup(func() { fallbackPoll = old })
 	now := time.Now().UTC()
 	sup.mu.Lock()
-	sup.foldedMarks[e.ID] = foldMemo{mark: indexMark{events: 100}, publishedAt: now.Add(-2 * time.Minute), indexDSN: e.DSN}
+	sup.foldedMarks[e.ID] = foldMemo{mark: indexMark{events: 100}, publishedAt: snapshotAnchor, indexDSN: e.DSN}
 	sup.mu.Unlock()
 	// The first tick only observes the slot; the early look runs on it too.
 	return b, sup, e, now
@@ -219,5 +219,42 @@ func TestChangesEarly_notWhereTheSlotWouldReadInFull_3737(t *testing.T) {
 	}
 	if asked != 1 {
 		t.Fatalf("the choice was asked %d times over one snapshot, want 1", asked)
+	}
+}
+
+// A full read publishes a newer snapshot and leaves the last update's mark
+// as it was: what the count holds is in that snapshot already, and no
+// update starts for it.
+func TestChangesEarly_notAfterAFullRead_3737(t *testing.T) {
+	b, sup, e, now := earlyFixture(t)
+	swapIndexMark(t, 9_000_000, nil)
+	sup.mu.Lock()
+	m := sup.foldedMarks[e.ID]
+	m.publishedAt = snapshotAnchor.Add(-time.Hour) // the update before the snapshot on disk
+	sup.foldedMarks[e.ID] = m
+	sup.mu.Unlock()
+	b.tick(context.Background(), now)
+	b.watchers.Wait()
+	if st := b.ScheduleState(e.ID); st.LastStartedAt != "" {
+		t.Fatalf("an update started for changes a newer snapshot already holds: %+v", st)
+	}
+}
+
+// An early update that fails starts no full read of the source in its
+// place, on a daemon that may take one: the slot's update is next.
+func TestChangesEarly_failedStartsNoFullRead_3737(t *testing.T) {
+	b, _, e, now := earlyFixture(t)
+	b.fullBackups = true
+	swapIndexMark(t, 9_000_000, nil)
+	b.tick(context.Background(), now)
+	st := waitTerminal(t, b, e.ID)
+	if st.Last == nil || st.Last.State != "failed" {
+		t.Fatalf("the fixture's update did not fail (no index answers here): %+v", st.Last)
+	}
+	if !fullReadStandsIn(*st.Last) {
+		t.Fatalf("this failure is not one a slot's update would answer with a full read; the test proves nothing: %+v", st.Last)
+	}
+	if got := b.ScheduleState(e.ID); got.LastMethod != console.BackupMethodRefresh || got.LastFallbackAt != "" {
+		t.Fatalf("a full read was started for a failed early update: method %q, fallback at %q", got.LastMethod, got.LastFallbackAt)
 	}
 }
