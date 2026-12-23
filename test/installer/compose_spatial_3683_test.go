@@ -105,9 +105,9 @@ type spatialEnv struct {
 	skip     bool   // DBTRAIL_SKIP_SPATIAL=1
 	skipAs   string // DBTRAIL_SKIP_SPATIAL set to this, when not empty
 	chownBad bool   // chown fails
-	// failCmd fails, the way a real one does, when one of its arguments
-	// holds failArg (or always, with failArg empty); otherwise the real
-	// command runs.
+	// failCmd, one program or several with a space between, fails the way a
+	// real one does when one of its arguments holds failArg (or always, with
+	// failArg empty); otherwise the real command runs.
 	failCmd, failArg string
 	noWget           bool // the image has no wget
 	// chart runs the Helm chart's script instead (#3714). wgetSleep makes
@@ -118,6 +118,8 @@ type spatialEnv struct {
 	missing          []string // programs the image does not have
 	base             string   // the chart's script asks this server, with the machine's own wget
 	stop             bool     // the script is sent TERM once wget was started
+	stopAt           string   // the script is sent TERM while it runs this program
+	hostname         string   // the pod's name, which Kubernetes sets
 	prep             func(vol string)
 }
 
@@ -204,18 +206,25 @@ echo "$STUB_ARCH"
 exit 0
 `,
 	}
-	if e.failCmd != "" {
-		real, err := exec.LookPath(e.failCmd)
+	for _, failCmd := range strings.Fields(e.failCmd) {
+		real, err := exec.LookPath(failCmd)
 		if err != nil {
 			t.Fatal(err)
 		}
-		stubs[e.failCmd] = `#!/bin/sh
+		stubs[failCmd] = `#!/bin/sh
 for a in "$@"; do
-  case "$a" in *"$FAIL_ARG"*) echo "` + e.failCmd + `: $a: Permission denied" >&2; exit 1 ;; esac
+  case "$a" in *"$FAIL_ARG"*) echo "` + failCmd + `: $a: Permission denied" >&2; exit 1 ;; esac
 done
-[ $# -eq 0 ] && [ -z "$FAIL_ARG" ] && { echo "` + e.failCmd + `: Input/output error" >&2; exit 1; }
+[ $# -eq 0 ] && [ -z "$FAIL_ARG" ] && { echo "` + failCmd + `: Input/output error" >&2; exit 1; }
 exec ` + real + ` "$@"
 `
+	}
+	if e.stopAt != "" {
+		real, err := exec.LookPath(e.stopAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stubs[e.stopAt] = "#!/bin/sh\nkill -TERM $PPID\nexec " + real + ` "$@"` + "\n"
 	}
 	path := bin + ":/usr/bin:/bin"
 	if e.base != "" {
@@ -286,6 +295,9 @@ exec ` + real + ` "$@"
 		"WGET_EXIT=" + e.wgetExit,
 		"WGET_SLEEP=" + e.wgetSleep,
 		"STUB_ARCH=" + arch,
+	}
+	if e.hostname != "" {
+		cmd.Env = append(cmd.Env, "HOSTNAME="+e.hostname)
 	}
 	if e.skip {
 		cmd.Env = append(cmd.Env, "DBTRAIL_SKIP_SPATIAL=1")

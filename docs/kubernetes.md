@@ -508,7 +508,7 @@ cluster:
 ```bash
 kubectl -n dbtrail exec -i dbtrail-0 -- sh -c '
   d=/var/lib/bintrail/dbtrail-duckdb/v1.5.6/linux_amd64
-  mkdir -p "$d" && gzip -dc > "$d/spatial.new" && mv "$d/spatial.new" "$d/spatial.duckdb_extension"
+  mkdir -p "$d" && gzip -dc > "$d/.spatial.new" && mv "$d/.spatial.new" "$d/spatial.duckdb_extension"
 ' < spatial.duckdb_extension.gz
 ```
 
@@ -518,7 +518,9 @@ DuckDB version.
 With the download on, the folder belongs to the step. At each start of the pod
 it checks the file's SHA-256 and removes what is not the build for the image's
 DuckDB, a file put there by hand for the next version included: put that one
-after the upgrade. The step is what checks the file, not the folder's
+after the upgrade. When the SHA-256 cannot be computed, it renames the file to
+`spatial.duckdb_extension.unchecked`, which nothing loads, and checks it again
+at the next start. The step is what checks the file, not the folder's
 permissions: the web interface mounts it read-only at `/var/lib/dbtrail-duckdb`,
 but runs as the same user and can write it through `/var/lib/bintrail`, the
 volume that also holds its logins.

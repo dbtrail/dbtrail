@@ -31,7 +31,7 @@ const chartAgain = "It is tried again each time this pod starts. By hand, or wit
 
 const (
 	chartImage = "Run the image this chart comes with (image.repository and image.tag in your values change it)."
-	chartEmpty = "To empty it: kubectl exec dbtrail-0 -- sh -c 'rm -rf /var/lib/bintrail/dbtrail-duckdb/v*' (add -n and the namespace), then delete the pod so that it starts again."
+	chartEmpty = "To empty that folder: kubectl exec dbtrail-0 -- sh -c 'rm -rf /var/lib/bintrail/dbtrail-duckdb/v*' (add -n and the namespace), then delete the pod so that it starts again."
 )
 
 func chartSpatialScript(t *testing.T) string {
@@ -161,6 +161,16 @@ func TestChartSpatial_failuresNeverStopThePod(t *testing.T) {
 			url + " unpacks to more than 1 MB, which is not DuckDB's spatial extension, so it was not added. " + spatialRuns},
 		{"a folder it cannot write", spatialEnv{body: gz, failCmd: "mktemp"},
 			"could not write in %VOL%/v9.9.9/linux_amd64 (is the state volume full?)" + notAdded + " " + chartAgain},
+		{"no second temporary file", spatialEnv{body: gz, failCmd: "mktemp", failArg: ".spatial.flag."},
+			"could not write in %VOL%/v9.9.9/linux_amd64 (is the state volume full?)" + notAdded + " " + chartAgain},
+		{"a folder it can write and not make", spatialEnv{body: gz, failCmd: "mkdir"},
+			"could not make the folder %VOL%/v9.9.9 (the words are above)" + notAdded + " " + chartAgain},
+		{"leftovers it cannot look for", spatialEnv{body: gz, failCmd: "find"},
+			"could not put %VOL% in order (the words are above)" + notAdded + " " + chartAgain},
+		{"a download it cannot read back", spatialEnv{body: gz, failCmd: "wc"},
+			"could not read back the download in %VOL%/v9.9.9/linux_amd64 (the words are above)" + notAdded + " " + chartAgain},
+		{"a file it cannot move", spatialEnv{body: gz, failCmd: "mv"},
+			"could not move DuckDB's spatial extension into %VOL%/v9.9.9/linux_amd64 (the words are above), so it was not added. " + spatialRuns + " " + chartAgain},
 		{"the SHA-256 cannot be computed", spatialEnv{body: gz, failCmd: "sha256sum"},
 			"could not compute the SHA-256 of what was unpacked in %VOL%/v9.9.9/linux_amd64 (the words are above)" + notAdded + " " + chartAgain},
 	} {
@@ -187,24 +197,79 @@ func TestChartSpatial_failuresNeverStopThePod(t *testing.T) {
 func TestChartSpatial_aFileItCannotRemove(t *testing.T) {
 	raw, gz := fakeExtension(t)
 	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, failCmd: "rm", failArg: "spatial.duckdb_extension", prep: put(t, fakeEngine, []byte("another"))})
-	if got, want := r.lastLine(t), spatialLast+"warning: could not remove the file in "+filepath.Join(r.vol, fakeEngine, "linux_amd64")+", which is not the build this chart has the SHA-256 of (the words are above). What "+r.vol+" already holds was left there unchecked, and the web interface could load it. "+chartEmpty; got != want || r.exit != 0 {
+	if got, want := r.lastLine(t), spatialLast+"warning: could not remove the file in "+filepath.Join(r.vol, fakeEngine, "linux_amd64")+", which is not the build this chart has the SHA-256 of (the words are above). It is still there, and the web interface could load it. "+chartEmpty; got != want || r.exit != 0 {
 		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
 	}
 }
 
-// The file is there and its SHA-256 cannot be computed: nothing says it is the
-// wrong one, so it stays, and the line does not say it is wrong.
-func TestChartSpatial_aFileItCannotCheckStays(t *testing.T) {
+// The command to empty the folder names the pod it is said in.
+func TestChartSpatial_theCommandNamesThisPod(t *testing.T) {
 	raw, gz := fakeExtension(t)
+	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, hostname: "copies-dbtrail-0", noBind: true, prep: put(t, fakeEngine, raw)})
+	if got, want := r.lastLine(t), strings.Replace(chartEmpty, "exec dbtrail-0 ", "exec copies-dbtrail-0 ", 1); !strings.HasSuffix(got, " "+want) {
+		t.Errorf("last line:\n got %s\nwant it to end %s", got, want)
+	}
+}
+
+// A file whose SHA-256 cannot be computed is not known to be wrong. It is kept,
+// under a name DBTrail does not load, and the next start checks it first.
+func TestChartSpatial_aFileItCannotCheckIsSetAside(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	place := func(vol string) string { return extPath(vol, fakeEngine, "linux_amd64") }
+	aside := func(content []byte) func(string) {
+		return func(vol string) {
+			mustDo(t, os.MkdirAll(filepath.Dir(place(vol)), 0o755))
+			mustDo(t, os.WriteFile(place(vol)+".unchecked", content, 0o644))
+		}
+	}
+	could := func(r spatialRun) string {
+		return spatialLast + "warning: could not compute the SHA-256 of the file in " + filepath.Dir(place(r.vol))
+	}
+
 	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, failCmd: "sha256sum", prep: put(t, fakeEngine, raw)})
-	if got, want := r.lastLine(t), spatialLast+"warning: could not compute the SHA-256 of the file in "+filepath.Join(r.vol, fakeEngine, "linux_amd64")+" (the words are above), so it was left as it was. What "+r.vol+" already holds was left there unchecked, and the web interface could load it. "+chartEmpty; got != want || r.exit != 0 {
+	if got, want := r.lastLine(t), could(r)+" (the words are above), so it was set aside there as spatial.duckdb_extension.unchecked, a name nothing loads. "+spatialRuns+" It is checked again each time this pod starts: delete the pod to try now."; got != want || r.exit != 0 {
 		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
 	}
-	if b, _ := os.ReadFile(extPath(r.vol, fakeEngine, "linux_amd64")); !bytes.Equal(b, raw) {
-		t.Error("the good file is gone")
+	if _, err := os.Lstat(place(r.vol)); err == nil {
+		t.Error("a file nothing checked is where DBTrail loads it from")
+	}
+	if b, _ := os.ReadFile(place(r.vol) + ".unchecked"); !bytes.Equal(b, raw) {
+		t.Error("the file was not kept")
 	}
 	if len(r.wgetCalls(t)) != 0 {
 		t.Error("it was downloaded again")
+	}
+
+	r = runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, failCmd: "sha256sum mv", prep: put(t, fakeEngine, raw)})
+	if got, want := r.lastLine(t), could(r)+", nor set that file aside (the words are above). What "+r.vol+" already holds was left there unchecked, and the web interface could load it. "+chartEmpty; got != want || r.exit != 0 {
+		t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
+	}
+
+	// The next start.
+	for _, tc := range []struct {
+		name  string
+		prep  func(string)
+		calls int
+	}{
+		{"it was right", aside(raw), 0},
+		{"it was wrong", aside([]byte("another build")), 1},
+		{"a checked file is there", func(vol string) { aside([]byte("another build"))(vol); put(t, fakeEngine, raw)(vol) }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, prep: tc.prep})
+			if !strings.Contains(r.lastLine(t), ", checked against its SHA-256") {
+				t.Error("no checked file")
+			}
+			if b, _ := os.ReadFile(place(r.vol)); !bytes.Equal(b, raw) {
+				t.Error("the build is not in place")
+			}
+			if _, err := os.Lstat(place(r.vol) + ".unchecked"); err == nil {
+				t.Error("the file set aside is still there")
+			}
+			if got := len(r.wgetCalls(t)); got != tc.calls {
+				t.Errorf("%d downloads, want %d", got, tc.calls)
+			}
+		})
 	}
 }
 
@@ -218,9 +283,10 @@ func TestChartSpatial_aProgramTheImageLacks(t *testing.T) {
 			t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
 		}
 	}
-	// With a file there, the line says so, without find too.
+	// With a file there, the line says so, without find too, and still says
+	// what to do about the program.
 	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, missing: []string{"find"}, prep: put(t, fakeEngine, raw)})
-	if got := r.lastLine(t); !strings.HasSuffix(got, " could load it. "+chartEmpty) {
+	if got := r.lastLine(t); !strings.HasSuffix(got, " could load it. "+chartImage+" "+chartEmpty) {
 		t.Errorf("last line: %s", got)
 	}
 }
@@ -229,6 +295,9 @@ func TestChartSpatial_aProgramTheImageLacks(t *testing.T) {
 // another DuckDB version in it.
 func TestChartSpatial_aReadOnlyFolder(t *testing.T) {
 	if os.Geteuid() == 0 {
+		if os.Getenv("CI") != "" {
+			t.Fatal("run by root, who writes anywhere: this test must not be skipped in CI")
+		}
 		t.Skip("root writes anywhere")
 	}
 	raw, gz := fakeExtension(t)
@@ -239,7 +308,7 @@ func TestChartSpatial_aReadOnlyFolder(t *testing.T) {
 				mustDo(t, os.Chmod(vol, 0o555))
 				t.Cleanup(func() { os.Chmod(vol, 0o755) })
 			}})
-			if got, want := r.lastLine(t), spatialLast+"warning: could not make the folder "+r.vol+"/v9.9.9 (the words are above), so DuckDB's spatial extension was not added. "+spatialRuns+" "+chartAgain; got != want || r.exit != 0 {
+			if got, want := r.lastLine(t), spatialLast+"warning: user 999, which this step runs as, cannot write in the folder "+r.vol+" (the words are above), so DuckDB's spatial extension was not added. "+spatialRuns+" Every start ends the same way until it can: on the state volume that is the folder dbtrail-duckdb; give it to user 999 (chown -R 999), then delete the pod."; got != want || r.exit != 0 {
 				t.Errorf("exit %d, last line:\n got %s\nwant %s", r.exit, got, want)
 			}
 		})
@@ -259,9 +328,12 @@ func TestChartSpatial_aRealWget(t *testing.T) {
 	const path = "/v9.9.9/linux_amd64/spatial.duckdb_extension.gz"
 	cut := func(w http.ResponseWriter) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+		w.Header().Set("Accept-Ranges", "bytes")
 		w.Write(gz[:len(gz)/2])
+		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}
+	var ranged atomic.Value // the Range header of the last request
 	for _, tc := range []struct {
 		name     string
 		serve    func(w http.ResponseWriter, r *http.Request, n int32)
@@ -276,11 +348,12 @@ func TestChartSpatial_aRealWget(t *testing.T) {
 			}
 			w.Write(gz)
 		}, "", 2},
-		{"cut once", func(w http.ResponseWriter, _ *http.Request, n int32) {
+		{"cut once", func(w http.ResponseWriter, r *http.Request, n int32) {
 			if n == 1 {
 				cut(w)
 			}
-			w.Write(gz)
+			// wget asks for the rest, and gets it with a 206.
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(gz))
 		}, "", 2},
 		{"404", func(w http.ResponseWriter, r *http.Request, _ int32) { http.NotFound(w, r) },
 			"warning: DuckDB's extension repository answered %URL% with an error (wget's words are above), so DuckDB's spatial extension was not added. " + spatialRuns + " " + chartAgain, 1},
@@ -289,7 +362,10 @@ func TestChartSpatial_aRealWget(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var n atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tc.serve(w, r, n.Add(1)) }))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ranged.Store(r.Header.Get("Range"))
+				tc.serve(w, r, n.Add(1))
+			}))
 			defer srv.Close()
 			r := runSpatial(t, sha(raw), spatialEnv{chart: true, base: srv.URL})
 			want := tc.want
@@ -302,6 +378,9 @@ func TestChartSpatial_aRealWget(t *testing.T) {
 			}
 			if b, _ := os.ReadFile(extPath(r.vol, fakeEngine, "linux_amd64")); bytes.Equal(b, raw) != (tc.want == "") {
 				t.Errorf("the extension in place: %d bytes", len(b))
+			}
+			if want := "bytes=" + strconv.Itoa(len(gz)/2) + "-"; tc.name == "cut once" && ranged.Load() != want {
+				t.Errorf("the second request asked for %q, want %q", ranged.Load(), want)
 			}
 			if got := n.Load(); got != tc.requests {
 				t.Errorf("%d requests, want %d", got, tc.requests)
@@ -386,6 +465,19 @@ func TestChartSpatial_aStoppedPodDoesNotWait(t *testing.T) {
 	}
 }
 
+// A stop signal while the checked file is being moved into place: the last line
+// is about the file that is there.
+func TestChartSpatial_aStopAtTheEnd(t *testing.T) {
+	raw, gz := fakeExtension(t)
+	r := runSpatial(t, sha(raw), spatialEnv{chart: true, body: gz, stopAt: "mv"})
+	if got := r.lastLine(t); !strings.HasSuffix(got, " added, from https://extensions.duckdb.org, checked against its SHA-256.") || r.exit != 0 {
+		t.Errorf("exit %d, last line: %s", r.exit, got)
+	}
+	if b, _ := os.ReadFile(extPath(r.vol, fakeEngine, "linux_amd64")); !bytes.Equal(b, raw) {
+		t.Error("the extension is not in place")
+	}
+}
+
 // docs/kubernetes.md's commands for a file put there by hand name the newest
 // DuckDB the chart has a SHA-256 for, and the folder the chart mounts.
 func TestChartSpatial_theDocsCommands(t *testing.T) {
@@ -437,8 +529,14 @@ func TestChartSpatial_theDocsCommands(t *testing.T) {
 	if want := "d=" + folder + "/" + newest + "/linux_amd64\n"; !strings.Contains(section, want) {
 		t.Errorf("docs/kubernetes.md does not write to %s", want)
 	}
+	// A copy cut short leaves a name the step clears at the next start.
+	if !strings.Contains(section, `gzip -dc > "$d/.spatial.new" && mv "$d/.spatial.new" "$d/spatial.duckdb_extension"`) {
+		t.Error("docs/kubernetes.md does not unpack to a .spatial. name and then move it")
+	}
 	// The same folder everywhere else it is written out.
 	for p, want := range map[string]string{
+		// A change to one of these files alone runs this test.
+		".github/workflows/ci.yml": "              - 'deploy/helm/dbtrail/templates/**'\n              - 'docs/kubernetes.md'\n",
 		"deploy/helm/dbtrail/templates/_helpers.tpl": "mkdir -p " + folder + " ||",
 		"deploy/helm/dbtrail/templates/server.yaml":  `"BINTRAIL_DUCKDB_EXTENSION_DIR" "` + folder + `"`,
 		chartSpatialFile: "'rm -rf " + folder + "/v*'",

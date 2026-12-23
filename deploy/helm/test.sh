@@ -454,6 +454,8 @@ rmdir "$foldvol/dbtrail-duckdb"; foldrun || fail "the status-token step fails wi
 [ -d "$foldvol/dbtrail-duckdb" ] || fail "with a token there, the status-token step does not make the folder of the spatial extension"
 rmdir "$foldvol/dbtrail-duckdb"; rm -f "$foldvol/router-status-token"; : > "$foldvol/dbtrail-duckdb"
 foldrun || fail "a folder that cannot be made stops the pod"
+rm -f "$foldvol/router-status-token"
+has "$(sh -c "${init//\/var\/lib\/bintrail/$foldvol}" 2>&1)" "this pod's next steps may not start, or the extension cannot be added. Free space on that volume, or let user 999 write in it, then delete the pod."
 [ -s "$foldvol/router-status-token" ] || fail "a folder that cannot be made leaves the pod without its status token"
 # The script reaches the pod as the file has it.
 got=$(ctr "$(doc "$all" StatefulSet t)" duckdb-spatial | awk '/^            - \|$/ { on = 1; next } on && /^          [a-z]/ { exit } on { sub(/^              /, ""); print }')

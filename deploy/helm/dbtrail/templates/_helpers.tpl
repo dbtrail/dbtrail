@@ -137,7 +137,7 @@ no container that mounts it would start. */}}
   command: ["/bin/sh", "-c"]
   args:
     - |
-      mkdir -p /var/lib/bintrail/dbtrail-duckdb || echo "the folder for DuckDB's spatial extension could not be made on the state volume" >&2
+      mkdir -p /var/lib/bintrail/dbtrail-duckdb || echo "the folder for DuckDB's spatial extension, dbtrail-duckdb, could not be made on the state volume (the words are above): this pod's next steps may not start, or the extension cannot be added. Free space on that volume, or let user 999 write in it, then delete the pod." >&2
       f={{ include "dbtrail.statusTokenFile" . }}
       [ -n "$(tr -d ' \t\r\n' < "$f" 2>/dev/null)" ] && exit 0
       umask 077

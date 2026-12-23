@@ -17,7 +17,7 @@ SPATIAL_SHA_v1_5_6_linux_amd64=bcaa2dd6b967b20985bf34aef3f9f1c04621d81546580cf6e
 SPATIAL_SHA_v1_5_6_linux_arm64=96b8d4b5d735e9ebe91da7badee4328dfbd07068ce4885d1d9b6de8c22370b14
 again="It is tried again each time this pod starts. By hand, or with no internet: docs/kubernetes.md, DuckDB's spatial extension."
 image="Run the image this chart comes with (image.repository and image.tag in your values change it)."
-empty="To empty it: kubectl exec ${HOSTNAME:-dbtrail-0} -- sh -c 'rm -rf /var/lib/bintrail/dbtrail-duckdb/v*' (add -n and the namespace), then delete the pod so that it starts again."
+empty="To empty that folder: kubectl exec ${HOSTNAME:-dbtrail-0} -- sh -c 'rm -rf /var/lib/bintrail/dbtrail-duckdb/v*' (add -n and the namespace), then delete the pod so that it starts again."
 ok() { echo "spatial extension: $1"; exit 0; }
 # held: the folder holds an extension file DuckDB may load: one for this
 # image's DuckDB, or any while that version is not known.
@@ -26,10 +26,11 @@ held() {
   for h in "$top"/${v:-*}/*/spatial.duckdb_extension; do [ -f "$h" ] && return 0; done
   return 1
 }
-# A warning says what is left: nothing, or a file this run did not check.
+# A warning says what is left: nothing, or a file that is not known to be right.
+kept="What $top already holds was left there unchecked, and the web interface could load it."
 no() {
   if held; then
-    echo "spatial extension: warning: $1 What $top already holds was left there unchecked, and the web interface could load it. $empty"
+    echo "spatial extension: warning: $1 $kept${2:+ $2} $empty"
   else
     echo "spatial extension: warning: $1 DBTrail runs without it.${2:+ $2}"
   fi
@@ -94,25 +95,42 @@ fi
 dir=$top/$v/$plat
 file=$dir/spatial.duckdb_extension
 for d in "$top/$v" "$dir"; do
-  [ -d "$d" ] || { rm -f "${d:?}" && mkdir "$d"; } || no "could not make the folder $d (the words are above), so DuckDB's spatial extension was not added." "$again"
+  [ -d "$d" ] || { rm -f "${d:?}" && mkdir "$d"; } || {
+    [ -w "${d%/*}" ] ||
+      no "user 999, which this step runs as, cannot write in the folder ${d%/*} (the words are above), so DuckDB's spatial extension was not added." "Every start ends the same way until it can: on the state volume that is the folder dbtrail-duckdb; give it to user 999 (chown -R 999), then delete the pod."
+    no "could not make the folder $d (the words are above), so DuckDB's spatial extension was not added." "$again"
+  }
 done
-# A file whose SHA-256 cannot be computed is not known to be wrong: it stays.
+# A file whose SHA-256 cannot be computed is not known to be wrong: it is set
+# aside under a name nothing loads, and is the first one checked at the next
+# start.
+aside=$file.unchecked
+if [ ! -e "$file" ] && [ -f "$aside" ]; then mv -fT "$aside" "$file"; fi
 if [ -f "$file" ]; then
   got=$(sum_of "$file")
-  is_sum "$got" || no "could not compute the SHA-256 of the file in $dir (the words are above), so it was left as it was."
-  [ "$got" = "$want" ] &&
+  if ! is_sum "$got"; then
+    mv -fT "$file" "$aside" ||
+      no "could not compute the SHA-256 of the file in $dir, nor set that file aside (the words are above)."
+    no "could not compute the SHA-256 of the file in $dir (the words are above), so it was set aside there as ${aside##*/}, a name nothing loads." "It is checked again each time this pod starts: delete the pod to try now."
+  fi
+  if [ "$got" = "$want" ]; then
+    rm -f "$aside"
     ok "DuckDB $v's build for $plat is already in place, checked against its SHA-256; not downloaded again."
+  fi
 fi
-# Only a file checked against its SHA-256 stays: another one goes now, so a
-# download that fails below leaves nothing unchecked.
+# Only a file checked against its SHA-256 stays under the name that is loaded:
+# another one goes now, so a download that fails below leaves nothing unchecked.
 if [ -e "$file" ]; then
-  rm -rf "${file:?}" || no "could not remove the file in $dir, which is not the build this chart has the SHA-256 of (the words are above)."
+  rm -rf "${file:?}" || {
+    kept="It is still there, and the web interface could load it."
+    no "could not remove the file in $dir, which is not the build this chart has the SHA-256 of (the words are above)."
+  }
   echo "removed the file in $dir, which is not the build this chart has the SHA-256 of"
 fi
 url=$base/$v/$plat/spatial.duckdb_extension.gz
+gone() { rm -f "${gz:-}" "${flag:-}" "${tmp:-}"; no "$@"; }
 gz=$(mktemp "$dir/.spatial.download.XXXXXX") && flag=$(mktemp "$dir/.spatial.flag.XXXXXX") ||
-  no "could not write in $dir (is the state volume full?), so DuckDB's spatial extension was not added." "$again"
-gone() { rm -f "$gz" "$flag" "${tmp:-}"; no "$@"; }
+  gone "could not write in $dir (is the state volume full?), so DuckDB's spatial extension was not added." "$again"
 # The exit code goes through a file: sh has no pipefail. head stops at max + 1
 # bytes, so anything larger is caught below. In the background and waited for,
 # so that a stop signal is heard during the download; the status is head's.
@@ -147,7 +165,9 @@ is_sum "$got" ||
   gone "could not compute the SHA-256 of what was unpacked in $dir (the words are above), so DuckDB's spatial extension was not added." "$again"
 [ "$got" = "$want" ] ||
   gone "the file at $url is not the build of DuckDB's spatial extension this chart has the SHA-256 of (its SHA-256, unpacked, is $got; that one is $want), so it was not added. DuckDB may have published a new build for $v; the chart of a newer release may know it."
+# From here a stop signal waits: the last line says what the folder holds.
+trap '' TERM
 chmod 0644 "$tmp" && mv -fT "$tmp" "$file" ||
   gone "could not move DuckDB's spatial extension into $dir (the words are above), so it was not added." "$again"
-rm -f "$gz" "$flag"
+rm -f "$gz" "$flag" "$aside"
 ok "DuckDB $v's build for $plat added, from $base, checked against its SHA-256."
