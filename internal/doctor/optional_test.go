@@ -261,7 +261,7 @@ func TestRDSRetentionGrantNamesTheRealAccount(t *testing.T) {
 			expectRDSPaths(mock)
 			c.user.apply(mock.ExpectQuery(regexp.QuoteMeta("SELECT CURRENT_USER()")), "CURRENT_USER()")
 
-			got := checkBinlogRetention(t.Context(), db)
+			got := checkBinlogRetention(t.Context(), db, false)
 			if got.Status != StatusWarn {
 				t.Errorf("status %q", got.Status)
 			}

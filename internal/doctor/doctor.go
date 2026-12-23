@@ -341,11 +341,18 @@ func Build(parent context.Context, sourceDSN, indexDSN, schemasCSV string, index
 	if c, ok := checkMariaDBVersion(version); ok {
 		report.add(c)
 	}
-	for _, check := range []func(context.Context, *sql.DB) CheckResult{checkLogBin, checkBinlogFormat, checkBinlogRowImage} {
-		report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, check(ctx, sourceDB)))
+	// MariaDB has no SET PERSIST (#3764): the fixes below give it SET GLOBAL
+	// and the configuration file line. An unread version keeps the MySQL text.
+	mariadb := metadata.ClassifyVersion(version) == metadata.FlavorMariaDB
+	for _, check := range []func() CheckResult{
+		func() CheckResult { return checkLogBin(ctx, sourceDB) },
+		func() CheckResult { return checkBinlogFormat(ctx, sourceDB, mariadb) },
+		func() CheckResult { return checkBinlogRowImage(ctx, sourceDB, mariadb) },
+	} {
+		report.add(rdsBinlogFix(ctx, sourceDB, sourceDSN, check()))
 	}
-	report.add(checkBinlogRetention(ctx, sourceDB))
-	report.add(checkSyncBinlog(ctx, sourceDB))
+	report.add(checkBinlogRetention(ctx, sourceDB, mariadb))
+	report.add(checkSyncBinlog(ctx, sourceDB, mariadb))
 	if c, ok := checkGaleraGTID(ctx, sourceDB); ok {
 		report.add(c)
 	}
@@ -454,7 +461,18 @@ func checkLogBin(ctx context.Context, db *sql.DB) CheckResult {
 	return CheckResult{Name: "log_bin enabled", Status: StatusPass, Detail: "ON"}
 }
 
-func checkBinlogFormat(ctx context.Context, db *sql.DB) CheckResult {
+// mariadbSetting is how a MariaDB source, which has no SET PERSIST (#3764),
+// changes a global variable for good: SET GLOBAL now, and the line for the
+// server's configuration file so the value survives a restart. sqlValue is the
+// value as SQL writes it, cnfValue as my.cnf does.
+func mariadbSetting(variable, sqlValue, cnfValue string) string {
+	return "  SET GLOBAL " + variable + " = " + sqlValue + ";\n\n" +
+		"MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n" +
+		"  [mysqld]\n" +
+		"  " + variable + " = " + cnfValue
+}
+
+func checkBinlogFormat(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	err := metadata.ValidateBinlogFormatContext(ctx, db)
 	if err != nil {
 		var kind string
@@ -462,23 +480,31 @@ func checkBinlogFormat(ctx context.Context, db *sql.DB) CheckResult {
 		if fe := (*metadata.BinlogFormatError)(nil); errors.As(err, &fe) {
 			kind, subjects = KindBinlogSettings, []string{"binlog_format"}
 		}
+		fix := "Set on the source MySQL (MySQL 8.0+ — survives restart without editing my.cnf):\n\n" +
+			"  SET PERSIST binlog_format = 'ROW';\n\n" +
+			"On MySQL 5.7 use SET GLOBAL and also add to my.cnf:\n\n" +
+			"  [mysqld]\n" +
+			"  binlog_format = ROW"
+		if mariadb {
+			fix = "Set on the source MariaDB:\n\n" + mariadbSetting("binlog_format", "'ROW'", "ROW")
+		}
 		return CheckResult{
-			Name:     "binlog_format=ROW",
-			Status:   StatusFail,
-			Detail:   err.Error(),
-			Kind:     kind,
-			Subjects: subjects,
-			Remediation: "Set on the source MySQL (MySQL 8.0+ — survives restart without editing my.cnf):\n\n" +
-				"  SET PERSIST binlog_format = 'ROW';\n\n" +
-				"On MySQL 5.7 use SET GLOBAL and also add to my.cnf:\n\n" +
-				"  [mysqld]\n" +
-				"  binlog_format = ROW",
+			Name:        "binlog_format=ROW",
+			Status:      StatusFail,
+			Detail:      err.Error(),
+			Kind:        kind,
+			Subjects:    subjects,
+			Remediation: fix,
 		}
 	}
 	return CheckResult{Name: "binlog_format=ROW", Status: StatusPass, Detail: "ROW"}
 }
 
-func checkBinlogRowImage(ctx context.Context, db *sql.DB) CheckResult {
+// rowImageWhy closes both binlog_row_image fixes.
+const rowImageWhy = "Without FULL, UPDATE/DELETE binlog events omit unchanged columns, " +
+	"so bintrail cannot reconstruct full before/after images for recovery."
+
+func checkBinlogRowImage(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	err := metadata.ValidateBinlogRowImageContext(ctx, db)
 	if err != nil {
 		var kind string
@@ -486,19 +512,22 @@ func checkBinlogRowImage(ctx context.Context, db *sql.DB) CheckResult {
 		if ie := (*metadata.RowImageError)(nil); errors.As(err, &ie) {
 			kind, subjects = KindBinlogSettings, []string{"binlog_row_image"}
 		}
+		fix := "Set on the source MySQL (MySQL 8.0+ — survives restart):\n\n" +
+			"  SET PERSIST binlog_row_image = 'FULL';\n\n" +
+			"On MySQL 5.7 use SET GLOBAL and also add to my.cnf:\n\n" +
+			"  [mysqld]\n" +
+			"  binlog_row_image = FULL\n\n" +
+			rowImageWhy
+		if mariadb {
+			fix = "Set on the source MariaDB:\n\n" + mariadbSetting("binlog_row_image", "'FULL'", "FULL") + "\n\n" + rowImageWhy
+		}
 		return CheckResult{
-			Name:     "binlog_row_image=FULL",
-			Status:   StatusFail,
-			Detail:   err.Error(),
-			Kind:     kind,
-			Subjects: subjects,
-			Remediation: "Set on the source MySQL (MySQL 8.0+ — survives restart):\n\n" +
-				"  SET PERSIST binlog_row_image = 'FULL';\n\n" +
-				"On MySQL 5.7 use SET GLOBAL and also add to my.cnf:\n\n" +
-				"  [mysqld]\n" +
-				"  binlog_row_image = FULL\n\n" +
-				"Without FULL, UPDATE/DELETE binlog events omit unchanged columns, " +
-				"so bintrail cannot reconstruct full before/after images for recovery.",
+			Name:        "binlog_row_image=FULL",
+			Status:      StatusFail,
+			Detail:      err.Error(),
+			Kind:        kind,
+			Subjects:    subjects,
+			Remediation: fix,
 		}
 	}
 	return CheckResult{Name: "binlog_row_image=FULL", Status: StatusPass, Detail: "FULL"}
@@ -555,7 +584,7 @@ func checkBinlogRowValueOptions(ctx context.Context, db *sql.DB) CheckResult {
 // checkBinlogRetention emits a WARN (not FAIL) when binlog retention is below
 // the 2-day recommendation in docs/streaming.md — short windows can leave
 // bintrail unable to fill gaps after a restart.
-func checkBinlogRetention(ctx context.Context, db *sql.DB) CheckResult {
+func checkBinlogRetention(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	// On RDS/Aurora the effective retention is governed by the
 	// mysql.rds_configuration 'binlog retention hours' setting, NOT by
 	// @@binlog_expire_logs_seconds (which reports the engine default and can
@@ -590,12 +619,15 @@ func checkBinlogRetention(ctx context.Context, db *sql.DB) CheckResult {
 				}
 			}
 			if d < 2 {
+				fix := "  SET PERSIST expire_logs_days = 2;"
+				if mariadb {
+					fix = mariadbSetting("expire_logs_days", "2", "2")
+				}
 				return CheckResult{
-					Name:   "Binlog retention >= 2 days",
-					Status: StatusWarn,
-					Detail: fmt.Sprintf("expire_logs_days=%d (legacy variable)", d),
-					Remediation: "Set retention to at least 2 days so bintrail can fill gaps after a restart:\n\n" +
-						"  SET PERSIST expire_logs_days = 2;",
+					Name:        "Binlog retention >= 2 days",
+					Status:      StatusWarn,
+					Detail:      fmt.Sprintf("expire_logs_days=%d (legacy variable)", d),
+					Remediation: "Set retention to at least 2 days so bintrail can fill gaps after a restart:\n\n" + fix,
 				}
 			}
 			return CheckResult{Name: "Binlog retention >= 2 days", Status: StatusPass, Detail: days + " days"}
@@ -623,12 +655,17 @@ func checkBinlogRetention(ctx context.Context, db *sql.DB) CheckResult {
 		}
 	}
 	if seconds < binlogRetentionMinSeconds {
+		fix := fmt.Sprintf("  SET PERSIST binlog_expire_logs_seconds = %d;", binlogRetentionMinSeconds)
+		if mariadb {
+			secs := strconv.Itoa(binlogRetentionMinSeconds)
+			fix = mariadbSetting("binlog_expire_logs_seconds", secs, secs)
+		}
 		return CheckResult{
 			Name:   "Binlog retention >= 2 days",
 			Status: StatusWarn,
 			Detail: fmt.Sprintf("binlog_expire_logs_seconds=%d (%dh)", seconds, seconds/3600),
-			Remediation: fmt.Sprintf("Set retention to at least 2 days (%ds) so bintrail can fill gaps after a restart:\n\n"+
-				"  SET PERSIST binlog_expire_logs_seconds = %d;", binlogRetentionMinSeconds, binlogRetentionMinSeconds),
+			Remediation: fmt.Sprintf("Set retention to at least 2 days (%ds) so bintrail can fill gaps after a restart:\n\n",
+				binlogRetentionMinSeconds) + fix,
 		}
 	}
 	return CheckResult{
@@ -861,7 +898,7 @@ func checkServerIDCollision(ctx context.Context, db *sql.DB, sourceDSN, indexDSN
 // because the data never reached the binlog at all. This is advisory only
 // (never FAIL): it is the source operator's durability tradeoff, and the
 // cheapest thing bintrail can do is make sure they know about it.
-func checkSyncBinlog(ctx context.Context, db *sql.DB) CheckResult {
+func checkSyncBinlog(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	const name = "Source sync_binlog=1 (crash-safety)"
 	var val string
 	if err := db.QueryRowContext(ctx, "SELECT @@sync_binlog").Scan(&val); err != nil {
@@ -874,13 +911,17 @@ func checkSyncBinlog(ctx context.Context, db *sql.DB) CheckResult {
 	if val == "1" {
 		return CheckResult{Name: name, Status: StatusPass, Detail: "sync_binlog=1"}
 	}
+	fix := "  SET PERSIST sync_binlog = 1;"
+	if mariadb {
+		fix = mariadbSetting("sync_binlog", "1", "1")
+	}
 	return CheckResult{
 		Name:   name,
 		Status: StatusWarn,
 		Detail: fmt.Sprintf("sync_binlog=%s — an OS crash can drop the binlog's tail of already-committed transactions before bintrail ever streams them; this loss happens upstream of bintrail and cannot be detected until a later `bintrail verify` reports a MISMATCH", val),
 		Remediation: "Set sync_binlog=1 on the source for crash-safe binary logging (fsyncs the binlog on every " +
 			"commit — a throughput/durability tradeoff you may already be making deliberately):\n\n" +
-			"  SET PERSIST sync_binlog = 1;\n\n" +
+			fix + "\n\n" +
 			"If you keep sync_binlog at a weaker setting for throughput reasons, be aware that a source crash can " +
 			"silently lose committed data bintrail never had a chance to capture.",
 	}
