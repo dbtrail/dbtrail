@@ -505,19 +505,19 @@ func TestBinlogChecks_kindOnlyForAWrongSetting(t *testing.T) {
 		{"log_bin query failed", checkLogBin, func(m sqlmock.Sqlmock) {
 			m.ExpectQuery("@@log_bin").WillReturnError(errors.New("Error 2013"))
 		}, "", ""},
-		{"binlog_format statement", checkBinlogFormat, func(m sqlmock.Sqlmock) {
+		{"binlog_format statement", asMySQL(checkBinlogFormat), func(m sqlmock.Sqlmock) {
 			m.ExpectQuery("binlog_format").WillReturnRows(sqlmock.NewRows([]string{"n", "v"}).AddRow("binlog_format", "STATEMENT"))
 		}, KindBinlogSettings, "binlog_format"},
-		{"binlog_format query failed", checkBinlogFormat, func(m sqlmock.Sqlmock) {
+		{"binlog_format query failed", asMySQL(checkBinlogFormat), func(m sqlmock.Sqlmock) {
 			m.ExpectQuery("binlog_format").WillReturnError(errors.New("Error 2013"))
 		}, "", ""},
-		{"row image minimal", checkBinlogRowImage, func(m sqlmock.Sqlmock) {
+		{"row image minimal", asMySQL(checkBinlogRowImage), func(m sqlmock.Sqlmock) {
 			m.ExpectQuery("binlog_row_image").WillReturnRows(sqlmock.NewRows([]string{"n", "v"}).AddRow("binlog_row_image", "MINIMAL"))
 		}, KindBinlogSettings, "binlog_row_image"},
-		{"row image query failed", checkBinlogRowImage, func(m sqlmock.Sqlmock) {
+		{"row image query failed", asMySQL(checkBinlogRowImage), func(m sqlmock.Sqlmock) {
 			m.ExpectQuery("binlog_row_image").WillReturnError(errors.New("Error 2013"))
 		}, "", ""},
-		{"row image full", checkBinlogRowImage, func(m sqlmock.Sqlmock) {
+		{"row image full", asMySQL(checkBinlogRowImage), func(m sqlmock.Sqlmock) {
 			m.ExpectQuery("binlog_row_image").WillReturnRows(sqlmock.NewRows([]string{"n", "v"}).AddRow("binlog_row_image", "FULL"))
 		}, "", ""},
 	}

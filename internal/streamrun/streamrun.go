@@ -3667,6 +3667,8 @@ func oneRun(ctx context.Context, cfg Config) error {
 	// The cascading foreign keys capture last recorded, so a DDL that adds
 	// one is said when it is captured, not only at the next start (#3757).
 	cascades := newCascadeWatch(indexDB, schemas, metadata.CascadeEdgesOfSnapshot, metadata.NewestSnapshotID)
+	// The definition after an ALTER TABLE, for a snapshot update (#3757).
+	definitions := definitionRecorder{sourceDB: sourceDB, indexDB: indexDB, read: readTableDefinition, record: indexer.RecordTableDefinition}
 	sp.SetSyncDDLHook(func(ev parser.Event) error {
 		if ev.DDLType == parser.DDLTruncateTable {
 			slog.Info("DDL detected (no snapshot needed)",
@@ -3711,8 +3713,21 @@ func oneRun(ctx context.Context, cfg Config) error {
 			"tables", stats.TableCount,
 			"columns", stats.ColumnCount)
 
+		// Read as close to the statement as capture gets: right after the
+		// snapshot, before anything is written.
+		defs := definitions.readFor(ctx, ev, func(schema, table string) (bool, string) {
+			if !filters.Matches(schema, table) {
+				return false, ""
+			}
+			if _, err := newResolver.Resolve(schema, table); err != nil {
+				return false, "not in the schema snapshot taken after the statement (renamed by it, or left out of capture)"
+			}
+			return true, ""
+		})
 		if err := cfg.Deps.InsertSchemaChange(indexDB, ev, snapID); err != nil {
 			slog.Warn("failed to record schema change", "error", err)
+		} else {
+			definitions.store(ev, defs)
 		}
 		// After the schema change is recorded: a warning must not delay what
 		// the copy's checks read.

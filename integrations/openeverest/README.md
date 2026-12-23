@@ -147,8 +147,12 @@ share a prefix.
 On 2.0.0-alpha.1 with the `provider-percona-xtradb-cluster` chart 0.5.1, the CA the
 instance publishes (from `<name>-ssl`) does not verify the certificate its
 server presents (signed by the CA of `<name>-ssl-internal`), and the tab says
-so. With `databaseTLS: encrypt` the checks use TLS without verifying the
-server.
+so. For XtraDB Cluster, set `databaseTLS=encrypt` (`helm upgrade` with
+`--reuse-values --set databaseTLS=encrypt`): the checks and DBTrail's own
+login then use TLS without verifying the server, for every instance this
+installation connects to. On MySQL a server in the middle can then take the
+passwords they send, the published account's and the new account's (see
+[Limits of the prototype](#limits-of-the-prototype)).
 
 ## History view
 
