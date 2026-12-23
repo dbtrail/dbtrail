@@ -1,18 +1,24 @@
 #!/bin/bash
-# Sets up, on a disposable Debian or Ubuntu machine, the servers the PostgreSQL
-# integration tests of the own-login button need behind pgBouncer:
+# Sets up, on a disposable machine, the servers the PostgreSQL integration
+# tests of the own-login button need behind pgBouncer:
 #
 #   - PostgreSQL 16 in Docker, TLS on, on 127.0.0.3:5432, named db-primary.ns.svc
 #   - pgBouncer on 127.0.0.2:5432, named db-pgbouncer.ns.svc, set up as the
-#     Percona operator sets up its own (internal/pgbouncer in
-#     percona/percona-postgresql-operator): auth user _crunchypgbouncer,
+#     Percona operator sets up its own: auth user _crunchypgbouncer,
 #     auth_query on pgbouncer.get_auth, which leaves out every role with
 #     REPLICATION except postgres; client TLS required, server TLS verify-full;
 #     transaction pool mode
 #   - a CA, and a certificate for each server's own name
 #
-# Run it as root. It installs pgbouncer and openssl with apt, adds the two
-# names to /etc/hosts, and writes the tests' variables to $DIR/env.sh:
+# The get_auth function and the SQL around it are copied from
+# internal/pgbouncer/postgres.go in percona/percona-postgresql-operator
+# (Copyright Crunchy Data Solutions, Inc., SPDX-License-Identifier:
+# Apache-2.0).
+#
+# Needs: Ubuntu 24.04 or newer (its pgBouncer is 1.21 or later, the first with
+# max_prepared_statements), Docker already installed and running, and root.
+# It installs pgbouncer, openssl and the PostgreSQL client with apt, adds the
+# two names to /etc/hosts, and writes the tests' variables to $DIR/env.sh:
 #
 #   sudo OE_TESTBED_GROUP=<the test user's group> bash pgbouncer-testbed.sh
 #   . /var/tmp/oe-pgbouncer-testbed/env.sh
@@ -25,10 +31,17 @@ set -euo pipefail
 umask 077
 DIR=${OE_TESTBED_DIR:-/var/tmp/oe-pgbouncer-testbed}
 GROUP=${OE_TESTBED_GROUP:-root}
+if ! docker info >/dev/null 2>&1; then
+	echo "Docker is not installed or not running: this script runs PostgreSQL in a container" >&2
+	exit 1
+fi
 export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
 apt-get install -y -qq pgbouncer openssl postgresql-client >/dev/null
 systemctl disable --now pgbouncer >/dev/null 2>&1 || true
-rm -rf "$DIR" && mkdir -p "$DIR/pg" && cd "$DIR"
+rm -rf "$DIR"
+mkdir -p "$DIR/pg"
+cd "$DIR"
 
 openssl rand -hex 16 > pgpw
 openssl rand -hex 16 > bouncerpw
@@ -42,14 +55,26 @@ leaf db-primary.ns.svc primary 127.0.0.3
 leaf db-pgbouncer.ns.svc bouncer 127.0.0.2
 
 # PostgreSQL. The image runs as uid 999.
-cp primary.crt primary.key pgpw pg/ && chown -R 999:999 pg
+cp primary.crt primary.key pgpw pg/
+chown -R 999:999 pg
 docker rm -f oe-testbed-pg >/dev/null 2>&1 || true
 docker run -d --name oe-testbed-pg -p 127.0.0.3:5432:5432 -v "$DIR/pg:/certs" -e POSTGRES_PASSWORD_FILE=/certs/pgpw -e POSTGRES_DB=shop \
 	--tmpfs /var/lib/postgresql/data postgres:16 -c ssl=on -c ssl_cert_file=/certs/primary.crt -c ssl_key_file=/certs/primary.key \
 	-c wal_level=logical -c max_wal_senders=20 -c max_replication_slots=20 >/dev/null
 PGPASSWORD=$(cat pgpw)
 export PGPASSWORD PGSSLMODE=require
-for _ in $(seq 1 60); do psql -h 127.0.0.3 -U postgres -d shop -c 'select 1' >/dev/null 2>&1 && break; sleep 2; done
+up=
+for _ in $(seq 1 60); do
+	if psql -h 127.0.0.3 -U postgres -d shop -c 'select 1' >/dev/null 2>&1; then
+		up=1
+		break
+	fi
+	sleep 2
+done
+if [ -z "$up" ]; then
+	echo "PostgreSQL (docker container oe-testbed-pg) did not answer on 127.0.0.3:5432 within 2 minutes: see docker logs oe-testbed-pg" >&2
+	exit 1
+fi
 
 # The operator's EnableInPostgreSQL, in every database, with its get_auth
 # (exposeSuperusers: postgres may log in through the pooler).
@@ -121,7 +146,8 @@ pidfile = $DIR/pgbouncer.pid
 INI
 touch pgbouncer.log
 chown postgres "$DIR" userlist.txt pgbouncer.ini bouncer.crt bouncer.key ca.crt pgbouncer.log
-chmod 755 "$DIR" && chmod 644 ca.crt
+chmod 755 "$DIR"
+chmod 644 ca.crt
 pkill -u postgres -x pgbouncer || true
 sudo -u postgres pgbouncer -d "$DIR/pgbouncer.ini"
 grep -q ' db-primary.ns.svc$' /etc/hosts || printf '127.0.0.3 db-primary.ns.svc\n127.0.0.2 db-pgbouncer.ns.svc\n' >> /etc/hosts
@@ -130,17 +156,23 @@ cat > env.sh <<ENV
 export OE_TEST_PG=127.0.0.3:5432 OE_TEST_PG_PASSWORD=$(cat pgpw) OE_TEST_CA=$DIR/ca.crt
 export OE_TEST_PGBOUNCER=db-pgbouncer.ns.svc:5432 OE_TEST_PGBOUNCER_PUBLISHED=db-pgbouncer.ns.svc:5432
 ENV
-chgrp "$GROUP" env.sh && chmod 640 env.sh
+chgrp "$GROUP" env.sh
+chmod 640 env.sh
 
 # Smoke: postgres logs in through the pooler; a role with REPLICATION does not.
 psql "host=db-pgbouncer.ns.svc port=5432 dbname=shop user=postgres sslmode=verify-full sslrootcert=$DIR/ca.crt" -Atc 'select 1' >/dev/null
 printf "CREATE ROLE oe_testbed_smoke LOGIN REPLICATION PASSWORD '%s';\n" "$(cat bouncerpw)" > smoke.sql
 psql -q -h 127.0.0.3 -U postgres -d shop -c 'DROP ROLE IF EXISTS oe_testbed_smoke' -f smoke.sql
 rm -f smoke.sql
-if PGPASSWORD=$(cat bouncerpw) psql "host=db-pgbouncer.ns.svc port=5432 dbname=shop user=oe_testbed_smoke sslmode=verify-full sslrootcert=$DIR/ca.crt" -Atc 'select 1' 2>"$DIR/smoke.err"; then
-	echo "pgBouncer let a role with REPLICATION log in: it is not set up as the operator's" >&2
+smoke=ok
+if PGPASSWORD=$(cat bouncerpw) psql "host=db-pgbouncer.ns.svc port=5432 dbname=shop user=oe_testbed_smoke sslmode=verify-full sslrootcert=$DIR/ca.crt" -Atc 'select 1' >/dev/null 2>"$DIR/smoke.err"; then
+	smoke="pgBouncer let a role with REPLICATION log in: it is not set up as the operator's"
+elif ! grep -q 'no such user' "$DIR/smoke.err"; then
+	smoke="pgBouncer refused a role with REPLICATION for another reason than \"no such user\": $(cat "$DIR/smoke.err")"
+fi
+psql -q -h 127.0.0.3 -U postgres -d shop -c 'DROP ROLE IF EXISTS oe_testbed_smoke'
+if [ "$smoke" != ok ]; then
+	echo "$smoke" >&2
 	exit 1
 fi
-grep -q 'no such user' "$DIR/smoke.err"
-psql -q -h 127.0.0.3 -U postgres -d shop -c 'DROP ROLE oe_testbed_smoke'
 echo "ready: . $DIR/env.sh"

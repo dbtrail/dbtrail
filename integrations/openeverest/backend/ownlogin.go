@@ -661,12 +661,14 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 
 	admin, err := s.openAdmin(ctx, db, encrypt, t.family)
 	if err != nil {
-		where := ""
+		where, out := "", ""
 		if normHost(db.Host, ref.namespace) != normHost(conn.Host, ref.namespace) {
-			// An address the user never saw: say where it comes from.
+			// An address the user never saw: say where it comes from, and a
+			// way that does not need it, since pressing again fails alike.
 			where = fmt.Sprintf(" on its primary, %s, which the plugin derives from the address OpenEverest publishes (%s)", db.Host, conn.Host)
+			out = ". " + ownByHand
 		}
-		return fail(http.StatusBadGateway, "the plugin could not log in to the database%s as %s, the account OpenEverest publishes: %s", where, conn.Username, ownDBError(err, ctx, conn.Password))
+		return fail(http.StatusBadGateway, "the plugin could not log in to the database%s as %s, the account OpenEverest publishes: %s%s", where, conn.Username, ownDBError(err, ctx, conn.Password), out)
 	}
 	defer admin.close()
 	if want != "" {
@@ -698,8 +700,10 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 		// primary while DBTrail logs in somewhere else, maybe a pooler that
 		// refuses it.
 		return fail(http.StatusConflict, "the DBTrail server %s records this database from %s, the address OpenEverest publishes, and not from its primary, %s, "+
-			"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with %s in the DBTrail pod, then press the button again",
-			saved.Name, saved.SourceHost, db.Host, serverCommand("server edit --host "+shellWord(db.Host), saved.Name))
+			"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with %s in the DBTrail pod, then press the button again. "+
+			"If DBTrail's PostgreSQL port forwards this server's queries with the account DBTrail captures with, the edit turns that off, because the answer was given for the old address: "+
+			"give it again when you edit the server in DBTrail's web interface",
+			saved.Name, saved.SourceHost, db.Host, serverEdit(saved.Name, "--host="+shellWord(db.Host)))
 	}
 	publication := saved.SourcePublication
 	if publication == "" {
@@ -744,13 +748,13 @@ func ownLoginHost(provider, family string, in *instance, ref instanceRef, conn *
 	primary, unknown := pgPrimaryHost(provider, in, ref)
 	pooler := in.pgBouncer()
 	switch {
-	case unknown:
+	case unknown || pooler == poolerUnknown:
 		return "", "the plugin cannot tell this database's primary from a connection pooler" + why
-	case primary == "" && pooler != poolerNo && provider == "provider-percona-postgresql":
+	case primary == "" && pooler == poolerYes && provider == "provider-percona-postgresql":
 		return "", fmt.Sprintf("this database runs behind pgBouncer, and the name of its primary's Service, %s-primary, is longer than 63 characters "+
 			"or not a valid Service name. The plugin cannot form the primary's address from it and creates no login for it: "+
 			"it creates the role and checks it on the primary, which DBTrail records from. %s", ref.name, ownByHand)
-	case primary == "" && pooler != poolerNo:
+	case primary == "" && pooler == poolerYes:
 		return "", "this database runs behind pgBouncer, and the plugin knows the address of the primary behind it only on Percona PostgreSQL" + why
 	case primary != "":
 		host = primary

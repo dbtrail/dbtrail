@@ -840,16 +840,20 @@ func TestIntegrationOwnLoginBehindPerconaPgBouncer(t *testing.T) {
 	if p0.Action != ownCreate {
 		t.Fatalf("the old click's plan: %+v", p0)
 	}
-	secret, _ := sqlLiteral(testPassword)
-	verifier, _ := scramVerifier(testPassword)
+	// Another password than the click's, and the role's oid read: a replace
+	// that did nothing would keep both.
+	const oldPassword = "Old-click-pass.word_0123456789"
+	secret, _ := sqlLiteral(oldPassword)
+	verifier, _ := scramVerifier(oldPassword)
 	verifier, _ = sqlLiteral(verifier)
 	_, _ = old.lock(ctx, p0.Account)
 	if err := old.exec(ctx, ownStatements(p0, ownCreate, secret, verifier)); err != nil {
 		t.Fatalf("the old click's statements through the pooler: %v", err)
 	}
 	old.close()
+	oldOID := itPGOID(t, root, "dbtrail_db")
 	oldLogin := *pooler
-	oldLogin.Username, oldLogin.Password = p0.Account, testPassword
+	oldLogin.Username, oldLogin.Password = p0.Account, oldPassword
 	if err := verifyLogin(ctx, &oldLogin, false, p0, f0); err == nil || !strings.Contains(err.Error(), "no such user") {
 		t.Fatalf("the old click's check through the pooler: %v", err)
 	}
@@ -871,5 +875,25 @@ func TestIntegrationOwnLoginBehindPerconaPgBouncer(t *testing.T) {
 	}
 	if ok, comment := itPGRoleExists(t, root, "dbtrail_db"); !ok || comment == "" {
 		t.Errorf("the role after the replace: %t %q", ok, comment)
+	}
+	if oid := itPGOID(t, root, "dbtrail_db"); oid == 0 || oid == oldOID {
+		t.Errorf("the role was not replaced: oid %d before, %d after", oldOID, oid)
+	}
+	direct := func(pw string) error {
+		cfg, err := pgConfig(&connection{Host: "db-primary.ns.svc", Port: port, Username: "dbtrail_db", Password: pw, Database: "shop", CA: string(ca)}, false)
+		if err != nil {
+			return err
+		}
+		c, err := pgx.ConnectConfig(ctx, cfg)
+		if err == nil {
+			c.Close(context.Background())
+		}
+		return err
+	}
+	if err := direct(testPassword); err != nil {
+		t.Errorf("the new password on the primary: %v", err)
+	}
+	if direct(oldPassword) == nil {
+		t.Error("the old click's password still logs in on the primary")
 	}
 }

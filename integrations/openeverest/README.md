@@ -428,11 +428,14 @@ on a database DBTrail already has:
   log in through it. With `databaseTLS: verify` the primary's certificate is
   verified against the CA the database publishes, under the primary's name.
   The plugin refuses, before changing anything, when it cannot tell the
-  primary from a pooler (the same cases as Turn on DBTrail), or cannot form
-  the primary's Service name, and when the DBTrail server for the database
-  was saved with the address OpenEverest publishes: it then gives the
-  `dbtrail server edit --host` command that points the server at the
-  primary.
+  primary from a pooler (Turn on DBTrail refuses those instances too), when
+  it cannot form the primary's Service name, when the published address
+  names a Service ending in `-pgbouncer` (also an address that is not
+  `<service>.<namespace>.svc`: its first label is checked), and when the
+  DBTrail server for the database was saved with the address OpenEverest
+  publishes: it then gives the `dbtrail server edit --host=` command that
+  points the server at the primary. The other refusals, and a failed login
+  to the primary, say how to give DBTrail its own login by hand.
 - **A PostgreSQL role that exists is never kept.** Any role with `CREATEROLE`
   can write the plugin's comment on a role it makes, so the plugin takes back
   what it gives, drops the marked role and creates it again, in one

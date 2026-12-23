@@ -57,6 +57,12 @@ func TestOwnLoginPostgresHost(t *testing.T) {
 			components: ownPGProxy("pgcat", 1), code: http.StatusUnprocessableEntity, says: ownCannotTell},
 		{name: "CloudNativePG with a pooler", provider: ownCloudNative, published: "db-pooler.ns.svc", saved: "db-rw.ns.svc",
 			components: ownPGProxy("pgbouncer", 1), code: http.StatusUnprocessableEntity, says: "the plugin knows the address of the primary behind it only on Percona PostgreSQL"},
+		{name: "CloudNativePG with another proxy", provider: ownCloudNative, published: "db-x.ns.svc", saved: "db-rw.ns.svc",
+			components: ownPGProxy("pgcat", 1), code: http.StatusUnprocessableEntity, says: ownCannotTell},
+		{name: "CloudNativePG, components not readable", provider: ownCloudNative, published: "db-rw.ns.svc", saved: "db-rw.ns.svc",
+			components: "text", code: http.StatusUnprocessableEntity, says: ownCannotTell},
+		{name: "CloudNativePG, replicas not readable", provider: ownCloudNative, published: "db-rw.ns.svc", saved: "db-rw.ns.svc",
+			components: ownPGProxy("pgbouncer", "two"), code: http.StatusUnprocessableEntity, says: ownCannotTell},
 		{name: "says no proxy and publishes one", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
 			components: ownPGProxy("pgbouncer", 0), code: http.StatusUnprocessableEntity, says: "which looks like a pgBouncer pooler, so the plugin creates no login for it"},
 		{name: "a pooler's address in another namespace", provider: ownPercona, published: "db-pgbouncer.other-ns", saved: "db-pgbouncer.other-ns",
@@ -66,7 +72,8 @@ func TestOwnLoginPostgresHost(t *testing.T) {
 		{name: "DBTrail saved with the published address", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
 			components: ownPGProxy("pgbouncer", 1), code: http.StatusConflict,
 			says: "the DBTrail server db.ns records this database from db-pgbouncer.ns.svc, the address OpenEverest publishes, and not from its primary, db-primary.ns.svc, " +
-				"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with dbtrail server edit --host db-primary.ns.svc db.ns in the DBTrail pod"},
+				"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with dbtrail server edit --host=db-primary.ns.svc db.ns in the DBTrail pod, then press the button again. " +
+				"If DBTrail's PostgreSQL port forwards this server's queries with the account DBTrail captures with, the edit turns that off"},
 		// #3761 hit before an upgrade: the role the old click left behind,
 		// with this plugin's mark, is replaced on the primary.
 		{name: "the role an earlier click left behind", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-primary.ns.svc",
@@ -204,9 +211,10 @@ func TestOwnLoginPrimaryOpenError(t *testing.T) {
 		says, not       string
 	}{
 		{"the derived primary", "db-pgbouncer.ns.svc", ownPGProxy("pgbouncer", 1),
-			"the plugin could not log in to the database on its primary, db-primary.ns.svc, which the plugin derives from the address OpenEverest publishes (db-pgbouncer.ns.svc) as postgres, the account OpenEverest publishes: dial tcp: connection refused", ""},
+			"the plugin could not log in to the database on its primary, db-primary.ns.svc, which the plugin derives from the address OpenEverest publishes (db-pgbouncer.ns.svc) as postgres, the account OpenEverest publishes: dial tcp: connection refused. " +
+				"To give DBTrail a login of its own by hand, follow \\\"DBTrail's login on a database\\\" in the plugin's README", ""},
 		{"the published host", "db-primary.ns.svc", nil,
-			"the plugin could not log in to the database as postgres, the account OpenEverest publishes: dial tcp: connection refused", "derives"},
+			"the plugin could not log in to the database as postgres, the account OpenEverest publishes: dial tcp: connection refused\"}", "by hand"},
 	} {
 		h, _, fa := ownHarness(t, ownPercona)
 		h.ev.conn["host"] = tc.published
