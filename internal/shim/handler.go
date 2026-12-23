@@ -243,9 +243,10 @@ type Handler struct {
 	// here, since the refused statement never reached the source.
 	routeRefusal string
 	routeWarned  map[string]bool
-	// spatialRefused and spatialAsked: see spatial.go.
+	// spatialRefused, spatialAsked and spatialMath: see spatial.go.
 	spatialRefused narrowMemo
 	spatialAsked   spatialAsked
+	spatialMath    spatialAsked
 
 	// answerNotes: this connection's client is the mysql client or MySQL
 	// Shell, and every statement the copy or MySQL answers carries a note

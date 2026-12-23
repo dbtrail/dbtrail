@@ -1040,6 +1040,11 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 			if why := h.spatialSourceAsked(ctx); why != "" {
 				return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialSource+": "+why)
 			}
+			if readrouter.NeedsSameMath(text) {
+				if why := h.spatialMathDiffers(ctx); why != "" {
+					return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialMath+": "+why)
+				}
+			}
 			if readrouter.NeedsSpatialExtension(text) {
 				if why := h.spatialUnready(); why != "" {
 					h.routeWarn("spatial", "Engine Routing: a statement with ST_Contains, ST_Within or ST_Intersects was forwarded to mysql because the copy cannot use DuckDB's spatial extension: "+why, nil)

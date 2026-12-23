@@ -297,7 +297,7 @@ func TestSpatialLiteral(t *testing.T) {
 			"0103000000" + "02000000" + "04000000" + p5 + "0000000000001840" + "0000000000001440" + "00000000000018400000000000001840" + p5 +
 			"04000000" + "000000000000F03F000000000000F03F" + "0000000000000040" + "000000000000F03F" + "00000000000000400000000000000040" + "000000000000F03F000000000000F03F",
 	} {
-		got, _, ok := spatialLiteral(text)
+		got, _, ok := spatialLiteral(text, 0)
 		if got != want || ok != (want != "") {
 			t.Errorf("spatialLiteral(%q)\n got %q %v\nwant %q", text, got, ok, want)
 		}

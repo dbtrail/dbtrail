@@ -249,62 +249,12 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	}
 
 	src := openRaw(t, withZone(sourceDSN, "+00:00"))
-	var snapshot []orderTable
-	for table, rows := range tables {
-		cols := columns[table]
-		if cols == "" {
-			cols = "g GEOMETRY NULL"
-		}
-		if _, err := src.Exec("CREATE TABLE " + table + " (id INT NOT NULL PRIMARY KEY, side VARCHAR(8) NOT NULL, " + cols + ")"); err != nil {
-			t.Fatal(err)
-		}
-		for len(rows) > 0 {
-			n := min(500, len(rows))
-			if _, err := src.Exec("INSERT INTO " + table + " VALUES " + strings.Join(rows[:n], ",")); err != nil {
-				t.Fatalf("%s: %v", table, err)
-			}
-			rows = rows[n:]
-		}
-		if _, err := src.Exec("ANALYZE TABLE " + table); err != nil {
-			t.Fatal(err)
-		}
-		snapshot = append(snapshot, spatialTable(t, src, table))
-	}
 	baseDir := t.TempDir()
-	writeOrderSnapshot(t, baseDir, srcName, snapshot)
+	writeOrderSnapshot(t, baseDir, srcName, loadSpatialTables(t, src, tables, columns))
 
-	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: seedFlashbackIndex(t, "alice", time.Now().UTC().Truncate(time.Hour)), SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
-	if err != nil {
-		t.Fatal(err)
-	}
 	probe := extension
-	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg, SpatialProbe: func() duckdbext.Result { return probe },
-		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: 24 * time.Hour, ScanRows: 2}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	served := make(chan struct{})
-	go func() {
-		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: 24 * time.Hour, RoutePolicy: readrouter.Policy{ScanRows: 2}})
-		close(served)
-	}()
-	t.Cleanup(func() { cancel(); <-served })
-	cfg, err := drivermysql.ParseDSN(sourceDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := spatialWire(t, cfg.Addr, cfg.User, cfg.Passwd, srcName)
-	port := spatialWire(t, ln.Addr().String(), ent.ID, "tok", srcName)
-	reasons := func() map[string]uint64 { return srv.RouterNumbers().Servers[ent.ID].Reasons }
+	bench := startSpatialBench(t, sourceDSN, srcName, baseDir, func() duckdbext.Result { return probe })
+	source, port, check := bench.source, bench.port, bench.check
 
 	const box = "POLYGON((0 0,8 0,8 8,0 8,0 0),(2 2,2 6,6 6,6 2,2 2))"
 	inBox := func(f string) string {
@@ -312,13 +262,6 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 			return "ST_Within(g, " + g(box) + ")"
 		}
 		return f + "(" + g(box) + ", g)"
-	}
-	type spatialCase struct {
-		stmt string
-		// by: who answers. "copy"; or the source, for a "value" the copy met
-		// and refused, or by a "veto", the copy not tried, or "refused", a
-		// fault of the copy.
-		by string
 	}
 	// What a client is told each column holds, with a name of its own and
 	// without one.
@@ -446,57 +389,6 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	}
 	cases = append(cases, spatialCase{"SELECT side, id, ST_X(g) AS x FROM places ORDER BY x, id", "copy"},
 		spatialCase{"SELECT side, id FROM places WHERE ST_X(g) > 0 AND (id = 1 OR x = '1')", "copy"})
-	// The port remembers the shape of a statement whose value the copy
-	// refused: a second case of the shape would not try the copy.
-	refused := map[string]bool{}
-	check := func(c spatialCase) {
-		t.Helper()
-		_, want, wantErr := spatialPackets(source, c.stmt)
-		before := reasons()
-		side, got, err := spatialPackets(port, c.stmt)
-		after := reasons()
-		t.Logf("%s: %d rows from %s (refused +%d) %v", c.stmt, len(got), side, after["copy_spatial_value"]-before["copy_spatial_value"], err)
-		if mysqlErrorText(err) != mysqlErrorText(wantErr) {
-			t.Errorf("%s through the port: %v, want the source's %v", c.stmt, err, wantErr)
-			return
-		}
-		wantSide := "live"
-		if c.by == "copy" {
-			wantSide = "copy"
-		}
-		if err == nil && side != wantSide {
-			t.Errorf("%s through the port: answered by %s, want %s; reasons %v, before %v", c.stmt, side, wantSide, after, before)
-		}
-		reason := map[string]string{"copy": "expensive_plan", "value": "copy_spatial_value", "veto": "veto", "refused": "copy_refused"}[c.by]
-		if n := after[reason] - before[reason]; n != 1 {
-			t.Errorf("%s: counted %d as %s, want 1; reasons %v, before %v", c.stmt, n, reason, after, before)
-		}
-		for name, n := range after {
-			if added := n - before[name]; name != reason && added != 0 {
-				t.Errorf("%s: counted %d as %s, want 1 as %s alone", c.stmt, added, name, reason)
-			}
-		}
-		if shape := readrouter.Fingerprint(c.stmt); c.by == "value" {
-			if refused[shape] {
-				t.Errorf("%s: a case before it has the same shape, so the copy was not tried", c.stmt)
-			}
-			refused[shape] = true
-		}
-		if err == nil && len(want) == 0 {
-			t.Errorf("%s: no rows, the case compares nothing", c.stmt)
-		}
-		different := 0
-		for i := range want {
-			if i >= len(got) || got[i] != want[i] {
-				if different++; different <= 3 && i < len(got) {
-					t.Errorf("%s:\n got %q\nwant %q", c.stmt, got[i], want[i])
-				}
-			}
-		}
-		if different > 0 || len(got) != len(want) {
-			t.Errorf("%s: %d of %d rows differ, the port gave %d", c.stmt, different, len(want), len(got))
-		}
-	}
 	for _, c := range cases {
 		check(c)
 	}
@@ -528,7 +420,7 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	}
 
 	// Prepared, the source answers, with a parameter or none.
-	routed := openRaw(t, withZone(fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", ent.ID, ln.Addr(), srcName), "+00:00"))
+	routed := openRaw(t, withZone(fmt.Sprintf("%s:tok@tcp(%s)/%s?parseTime=true&timeout=5s", bench.server, bench.addr, srcName), "+00:00"))
 	for _, stmt := range []string{"SELECT side, ST_AsText(p) FROM pts WHERE id <> ?", "SELECT side, id FROM grid WHERE ST_X(g) > 3 AND id <> ?"} {
 		if sides, _, err := spatialAnswer(routed, stmt, 3); err != nil || sides["copy"] || !sides["live"] {
 			t.Errorf("%s (prepared): answered by %v, %v; want the source", stmt, sides, err)
@@ -545,6 +437,144 @@ func TestIntegrationSpatialOnCopyAnswersAsMySQL(t *testing.T) {
 	check(spatialCase{"SELECT side, id FROM grid WHERE " + inBox("ST_Contains"), "refused"})
 
 	spatialLiteralsAreMySQLs(t, src, r)
+}
+
+// loadSpatialTables makes tables in the source, each from its rows as SQL
+// writes them and the columns after its id and its side, and returns them for
+// the copy.
+func loadSpatialTables(t *testing.T, src *sql.DB, tables map[string][]string, columns map[string]string) []orderTable {
+	t.Helper()
+	var snapshot []orderTable
+	for table, rows := range tables {
+		cols := columns[table]
+		if cols == "" {
+			cols = "g GEOMETRY NULL"
+		}
+		if _, err := src.Exec("CREATE TABLE " + table + " (id INT NOT NULL PRIMARY KEY, side VARCHAR(8) NOT NULL, " + cols + ")"); err != nil {
+			t.Fatal(err)
+		}
+		for len(rows) > 0 {
+			n := min(500, len(rows))
+			if _, err := src.Exec("INSERT INTO " + table + " VALUES " + strings.Join(rows[:n], ",")); err != nil {
+				t.Fatalf("%s: %v", table, err)
+			}
+			rows = rows[n:]
+		}
+		if _, err := src.Exec("ANALYZE TABLE " + table); err != nil {
+			t.Fatal(err)
+		}
+		snapshot = append(snapshot, spatialTable(t, src, table))
+	}
+	return snapshot
+}
+
+type spatialCase struct {
+	stmt string
+	// by: who answers. "copy"; or the source, for a "value" the copy met
+	// and refused, or by a "veto", the copy not tried, or "refused", a
+	// fault of the copy.
+	by string
+}
+
+// spatialBench is a source and the routing port in front of it.
+type spatialBench struct {
+	t            *testing.T
+	source, port *gomysqlclient.Conn
+	server, addr string
+	srv          *console.Server
+	// The port remembers the shape of a statement whose value the copy
+	// refused: a second case of the shape would not try the copy.
+	refused map[string]bool
+}
+
+func startSpatialBench(t *testing.T, sourceDSN, srcName, baseDir string, probe func() duckdbext.Result) *spatialBench {
+	t.Helper()
+	reg, err := console.LoadRegistry(t.TempDir() + "/servers.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent, err := reg.Add(console.ServerEntry{Name: "srva", DSN: seedFlashbackIndex(t, "alice", time.Now().UTC().Truncate(time.Hour)), SourceDSN: sourceDSN, RouteDSN: routeAccountDSN(t, sourceDSN), BaselineDir: baseDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := console.New(console.Config{Listen: "127.0.0.1:0", Token: "tok", Registry: reg, SpatialProbe: probe,
+		FlashbackListen: "127.0.0.1:3308", ReadRouting: console.ReadRoutingConfig{MaxCopyAge: 24 * time.Hour, ScanRows: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		_ = serveFlashback(ctx, srv, ln, flashbackConfig{RouteMaxCopyAge: 24 * time.Hour, RoutePolicy: readrouter.Policy{ScanRows: 2}})
+		close(served)
+	}()
+	t.Cleanup(func() { cancel(); <-served })
+	cfg, err := drivermysql.ParseDSN(sourceDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &spatialBench{t: t, server: ent.ID, addr: ln.Addr().String(), srv: srv, refused: map[string]bool{},
+		source: spatialWire(t, cfg.Addr, cfg.User, cfg.Passwd, srcName), port: spatialWire(t, ln.Addr().String(), ent.ID, "tok", srcName)}
+}
+
+func (b *spatialBench) reasons() map[string]uint64 {
+	return b.srv.RouterNumbers().Servers[b.server].Reasons
+}
+
+// check runs c on the source and through the port, and compares the rows as they
+// come, who answered and what the port counted.
+func (b *spatialBench) check(c spatialCase) {
+	t := b.t
+	t.Helper()
+	_, want, wantErr := spatialPackets(b.source, c.stmt)
+	before := b.reasons()
+	side, got, err := spatialPackets(b.port, c.stmt)
+	after := b.reasons()
+	t.Logf("%s: %d rows from %s (refused +%d) %v", c.stmt, len(got), side, after["copy_spatial_value"]-before["copy_spatial_value"], err)
+	if mysqlErrorText(err) != mysqlErrorText(wantErr) {
+		t.Errorf("%s through the port: %v, want the source's %v", c.stmt, err, wantErr)
+		return
+	}
+	wantSide := "live"
+	if c.by == "copy" {
+		wantSide = "copy"
+	}
+	if err == nil && side != wantSide {
+		t.Errorf("%s through the port: answered by %s, want %s; reasons %v, before %v", c.stmt, side, wantSide, after, before)
+	}
+	reason := map[string]string{"copy": "expensive_plan", "value": "copy_spatial_value", "veto": "veto", "refused": "copy_refused"}[c.by]
+	if n := after[reason] - before[reason]; n != 1 {
+		t.Errorf("%s: counted %d as %s, want 1; reasons %v, before %v", c.stmt, n, reason, after, before)
+	}
+	for name, n := range after {
+		if added := n - before[name]; name != reason && added != 0 {
+			t.Errorf("%s: counted %d as %s, want 1 as %s alone", c.stmt, added, name, reason)
+		}
+	}
+	if shape := readrouter.Fingerprint(c.stmt); c.by == "value" {
+		if b.refused[shape] {
+			t.Errorf("%s: a case before it has the same shape, so the copy was not tried", c.stmt)
+		}
+		b.refused[shape] = true
+	}
+	if err == nil && len(want) == 0 {
+		t.Errorf("%s: no rows, the case compares nothing", c.stmt)
+	}
+	different := 0
+	for i := range want {
+		if i >= len(got) || got[i] != want[i] {
+			if different++; different <= 3 && i < len(got) {
+				t.Errorf("%s:\n got %q\nwant %q", c.stmt, got[i], want[i])
+			}
+		}
+	}
+	if different > 0 || len(got) != len(want) {
+		t.Errorf("%s: %d of %d rows differ, the port gave %d", c.stmt, different, len(want), len(got))
+	}
 }
 
 // spatialLiteralsAreMySQLs: the bytes the port writes for a geometry given as

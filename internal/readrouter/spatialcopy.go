@@ -14,7 +14,9 @@ import (
 // statement on the source; under CopyOptions.MySQLSpatial the ones below are
 // written as the copy's _bintrail_st_* macros instead (sqlsandbox's
 // spatialmacros.go), which give MySQL's answer to the byte for a geometry in
-// SRID 0, or fail, and then the source answers.
+// SRID 0, or fail, and then the source answers. ST_Distance_Sphere (#3713) is
+// answered in SRID 4326 too, when the source's math library and the copy's
+// round alike, which the port asks first (sqlsandbox's spheremath.go).
 //
 // Two halves decide. The text, here: which functions, over what, and where in
 // the statement. The values, there: MySQL stores the SRID in the first four
@@ -27,6 +29,8 @@ import (
 // other throughout. What is out, and why:
 //   - ST_Distance of anything but two points: over a line and a point the
 //     copy's engine gave another last digit in 10,192 of 100,000 pairs.
+//   - ST_Distance_Sphere with a radius, and over a MULTIPOINT, which MySQL
+//     takes: not compared.
 //   - ST_AsText compared or sorted: MySQL does it by the text's collation.
 //   - a predicate written = 1: the copy does not make the join of
 //     ON ST_Contains(a, b) = 1 as a spatial one, and three million points by
@@ -41,21 +45,25 @@ type spatialFunc struct {
 	predicate bool
 	// number: a DOUBLE, which may be sorted by and compared with a number.
 	number bool
+	// srid4326: takes a point written with SRID 4326.
+	srid4326 bool
 }
 
 var spatialForCopy = map[string]spatialFunc{
-	"st_astext":     {macro: "_bintrail_st_astext", args: 1},
-	"st_x":          {macro: "_bintrail_st_x", args: 1, number: true},
-	"st_y":          {macro: "_bintrail_st_y", args: 1, number: true},
-	"st_distance":   {macro: "_bintrail_st_distance", args: 2, number: true},
-	"st_contains":   {macro: "_bintrail_st_contains", args: 2, predicate: true},
-	"st_within":     {macro: "_bintrail_st_within", args: 2, predicate: true},
-	"st_intersects": {macro: "_bintrail_st_intersects", args: 2, predicate: true},
+	"st_astext":          {macro: "_bintrail_st_astext", args: 1},
+	"st_x":               {macro: "_bintrail_st_x", args: 1, number: true},
+	"st_y":               {macro: "_bintrail_st_y", args: 1, number: true},
+	"st_distance":        {macro: "_bintrail_st_distance", args: 2, number: true},
+	"st_distance_sphere": {macro: "_bintrail_st_distance_sphere", args: 2, number: true, srid4326: true},
+	"st_contains":        {macro: "_bintrail_st_contains", args: 2, predicate: true},
+	"st_within":          {macro: "_bintrail_st_within", args: 2, predicate: true},
+	"st_intersects":      {macro: "_bintrail_st_intersects", args: 2, predicate: true},
 }
 
 var (
 	spatialMacroCall     = regexp.MustCompile(`\b_bintrail_st_\w+\(`)
 	spatialPredicateCall = regexp.MustCompile(`\b_bintrail_st_(?:contains|within|intersects)\(`)
+	spatialSphereCall    = regexp.MustCompile(`\b_bintrail_st_distance_sphere\(`)
 )
 
 // CallsSpatialMacro reports whether text, written for the copy, calls one of
@@ -70,23 +78,28 @@ func CallsSpatial(stmt string) bool { return spatialCall.MatchString(scan(stmt).
 // extension.
 func NeedsSpatialExtension(text string) bool { return spatialPredicateCall.MatchString(text) }
 
+// NeedsSameMath reports whether one of them is computed with sines, whose last
+// digit is the math library's: the port compares the source's first.
+func NeedsSameMath(text string) bool { return spatialSphereCall.MatchString(text) }
+
 // VetoSpatialSource and the ones after it keep on the source a statement whose
 // text the copy could answer, for what is only known later: what the source
 // is, whether the extension is here, how it came out written, and the values.
 const (
 	VetoSpatialSource    = vetoSpatial + " (the source is not known to be MySQL 8 or later)"
 	VetoSpatialExtension = "ST_Contains, ST_Within and ST_Intersects need DuckDB's spatial extension on the copy, and there is no usable file of it on this server (bintrail doctor says where it is looked for): answered by the source"
+	VetoSpatialMath      = "the last digit of ST_Distance_Sphere depends on the math library of the machine, and the source's is not known to round as the copy's: answered by the source"
 	VetoSpatialForm      = "spatial function the port did not write for the copy"
-	VetoSpatialValue     = "spatial value the copy does not answer as the source does (a SRID other than 0, another shape, a number it prints otherwise, or a point on or beside a side)"
+	VetoSpatialValue     = "spatial value the copy does not answer as the source does (a SRID the function is not answered in, another shape, a number it prints otherwise or that is out of range, or a point on or beside a side)"
 )
 
 const spatialName = "(?:`[^`]+`|[\\pL_$][\\pL\\pN_$]*)"
 
 var (
 	// spatialArg is one argument and the comma or parenthesis after it: a
-	// column, or ST_GeomFromText of a text written in the statement and
-	// nothing else.
-	spatialArg = regexp.MustCompile(`(?i)^[\s\v]*(?:st_geomfromtext` + callOpen + `[\s\v]*('')[\s\v]*\)|(` + spatialName + `(?:[\s\v]*\.[\s\v]*` + spatialName + `){0,2}))[\s\v]*([,)])`)
+	// column, or ST_GeomFromText of a text written in the statement and, at
+	// most, the SRID 4326.
+	spatialArg = regexp.MustCompile(`(?i)^[\s\v]*(?:st_geomfromtext` + callOpen + `[\s\v]*('')(?:[\s\v]*,[\s\v]*(4326))?[\s\v]*\)|(` + spatialName + `(?:[\s\v]*\.[\s\v]*` + spatialName + `){0,2}))[\s\v]*([,)])`)
 	// spatialCompared is a number's comparison with a number of at most 15
 	// digits, which is the same DOUBLE on both sides.
 	spatialCompared = regexp.MustCompile(`^[\s\v]*(?:<=|>=|<>|!=|=|<|>)[\s\v]*[+-]?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)`)
@@ -155,20 +168,24 @@ func wrapSpatial(stmt string) (string, bool) {
 				if strings.Count(lit, "'") != 2 {
 					return stmt, false // a quote inside it
 				}
-				wkb, kind, ok := spatialLiteral(lit[1 : len(lit)-1])
-				if !ok || f.number && kind != "point" {
+				srid := uint32(0)
+				if a[4] >= 0 {
+					srid = 4326
+				}
+				wkb, kind, ok := spatialLiteral(lit[1:len(lit)-1], srid)
+				if !ok || srid != 0 && !f.srid4326 || f.number && kind != "point" {
 					return stmt, false
 				}
 				args = append(args, "from_hex('"+wkb+"')")
 			} else {
-				c := bl[i+a[4] : i+a[5]]
+				c := bl[i+a[6] : i+a[7]]
 				switch strings.ToLower(c) {
 				case "null", "true", "false":
 					return stmt, false
 				}
 				args, columns = append(args, c), append(columns, c)
 			}
-			closed = bl[i+a[6]] == ')'
+			closed = bl[i+a[8]] == ')'
 			i += a[1]
 		}
 		if len(args) != f.args {
@@ -374,12 +391,15 @@ func spatialComparison(bl string, s, e int) bool {
 }
 
 // spatialLiteral reads a geometry written as text and gives the bytes MySQL
-// stores for it in SRID 0, in hexadecimal, and its type in lowercase. It reads
+// stores for it in SRID srid, 0 or 4326, in hexadecimal, and its type in
+// lowercase. In SRID 4326 it reads a POINT alone, whose text MySQL takes as
+// latitude, longitude, stores the other way around and refuses out of range
+// (errors 3616 and 3617; -180 it takes). In SRID 0 it reads
 // POINT, POLYGON and MULTIPOLYGON, which is all the predicates and the
 // distance take, and only as MySQL does: numbers of up to 17 digits, closed
 // rings of four points or more, nothing after the last parenthesis. The
 // copy's own reader takes text MySQL refuses (an open ring, POINT EMPTY).
-func spatialLiteral(text string) (wkb, kind string, ok bool) {
+func spatialLiteral(text string, srid uint32) (wkb, kind string, ok bool) {
 	r := &spatialReader{rest: text, ok: true}
 	kind = r.word()
 	var g []byte
@@ -388,6 +408,12 @@ func spatialLiteral(text string) (wkb, kind string, ok bool) {
 		r.take('(')
 		x, y := r.number(), r.number()
 		r.take(')')
+		if srid == 4326 {
+			if math.Abs(x) > 90 || math.Abs(y) > 180 {
+				return "", "", false
+			}
+			x, y = y, x
+		}
 		g = append(spatialHead(1), spatialPair(x, y)...)
 	case "polygon":
 		g = r.polygon()
@@ -403,10 +429,10 @@ func spatialLiteral(text string) (wkb, kind string, ok bool) {
 	default:
 		return "", "", false
 	}
-	if r.space(); !r.ok || r.rest != "" {
+	if r.space(); !r.ok || r.rest != "" || srid != 0 && kind != "point" {
 		return "", "", false
 	}
-	return "00000000" + strings.ToUpper(hex.EncodeToString(g)), kind, true
+	return strings.ToUpper(hex.EncodeToString(append(binary.LittleEndian.AppendUint32(nil, srid), g...))), kind, true
 }
 
 func spatialHead(kind byte) []byte { return []byte{1, kind, 0, 0, 0} }

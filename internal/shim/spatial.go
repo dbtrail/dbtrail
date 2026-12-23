@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/readrouter"
+	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 )
 
 // The port's side of the spatial calls the copy answers as MySQL 8 does
@@ -51,9 +52,9 @@ const spatialVersionSQL = "SELECT @@version, @@version_comment"
 // spatialSourceUnread is the warning for a source that does not answer it.
 const spatialSourceUnread = "Engine Routing: the source did not say its version, so mysql answered an expensive spatial statement the copy could have answered; the next one asks again"
 
-// spatialAsked is what the source said to it, kept for the connection to the
-// source it was asked on (router). Used by the goroutine that runs the
-// connection's statements alone, as heavy is.
+// spatialAsked is what the source said to one of the port's own questions, kept
+// for the connection to the source it was asked on (router). Used by the
+// goroutine that runs the connection's statements alone, as heavy is.
 type spatialAsked struct {
 	router Router
 	why    string
@@ -85,6 +86,40 @@ func (h *Handler) spatialSourceAsked(ctx context.Context) string {
 		why = fmt.Sprintf("it says it is %q, %q", version, comment)
 	}
 	h.spatialAsked = spatialAsked{router: h.router, why: why}
+	return why
+}
+
+// spatialMathUnread is the warning for a source that does not answer the
+// distances it is asked for.
+const spatialMathUnread = "Engine Routing: the source did not answer the distances its math library is compared by, so mysql answered an expensive statement with ST_Distance_Sphere the copy could have answered; the next one asks again"
+
+// spatialMathDiffers says why the copy does not answer ST_Distance_Sphere for
+// the server behind h.router, or "" when that server's math library rounds as
+// the copy's does (sqlsandbox's spheremath.go, #3713). Asked once per
+// connection to the source, as its version is; an answer that does not come is
+// not kept, and is warned of.
+func (h *Handler) spatialMathDiffers(ctx context.Context) string {
+	if h.spatialMath.router != nil && h.spatialMath.router == h.router {
+		return h.spatialMath.why
+	}
+	var buf readrouter.BufferSink
+	_, err := h.router.Forward(ctx, sqlsandbox.SphereProbeSQL(), &buf)
+	if err == nil && len(buf.Rows) != 1 {
+		err = fmt.Errorf("it answered %d rows, where one was asked for", len(buf.Rows))
+	}
+	if err != nil {
+		h.routeWarn("spatial-math", spatialMathUnread, err)
+		return "it did not answer the distances it was asked for (" + shortErr(err) + ")"
+	}
+	row := make([]string, len(buf.Rows[0]))
+	for i, c := range buf.Rows[0] {
+		row[i], _ = cellText(c)
+	}
+	why := ""
+	if n := sqlsandbox.SphereProbeDiffer(row); n > 0 {
+		why = fmt.Sprintf("%d of the distances it was asked for have another last digit", n)
+	}
+	h.spatialMath = spatialAsked{router: h.router, why: why}
 	return why
 }
 

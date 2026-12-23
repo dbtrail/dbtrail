@@ -465,6 +465,11 @@ func runJobOn(sess *session, job wireJob, ask func(Refs) (string, error), stderr
 			if _, err := conn.ExecContext(ctx, spatialMacros); err != nil {
 				return sessionErr("define the spatial functions: %v", err)
 			}
+			if strings.Contains(job.SQL, "_bintrail_st_distance_sphere(") {
+				if err := defineSphere(ctx, conn, spherePairs()); err != nil {
+					return sessionErr("define ST_Distance_Sphere: %v", err)
+				}
+			}
 			if wantsSpatial(job, stmt) && spatialNote == "" {
 				if _, err := conn.ExecContext(ctx, spatialPredicateMacros); err != nil {
 					return sessionErr("define the spatial predicates: %v", err)
