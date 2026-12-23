@@ -29,15 +29,15 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		// captured (a write after everything, saved).
 		newest *query.BinlogPos
 	}{
-		{"no new statement", 7, nil, cap("binlog.000003", 900), false, 7},
+		{"no new statement", 7, nil, cap("binlog.000003", 900), false, 7, nil},
 		{"added column, capture past it", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 900), true, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 900), true, 8, nil},
 		// schema_changes.binlog_pos is the statement's end; capture saves
 		// its position at the DDL boundary, so equal means passed.
 		{"added column, capture exactly at its end", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 500), true, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 500), true, 8, nil},
 		{"added column, capture in a later file", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000004", 4), true, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000004", 4), true, 8, nil},
 		{"added column, capture not past it yet", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 400), false, 7, nil},
 		// The update's cut is the newest event's end: with no write after the
@@ -55,27 +55,27 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		{"drop column while no write came after it: passed over all the same", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 500), false, 8, ptr(cap("binlog.000003", 450))},
 		{"lowercase, several lines, two columns", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "alter table shop.orders\n  add column a int null,\n  add column b varchar(10) null")}, cap("binlog.000003", 900), true, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "alter table shop.orders\n  add column a int null,\n  add column b varchar(10) null")}, cap("binlog.000003", 900), true, 8, nil},
 		{"drop column: not started, passed over", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 900), false, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 900), false, 8, nil},
 		{"add and drop in one statement: not started", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders ADD COLUMN a INT NULL, DROP COLUMN note")}, cap("binlog.000003", 900), false, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders ADD COLUMN a INT NULL, DROP COLUMN note")}, cap("binlog.000003", 900), false, 8, nil},
 		{"other DDL type: passed over", 7,
-			[]mysqlDDLRow{{id: 8, ddlType: "CREATE TABLE", schema: "shop", query: "CREATE TABLE t (id INT PRIMARY KEY)", pos: query.BinlogPos{File: "binlog.000003", Pos: 500}}}, cap("binlog.000003", 900), false, 8},
+			[]mysqlDDLRow{{id: 8, ddlType: "CREATE TABLE", schema: "shop", query: "CREATE TABLE t (id INT PRIMARY KEY)", pos: query.BinlogPos{File: "binlog.000003", Pos: 500}}}, cap("binlog.000003", 900), false, 8, nil},
 		{"no binlog position: passed over", 7,
-			[]mysqlDDLRow{addRow(8, "", 0, add)}, cap("binlog.000003", 900), false, 8},
+			[]mysqlDDLRow{addRow(8, "", 0, add)}, cap("binlog.000003", 900), false, 8, nil},
 		{"another binlog sequence: passed over", 7,
-			[]mysqlDDLRow{addRow(8, "mysql-bin.000003", 500, add)}, cap("binlog.000009", 900), false, 8},
+			[]mysqlDDLRow{addRow(8, "mysql-bin.000003", 500, add)}, cap("binlog.000009", 900), false, 8, nil},
 		{"text cut short: passed over", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders ADD COLUMN a INT NULL /* bintrail:truncated */")}, cap("binlog.000003", 900), false, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders ADD COLUMN a INT NULL /* bintrail:truncated */")}, cap("binlog.000003", 900), false, 8, nil},
 		// An add capture has not passed holds the mark before it, so the
 		// next look sees it again; a later row does not move the mark past it.
 		{"pending add before a passed drop: mark stays before the add", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 450, "ALTER TABLE orders DROP COLUMN x")}, cap("binlog.000003", 480), false, 7},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 450, "ALTER TABLE orders DROP COLUMN x")}, cap("binlog.000003", 480), false, 7, nil},
 		{"passed add, then a pending add: started, mark before the pending one", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 950, add)}, cap("binlog.000003", 900), true, 8},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 950, add)}, cap("binlog.000003", 900), true, 8, nil},
 		{"same statement on two tables: one start", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 500, "(same ALTER TABLE statement as the row for shop.orders)")}, cap("binlog.000003", 900), true, 9},
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 500, "(same ALTER TABLE statement as the row for shop.orders)")}, cap("binlog.000003", 900), true, 9, nil},
 	} {
 		newest := tc.captured
 		if tc.newest != nil {
