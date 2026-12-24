@@ -368,7 +368,7 @@ func vetoOpts(stmt string, o CopyOptions, heavy bool) string {
 		// Read on as the copy is sent it, with its spatial calls written as
 		// the macros, and held to every veto whatever its plan: its answer is
 		// to be MySQL's (#3711).
-		wrapped, ok := wrapSpatial(stmt)
+		wrapped, ok := wrapSpatial(stmt, o.MySQLDistance4326)
 		if !ok {
 			return vetoSpatial
 		}

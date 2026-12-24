@@ -101,6 +101,14 @@ const (
 	spatialMathCopy  = "Engine Routing: the math library of the machine the copy runs on rounds ST_Distance_Sphere otherwise than MySQL's in the last digit, so mysql answers every statement with it on this connection"
 )
 
+// The same three for ST_Distance in SRID 4326. Over SRID 0 the copy goes on
+// answering it.
+const (
+	ellipsoidMathUnread = "Engine Routing: the source did not answer the distances its ST_Distance in SRID 4326 is compared by, so the copy could answer an expensive statement with it over points in SRID 0 alone; the next one asks again"
+	ellipsoidMathOther  = "Engine Routing: the source computes ST_Distance in SRID 4326 otherwise than the copy in the last digits, as MySQL 8.0 does on x86-64, so mysql answers every statement that calls it over that SRID on this connection"
+	ellipsoidMathCopy   = "Engine Routing: the math library of the machine the copy runs on gives ST_Distance in SRID 4326 other last digits than MySQL's, so mysql answers every statement that calls it over that SRID on this connection"
+)
+
 // spatialMathDiffers says why the copy does not answer ST_Distance_Sphere for
 // the server behind h.router, or "" when that server's math library rounds as
 // the copy's does (sqlsandbox's spheremath.go, #3713). Asked once per
@@ -111,11 +119,39 @@ func (h *Handler) spatialMathDiffers(ctx context.Context) string {
 	if h.spatialCopyMath {
 		return "the copy's machine rounds otherwise, as it said earlier on this connection"
 	}
-	if h.spatialMath.router != nil && h.spatialMath.router == h.router {
-		return h.spatialMath.why
+	why, _ := h.mathDiffers(ctx, &h.spatialMath, mathQuestion{key: "spatial-math", unread: spatialMathUnread, other: spatialMathOther,
+		sql: sqlsandbox.SphereProbeSQL, answers: sqlsandbox.SphereProbeAnswers, differ: sqlsandbox.SphereProbeDiffer})
+	return why
+}
+
+// ellipsoidMathDiffers is spatialMathDiffers for ST_Distance in SRID 4326
+// (sqlsandbox's ellipsoidmath.go, #3713), with distances of its own: the ones
+// of ST_Distance_Sphere are the same on every source that differs in this.
+// answered is false when the source is to be asked again.
+func (h *Handler) ellipsoidMathDiffers(ctx context.Context) (why string, answered bool) {
+	if h.ellipsoidCopyMath {
+		return "the copy's machine rounds otherwise, as it said earlier on this connection", true
+	}
+	return h.mathDiffers(ctx, &h.ellipsoidMath, mathQuestion{key: "spatial-ellipsoid", unread: ellipsoidMathUnread, other: ellipsoidMathOther,
+		sql: sqlsandbox.EllipsoidProbeSQL, answers: sqlsandbox.EllipsoidProbeAnswers, differ: sqlsandbox.EllipsoidProbeDiffer})
+}
+
+// mathQuestion is the distances a source's math is compared by, and what is
+// warned of when it does not answer them and when it answers others.
+type mathQuestion struct {
+	key, unread, other string
+	sql                func() string
+	answers            func() []float64
+	differ             func(row []string) (int, error)
+}
+
+// mathDiffers asks q of the source and keeps what it said in asked.
+func (h *Handler) mathDiffers(ctx context.Context, asked *spatialAsked, q mathQuestion) (why string, answered bool) {
+	if asked.router != nil && asked.router == h.router {
+		return asked.why, true
 	}
 	var buf readrouter.BufferSink
-	_, err := h.router.Forward(ctx, sqlsandbox.SphereProbeSQL(), &buf)
+	_, err := h.router.Forward(ctx, q.sql(), &buf)
 	if err == nil && len(buf.Rows) != 1 {
 		err = fmt.Errorf("it answered %d rows, where one was asked for", len(buf.Rows))
 	}
@@ -125,22 +161,21 @@ func (h *Handler) spatialMathDiffers(ctx context.Context) string {
 		for i, c := range buf.Rows[0] {
 			row[i], _ = cellText(c) // a NULL is "", which is no distance
 		}
-		differ, err = sqlsandbox.SphereProbeDiffer(row)
+		differ, err = q.differ(row)
 	}
 	if err != nil {
 		// A client that left, or its time over, says nothing of the source.
 		if ctx.Err() == nil {
-			h.routeWarn("spatial-math", spatialMathUnread, err)
+			h.routeWarn(q.key, q.unread, err)
 		}
-		return "it did not answer the distances it was asked for (" + shortErr(err) + ")"
+		return "it did not answer the distances it was asked for (" + shortErr(err) + ")", false
 	}
-	why := ""
 	if differ > 0 {
 		why = fmt.Sprintf("%d of the distances it was asked for have another last digit", differ)
-		h.routeWarn("spatial-math-source", spatialMathOther, nil, "distances_that_differ", differ, "distances_asked", len(sqlsandbox.SphereProbeAnswers()))
+		h.routeWarn(q.key+"-source", q.other, nil, "distances_that_differ", differ, "distances_asked", len(q.answers()))
 	}
-	h.spatialMath = spatialAsked{router: h.router, why: why}
-	return why
+	*asked = spatialAsked{router: h.router, why: why}
+	return why, true
 }
 
 // spatialUnready is why the copy cannot use DuckDB's spatial extension, "" when

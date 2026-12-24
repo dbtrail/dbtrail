@@ -4019,14 +4019,14 @@ own flag for whether a transaction is open:
 #### Map functions on the MySQL port
 
 Over a MySQL 8 or 9 source, the copy answers these functions with the bytes
-MySQL returns. All of them take geometries in SRID 0, and `ST_Distance_Sphere`
-takes points in SRID 4326 (GPS coordinates) too:
+MySQL returns. All of them take geometries in SRID 0, and `ST_Distance` and
+`ST_Distance_Sphere` take points in SRID 4326 (GPS coordinates) too:
 
 | Function | Over | Where in the statement |
 |---|---|---|
 | `ST_AsText(g)` | any geometry but `MULTIPOINT` | a column of the select list |
 | `ST_X(g)`, `ST_Y(g)` | a point | a column of the select list, a whole `ORDER BY` item, or compared with a number in `WHERE` or `ON` |
-| `ST_Distance(a, b)` | two points | the same |
+| `ST_Distance(a, b)` | two points, both in SRID 0 or both in SRID 4326 (not over MySQL 8.0 on x86-64, see below) | the same |
 | `ST_Distance_Sphere(a, b)` | two points, both in SRID 0 or both in SRID 4326 | the same |
 | `ST_Contains(area, p)`, `ST_Within(p, area)`, `ST_Intersects(a, b)` | a polygon or multipolygon, and a point | a condition of `WHERE` or `ON`, alone or joined with `AND`, or a column of the select list |
 
@@ -4047,8 +4047,9 @@ ORDER BY meters LIMIT 10;
 ```
 
 `ST_GeomFromText` is read there and nowhere else, with one argument, a
-`POINT`, a `POLYGON` or a `MULTIPOLYGON`; or, inside `ST_Distance_Sphere`, a
-`POINT` with the SRID 4326, whose text MySQL reads as latitude, then longitude.
+`POINT`, a `POLYGON` or a `MULTIPOLYGON`; or, inside `ST_Distance` and
+`ST_Distance_Sphere`, a `POINT` with the SRID 4326, whose text MySQL reads as
+latitude, then longitude.
 These go to the copy by the rules above, so a cheap one is still MySQL's.
 
 MySQL keeps the SRID with each value, and the copy reads it there. A statement
@@ -4061,6 +4062,9 @@ whether the column declares an SRID or holds several. So is one that meets:
 - For `ST_Distance_Sphere`, a point in SRID 0 and one in SRID 4326, a geometry
   that is not a point, or a longitude or latitude out of range. MySQL fails with
   an error for all of these but a `MULTIPOINT`, which it answers.
+- For `ST_Distance`, a point in SRID 0 and one in SRID 4326, or a longitude or
+  latitude out of range in SRID 4326, which are errors on MySQL; and a geometry
+  that is not a point, which MySQL answers.
 - For the three predicates, a point on a side of the polygon or within
   0.0000001 of it, unless the polygon and the point are whole numbers of up to
   six digits; a polygon that crosses itself; a side shorter than a ten-millionth
@@ -4085,16 +4089,32 @@ connection, and the log says once which side it was. The images of MySQL
 each version and SRID, no answer was different. A proxy that sends one
 connection's statements to servers with different libraries is not told apart.
 
+`ST_Distance` in SRID 4326 is checked the same way, with 256 distances of its
+own. **Over MySQL 8.0 on x86-64 the source answers it**, because its answers to
+those distances are not the copy's: the 8.0.46 image differs in 1,297 of 3.3
+million. Most differ by less than a millimeter; between two points on almost
+opposite sides of the Earth, by up to kilometers. The images of MySQL 8.4.13 and
+9.7.4 agree with the copy in all 3.3 million, on x86-64 and on arm64, and so does
+8.0.46 on arm64; 8.0.30 does not on either. When the check fails, the log says it
+once per connection, and the copy still answers `ST_Distance` over points in
+SRID 0. The copy finds the SRID of a column by reading it, so the first statement of
+each shape over a column in SRID 4326 is tried on the copy and then answered by
+MySQL, as above.
+
 A statement MySQL fails with an error can get an answer from the copy, when
 another condition leaves out the row that fails: with a line in row 7,
 `WHERE ST_X(g) > 0 AND id + 0 < 5` is an error on MySQL, which reads the
 conditions in that order, and the copy may read `id` first. So it is with
-`ST_Distance_Sphere` and a row with two SRIDs or a longitude out of range.
+`ST_Distance`, `ST_Distance_Sphere` and a row with two SRIDs or a longitude out of
+range.
 
 MySQL also answers, without trying the copy: any other spatial function, alone
 or inside one of these; `ST_GeomFromText` with an SRID anywhere else;
-`ST_Distance_Sphere` with a radius (its third argument) or with no column (two
-points written in the statement); a predicate written
+`ST_Length` in any SRID (in SRID 4326, MySQL adds up the parts of the line with
+more digits than the copy has); `ST_Distance_Sphere` with a radius, or
+`ST_Distance` with a unit (the third argument); `ST_Distance_Sphere` of two
+points written in the statement, or `ST_Distance` of two when one is in SRID
+4326; a predicate written
 `= 1` or under `NOT`; one of these calls in a condition with an `OR` outside
 parentheses (`ST_Contains(a, b) AND x OR y`; with `AND (x OR y)` the copy can
 answer); a value inside another expression or an aggregate, or beside

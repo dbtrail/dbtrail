@@ -124,19 +124,19 @@ func TestSpatialMacros_anotherMathLibrary(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the distances are the ones of MySQL's Linux images")
 	}
-	last := append([]spherePair(nil), pairs...)
+	last := append([]mathPair(nil), pairs...)
 	last[len(last)-1].d = math.Nextafter(last[len(last)-1].d, 0)
 	// Its root is 1.4, by the digits a latitude that large loses, whatever the
 	// library; two antipodal points with a root of 1.0000000000000002 are
 	// refused alike.
-	refused := append([]spherePair{{0, 6e19, 180, 180, 1}}, pairs...)
+	refused := append([]mathPair{{0, 6e19, 180, 180, 1}}, pairs...)
 	var root float64
 	if err := conn.QueryRowContext(ctx, sphereFormula+"SELECT _bintrail_st_haversine(0e0, _bintrail_st_radians0(6e19), _bintrail_st_radians0(180e0), _bintrail_st_radians0(180e0))").Scan(&root); err != nil || root <= 1 {
 		t.Fatalf("root %v, %v; want one above 1", root, err)
 	}
 	for _, c := range []struct {
 		name  string
-		pairs []spherePair
+		pairs []mathPair
 		same  bool
 	}{{"this one", pairs, true}, {"one digit in the last pair", last, false}, {"a pair the formula refuses", refused, false}, {"no pairs", nil, false}} {
 		if len(c.pairs) == 0 {

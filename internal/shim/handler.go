@@ -244,11 +244,14 @@ type Handler struct {
 	routeRefusal string
 	routeWarned  map[string]bool
 	// spatialRefused, spatialAsked, spatialMath and spatialCopyMath (the
-	// copy said its own machine rounds otherwise): see spatial.go.
-	spatialRefused  narrowMemo
-	spatialAsked    spatialAsked
-	spatialMath     spatialAsked
-	spatialCopyMath bool
+	// copy said its own machine rounds otherwise), and the same two of
+	// ST_Distance in SRID 4326: see spatial.go.
+	spatialRefused    narrowMemo
+	spatialAsked      spatialAsked
+	spatialMath       spatialAsked
+	spatialCopyMath   bool
+	ellipsoidMath     spatialAsked
+	ellipsoidCopyMath bool
 
 	// answerNotes: this connection's client is the mysql client or MySQL
 	// Shell, and every statement the copy or MySQL answers carries a note

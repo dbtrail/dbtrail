@@ -16,7 +16,9 @@ import (
 // spatialmacros.go), which give MySQL's answer to the byte for a geometry in
 // SRID 0, or fail, and then the source answers. ST_Distance_Sphere (#3713) is
 // answered in SRID 4326 too, when the source's math library and the copy's
-// round alike, which the port asks first (sqlsandbox's spheremath.go).
+// round alike, which the port asks first (sqlsandbox's spheremath.go). So is
+// ST_Distance of two points, under CopyOptions.MySQLDistance4326 (sqlsandbox's
+// ellipsoidmath.go).
 //
 // Two halves decide. The text, here: which functions, over what, and where in
 // the statement. The values, there: MySQL stores the SRID in the first four
@@ -47,13 +49,16 @@ type spatialFunc struct {
 	number bool
 	// srid4326: takes a point written with SRID 4326.
 	srid4326 bool
+	// macro4326 is the macro that takes points in SRID 4326 too, under
+	// CopyOptions.MySQLDistance4326, for a function whose macro does not.
+	macro4326 string
 }
 
 var spatialForCopy = map[string]spatialFunc{
 	"st_astext":          {macro: "_bintrail_st_astext", args: 1},
 	"st_x":               {macro: "_bintrail_st_x", args: 1, number: true},
 	"st_y":               {macro: "_bintrail_st_y", args: 1, number: true},
-	"st_distance":        {macro: "_bintrail_st_distance", args: 2, number: true},
+	"st_distance":        {macro: "_bintrail_st_distance", args: 2, number: true, macro4326: "_bintrail_st_distance_4326"},
 	"st_distance_sphere": {macro: "_bintrail_st_distance_sphere", args: 2, number: true, srid4326: true},
 	"st_contains":        {macro: "_bintrail_st_contains", args: 2, predicate: true},
 	"st_within":          {macro: "_bintrail_st_within", args: 2, predicate: true},
@@ -64,6 +69,7 @@ var (
 	spatialMacroCall     = regexp.MustCompile(`\b_bintrail_st_\w+\(`)
 	spatialPredicateCall = regexp.MustCompile(`\b_bintrail_st_(?:contains|within|intersects)\(`)
 	spatialSphereCall    = regexp.MustCompile(`\b_bintrail_st_distance_sphere\(`)
+	spatialEllipsoidCall = regexp.MustCompile(`\b_bintrail_st_distance_4326\(`)
 )
 
 // CallsSpatialMacro reports whether text, written for the copy, calls one of
@@ -78,9 +84,15 @@ func CallsSpatial(stmt string) bool { return spatialCall.MatchString(scan(stmt).
 // extension.
 func NeedsSpatialExtension(text string) bool { return spatialPredicateCall.MatchString(text) }
 
-// NeedsSameMath reports whether one of them is computed with sines, whose last
-// digit is the math library's: the port compares the source's first.
+// NeedsSameMath reports whether one of them is ST_Distance_Sphere, computed with
+// sines, whose last digit is the math library's: the port compares the
+// source's first.
 func NeedsSameMath(text string) bool { return spatialSphereCall.MatchString(text) }
+
+// MayMeet4326 reports whether one of them is an ST_Distance that takes points in
+// SRID 4326: the port compares how the source computes those first, and writes
+// the statement without CopyOptions.MySQLDistance4326 when it is another way.
+func MayMeet4326(text string) bool { return spatialEllipsoidCall.MatchString(text) }
 
 // VetoSpatialSource and the ones after it keep on the source a statement whose
 // text the copy could answer, for what is only known later: what the source
@@ -89,6 +101,7 @@ const (
 	VetoSpatialSource    = vetoSpatial + " (the source is not known to be MySQL 8 or later)"
 	VetoSpatialExtension = "ST_Contains, ST_Within and ST_Intersects need DuckDB's spatial extension on the copy, and there is no usable file of it on this server (bintrail doctor says where it is looked for): answered by the source"
 	VetoSpatialMath      = "the last digit of ST_Distance_Sphere depends on the math library of the machine, and the source's is not known to round as the copy's: answered by the source"
+	VetoSpatialEllipsoid = "the last digits of ST_Distance in SRID 4326 depend on the build of MySQL and on the math library of the machine, and the source's are not known to be the copy's: answered by the source"
 	VetoSpatialForm      = "spatial function the port did not write for the copy"
 	VetoSpatialValue     = "spatial value the copy does not answer as the source does (a SRID the function is not answered in, another shape, a number it prints otherwise or that is out of range, or a point on or beside a side)"
 )
@@ -121,8 +134,8 @@ var (
 
 // wrapSpatial is stmt, MySQL's text, with each spatial call written as the
 // copy's macro, and whether every one could be. A statement with no spatial
-// call is returned as it is.
-func wrapSpatial(stmt string) (string, bool) {
+// call is returned as it is. distance4326 is CopyOptions.MySQLDistance4326.
+func wrapSpatial(stmt string, distance4326 bool) (string, bool) {
 	sc := scan(stmt)
 	if !spatialCall.MatchString(sc.blankedCopy) {
 		return stmt, true
@@ -157,6 +170,8 @@ func wrapSpatial(stmt string) (string, bool) {
 		if p := lastNonSpace(bl, s); !ok || p >= 0 && bl[p] == '.' {
 			return stmt, false
 		}
+		takes4326 := f.srid4326 || distance4326 && f.macro4326 != ""
+		wrote0, wrote4326 := false, false // a point of the text, by its SRID
 		var args, columns []string
 		for closed := false; !closed; {
 			a := spatialArg.FindStringSubmatchIndex(bl[i:])
@@ -173,9 +188,10 @@ func wrapSpatial(stmt string) (string, bool) {
 					srid = 4326
 				}
 				wkb, kind, ok := spatialLiteral(lit[1:len(lit)-1], srid)
-				if !ok || srid != 0 && !f.srid4326 || f.number && kind != "point" {
+				if !ok || srid != 0 && !takes4326 || f.number && kind != "point" {
 					return stmt, false
 				}
+				wrote0, wrote4326 = wrote0 || srid == 0, wrote4326 || srid != 0
 				args = append(args, "from_hex('"+wkb+"')")
 			} else {
 				c := bl[i+a[6] : i+a[7]]
@@ -191,13 +207,19 @@ func wrapSpatial(stmt string) (string, bool) {
 		if len(args) != f.args {
 			return stmt, false
 		}
-		if f.srid4326 && len(columns) == 0 {
+		if (f.srid4326 || wrote4326) && len(columns) == 0 {
 			// Two points of the text, in two SRIDs or out of range: a
 			// condition MySQL fails with an error as it plans it, over no
 			// rows too.
 			return stmt, false
 		}
-		call := f.macro + "(" + strings.Join(args, ", ") + ")"
+		macro := f.macro
+		if distance4326 && f.macro4326 != "" && !wrote0 {
+			// Beside a point of the text in SRID 0, one in SRID 4326 is an
+			// error on MySQL, and the other macro refuses it.
+			macro = f.macro4326
+		}
+		call := macro + "(" + strings.Join(args, ", ") + ")"
 		alias, aliasAt, selected := "", -1, false
 		if alone && divDepth(bl, s) == 0 {
 			alias, aliasAt, selected = spatialSelectItem(bl, s, i, !f.predicate && !f.number)
