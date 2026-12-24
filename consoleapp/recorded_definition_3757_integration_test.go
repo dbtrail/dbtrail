@@ -108,3 +108,43 @@ func statementHead3757(t *testing.T, def string) string {
 	}
 	return def[:i]
 }
+
+// A definition one update leaves out for a passing reason is used by a later
+// one: the update publishes past the statement, and the file's definition
+// floor stays before it. Capture behind is played by moving the recorded read
+// past where capture is.
+func TestIntegrationUpdateRetriesARecordedDefinition_3757(t *testing.T) {
+	for _, deltas := range []bool{false, true} {
+		name := "rewrite"
+		if deltas {
+			name = "table deltas"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newRereadRig(t)
+			r.req.TableDeltas = deltas
+			testutil.MustExec(t, r.src, "ALTER TABLE items ADD INDEX ix_later (n)")
+			testutil.MustExec(t, r.src, "UPDATE items SET val = 'after' WHERE id = 3")
+			r.captured(t)
+			const ahead = 1 << 40
+			testutil.MustExec(t, r.index, "UPDATE schema_changes SET definition_read_pos = definition_read_pos + ? WHERE schema_name = ? AND table_name = 'items' AND table_definition IS NOT NULL", ahead, r.srcName)
+			if st := r.refresh(r.req); st.State != "succeeded" {
+				t.Fatalf("the update capture is behind for: %q (%s)", st.State, st.LastError)
+			}
+			if def := footer3757(t, r, "items"); strings.Contains(def, "ix_later") {
+				t.Fatalf("stored while capture was behind the read:\n%s", def)
+			}
+			r.wantSource(t)
+
+			testutil.MustExec(t, r.index, "UPDATE schema_changes SET definition_read_pos = definition_read_pos - ? WHERE schema_name = ? AND table_name = 'items' AND table_definition IS NOT NULL", ahead, r.srcName)
+			testutil.MustExec(t, r.src, "UPDATE items SET val = 'later' WHERE id = 4")
+			r.captured(t)
+			if st := r.refresh(r.req); st.State != "succeeded" {
+				t.Fatalf("the next update: %q (%s)", st.State, st.LastError)
+			}
+			if def := footer3757(t, r, "items"); !strings.Contains(def, "KEY `ix_later`") {
+				t.Fatalf("the next update did not store the definition left out before:\n%s", def)
+			}
+			r.wantSource(t)
+		})
+	}
+}

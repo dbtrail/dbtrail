@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -55,40 +56,57 @@ type recordedDefinitionRow struct {
 	ReadAt     query.BinlogPos
 }
 
+// recordedDef is a definition capture recorded that an update publishes:
+// Text is the schema file to store, At says where it was recorded, and From
+// is the statement's position, the file's new definition floor.
+type recordedDef struct {
+	Text, At, From string
+}
+
 // recordedDefinition returns the definition capture recorded for schema.table
-// that this update publishes in place of createSQL, where it was recorded,
-// and why none is when one was recorded but is not used ("" when nothing
-// applies: no row in the window, an index or a run with no positions, the
-// same text).
-func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQL string, w DDLWindow) (text, at, why string) {
+// that this update publishes in place of createSQL (Text "" when none), why
+// none is when one was recorded but is not used, and err when the index could
+// not be read. Nothing applies (all empty) with no row past the floor, a run
+// with no cut, an index with no record of definitions, or the same text.
+//
+// floor is the position after which a recorded definition is not yet in
+// createSQL (definitionFloor); nil reads from the window's anchor. Statements
+// are placed by position against it, not against the snapshot's DDL mark: a
+// definition one update left out for a passing reason (capture not yet past
+// its read) is recorded before the next snapshot's mark, and must still be
+// found by the update after it.
+func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQL string, w DDLWindow, floor *query.BinlogPos) (recordedDef, string, error) {
+	var none recordedDef
+	if floor != nil {
+		w.Anchor = floor
+	}
+	w.Mark = nil
 	if strings.TrimSpace(createSQL) == "" || w.Anchor == nil || w.Cut == nil {
-		return "", "", ""
+		return none, "", nil
 	}
 	rows, err := loadRecordedDefinitions(ctx, db, schema, table, w)
 	switch {
 	case errors.Is(err, errSchemaChangesMissing):
-		return "", "", ""
+		return none, "", nil
 	case err != nil:
-		return "", "", "the recorded schema changes could not be read: " + err.Error()
-	}
-	plain := make([]windowDDL, len(rows))
-	for i, r := range rows {
-		plain[i] = r.windowDDL
-	}
-	if w, err = windowWithUsableMark(ctx, db, plain, w); err != nil {
-		return "", "", "the snapshot's DDL mark could not be checked: " + err.Error()
+		return none, "", fmt.Errorf("read the recorded schema changes: %w", err)
 	}
 	newest, why := newestPlacedDefinition(rows, w)
 	if newest == nil || why != "" {
-		return "", "", why
+		return none, why, nil
 	}
-	at = newest.at()
+	at := newest.at()
+	if newest.Schema != schema || newest.Table != table {
+		// The index's collation folds case and accents: Shop.orders is not
+		// shop.orders, and SHOW CREATE TABLE names no schema to tell them by.
+		return none, fmt.Sprintf("the newest schema change in the window (%s) was recorded for %s.%s", at, newest.Schema, newest.Table), nil
+	}
 	if !newest.Definition.Valid || newest.ReadAt.File == "" || newest.ReadAt.Pos == 0 {
-		return "", at, fmt.Sprintf("capture recorded no definition with the newest schema change of the table (%s %s)", newest.Type, at)
+		return none, fmt.Sprintf("capture recorded no definition with the newest schema change of the table (%s %s)", newest.Type, at), nil
 	}
 	stmt := query.BinlogPos{File: newest.File, Pos: newest.Pos}
 	if !sameBinlogSequence(newest.ReadAt.File, stmt.File) || !stmt.AtOrBefore(newest.ReadAt) {
-		return "", at, fmt.Sprintf("the definition was read at %s:%d, which is not after the statement", newest.ReadAt.File, newest.ReadAt.Pos)
+		return none, fmt.Sprintf("the definition recorded at %s was read at %s:%d, which is not after the statement", at, newest.ReadAt.File, newest.ReadAt.Pos), nil
 	}
 	for _, r := range rows {
 		if !r.hasPos() || !sameBinlogSequence(r.File, stmt.File) {
@@ -98,28 +116,65 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 		if p.AtOrBefore(stmt) || !p.AtOrBefore(newest.ReadAt) {
 			continue
 		}
-		return "", at, fmt.Sprintf("another schema change of the table (%s %s) is recorded before the definition was read; the next update can use the one read after it", r.Type, r.at())
+		return none, fmt.Sprintf("another schema change of the table (%s %s) is recorded after the one at %s and before its definition was read; an update that holds it uses the one read after it", r.Type, r.at(), at), nil
 	}
 	st, why := readCaptureState(ctx, db)
 	if why != "" {
-		return "", at, why
+		return none, "", errors.New(why)
 	}
 	if !sameBinlogSequence(st.pos.File, newest.ReadAt.File) || !newest.ReadAt.AtOrBefore(st.pos) {
-		return "", at, fmt.Sprintf("capture has not saved a position past %s:%d, where the definition was read, so a schema change before it may not be on record yet",
-			newest.ReadAt.File, newest.ReadAt.Pos)
+		return none, fmt.Sprintf("capture has not saved a position past %s:%d, where the definition recorded at %s was read, so a schema change before it may not be on record yet; a later update uses it",
+			newest.ReadAt.File, newest.ReadAt.Pos, at), nil
 	}
 	def := newest.Definition.String
 	if why := sameColumns(def, createSQL, table); why != "" {
-		return "", at, why
+		return none, why, nil
 	}
 	out, same, ok := spliceDefinition(createSQL, def, table)
 	switch {
 	case !ok:
-		return "", at, "the recorded definition cannot be written the way a schema file holds one"
+		return none, "the definition recorded at " + at + " cannot be written the way a schema file holds one", nil
 	case same:
-		return "", "", ""
+		return none, "", nil
 	}
-	return out, at, ""
+	return recordedDef{Text: out, At: at, From: fmt.Sprintf("%s:%d", stmt.File, stmt.Pos)}, "", nil
+}
+
+// definitionFloor is the position after which a definition capture recorded
+// is not in the file's CREATE TABLE yet: its MetaKeyDefinitionFrom, which a
+// file that stored one carries and every file written from it carries on,
+// else the file's own anchor (a full read reads the definition with the rows,
+// and a file from before the key moved its definition with its anchor).
+func definitionFloor(m baseline.DumpMetadata) *query.BinlogPos {
+	if p, ok := parseFilePos(m.DefinitionFrom); ok {
+		return &p
+	}
+	return AnchorOf(m)
+}
+
+// definitionFromFor is the MetaKeyDefinitionFrom a written file carries: the
+// statement whose definition it stores, else its source's floor.
+func definitionFromFor(in mergeInput) string {
+	if in.DefinitionFrom != "" {
+		return in.DefinitionFrom
+	}
+	if p := definitionFloor(in.SourceBaseline.Metadata); p != nil {
+		return fmt.Sprintf("%s:%d", p.File, p.Pos)
+	}
+	return ""
+}
+
+// parseFilePos reads "binlog.000007:1234".
+func parseFilePos(v string) (query.BinlogPos, bool) {
+	i := strings.LastIndexByte(v, ':')
+	if i <= 0 {
+		return query.BinlogPos{}, false
+	}
+	pos, err := strconv.ParseUint(v[i+1:], 10, 64)
+	if err != nil || pos == 0 {
+		return query.BinlogPos{}, false
+	}
+	return query.BinlogPos{File: v[:i], Pos: pos}, true
 }
 
 // createStatementRe finds where the CREATE TABLE statement starts in a schema
@@ -236,13 +291,40 @@ func sameColumns(def, createSQL, table string) string {
 		return fmt.Sprintf("the recorded definition has %d columns and the snapshot %d: it holds a later change of a column, and the next full read brings it", len(got), len(want))
 	}
 	for i := range got {
-		g, w := got[i], want[i]
-		g.ParquetType, w.ParquetType = nil, nil
+		g, w := comparableColumn(got[i]), comparableColumn(want[i])
 		if !reflect.DeepEqual(g, w) {
 			return fmt.Sprintf("column %d of the recorded definition (%s) differs from the snapshot's (%s): it holds a later change of a column, and the next full read brings it", i+1, got[i].Name, want[i].Name)
 		}
 	}
 	return ""
+}
+
+// comparableColumn is c as two definitions of one column compare: the
+// spelling of a type's name is the writer's (an ALTER's VARCHAR, the server's
+// varchar), and the Parquet node follows from the rest.
+func comparableColumn(c baseline.Column) baseline.Column {
+	c.ParquetType = nil
+	c.MySQLType = strings.ToLower(c.MySQLType)
+	c.DeclaredType = lowerOutsideQuotes(c.DeclaredType)
+	c.Collation = strings.ToLower(c.Collation)
+	c.Charset = strings.ToLower(c.Charset)
+	return c
+}
+
+// lowerOutsideQuotes lowers a declared type's words, not its quoted values:
+// ENUM('A') and enum('a') are two columns.
+func lowerOutsideQuotes(s string) string {
+	b := []byte(s)
+	quoted := false
+	for i, c := range b {
+		switch {
+		case c == '\'':
+			quoted = !quoted
+		case !quoted && c >= 'A' && c <= 'Z':
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 var (
@@ -264,13 +346,4 @@ func createdTableName(def string) (string, bool) {
 // insert: a text that differs from another only there defines the same table.
 func withoutAutoIncrement(def string) string {
 	return strings.TrimSpace(autoIncrementRe.ReplaceAllString(def, ""))
-}
-
-// definitionIf is def when a recorded definition was taken (at is not ""),
-// else "": a table delta rewrites only for one.
-func definitionIf(at, def string) string {
-	if at == "" {
-		return ""
-	}
-	return def
 }

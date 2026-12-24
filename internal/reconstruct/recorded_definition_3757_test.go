@@ -2,6 +2,7 @@ package reconstruct
 
 import (
 	"context"
+	"errors"
 	"database/sql"
 	"database/sql/driver"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	mysqldriver "github.com/go-sql-driver/mysql"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
 
@@ -35,6 +37,7 @@ func TestSameColumns_3757(t *testing.T) {
 		{"columns in another order", strings.Replace(strings.Replace(base3757, "  `val` varchar(40) NOT NULL,\n", "", 1), "`n` int NOT NULL,", "`n` int NOT NULL,\n  `val` varchar(40) NOT NULL,", 1), false},
 		{"another table", strings.Replace(base3757, "`items`", "`orders`", 1), false},
 		{"the same table in other case", strings.Replace(base3757, "`items`", "`Items`", 1), true},
+		{"a type spelled in capitals", strings.Replace(base3757, "`n` int NOT NULL,", "`n` INT NOT NULL,", 1), true},
 		{"not a CREATE TABLE", "CREATE VIEW `items` AS SELECT 1", false},
 	} {
 		why := sameColumns(c.def, base3757, "items")
@@ -55,6 +58,7 @@ func TestWithoutAutoIncrement_3757(t *testing.T) {
 
 // One recorded row of the table, as loadRecordedDefinitions reads it.
 type defRow3757 struct {
+	schema   string // "shop" when empty
 	id       int64
 	pos      int64
 	typ      string
@@ -84,7 +88,11 @@ func mockRecorded3757(t *testing.T, captureAt int64, rows ...defRow3757) (*sql.D
 			rf, rp = file, d.readPos
 		}
 		// By time every row is outside the window: they are placed by position.
-		r.AddRow(d.id, time.Unix(1, 0), "binlog.000007", d.pos, "shop", "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def, rf, rp)
+		schema := d.schema
+		if schema == "" {
+			schema = "shop"
+		}
+		r.AddRow(d.id, time.Unix(1, 0), "binlog.000007", d.pos, schema, "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def, rf, rp)
 	}
 	mock.ExpectQuery("FROM schema_changes").WillReturnRows(r)
 	if captureAt > 0 {
@@ -112,6 +120,8 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		rows      []defRow3757
 		want      string // the text used
 		why       string // part of the reason, "" when none
+		floor     int64  // the file's definition floor, 0 for none
+		err       bool
 	}{
 		{name: "nothing recorded"},
 		{name: "used", captureAt: 900, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
@@ -129,6 +139,11 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		{name: "another table took the name before the read",
 			rows: []defRow3757{{id: 1, pos: 300, typ: "RENAME TABLE", def: ix, readPos: 1200}, {id: 2, pos: 1100, typ: "DROP TABLE"}},
 			why:  "another schema change of the table (DROP TABLE"},
+		{name: "left out once, found from the floor", captureAt: 900, floor: 50,
+			rows: []defRow3757{{id: 1, pos: 80, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
+		{name: "before the floor", floor: 300, rows: []defRow3757{{id: 1, pos: 250, typ: "ALTER TABLE", def: ix, readPos: 320}}},
+		{name: "another schema by case", rows: []defRow3757{{schema: "Shop", id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
+			why: "was recorded for Shop.items"},
 		{name: "capture has not saved the read's place", captureAt: 310, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "capture has not saved a position past"},
 		{name: "read in another sequence", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320, readFile: "mysql-bin.000001"}},
@@ -141,9 +156,16 @@ func TestRecordedDefinition_3757(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			db, mock := mockRecorded3757(t, c.captureAt, c.rows...)
-			got, _, why := recordedDefinition(ctx, db, "shop", "items", base3757, window3757())
-			if got != c.want || (c.why == "") != (why == "") || !strings.Contains(why, c.why) {
-				t.Fatalf("got %q, why %q; want %q, why containing %q", got, why, c.want, c.why)
+			var floor *query.BinlogPos
+			if c.floor > 0 {
+				floor = &query.BinlogPos{File: "binlog.000007", Pos: uint64(c.floor)}
+			}
+			got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), floor)
+			if got.Text != c.want || (c.why == "") != (why == "") || !strings.Contains(why, c.why) || err != nil {
+				t.Fatalf("got %q, why %q, err %v; want %q, why containing %q", got.Text, why, err, c.want, c.why)
+			}
+			if c.want != "" && got.From == "" {
+				t.Fatalf("no floor to store with %q", got.Text)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)
@@ -163,12 +185,17 @@ func TestRecordedDefinition_nothingToDo_3757(t *testing.T) {
 	defer db.Close()
 	w := window3757()
 	w.Cut = nil
-	if got, at, why := recordedDefinition(ctx, db, "shop", "items", base3757, w); got != "" || at != "" || why != "" {
-		t.Fatalf("no cut: %q %q %q", got, at, why)
+	if got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, w, nil); got.Text != "" || why != "" || err != nil {
+		t.Fatalf("no cut: %+v %q %v", got, why, err)
 	}
 	mock.ExpectQuery("FROM schema_changes").WillReturnError(&mysqldriver.MySQLError{Number: 1054})
-	if got, at, why := recordedDefinition(ctx, db, "shop", "items", base3757, window3757()); got != "" || at != "" || why != "" {
-		t.Fatalf("no definition columns: %q %q %q", got, at, why)
+	if got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), nil); got.Text != "" || why != "" || err != nil {
+		t.Fatalf("no definition columns: %+v %q %v", got, why, err)
+	}
+	// A read that fails is an error, not one more reason.
+	mock.ExpectQuery("FROM schema_changes").WillReturnError(errors.New("connection reset"))
+	if _, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), nil); err == nil || why != "" {
+		t.Fatalf("a failed read: %q %v", why, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -194,5 +221,43 @@ func TestSpliceDefinition_3757(t *testing.T) {
 	// A footer this build wrote, with no preamble, the same way.
 	if out, _, ok := spliceDefinition(base3757, ix, "items"); !ok || out != ix+";\n" {
 		t.Fatalf("no preamble: %q", out)
+	}
+}
+
+func TestSameColumns_enumLabelCase_3757(t *testing.T) {
+	enum := strings.Replace(base3757, "`n` int NOT NULL,", "`n` enum('A','b') NOT NULL,", 1)
+	if why := sameColumns(strings.Replace(enum, "'A'", "'a'", 1), enum, "items"); why == "" {
+		t.Fatal("an ENUM label that changed case reads as the same column")
+	}
+	if why := sameColumns(strings.Replace(enum, "enum(", "ENUM(", 1), enum, "items"); why != "" {
+		t.Fatalf("ENUM spelled in capitals: %s", why)
+	}
+}
+
+// A file carries the floor it stores, else its source's, else the source's
+// anchor; a dump has none and reads from its anchor.
+func TestDefinitionFloor_3757(t *testing.T) {
+	dump := baseline.DumpMetadata{BinlogFile: "binlog.000003", BinlogPos: 900}
+	if p := definitionFloor(dump); p == nil || *p != (query.BinlogPos{File: "binlog.000003", Pos: 900}) {
+		t.Fatalf("a dump: %+v", p)
+	}
+	folded := dump
+	folded.DefinitionFrom = "binlog.000002:77"
+	if p := definitionFloor(folded); p == nil || *p != (query.BinlogPos{File: "binlog.000002", Pos: 77}) {
+		t.Fatalf("a fold: %+v", p)
+	}
+	if got := definitionFromFor(mergeInput{SourceBaseline: baselineMeta{Metadata: folded}}); got != "binlog.000002:77" {
+		t.Fatalf("carried: %q", got)
+	}
+	if got := definitionFromFor(mergeInput{SourceBaseline: baselineMeta{Metadata: dump}}); got != "binlog.000003:900" {
+		t.Fatalf("from a dump: %q", got)
+	}
+	if got := definitionFromFor(mergeInput{DefinitionFrom: "binlog.000004:5", SourceBaseline: baselineMeta{Metadata: folded}}); got != "binlog.000004:5" {
+		t.Fatalf("stored: %q", got)
+	}
+	for _, bad := range []string{"", "binlog.000002", ":5", "binlog.000002:x", "binlog.000002:0"} {
+		if _, ok := parseFilePos(bad); ok {
+			t.Errorf("%q parsed", bad)
+		}
 	}
 }
