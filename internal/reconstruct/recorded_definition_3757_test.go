@@ -127,7 +127,7 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		{name: "no definition with the newest", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "RENAME TABLE"}},
 			why: "capture recorded no definition"},
 		{name: "another table took the name before the read",
-			rows: []defRow3757{{id: 1, pos: 300, typ: "RENAME TABLE", def: ix, readPos: 700}, {id: 2, pos: 600, typ: "DROP TABLE"}},
+			rows: []defRow3757{{id: 1, pos: 300, typ: "RENAME TABLE", def: ix, readPos: 1200}, {id: 2, pos: 1100, typ: "DROP TABLE"}},
 			why: "another schema change of the table (DROP TABLE"},
 		{name: "capture has not saved the read's place", captureAt: 310, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "capture has not saved a position past"},
