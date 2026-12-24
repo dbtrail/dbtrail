@@ -23,11 +23,9 @@ export interface ServerState {
   phase?: string;
   phase_detail?: string;
   // MySQL and MariaDB: DBTrail saves no list of databases, so it records
-  // every one; else schemas, the list, and schemas_command, which saves it
-  // with one more in place of <database>.
+  // every one; else schemas, the list.
   records_every?: boolean;
   schemas?: string[];
-  schemas_command?: string;
   // The name in the saved list the plugin cannot read, quoted.
   schemas_unread?: string;
 }
@@ -679,8 +677,8 @@ export const turnOnSent = (status: StatusResponse, chosen: string[]): string[] =
 };
 
 // recordedDatabasesText says which databases DBTrail records on a MySQL or
-// MariaDB server, and how one created later is added, or that the saved
-// list holds a name the plugin cannot read. null on PostgreSQL.
+// MariaDB server, that one created later is not, or that the saved list
+// holds a name the plugin cannot read. null on PostgreSQL.
 export const recordedDatabasesText = (family: string, server: ServerState): string | null => {
   if (family === 'postgres') return null;
   if (server.records_every) {
@@ -695,8 +693,7 @@ export const recordedDatabasesText = (family: string, server: ServerState): stri
   if (!server.schemas?.length) return null;
   return (
     `DBTrail records ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
-    'A database created later is not recorded until it is added to this list: in the DBTrail pod, run the command below ' +
-    'with its name in place of <database>. The command replaces the saved list.'
+    'A database created later is not recorded. Adding a database to this list is not done from this tab yet.'
   );
 };
 
@@ -735,7 +732,7 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
     );
   } else if (offered.length) {
     lines.push(
-      'DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.'
+      'DBTrail records only the databases chosen below. A database created later is not recorded.'
     );
   }
   lines.push('It then checks the database and records its changes from that moment on.');

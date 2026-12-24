@@ -177,16 +177,19 @@ func TestStatusTurnOnMySQLDatabases(t *testing.T) {
 	if _, st, _ = h.status(t, instanceQuery, "tok"); st.TurnOn.Databases != nil || reads.Load() != n {
 		t.Errorf("registered: %+v, %d reads", st.TurnOn, reads.Load()-n)
 	}
-	// It saves no list: every database. With a list: the list, and the
-	// command that saves it with one more.
-	if sv := st.DBTrail.Server; sv == nil || !sv.RecordsEvery || sv.Schemas != nil || sv.SchemasCommand != "" {
+	// It saves no list: every database. With a list: the list, and no
+	// command that saves it with one more (#3780: DBTrail saves such a list
+	// but records nothing of the added database).
+	if sv := st.DBTrail.Server; sv == nil || !sv.RecordsEvery || sv.Schemas != nil {
 		t.Errorf("no list: %+v", sv)
 	}
 	c.servers[0]["schemas"] = "app, my shop"
-	if _, st, _ = h.status(t, instanceQuery, "tok"); st.DBTrail.Server == nil || st.DBTrail.Server.RecordsEvery ||
-		strings.Join(st.DBTrail.Server.Schemas, "|") != "app|my shop" ||
-		st.DBTrail.Server.SchemasCommand != "dbtrail server edit --schemas='app,my shop,<database>' db.ns" {
+	if _, st, body = h.status(t, instanceQuery, "tok"); st.DBTrail.Server == nil || st.DBTrail.Server.RecordsEvery ||
+		strings.Join(st.DBTrail.Server.Schemas, "|") != "app|my shop" {
 		t.Errorf("list: %+v", st.DBTrail.Server)
+	}
+	if strings.Contains(body, "schemas_command") || strings.Contains(body, "server edit") {
+		t.Errorf("list: a command in %s", body)
 	}
 	// Not allowed: nothing is read from the database for the button.
 	c.servers = nil
@@ -435,7 +438,7 @@ func TestStatusSavedSchemasUnread(t *testing.T) {
 			}
 			continue
 		}
-		if sv.Schemas != nil || sv.SchemasCommand != "" || lines != 1 || !strings.Contains(logged.String(), "dbtrail server db.ns: its saved list of databases holds "+tc.want) {
+		if sv.Schemas != nil || lines != 1 || !strings.Contains(logged.String(), "dbtrail server db.ns: its saved list of databases holds "+tc.want) {
 			t.Errorf("%q: %+v, logged %q", tc.saved, sv, logged.String())
 		}
 	}
