@@ -112,10 +112,39 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 	if why := sameColumns(def, createSQL, table); why != "" {
 		return "", at, why
 	}
-	if withoutAutoIncrement(def) == withoutAutoIncrement(createSQL) {
+	out, same, ok := spliceDefinition(createSQL, def, table)
+	switch {
+	case !ok:
+		return "", at, "the recorded definition cannot be written the way a schema file holds one"
+	case same:
 		return "", "", ""
 	}
-	return def, at, ""
+	return out, at, ""
+}
+
+// createStatementRe finds where the CREATE TABLE statement starts in a schema
+// file: mydumper writes session settings before it (SET NAMES, ...).
+var createStatementRe = regexp.MustCompile(`(?im)^[ \t]*CREATE[ \t]+TABLE[ \t]`)
+
+// spliceDefinition is createSQL, the table's schema file as the backup holds
+// it, with its CREATE TABLE statement replaced by def written the way a schema
+// file holds one (schemaFileCreate: the name in backticks, ";" at the end),
+// so what a restore loads around it (the session's character set, ...) stays
+// as it was. same is true when the two statements differ in AUTO_INCREMENT
+// alone; ok is false when def cannot be written so.
+func spliceDefinition(createSQL, def, table string) (out string, same, ok bool) {
+	stmt, ok := schemaFileCreate(def, table)
+	if !ok {
+		return "", false, false
+	}
+	head, old := "", createSQL
+	if loc := createStatementRe.FindStringIndex(createSQL); loc != nil {
+		head, old = createSQL[:loc[0]], createSQL[loc[0]:]
+	}
+	if norm, ok := schemaFileCreate(old, table); ok {
+		old = norm
+	}
+	return head + stmt, withoutAutoIncrement(old) == withoutAutoIncrement(stmt), true
 }
 
 // newestPlacedDefinition is the window's newest row by binlog position, the
@@ -143,15 +172,18 @@ func newestPlacedDefinition(rows []recordedDefinitionRow, w DDLWindow) (*recorde
 	return newest, ""
 }
 
-// loadRecordedDefinitions reads the table's rows the way loadWindowDDLs does,
-// with what capture recorded with them. An index from before #3757 has no such
-// columns, and records nothing.
+// loadRecordedDefinitions reads the table's rows, and the rows with no schema
+// (before #1435), with what capture recorded with them. It runs for every
+// table of every update, so it matches names the way loadDestructiveDDLs does,
+// which idx_schema_table serves, not by LOWER(): the column's collation folds
+// case already, and a row too many can only keep the definition the table
+// has. An index from before #3757 has no such columns, and records nothing.
 func loadRecordedDefinitions(ctx context.Context, db *sql.DB, schema, table string, w DDLWindow) ([]recordedDefinitionRow, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, detected_at, binlog_file, binlog_pos, schema_name, table_name,
 			ddl_type, ddl_query, snapshot_id, detected_at > ?, detected_at <= ?,
 			table_definition, definition_read_file, definition_read_pos
 		FROM schema_changes
-		WHERE (LOWER(schema_name) = LOWER(?) OR schema_name = '') AND LOWER(table_name) = LOWER(?)
+		WHERE (schema_name = ? OR schema_name = '') AND table_name = ?
 		ORDER BY id`, w.Since, w.Until, schema, table)
 	if err != nil {
 		var me *mysqldriver.MySQLError
@@ -215,7 +247,7 @@ func sameColumns(def, createSQL, table string) string {
 
 var (
 	createdTableRe  = regexp.MustCompile("(?is)^\\s*CREATE\\s+TABLE\\s+`((?:[^`]|``)+)`")
-	autoIncrementRe  = regexp.MustCompile(`(?i)\s+AUTO_INCREMENT=\d+`)
+	autoIncrementRe = regexp.MustCompile(`(?i)\s+AUTO_INCREMENT=\d+`)
 )
 
 // createdTableName is the name a CREATE TABLE text creates, as SHOW CREATE

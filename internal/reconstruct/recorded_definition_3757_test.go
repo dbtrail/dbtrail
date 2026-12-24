@@ -114,28 +114,28 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		why       string // part of the reason, "" when none
 	}{
 		{name: "nothing recorded"},
-		{name: "used", captureAt: 900, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix},
+		{name: "used", captureAt: 900, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "the newest of two", captureAt: 900,
-			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "ALTER TABLE", def: ix2, readPos: 520}}, want: ix2},
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "ALTER TABLE", def: ix2, readPos: 520}}, want: ix2 + ";\n"},
 		{name: "a statement read twice", captureAt: 900,
-			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 300, typ: "ALTER TABLE", def: ix2, readPos: 700}}, want: ix2},
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 300, typ: "ALTER TABLE", def: ix2, readPos: 700}}, want: ix2 + ";\n"},
 		{name: "before the anchor", rows: []defRow3757{{id: 1, pos: 90, typ: "ALTER TABLE", def: ix, readPos: 95}}},
 		{name: "after the cut", rows: []defRow3757{{id: 1, pos: 1200, typ: "ALTER TABLE", def: ix, readPos: 1300}}},
 		{name: "the newest is after the cut",
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 1250}, {id: 2, pos: 1200, typ: "ALTER TABLE", def: ix2, readPos: 1250}},
-			why: "another schema change of the table (ALTER TABLE"},
+			why:  "another schema change of the table (ALTER TABLE"},
 		{name: "no definition with the newest", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "RENAME TABLE"}},
 			why: "capture recorded no definition"},
 		{name: "another table took the name before the read",
 			rows: []defRow3757{{id: 1, pos: 300, typ: "RENAME TABLE", def: ix, readPos: 1200}, {id: 2, pos: 1100, typ: "DROP TABLE"}},
-			why: "another schema change of the table (DROP TABLE"},
+			why:  "another schema change of the table (DROP TABLE"},
 		{name: "capture has not saved the read's place", captureAt: 310, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "capture has not saved a position past"},
 		{name: "read in another sequence", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320, readFile: "mysql-bin.000001"}},
 			why: "not after the statement"},
 		{name: "a later column change in the text", captureAt: 900,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "`n` int NOT NULL,", "`n` bigint NOT NULL,", 1), readPos: 320}},
-			why: "differs from the snapshot's"},
+			why:  "differs from the snapshot's"},
 		{name: "the same text but the counter", captureAt: 900,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=77", 1), readPos: 320}}},
 	} {
@@ -172,5 +172,27 @@ func TestRecordedDefinition_nothingToDo_3757(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The backup's schema file keeps what mydumper wrote around the statement,
+// and the statement ends the way a restore reads it.
+func TestSpliceDefinition_3757(t *testing.T) {
+	file := "/*!40101 SET NAMES binary*/;\n/*!40014 SET FOREIGN_KEY_CHECKS=0*/;\n\n" + base3757 + ";\n"
+	ix := withKey3757("KEY `ix_n` (`n`)")
+	out, same, ok := spliceDefinition(file, ix, "items")
+	if !ok || same {
+		t.Fatalf("ok %v same %v", ok, same)
+	}
+	want := "/*!40101 SET NAMES binary*/;\n/*!40014 SET FOREIGN_KEY_CHECKS=0*/;\n\n" + ix + ";\n"
+	if out != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
+	}
+	if _, same, ok := spliceDefinition(file, strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=99", 1), "items"); !ok || !same {
+		t.Fatalf("the counter alone: ok %v same %v", ok, same)
+	}
+	// A footer this build wrote, with no preamble, the same way.
+	if out, _, ok := spliceDefinition(base3757, ix, "items"); !ok || out != ix+";\n" {
+		t.Fatalf("no preamble: %q", out)
 	}
 }

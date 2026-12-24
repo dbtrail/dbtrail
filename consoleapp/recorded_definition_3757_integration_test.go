@@ -25,6 +25,12 @@ func TestIntegrationUpdateStoresRecordedDefinition_3757(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRereadRig(t)
 			r.req.TableDeltas = deltas
+			// What mydumper wrote before each statement, which a restore
+			// loads with it (the session's character set).
+			heads := map[string]string{}
+			for _, table := range rereadRigTables {
+				heads[table] = statementHead3757(t, footer3757(t, r, table))
+			}
 			steps := []struct {
 				stmt, table, want string
 				write             bool
@@ -33,6 +39,9 @@ func TestIntegrationUpdateStoresRecordedDefinition_3757(t *testing.T) {
 				{"ALTER TABLE items ADD INDEX ix_n (n)", "items", "KEY `ix_n`", true},
 				{"ALTER TABLE plain MODIFY n INT NOT NULL DEFAULT 7", "plain", "DEFAULT '7'", false},
 				{"ALTER TABLE items ADD CONSTRAINT fk_items_orders FOREIGN KEY (id) REFERENCES orders (id) ON DELETE CASCADE", "items", "FOREIGN KEY", true},
+				// A column added (#3520) is filled in, and the definition
+				// stored is the one the source has, not one put together.
+				{"ALTER TABLE orders ADD COLUMN m INT NOT NULL DEFAULT 5 COMMENT 'from the source'", "orders", "COMMENT 'from the source'", true},
 			}
 			for _, s := range steps {
 				testutil.MustExec(t, r.src, s.stmt)
@@ -43,37 +52,57 @@ func TestIntegrationUpdateStoresRecordedDefinition_3757(t *testing.T) {
 				if st := r.refresh(r.req); st.State != "succeeded" {
 					t.Fatalf("%s: the update: %q (%s)", s.stmt, st.State, st.LastError)
 				}
-				p, _, _, err := reconstruct.FindBaseline(r.ctx, r.local, r.srcName, s.table, time.Now().UTC().Add(time.Minute))
-				if err != nil {
-					t.Fatalf("FindBaseline(%s): %v", s.table, err)
+				def := footer3757(t, r, s.table)
+				if !strings.Contains(def, s.want) {
+					t.Fatalf("%s: the snapshot's definition of %s lacks %q:\n%s", s.stmt, s.table, s.want, def)
 				}
-				meta, err := baseline.ReadParquetMetadata(p)
-				if err != nil {
-					t.Fatal(err)
+				if head := statementHead3757(t, def); head != heads[s.table] {
+					t.Fatalf("%s: what the schema file holds before the statement changed from %q to %q", s.stmt, heads[s.table], head)
 				}
-				if !strings.Contains(meta.CreateTableSQL, s.want) {
-					t.Fatalf("%s: the snapshot's definition of %s lacks %q:\n%s", s.stmt, s.table, s.want, meta.CreateTableSQL)
+				if !strings.HasSuffix(def, ";\n") {
+					t.Fatalf("%s: the statement does not end the way a restore reads it:\n%s", s.stmt, def)
 				}
+				// The statement is one the server runs.
+				stmt := strings.TrimSuffix(def[len(heads[s.table]):], ";\n")
+				copyName := s.table + "_restored"
+				testutil.MustExec(t, r.src, strings.Replace(stmt, "CREATE TABLE `"+s.table+"`", "CREATE TABLE `"+copyName+"`", 1))
+				testutil.MustExec(t, r.src, "DROP TABLE "+copyName)
 				r.wantSource(t)
 			}
-			// The index stays when a later update has nothing new for it.
+			// The definition stays when a later update has nothing new for it.
 			testutil.MustExec(t, r.src, "UPDATE orders SET val = 'later' WHERE id = 4")
 			r.captured(t)
 			if st := r.refresh(r.req); st.State != "succeeded" {
 				t.Fatalf("the update after: %q (%s)", st.State, st.LastError)
 			}
-			p, _, _, err := reconstruct.FindBaseline(r.ctx, r.local, r.srcName, "items", time.Now().UTC().Add(time.Minute))
-			if err != nil {
-				t.Fatal(err)
-			}
-			meta, err := baseline.ReadParquetMetadata(p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(meta.CreateTableSQL, "KEY `ix_n`") || !strings.Contains(meta.CreateTableSQL, "FOREIGN KEY") {
-				t.Fatalf("the update after lost the stored definition of items:\n%s", meta.CreateTableSQL)
+			if def := footer3757(t, r, "items"); !strings.Contains(def, "KEY `ix_n`") || !strings.Contains(def, "FOREIGN KEY") {
+				t.Fatalf("the update after lost the stored definition of items:\n%s", def)
 			}
 			r.wantSource(t)
 		})
 	}
+}
+
+// footer3757 is the CREATE TABLE the newest snapshot stores for table.
+func footer3757(t *testing.T, r *rereadRig, table string) string {
+	t.Helper()
+	p, _, _, err := reconstruct.FindBaseline(r.ctx, r.local, r.srcName, table, time.Now().UTC().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("FindBaseline(%s): %v", table, err)
+	}
+	meta, err := baseline.ReadParquetMetadata(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta.CreateTableSQL
+}
+
+// statementHead3757 is what a schema file holds before its CREATE TABLE.
+func statementHead3757(t *testing.T, def string) string {
+	t.Helper()
+	i := strings.Index(def, "CREATE TABLE `")
+	if i < 0 {
+		t.Fatalf("no CREATE TABLE in:\n%s", def)
+	}
+	return def[:i]
 }
