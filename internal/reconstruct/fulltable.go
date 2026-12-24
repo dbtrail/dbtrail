@@ -1912,7 +1912,13 @@ func ReconstructTable(
 					added.CreateTableSQL = def.Text
 				}
 			case why != "":
-				slog.Info("the definition capture recorded after a schema change is not used; the snapshot keeps the one it has",
+				// A reason that stays is said at every update until the
+				// table's next schema change or full read, so at Debug.
+				level := slog.LevelDebug
+				if def.Passing {
+					level = slog.LevelInfo
+				}
+				slog.Log(ctx, level, "the definition capture recorded after a schema change is not used; the snapshot keeps the one it has",
 					"schema", schema, "table", table, "reason", why)
 			}
 		}

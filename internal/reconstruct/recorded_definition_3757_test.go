@@ -70,7 +70,7 @@ type defRow3757 struct {
 var defCols3757 = []string{"id", "detected_at", "binlog_file", "binlog_pos", "schema_name", "table_name",
 	"ddl_type", "ddl_query", "snapshot_id", "after", "before", "table_definition", "definition_read_file", "definition_read_pos"}
 
-func mockRecorded3757(t *testing.T, captureAt int64, rows ...defRow3757) (*sql.DB, sqlmock.Sqlmock) {
+func mockRecorded3757(t *testing.T, captureAt int64, text string, rows ...defRow3757) (*sql.DB, sqlmock.Sqlmock) {
 	t.Helper()
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -92,12 +92,15 @@ func mockRecorded3757(t *testing.T, captureAt int64, rows ...defRow3757) (*sql.D
 		if schema == "" {
 			schema = "shop"
 		}
-		r.AddRow(d.id, time.Unix(1, 0), "binlog.000007", d.pos, schema, "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def, rf, rp)
+		r.AddRow(d.id, time.Unix(1, 0), "binlog.000007", d.pos, schema, "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def != nil, rf, rp)
 	}
 	mock.ExpectQuery("FROM schema_changes").WillReturnRows(r)
 	if captureAt > 0 {
 		mock.ExpectQuery("FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_file", "binlog_position", "capture_skips"}).
 			AddRow("mysql", "binlog.000007", captureAt, nil))
+	}
+	if text != "" {
+		mock.ExpectQuery("SELECT table_definition FROM schema_changes WHERE id").WillReturnRows(sqlmock.NewRows([]string{"table_definition"}).AddRow(text))
 	}
 	return db, mock
 }
@@ -122,13 +125,14 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		why       string // part of the reason, "" when none
 		floor     int64  // the file's definition floor, 0 for none
 		fullRead  time.Time
+		reads     bool // the definition's text is read
 		err       bool
 	}{
 		{name: "nothing recorded"},
-		{name: "used", captureAt: 900, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
-		{name: "the newest of two", captureAt: 900,
+		{name: "used", captureAt: 900, reads: true, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
+		{name: "the newest of two", captureAt: 900, reads: true,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "ALTER TABLE", def: ix2, readPos: 520}}, want: ix2 + ";\n"},
-		{name: "a statement read twice", captureAt: 900,
+		{name: "a statement read twice", captureAt: 900, reads: true,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 300, typ: "ALTER TABLE", def: ix2, readPos: 700}}, want: ix2 + ";\n"},
 		{name: "before the anchor", rows: []defRow3757{{id: 1, pos: 90, typ: "ALTER TABLE", def: ix, readPos: 95}}},
 		{name: "after the cut", rows: []defRow3757{{id: 1, pos: 1200, typ: "ALTER TABLE", def: ix, readPos: 1300}}},
@@ -140,12 +144,12 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		{name: "another table took the name before the read",
 			rows: []defRow3757{{id: 1, pos: 300, typ: "RENAME TABLE", def: ix, readPos: 1200}, {id: 2, pos: 1100, typ: "DROP TABLE"}},
 			why:  "another schema change of the table (DROP TABLE"},
-		{name: "left out once, found from the floor", captureAt: 900, floor: 50,
+		{name: "left out once, found from the floor", captureAt: 900, reads: true, floor: 50,
 			rows: []defRow3757{{id: 1, pos: 80, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "before the floor", floor: 300, rows: []defRow3757{{id: 1, pos: 250, typ: "ALTER TABLE", def: ix, readPos: 320}}},
 		{name: "ran long before the last full read", fullRead: time.Unix(1, 0).Add(2 * time.Hour),
-			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, why: "from another numbering"},
-		{name: "ran a little before the last full read, by the clocks", captureAt: 900, fullRead: time.Unix(1, 0).Add(10 * time.Minute),
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}},
+		{name: "ran a little before the last full read, by the clocks", captureAt: 900, reads: true, fullRead: time.Unix(1, 0).Add(10 * time.Minute),
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "another schema by case", rows: []defRow3757{{schema: "Shop", id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "was recorded for Shop.items"},
@@ -153,14 +157,23 @@ func TestRecordedDefinition_3757(t *testing.T) {
 			why: "capture has not saved a position past"},
 		{name: "read in another sequence", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320, readFile: "mysql-bin.000001"}},
 			why: "not after the statement"},
-		{name: "a later column change in the text", captureAt: 900,
+		{name: "a later column change in the text", captureAt: 900, reads: true,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "`n` int NOT NULL,", "`n` bigint NOT NULL,", 1), readPos: 320}},
 			why:  "differs from the snapshot's"},
-		{name: "the same text but the counter", captureAt: 900,
+		{name: "the same text but the counter", captureAt: 900, reads: true,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=77", 1), readPos: 320}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			db, mock := mockRecorded3757(t, c.captureAt, c.rows...)
+			// The text read is the newest row's that holds one.
+			text := ""
+			if c.reads {
+				for _, r := range c.rows {
+					if d, ok := r.def.(string); ok {
+						text = d
+					}
+				}
+			}
+			db, mock := mockRecorded3757(t, c.captureAt, text, c.rows...)
 			var floor *query.BinlogPos
 			if c.floor > 0 {
 				floor = &query.BinlogPos{File: "binlog.000007", Pos: uint64(c.floor)}
@@ -278,13 +291,41 @@ func TestDefinitionFromFor_baseWithChainKeepsBaseFloor_3757(t *testing.T) {
 	if got := definitionFromFor(mergeInput{SourceBaseline: baselineMeta{Metadata: anchor}}); got != "binlog.000003:900" {
 		t.Fatalf("over a dump and a pair: %q, want the dump's place", got)
 	}
-	stored := dump
-	stored.DefinitionFrom = "binlog.000003:1200"
+	stored := baseline.DumpMetadata{BinlogFile: "binlog.000003", BinlogPos: 2000, DefinitionFrom: "binlog.000003:1200"}
 	_, anchor = fetchFloor(t0, stored, pair)
 	if got := definitionFromFor(mergeInput{SourceBaseline: baselineMeta{Metadata: anchor}}); got != "binlog.000003:1200" {
 		t.Fatalf("over a base that stored one and a pair: %q", got)
 	}
 	if anchor.BinlogPos != 5000 {
 		t.Fatalf("the fetch no longer resumes from the pair: %d", anchor.BinlogPos)
+	}
+}
+
+// Partition maintenance alone does not write the table again.
+func TestSameDefinition_3757(t *testing.T) {
+	parts := func(n string) string {
+		return base3757 + "\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (" + n + ") ENGINE = InnoDB) */;\n"
+	}
+	if !sameDefinition(parts("100"), parts("200")) {
+		t.Error("a partition's bound tells the definitions apart")
+	}
+	if !sameDefinition(base3757+";\n", strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=52", 1)+"\n PARTITION BY HASH (`id`)\nPARTITIONS 4;\n") {
+		t.Error("MariaDB's bare PARTITION BY tells the definitions apart")
+	}
+	if sameDefinition(parts("100"), strings.Replace(parts("100"), "PRIMARY KEY (`id`)", "PRIMARY KEY (`id`),\n  KEY `ix_n` (`n`)", 1)) {
+		t.Error("an index added to a partitioned table reads as the same definition")
+	}
+}
+
+// A floor past the file's anchor, or in another sequence, is from a
+// numbering that started over: the anchor is the floor.
+func TestDefinitionFloor_notPastTheAnchor_3757(t *testing.T) {
+	m := baseline.DumpMetadata{BinlogFile: "binlog.000003", BinlogPos: 900, DefinitionFrom: "binlog.000040:77"}
+	if p := definitionFloor(m); p == nil || *p != (query.BinlogPos{File: "binlog.000003", Pos: 900}) {
+		t.Fatalf("past the anchor: %+v", p)
+	}
+	m.DefinitionFrom = "mysql-bin.000001:77"
+	if p := definitionFloor(m); p == nil || *p != (query.BinlogPos{File: "binlog.000003", Pos: 900}) {
+		t.Fatalf("another sequence: %+v", p)
 	}
 }

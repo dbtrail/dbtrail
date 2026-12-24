@@ -171,9 +171,10 @@ The definition is read when capture reaches the statement, which can be well aft
 - capture has saved its position past the read, so every schema change up to there is on record;
 - its columns are the ones the update publishes, in the same order, with the same types, character sets, collations and `NULL`-ness.
 
-Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`). A definition left out because capture had not passed its read yet is stored by a later update: each table's file records which schema change its definition is current to (`bintrail.definition_from` in its footer), apart from how far its rows are. What still does not reach the copy before its next full read:
+Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`; at debug level when the reason will not go away by itself, since it would be said at every update). A definition left out because capture had not passed its read yet is stored by a later update: each table's file records which schema change its definition is current to (`bintrail.definition_from` in its footer), apart from how far its rows are. What still does not reach the copy before its next full read:
 
 - a change of a column's character set or collation, or of the table's default character set, which changes how the column lines are written;
+- a change of the table's partitions alone (`ADD PARTITION`, `DROP PARTITION`, `REORGANIZE`): it is not worth writing the whole table again after each one, so the stored partition list is the one of the table's last rewrite or full read;
 - a standalone `CREATE INDEX` or `DROP INDEX`, which capture does not record as a change of the table. When a later recorded change brings a definition, it holds them;
 - a definition read with capture behind can hold an index that was created or dropped after the update's cut: such a change touches no row, and the next update stores the definition read after it;
 - a full-table `reconstruct` to a point in time, which writes the definition the snapshot it starts from has;

@@ -57,6 +57,8 @@ import (
 // capture recorded with it.
 type recordedDefinitionRow struct {
 	windowDDL
+	// Definition.Valid says the row holds a definition; its text is read
+	// for the one row used.
 	Definition sql.NullString
 	ReadAt     query.BinlogPos
 }
@@ -66,6 +68,11 @@ type recordedDefinitionRow struct {
 // is the statement's position, the file's new definition floor.
 type recordedDef struct {
 	Text, At, From string
+	// Passing, with a reason and no Text, says the reason can go away by
+	// itself (capture not past the read yet): a later update may store the
+	// definition. Any other reason stays until the table's next schema
+	// change or full read.
+	Passing bool
 }
 
 // recordedDefinition returns the definition capture recorded for schema.table
@@ -102,7 +109,7 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 	case err != nil:
 		return none, "", fmt.Errorf("read the recorded schema changes: %w", err)
 	}
-	newest, why := newestPlacedDefinition(rows, w)
+	newest, why := newestPlacedDefinition(rows, w, fullRead)
 	if newest == nil || why != "" {
 		return none, why, nil
 	}
@@ -111,10 +118,6 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 		// The index's collation folds case and accents: Shop.orders is not
 		// shop.orders, and SHOW CREATE TABLE names no schema to tell them by.
 		return none, fmt.Sprintf("the newest schema change in the window (%s) was recorded for %s.%s", at, newest.Schema, newest.Table), nil
-	}
-	if !fullRead.IsZero() && newest.DetectedAt.Before(fullRead.Add(-definitionClockSlack)) {
-		return none, fmt.Sprintf("the newest schema change in the window (%s %s) ran before the table was last read in full (%s), so its binlog position is from another numbering",
-			newest.Type, at, fullRead.UTC().Format(time.RFC3339)), nil
 	}
 	if !newest.Definition.Valid || newest.ReadAt.File == "" || newest.ReadAt.Pos == 0 {
 		return none, fmt.Sprintf("capture recorded no definition with the newest schema change of the table (%s %s)", newest.Type, at), nil
@@ -131,17 +134,22 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 		if p.AtOrBefore(stmt) || !p.AtOrBefore(newest.ReadAt) {
 			continue
 		}
-		return none, fmt.Sprintf("another schema change of the table (%s %s) is recorded after the one at %s and before its definition was read; an update that holds it uses the one read after it", r.Type, r.at(), at), nil
+		return recordedDef{Passing: true}, fmt.Sprintf("another schema change of the table (%s %s) is recorded after the one at %s and before its definition was read; an update that holds it uses the one read after it", r.Type, r.at(), at), nil
 	}
 	st, why := readCaptureState(ctx, db)
 	if why != "" {
 		return none, "", errors.New(why)
 	}
 	if !sameBinlogSequence(st.pos.File, newest.ReadAt.File) || !newest.ReadAt.AtOrBefore(st.pos) {
-		return none, fmt.Sprintf("capture has not saved a position past %s:%d, where the definition recorded at %s was read, so a schema change before it may not be on record yet; a later update uses it",
+		return recordedDef{Passing: true}, fmt.Sprintf("capture has not saved a position past %s:%d, where the definition recorded at %s was read, so a schema change before it may not be on record yet; a later update uses it",
 			newest.ReadAt.File, newest.ReadAt.Pos, at), nil
 	}
-	def := newest.Definition.String
+	// The text of the one row, read last: a table altered often (partition
+	// maintenance) holds thousands of them, and the list above reads none.
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT table_definition FROM schema_changes WHERE id = ?`, newest.ID).Scan(&def); err != nil {
+		return none, "", fmt.Errorf("read the definition recorded at %s: %w", at, err)
+	}
 	if why := sameColumns(def, createSQL, table); why != "" {
 		return none, why, nil
 	}
@@ -165,11 +173,20 @@ const definitionClockSlack = time.Hour
 // file that stored one carries and every file written from it carries on,
 // else the file's own anchor (a full read reads the definition with the rows,
 // and a file from before the key moved its definition with its anchor).
+//
+// A floor is never past the file's anchor in one numbering. One that is, or
+// that names another file sequence, is from a numbering that started over
+// since, and the anchor is the floor.
 func definitionFloor(m baseline.DumpMetadata) *query.BinlogPos {
-	if p, ok := parseFilePos(m.DefinitionFrom); ok {
-		return &p
+	anchor := AnchorOf(m)
+	p, ok := parseFilePos(m.DefinitionFrom)
+	if !ok {
+		return anchor
 	}
-	return AnchorOf(m)
+	if anchor != nil && (!sameBinlogSequence(p.File, anchor.File) || !p.AtOrBefore(*anchor)) {
+		return anchor
+	}
+	return &p
 }
 
 // definitionFromFor is the MetaKeyDefinitionFrom a written file carries: the
@@ -219,16 +236,20 @@ func spliceDefinition(createSQL, def, table string) (out string, same, ok bool) 
 	if norm, ok := schemaFileCreate(old, table); ok {
 		old = norm
 	}
-	return head + stmt, withoutAutoIncrement(old) == withoutAutoIncrement(stmt), true
+	return head + stmt, sameDefinition(old, stmt), true
 }
 
 // newestPlacedDefinition is the window's newest row by binlog position, the
 // last one recorded when a statement was recorded more than once (a capture
 // that read it again after a restart). nil when the window holds no row.
-func newestPlacedDefinition(rows []recordedDefinitionRow, w DDLWindow) (*recordedDefinitionRow, string) {
+func newestPlacedDefinition(rows []recordedDefinitionRow, w DDLWindow, fullRead time.Time) (*recordedDefinitionRow, string) {
 	var newest *recordedDefinitionRow
 	for i := range rows {
 		r := &rows[i]
+		if !fullRead.IsZero() && r.DetectedAt.Before(fullRead.Add(-definitionClockSlack)) {
+			// In the last full read's definition already; see fullRead.
+			continue
+		}
 		if w.place(r.destructiveDDL) == ddlOutside {
 			continue
 		}
@@ -256,7 +277,7 @@ func newestPlacedDefinition(rows []recordedDefinitionRow, w DDLWindow) (*recorde
 func loadRecordedDefinitions(ctx context.Context, db *sql.DB, schema, table string, w DDLWindow) ([]recordedDefinitionRow, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, detected_at, binlog_file, binlog_pos, schema_name, table_name,
 			ddl_type, ddl_query, snapshot_id, detected_at > ?, detected_at <= ?,
-			table_definition, definition_read_file, definition_read_pos
+			table_definition IS NOT NULL, definition_read_file, definition_read_pos
 		FROM schema_changes
 		WHERE (schema_name = ? OR schema_name = '') AND table_name = ?
 		ORDER BY id`, w.Since, w.Until, schema, table)
@@ -275,7 +296,7 @@ func loadRecordedDefinitions(ctx context.Context, db *sql.DB, schema, table stri
 		var pos, readPos sql.NullInt64
 		if err := rows.Scan(&r.ID, &r.DetectedAt, &file, &pos, &r.Schema, &r.Table,
 			&r.Type, &r.Query, &r.SnapshotID, &r.AfterSince, &r.AtOrBeforeUntil,
-			&r.Definition, &readFile, &readPos); err != nil {
+			&r.Definition.Valid, &readFile, &readPos); err != nil {
 			return nil, err
 		}
 		r.File = file.String
@@ -366,4 +387,22 @@ func createdTableName(def string) (string, bool) {
 // insert: a text that differs from another only there defines the same table.
 func withoutAutoIncrement(def string) string {
 	return strings.TrimSpace(autoIncrementRe.ReplaceAllString(def, ""))
+}
+
+// partitionClauseRe is the partitioning SHOW CREATE TABLE prints after the
+// table options, to the end: "/*!50100 PARTITION BY ... */" on MySQL, bare on
+// MariaDB.
+var partitionClauseRe = regexp.MustCompile(`(?is)\n\s*(/\*!\d+\s+)?PARTITION\s+BY\s.*$`)
+
+// sameDefinition reports whether two CREATE TABLE statements differ at most
+// in what is not worth writing the table again for: the AUTO_INCREMENT
+// counter, and the partitioning. A table whose partitions are added and
+// dropped on a schedule would otherwise be rewritten in full after each one;
+// its stored partition list stays the one of its last rewrite or full read.
+func sameDefinition(a, b string) bool {
+	norm := func(s string) string {
+		s = partitionClauseRe.ReplaceAllString(s, "")
+		return strings.TrimRight(withoutAutoIncrement(s), " \t\r\n;")
+	}
+	return norm(a) == norm(b)
 }
