@@ -113,12 +113,9 @@ type serverView struct {
 	// RecordsEvery, on MySQL and MariaDB: DBTrail saves no list of databases
 	// for the server, so it records every one, those created later too.
 	// Schemas: the databases it records otherwise, none when the saved list
-	// holds a name the plugin cannot read. SchemasCommand saves them with one more,
-	// to paste in the DBTrail pod with the new name in place of <database>:
-	// the list replaces the saved one.
-	RecordsEvery   bool     `json:"records_every,omitempty"`
-	Schemas        []string `json:"schemas,omitempty"`
-	SchemasCommand string   `json:"schemas_command,omitempty"`
+	// holds a name the plugin cannot read.
+	RecordsEvery bool     `json:"records_every,omitempty"`
+	Schemas      []string `json:"schemas,omitempty"`
 
 	// SchemasUnread is the name in the saved list the plugin cannot read as
 	// a database to record (or, when every name is one it leaves out, the
@@ -594,9 +591,6 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		if bad != "" {
 			v.Server.SchemasUnread = fmt.Sprintf("%q", bad)
 			log.Printf("dbtrail server %s: its saved list of databases holds %s, which the plugin cannot read as a database", only.Name, v.Server.SchemasUnread)
-		}
-		if len(v.Server.Schemas) > 0 {
-			v.Server.SchemasCommand = serverEdit(only.Name, "--schemas="+shellWord(strings.Join(v.Server.Schemas, ",")+",<database>"))
 		}
 	}
 	v.SourceUser = strings.TrimSpace(only.SourceUser)

@@ -295,14 +295,13 @@ is added.
 - On MySQL and MariaDB the tab lists every database but `mysql`, `sys`,
   `information_schema` and `performance_schema`, all chosen at first. DBTrail
   records the ones chosen and no other: a database created later is not
-  recorded until it is added to the list. Once recorded, the tab names the
-  list and gives the command that saves it with one more,
-  `dbtrail server edit --schemas='<the list>,<database>' <server>`, to run in
-  the DBTrail pod with the new name in place of `<database>` (the command
-  replaces the saved list). When the saved list holds a name the plugin cannot
-  read as a database (a control character, longer than 64 characters, or only
-  `information_schema` and `performance_schema`), the tab names it, gives no
-  command, and says to look at the server in DBTrail. The list is also what
+  recorded. Once recorded, the tab names the list and says that adding a
+  database to it is not done from the tab yet. It gives no command for that:
+  saving a longer list with `dbtrail server edit --schemas` does not make
+  DBTrail record the added database today. When the saved list holds a name
+  the plugin cannot read as a database (a control character, longer than 64
+  characters, or only `information_schema` and `performance_schema`), the tab
+  names it and says to look at the server in DBTrail. The list is also what
   DBTrail's own login gets its
   grants on (see
   [DBTrail's login on a database](#dbtrails-login-on-a-database)). An instance
