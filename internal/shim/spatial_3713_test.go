@@ -22,7 +22,7 @@ import (
 type mathRouter struct {
 	*spatialRouter
 	// answer: "" as the copy, "digit" one of them otherwise, "rows" two rows,
-	// "-" an error.
+	// "none" no row, "null" a NULL among them, "-" an error.
 	answer string
 	probed int
 }
@@ -39,6 +39,10 @@ func (r *mathRouter) Forward(ctx context.Context, stmt string, sink readrouter.R
 	case "digit":
 		v, _ := strconv.ParseFloat(string(row[200].([]byte)), 64)
 		row[200] = []byte(strconv.FormatFloat(math.Nextafter(v, 0), 'g', -1, 64))
+	case "null":
+		row[200] = nil
+	case "none":
+		return sourceRows(sink, make([]string, len(row)), nil)
 	case "rows":
 		return sourceRows(sink, make([]string, len(row)), [][]any{row, row})
 	}
@@ -63,8 +67,10 @@ func TestRouter_distanceSphere(t *testing.T) {
 		sphere = "SELECT id, ST_Distance_Sphere(g, h) FROM t"
 		plain  = "SELECT id, ST_X(g), ST_Distance(g, h) FROM t"
 		unread = "level=WARN msg=\"Engine Routing: the source did not answer the distances"
+		other  = "level=WARN msg=\"Engine Routing: the source's math library rounds ST_Distance_Sphere otherwise"
+		own    = "level=WARN msg=\"Engine Routing: the math library of the machine the copy runs on"
 	)
-	refused := errors.New("Invalid Input Error: " + sqlsandbox.SpatialRefusal + ": the math library of this machine")
+	refused := errors.New("Invalid Input Error: " + sqlsandbox.SpatialRefusalMath)
 	type step struct {
 		stmt, answer, version string
 		copyErr               error
@@ -78,7 +84,7 @@ func TestRouter_distanceSphere(t *testing.T) {
 			{stmt: sphere + " WHERE k = 1", observed: "copy/expensive_plan", probed: 1},
 		},
 		"another": {
-			{stmt: sphere, answer: "digit", observed: "mysql/veto", log: "1 of the distances it was asked for", probed: 1},
+			{stmt: sphere, answer: "digit", observed: "mysql/veto", log: other, probed: 1},
 			// Kept, and nothing to do with the other functions.
 			{stmt: sphere, observed: "mysql/veto", log: readrouter.VetoSpatialMath, probed: 1},
 			{stmt: plain, observed: "copy/expensive_plan", probed: 1},
@@ -86,14 +92,19 @@ func TestRouter_distanceSphere(t *testing.T) {
 		"no answer, then one": {
 			{stmt: sphere, answer: "-", observed: "mysql/veto", log: unread, probed: 1},
 			{stmt: sphere, answer: "rows", observed: "mysql/veto", log: "it answered 2 rows", probed: 2},
-			{stmt: sphere, observed: "copy/expensive_plan", probed: 3},
+			{stmt: sphere, answer: "none", observed: "mysql/veto", log: "it answered 0 rows", probed: 3},
+			{stmt: sphere, answer: "null", observed: "mysql/veto", log: "distance 201 of its answer is", probed: 4},
+			{stmt: sphere, observed: "copy/expensive_plan", probed: 5},
 		},
 		"not MySQL 8": {
 			{stmt: sphere, version: "11.4.14-MariaDB", observed: "mysql/veto", log: "11.4.14-MariaDB", probed: 0},
 		},
 		"the copy's own library is another": {
-			{stmt: sphere, copyErr: refused, observed: "mysql/copy_spatial_value", log: "the math library of this machine", probed: 1},
-			{stmt: sphere, observed: "mysql/copy_spatial_value", probed: 1},
+			{stmt: sphere, copyErr: refused, observed: "mysql/veto", log: own, probed: 1},
+			// Not tried again, in another shape either.
+			{stmt: sphere, observed: "mysql/veto", log: "as it said earlier on this connection", probed: 1},
+			{stmt: sphere + " WHERE k = 1", observed: "mysql/veto", probed: 1},
+			{stmt: plain, observed: "copy/expensive_plan", probed: 1},
 		},
 	} {
 		var logs bytes.Buffer
@@ -105,7 +116,7 @@ func TestRouter_distanceSphere(t *testing.T) {
 		var observed []string
 		h.BindRouter(r, RouterConfig{MaxCopyAge: time.Minute,
 			Observe: func(side RouteSide, reason RouteReason) { observed = append(observed, string(side)+"/"+string(reason)) }})
-		warned := 0
+		warned := map[string]int{}
 		for i, s := range steps {
 			observed, r.answer, r.version, f.err = nil, s.answer, s.version, s.copyErr
 			logs.Reset()
@@ -115,10 +126,21 @@ func TestRouter_distanceSphere(t *testing.T) {
 			if !strings.Contains(logs.String(), s.log) {
 				t.Errorf("%s, %d: the log does not give %q:\n%s", name, i, s.log, logs.String())
 			}
-			warned += strings.Count(logs.String(), unread)
+			for _, w := range []string{unread, other, own} {
+				warned[w] += strings.Count(logs.String(), w)
+			}
+			if s.answer == "digit" && !strings.Contains(logs.String(), "distances_that_differ=1 distances_asked=256") {
+				t.Errorf("%s, %d: the warning does not give how many differ:\n%s", name, i, logs.String())
+			}
+			if strings.Contains(logs.String(), "met a value it does not answer") {
+				t.Errorf("%s, %d: the machine is told as a value:\n%s", name, i, logs.String())
+			}
 		}
-		if want := map[bool]int{true: 1}[steps[0].answer == "-"]; warned != want {
-			t.Errorf("%s: %d warnings for an answer that did not come, want %d", name, warned, want)
+		// Each said once, and only where it is so.
+		for w, in := range map[string]string{unread: "no answer, then one", other: "another", own: "the copy's own library is another"} {
+			if want := map[bool]int{true: 1}[name == in]; warned[w] != want {
+				t.Errorf("%s: %d warnings %q, want %d", name, warned[w], w, want)
+			}
 		}
 		// Another connection to the source is asked again.
 		if name == "the same library" {

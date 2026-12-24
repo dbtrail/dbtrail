@@ -24,7 +24,7 @@ func TestSpatialMacros_distanceSphere(t *testing.T) {
 		}
 		return spatialCell(res.Rows[0][0]), nil
 	}
-	if _, err := run("SELECT _bintrail_st_distance_sphere(" + srid0("POINT(1 2)") + ", " + srid0("POINT(1 2)") + ")"); err != nil && strings.Contains(err.Error(), spatialRefusalMath) && runtime.GOOS != "linux" {
+	if _, err := run("SELECT _bintrail_st_distance_sphere(" + srid0("POINT(1 2)") + ", " + srid0("POINT(1 2)") + ")"); err != nil && strings.Contains(err.Error(), SpatialRefusalMath) && runtime.GOOS != "linux" {
 		t.Skip(err) // the copy does not answer it here, as it should not
 	}
 	call := func(a, b string) string { return "SELECT _bintrail_st_distance_sphere(" + a + ", " + b + ") AS v" }
@@ -61,10 +61,12 @@ func TestSpatialMacros_distanceSphere(t *testing.T) {
 		{p0, srid0("POINT Z(1 2 3)"), spatialRefusalPair},
 		{p0, "''::BLOB", spatialRefusalPair},
 		{p4326, srid4326("POINT(180.5 1)"), spatialRefusalRange},
+		{srid4326("POINT(180.5 1)"), p4326, spatialRefusalRange},
 		{p4326, srid4326("POINT(1 90.5)"), spatialRefusalRange},
 		{p4326, srid4326("POINT(1 -90.5)"), spatialRefusalRange},
 		{p0, srid0("POINT(181 1)"), spatialRefusalRange},
 		{p0, srid0("POINT(-180 1)"), spatialRefusalRange},
+		{srid0("POINT(-180 1)"), p0, spatialRefusalRange},
 		{srid0("POINT(1 90.5)"), p0, spatialRefusalRange},
 		{p4326, nan, spatialRefusalRange},
 		{"from_hex('0000000001010000000000000000000000000000000000F0FF')", p0, spatialRefusalRange},
@@ -76,6 +78,18 @@ func TestSpatialMacros_distanceSphere(t *testing.T) {
 	// -180 is a longitude in SRID 4326.
 	if got, err := run(call(srid4326("POINT(-180 1)"), srid4326("POINT(-180 1)"))); err != nil || got != bits(0) {
 		t.Errorf("longitude -180 in SRID 4326: %s, %v", got, err)
+	}
+	// A column's name is not taken for one of the macro's own.
+	for _, name := range []string{"a", "b", "c", "g", "o", "x1"} {
+		for _, first := range []bool{true, false} {
+			args := name + ", " + srid4326("POINT(21 11)")
+			if !first {
+				args = srid4326("POINT(21 11)") + ", " + name
+			}
+			if got, err := run("SELECT _bintrail_st_distance_sphere(" + args + ") AS v FROM (VALUES (" + srid4326("POINT(20 10)") + ")) t(" + name + ")"); err != nil || got != bits(155941.42949668533) {
+				t.Errorf("a column named %s, first %v: %s, %v", name, first, got, err)
+			}
+		}
 	}
 	// One row in another SRID refuses the statement.
 	if _, err := run("SELECT _bintrail_st_distance_sphere(g, " + p4326 + ") FROM (VALUES (" + p4326 + "), (" + p0 + ")) v(g)"); err == nil || !strings.Contains(err.Error(), SpatialRefusal) {
@@ -91,7 +105,7 @@ func TestSpatialMacros_distanceSphere(t *testing.T) {
 
 // On a machine whose math library gives one pair another last digit, or with
 // no pair to compare, the macro answers nothing but NULL.
-func TestDefineSphere_anotherMathLibrary(t *testing.T) {
+func TestSpatialMacros_anotherMathLibrary(t *testing.T) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +143,7 @@ func TestDefineSphere_anotherMathLibrary(t *testing.T) {
 		}
 		var d sql.NullFloat64
 		err := conn.QueryRowContext(ctx, "SELECT _bintrail_st_distance_sphere("+srid0("POINT(20 10)")+", "+srid0("POINT(21 11)")+")").Scan(&d)
-		if c.same && (err != nil || d.Float64 != 155940.87212702192) || !c.same && (err == nil || !strings.Contains(err.Error(), spatialRefusalMath)) {
+		if c.same && (err != nil || d.Float64 != 155940.87212702192) || !c.same && (err == nil || !strings.Contains(err.Error(), SpatialRefusalMath)) {
 			t.Errorf("%s: %v, %v", c.name, d, err)
 		}
 		// The formula alone refuses what asin has no value for.
@@ -156,20 +170,20 @@ func TestSphereProbe(t *testing.T) {
 		}
 		return out
 	}
-	if n := SphereProbeDiffer(row()); n != 0 {
-		t.Errorf("MySQL's own answers differ in %d", n)
+	if n, err := SphereProbeDiffer(row()); n != 0 || err != nil {
+		t.Errorf("MySQL's own answers differ in %d, %v", n, err)
 	}
-	for name, c := range map[string]struct {
-		change func([]string) []string
-		want   int
-	}{
-		"one last digit":      {func(r []string) []string { r[7] = fmt.Sprint(math.Nextafter(pairs[7].d, 0)); return r }, 1},
-		"a NULL and no digit": {func(r []string) []string { r[0], r[255] = "", "x"; return r }, 2},
-		"a column less":       {func(r []string) []string { return r[1:] }, 256},
-		"none":                {func(r []string) []string { return nil }, 256},
-	} {
-		if n := SphereProbeDiffer(c.change(row())); n != c.want {
-			t.Errorf("%s: %d differ, want %d", name, n, c.want)
+	digit := row()
+	digit[7] = fmt.Sprint(math.Nextafter(pairs[7].d, 0))
+	if n, err := SphereProbeDiffer(digit); n != 1 || err != nil {
+		t.Errorf("one last digit: %d differ, %v", n, err)
+	}
+	// Not an answer, which is not another digit.
+	null, text := row(), row()
+	null[0], text[255] = "", "x"
+	for name, r := range map[string][]string{"a NULL": null, "no number": text, "a column less": row()[1:], "none": nil} {
+		if n, err := SphereProbeDiffer(r); n != 0 || err == nil {
+			t.Errorf("%s: %d differ, %v; want an error", name, n, err)
 		}
 	}
 }

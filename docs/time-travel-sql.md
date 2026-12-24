@@ -4079,7 +4079,8 @@ machine MySQL runs on. The MySQL 8.0.30 image and the 8.0.46 one differ by it in
 986 of 3 million distances, with the same formula. So before the copy answers
 the first of these on a connection, the port asks the source for 256 distances
 picked because libraries disagree on them, and the copy computes them too. If
-either side gives another digit in any, MySQL answers. The images of MySQL
+either side gives another digit in any, MySQL answers all of them on that
+connection, and the log says once which side it was. The images of MySQL
 8.0.46, 8.4.13 and 9.7.4 agree with the copy; in 3 million pairs of points for
 each version and SRID, no answer was different. A proxy that sends one
 connection's statements to servers with different libraries is not told apart.
@@ -4087,11 +4088,13 @@ connection's statements to servers with different libraries is not told apart.
 A statement MySQL fails with an error can get an answer from the copy, when
 another condition leaves out the row that fails: with a line in row 7,
 `WHERE ST_X(g) > 0 AND id + 0 < 5` is an error on MySQL, which reads the
-conditions in that order, and the copy may read `id` first.
+conditions in that order, and the copy may read `id` first. So it is with
+`ST_Distance_Sphere` and a row with two SRIDs or a longitude out of range.
 
 MySQL also answers, without trying the copy: any other spatial function, alone
 or inside one of these; `ST_GeomFromText` with an SRID anywhere else;
-`ST_Distance_Sphere` with a radius (its third argument); a predicate written
+`ST_Distance_Sphere` with a radius (its third argument) or with no column (two
+points written in the statement); a predicate written
 `= 1` or under `NOT`; one of these calls in a condition with an `OR` outside
 parentheses (`ST_Contains(a, b) AND x OR y`; with `AND (x OR y)` the copy can
 answer); a value inside another expression or an aggregate, or beside

@@ -96,20 +96,24 @@ func SphereProbeAnswers() []float64 {
 }
 
 // SphereProbeDiffer counts the distances that are not the ones the copy is
-// checked against, in the row MySQL answered to SphereProbeSQL. A row of
-// another length differs in all.
-func SphereProbeDiffer(row []string) int {
+// checked against, in the row MySQL answered to SphereProbeSQL. A row that is
+// not one of as many numbers is an error: no answer, and not another digit.
+func SphereProbeDiffer(row []string) (int, error) {
 	pairs := spherePairs()
 	if len(row) != len(pairs) {
-		return len(pairs)
+		return 0, fmt.Errorf("it answered %d distances, where %d were asked for", len(row), len(pairs))
 	}
 	n := 0
 	for i, p := range pairs {
-		if v, err := strconv.ParseFloat(row[i], 64); err != nil || math.Float64bits(v) != math.Float64bits(p.d) {
+		v, err := strconv.ParseFloat(row[i], 64)
+		if err != nil {
+			return 0, fmt.Errorf("distance %d of its answer is %q, not a number", i+1, row[i])
+		}
+		if math.Float64bits(v) != math.Float64bits(p.d) {
 			n++
 		}
 	}
-	return n
+	return n, nil
 }
 
 // defineSphere makes _bintrail_st_distance_sphere, which refuses every value
@@ -136,10 +140,13 @@ FROM (VALUES `+b.String()+`) v(x1, y1, x2, y2, d)`).Scan(&n, &differ); err != ni
 	return err
 }
 
+// SpatialRefusalMath starts the error of every distance on a machine whose
+// math library is another: not of the value, as the others are.
+const SpatialRefusalMath = SpatialRefusal + ": the math library of this machine does not round ST_Distance_Sphere as that of MySQL"
+
 const (
 	spatialRefusalPair  = SpatialRefusal + ": ST_Distance_Sphere takes two points here, both in SRID 0 or both in SRID 4326"
 	spatialRefusalRange = SpatialRefusal + ": a longitude or a latitude out of range, or not a number"
-	spatialRefusalMath  = SpatialRefusal + ": the math library of this machine does not round ST_Distance_Sphere as that of MySQL"
 )
 
 // sphereFormula is the distance of two points in radians. The square root of
@@ -162,23 +169,25 @@ CREATE OR REPLACE TEMP MACRO _bintrail_st_sphere(x1, y1, x2, y2, r) AS (
 // the geometry's text, for -0 and the smallest numbers too. The four numbers
 // are put in a list so that each is read once and not wherever the formula
 // names it: read as text in each place, a million distances took 47 seconds.
+// The lambda reads a too, so its parameter has a name no column has. DuckDB
+// 1.5.6 told a column named c from a parameter named c all the same.
 const sphereMacro = `CREATE OR REPLACE TEMP MACRO _bintrail_st_number(g, o) AS (
   CAST(CAST(g[o+7:o+7] || g[o+6:o+6] || g[o+5:o+5] || g[o+4:o+4] || g[o+3:o+3] || g[o+2:o+2] || g[o+1:o+1] || g[o:o] AS BIT) AS DOUBLE)
 );
 CREATE OR REPLACE TEMP MACRO _bintrail_st_srid4326(g) AS (typeof(g) = 'BLOB' AND g[1:5] = '\xE6\x10\x00\x00\x01'::BLOB);
 CREATE OR REPLACE TEMP MACRO _bintrail_st_distance_sphere(a, b) AS (
   CASE WHEN a IS NULL OR b IS NULL THEN NULL
-  WHEN NOT _bintrail_st_same_math() THEN error('` + spatialRefusalMath + `')
+  WHEN NOT _bintrail_st_same_math() THEN error('` + SpatialRefusalMath + `')
   WHEN NOT (_bintrail_st_srid0(a) AND _bintrail_st_srid0(b) OR _bintrail_st_srid4326(a) AND _bintrail_st_srid4326(b))
     OR NOT _bintrail_st_ispoint(a) OR NOT _bintrail_st_ispoint(b) THEN error('` + spatialRefusalPair + `')
   ELSE list_transform(
     [[_bintrail_st_number(a, 10), _bintrail_st_number(a, 18), _bintrail_st_number(b, 10), _bintrail_st_number(b, 18)]],
-    lambda c: CASE
-      WHEN NOT (abs(c[1]) <= 180e0 AND abs(c[2]) <= 90e0 AND abs(c[3]) <= 180e0 AND abs(c[4]) <= 90e0) THEN error('` + spatialRefusalRange + `')
+    lambda _bintrail_c: CASE
+      WHEN NOT (abs(_bintrail_c[1]) <= 180e0 AND abs(_bintrail_c[2]) <= 90e0 AND abs(_bintrail_c[3]) <= 180e0 AND abs(_bintrail_c[4]) <= 90e0) THEN error('` + spatialRefusalRange + `')
       WHEN _bintrail_st_srid4326(a) THEN _bintrail_st_sphere(
-        c[1] * 0.017453292519943278e0, c[2] * 0.017453292519943278e0, c[3] * 0.017453292519943278e0, c[4] * 0.017453292519943278e0, 6371008.771415059e0)
-      WHEN c[1] = -180e0 OR c[3] = -180e0 THEN error('` + spatialRefusalRange + `')
+        _bintrail_c[1] * 0.017453292519943278e0, _bintrail_c[2] * 0.017453292519943278e0, _bintrail_c[3] * 0.017453292519943278e0, _bintrail_c[4] * 0.017453292519943278e0, 6371008.771415059e0)
+      WHEN _bintrail_c[1] = -180e0 OR _bintrail_c[3] = -180e0 THEN error('` + spatialRefusalRange + `')
       ELSE _bintrail_st_sphere(
-        _bintrail_st_radians0(c[1]), _bintrail_st_radians0(c[2]), _bintrail_st_radians0(c[3]), _bintrail_st_radians0(c[4]), 6370986e0) END
+        _bintrail_st_radians0(_bintrail_c[1]), _bintrail_st_radians0(_bintrail_c[2]), _bintrail_st_radians0(_bintrail_c[3]), _bintrail_st_radians0(_bintrail_c[4]), 6370986e0) END
   )[1] END
 );`

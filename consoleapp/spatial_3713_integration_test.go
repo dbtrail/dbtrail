@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -116,6 +117,9 @@ func TestIntegrationDistanceSphereOnCopyAnswersAsMySQL(t *testing.T) {
 	add("etrs", pt(4258, 1, 2), pt(4258, 3, 4))
 	add("line", pt(4326, 1, 2), "ST_GeomFromText('LINESTRING(1 1,2 2)', 4326)")
 	add("line0", pt(0, 1, 2), "ST_GeomFromText('LINESTRING(1 1,2 2)')")
+	columnC := []string{pt(4326, 20, 10), pt(4326, 21, 11)}
+	add("lettered", columnC...)
+	add("lettered", columnC[1], columnC[0])
 	add("multi", pt(4326, 1, 2), "ST_GeomFromText('MULTIPOINT((1 1),(2 2))', 4326)")
 	add("hollow", pt(0, 1, 2), "ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')")
 	// The NULL is read first: no error, whatever the other is.
@@ -127,7 +131,7 @@ func TestIntegrationDistanceSphereOnCopyAnswersAsMySQL(t *testing.T) {
 			add(table, pt(0, 1, 2), pt(0, 3, 4))
 		}
 	}
-	columns := map[string]string{"world": "g POINT NULL SRID 4326, h POINT NULL SRID 4326", "degrees": "g POINT NULL SRID 0, h POINT NULL"}
+	columns := map[string]string{"world": "g POINT NULL SRID 4326, h POINT NULL SRID 4326", "degrees": "g POINT NULL SRID 0, h POINT NULL", "lettered": "c POINT NULL SRID 4326, a POINT NULL SRID 4326"}
 	for table := range tables {
 		if columns[table] == "" {
 			columns[table] = "g GEOMETRY NULL, h GEOMETRY NULL"
@@ -160,6 +164,7 @@ func TestIntegrationDistanceSphereOnCopyAnswersAsMySQL(t *testing.T) {
 		{of("west"), "copy"},
 		{of("alike"), "copy"},
 		{of("nulls"), "copy"},
+		{"SELECT side, id, ST_Distance_Sphere(c, a) FROM lettered", "copy"},
 
 		// What the copy finds in the rows. The source's error, or its answer.
 		{of("west0"), "value"},
@@ -183,6 +188,8 @@ func TestIntegrationDistanceSphereOnCopyAnswersAsMySQL(t *testing.T) {
 		{"SELECT side, id, ST_Distance_Sphere(g, ST_GeomFromText('POINT(-74.08 181)', 4326)) FROM world", "veto"},
 		{"SELECT side, id, ST_Distance_Sphere(g, ST_GeomFromText('POINT(95 1)', 4326)) FROM world", "veto"},
 		{"SELECT side, id, ST_Distance_Sphere(g, ST_GeomFromText('LINESTRING(1 1,2 2)', 4326)) FROM world", "veto"},
+		{"SELECT side, id, ST_Distance_Sphere(ST_GeomFromText('POINT(1 2)'), ST_GeomFromText('POINT(3 4)')) FROM world", "veto"},
+		{"SELECT side, id FROM world WHERE id + 0 < 0 AND ST_Distance_Sphere(ST_GeomFromText('POINT(1 2)'), " + bogota + ") < 5", "veto"},
 		{"SELECT side, id, ROUND(ST_Distance_Sphere(g, h)) FROM world", "veto"},
 		{"SELECT side, id, ST_Distance_Sphere(g, h) FROM world ORDER BY +3, id", "veto"},
 		{"SELECT side, id FROM world WHERE ST_Distance_Sphere(g, h) = 0 OR id = 1", "veto"},
@@ -193,6 +200,31 @@ func TestIntegrationDistanceSphereOnCopyAnswersAsMySQL(t *testing.T) {
 			c.by = "veto"
 		}
 		bench.check(c)
+	}
+
+	// A row MySQL fails on, left out by the other condition: as with ST_X,
+	// MySQL fails when it reads the distance first, and the copy answers. In
+	// the other order both answer.
+	for _, c := range []struct {
+		table, keep string
+		rows        int
+	}{{"torn", "id + 0 <= 2", 2}, {"west0", "id + 0 > 1", 1}, {"east0", "id + 0 > 1", 1}} {
+		if otherMath {
+			break
+		}
+		for _, first := range []bool{true, false} {
+			where := "ST_Distance_Sphere(g, h) > 0 AND " + c.keep
+			if !first {
+				where = c.keep + " AND ST_Distance_Sphere(g, h) > 0"
+			}
+			stmt := "SELECT side, id FROM " + c.table + " WHERE " + where
+			_, fromSource, sourceErr := spatialPackets(bench.source, stmt)
+			side, fromPort, err := spatialPackets(bench.port, stmt)
+			t.Logf("%s: source %q %v, port %s %q %v", stmt, fromSource, sourceErr, side, fromPort, err)
+			if (sourceErr != nil) != first || err != nil || side != "copy" || len(fromPort) != c.rows || !first && !slices.Equal(fromSource, fromPort) {
+				t.Errorf("%s: source %q %v, port %s %q %v", stmt, fromSource, sourceErr, side, fromPort, err)
+			}
+		}
 	}
 
 	// Prepared, the source answers.

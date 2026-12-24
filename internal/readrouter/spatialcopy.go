@@ -191,6 +191,12 @@ func wrapSpatial(stmt string) (string, bool) {
 		if len(args) != f.args {
 			return stmt, false
 		}
+		if f.srid4326 && len(columns) == 0 {
+			// Two points of the text, in two SRIDs or out of range: a
+			// condition MySQL fails with an error as it plans it, over no
+			// rows too.
+			return stmt, false
+		}
 		call := f.macro + "(" + strings.Join(args, ", ") + ")"
 		alias, aliasAt, selected := "", -1, false
 		if alone && divDepth(bl, s) == 0 {

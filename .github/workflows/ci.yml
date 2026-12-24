@@ -291,6 +291,7 @@ jobs:
               - '.github/workflows/ci.yml'
               # And what loads the extension in the SQL worker (spatial-load).
               - 'internal/sqlsandbox/spatial*.go'
+              - 'internal/sqlsandbox/spheremath.*'
               - 'internal/sqlsandbox/worker.go'
               - 'internal/sqlsandbox/sandbox.go'
               - 'internal/sqlsandbox/wire.go'
@@ -452,7 +453,7 @@ jobs:
         run: |
           set -o pipefail
           go test -tags spatial_load ./internal/sqlsandbox/ -run 'Spatial|spatial' -count=1 -v | tee /tmp/spatial-load.log
-          for t in TestRun_loadsTheRealSpatialExtension TestRun_spatialCoordinateSystemCannotNameAFile TestSpatialTextParametersAreKnown TestSpatialTableFunctionsAreRefused TestRun_spatialPredicateMacros TestRun_spatialPredicatesInOneWorker TestSpatialMacros_withoutTheExtension; do
+          for t in TestRun_loadsTheRealSpatialExtension TestRun_spatialCoordinateSystemCannotNameAFile TestSpatialTextParametersAreKnown TestSpatialTableFunctionsAreRefused TestRun_spatialPredicateMacros TestRun_spatialPredicatesInOneWorker TestSpatialMacros_withoutTheExtension TestSpatialMacros_distanceSphere TestSpatialMacros_anotherMathLibrary; do
             grep -q -- "--- PASS: $t " /tmp/spatial-load.log || { echo "$t did not run and pass" >&2; exit 1; }
           done
 

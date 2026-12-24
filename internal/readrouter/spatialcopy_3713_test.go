@@ -71,6 +71,10 @@ func TestDistanceSphereForCopy_keptOnTheSource(t *testing.T) {
 		at("ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 0))', 4326)"),
 		at("ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 0))')"),
 		at("ST_GeomFromText('MULTIPOINT((1 1))', 4326)"),
+		// Two points of the text and no column.
+		"SELECT ST_Distance_Sphere(" + from12 + ", " + from12 + ") FROM p",
+		"SELECT id FROM p WHERE ST_Distance_Sphere(" + from12 + ", ST_GeomFromText('POINT(1 2)', 4326)) < 5",
+		"SELECT id FROM p WHERE ST_Distance_Sphere(ST_GeomFromText('POINT(200 2)'), " + from12 + ") < 5 AND k < 0",
 		// Another SRID, or 4326 written otherwise; an option.
 		at("ST_GeomFromText('POINT(1 2)', 0)"),
 		at("ST_GeomFromText('POINT(1 2)', 4258)"),

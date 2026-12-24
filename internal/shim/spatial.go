@@ -93,12 +93,24 @@ func (h *Handler) spatialSourceAsked(ctx context.Context) string {
 // distances it is asked for.
 const spatialMathUnread = "Engine Routing: the source did not answer the distances its math library is compared by, so mysql answered an expensive statement with ST_Distance_Sphere the copy could have answered; the next one asks again"
 
+// spatialMathOther is the warning for a source whose math library rounds
+// otherwise, and spatialMathCopy the one for a copy that runs on such a
+// machine: either keeps every ST_Distance_Sphere of the connection on MySQL.
+const (
+	spatialMathOther = "Engine Routing: the source's math library rounds ST_Distance_Sphere otherwise than the copy's in the last digit, so mysql answers every statement with it on this connection"
+	spatialMathCopy  = "Engine Routing: the math library of the machine the copy runs on rounds ST_Distance_Sphere otherwise than MySQL's in the last digit, so mysql answers every statement with it on this connection"
+)
+
 // spatialMathDiffers says why the copy does not answer ST_Distance_Sphere for
 // the server behind h.router, or "" when that server's math library rounds as
 // the copy's does (sqlsandbox's spheremath.go, #3713). Asked once per
 // connection to the source, as its version is; an answer that does not come is
-// not kept, and is warned of.
+// not kept, and is warned of. What the copy said of its own machine is asked
+// of nobody again: the machine is the same whatever the source.
 func (h *Handler) spatialMathDiffers(ctx context.Context) string {
+	if h.spatialCopyMath {
+		return "the copy's machine rounds otherwise, as it said earlier on this connection"
+	}
 	if h.spatialMath.router != nil && h.spatialMath.router == h.router {
 		return h.spatialMath.why
 	}
@@ -107,17 +119,22 @@ func (h *Handler) spatialMathDiffers(ctx context.Context) string {
 	if err == nil && len(buf.Rows) != 1 {
 		err = fmt.Errorf("it answered %d rows, where one was asked for", len(buf.Rows))
 	}
+	differ := 0
+	if err == nil {
+		row := make([]string, len(buf.Rows[0]))
+		for i, c := range buf.Rows[0] {
+			row[i], _ = cellText(c) // a NULL is "", which is no distance
+		}
+		differ, err = sqlsandbox.SphereProbeDiffer(row)
+	}
 	if err != nil {
 		h.routeWarn("spatial-math", spatialMathUnread, err)
 		return "it did not answer the distances it was asked for (" + shortErr(err) + ")"
 	}
-	row := make([]string, len(buf.Rows[0]))
-	for i, c := range buf.Rows[0] {
-		row[i], _ = cellText(c)
-	}
 	why := ""
-	if n := sqlsandbox.SphereProbeDiffer(row); n > 0 {
-		why = fmt.Sprintf("%d of the distances it was asked for have another last digit", n)
+	if differ > 0 {
+		why = fmt.Sprintf("%d of the distances it was asked for have another last digit", differ)
+		h.routeWarn("spatial-math-source", spatialMathOther, nil, "distances_that_differ", differ, "distances_asked", len(sqlsandbox.SphereProbeAnswers()))
 	}
 	h.spatialMath = spatialAsked{router: h.router, why: why}
 	return why
