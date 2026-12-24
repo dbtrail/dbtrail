@@ -60,7 +60,7 @@ func TestWithoutAutoIncrement_3757(t *testing.T) {
 // One recorded row of the table, as loadRecordedDefinitions reads it.
 type defRow3757 struct {
 	at       time.Time // when it ran; time.Unix(1, 0) when zero
-	schema   string // "shop" when empty
+	schema   string    // "shop" when empty
 	id       int64
 	pos      int64
 	typ      string
