@@ -43,11 +43,13 @@ func snapshotScopeWhere(schemas []string) (string, []any) {
 // tables compare names without case, so the reads cast to BINARY; otherwise
 // `Shop` and `shop`, two schemas on a case-sensitive source, would be one name
 // and a new snapshot would be taken on every start. A schema the account sees
-// no column of (it does not exist, has no table yet, or the account may not
+// no table of (it does not exist, has no table yet, or the account may not
 // read it) is not missing: a snapshot would not hold it either.
 func snapshotMissesSchemas(indexDB, sourceDB *sql.DB, snapshotID int, schemas []string) ([]string, error) {
 	where, args := snapshotScopeWhere(schemas)
-	onSource, err := distinctNames(sourceDB, "SELECT DISTINCT CAST(TABLE_SCHEMA AS BINARY) FROM information_schema.COLUMNS WHERE "+where, args...)
+	// TABLES, not COLUMNS: the same schemas (a table or view has a column),
+	// without MariaDB opening every table to list its columns on each start.
+	onSource, err := distinctNames(sourceDB, "SELECT DISTINCT CAST(TABLE_SCHEMA AS BINARY) FROM information_schema.TABLES WHERE "+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read the source's schemas: %w", err)
 	}

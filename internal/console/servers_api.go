@@ -1193,11 +1193,7 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, patch bool
 		s.cm.rebuildDerived(entry) // keep the db, recompute baseline/no-archive gates
 	}
 	// A change of the schemas reaches capture only when it restarts (#3780).
-	// Not cancelled by a client that stops waiting: a restart cut halfway
-	// would leave the capture on the list from before.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), sourceLoginApplyTimeout)
-	defer cancel()
-	edit := s.applySchemasEdit(ctx, old, entry)
+	edit := s.applySchemasEdit(context.WithoutCancel(r.Context()), old, entry)
 	writeJSON(w, http.StatusOK, serverEditResponse{serverDTO: s.entryDTO(entry), SchemasEdit: edit})
 }
 

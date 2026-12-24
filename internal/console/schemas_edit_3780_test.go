@@ -76,7 +76,7 @@ func TestSchemasEditRestartsCapture(t *testing.T) {
 	if !slices.Equal(ctrl.restarted, []string{id}) {
 		t.Fatalf("restarted = %q, want the server once", ctrl.restarted)
 	}
-	if e := got.SchemasEdit; e == nil || !e.CaptureRestarted || e.CaptureRestartError != "" || len(e.NotVisible)+len(e.NotReadable) > 0 || e.CheckError != "" {
+	if e := got.SchemasEdit; e == nil || e.Capture != SchemasCaptureRestarted || e.CaptureDetail != "" || len(e.NotVisible)+len(e.NotReadable) > 0 || e.CheckError != "" {
 		t.Errorf("schemas_edit = %+v", got.SchemasEdit)
 	}
 	if got.Schemas != "alpha,delta" {
@@ -104,7 +104,7 @@ func TestSchemasEditRestartsCapture(t *testing.T) {
 
 	// Removed and emptied: restarted, nothing asked.
 	patchSchemasUnit(t, srv, id, `{"schemas":"alpha"}`)
-	if got = patchSchemasUnit(t, srv, id, `{"schemas":""}`); got.SchemasEdit == nil || !got.SchemasEdit.CaptureRestarted {
+	if got = patchSchemasUnit(t, srv, id, `{"schemas":""}`); got.SchemasEdit == nil || got.SchemasEdit.Capture != SchemasCaptureRestarted {
 		t.Errorf("emptying the list: %+v", got.SchemasEdit)
 	}
 	if len(ctrl.restarted) != 4 || len(ctrl.asked) != 2 {
@@ -127,7 +127,7 @@ func TestSchemasEditNoRestart(t *testing.T) {
 		if len(ctrl.restarted) != 0 {
 			t.Errorf("a server not being recorded was restarted")
 		}
-		if e := got.SchemasEdit; e == nil || e.CaptureRestarted || e.CaptureRestartError != "" || !slices.Equal(e.NotVisible, []string{"delta"}) {
+		if e := got.SchemasEdit; e == nil || e.Capture != "" || !slices.Equal(e.NotVisible, []string{"delta"}) {
 			t.Errorf("schemas_edit = %+v", got.SchemasEdit)
 		}
 	})
@@ -145,7 +145,7 @@ func TestSchemasEditNoRestart(t *testing.T) {
 		ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 		id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha", MonitorDesired: true})
 		got := patchSchemasUnit(t, srv, id, `{"schemas":"alpha,later"}`)
-		if e := got.SchemasEdit; e == nil || !e.CaptureRestarted || len(e.NotVisible)+len(e.NotReadable) > 0 {
+		if e := got.SchemasEdit; e == nil || e.Capture != SchemasCaptureRestarted || len(e.NotVisible)+len(e.NotReadable) > 0 {
 			t.Errorf("schemas_edit = %+v", got.SchemasEdit)
 		}
 	})
@@ -156,7 +156,7 @@ func TestSchemasEditNoRestart(t *testing.T) {
 		id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha", MonitorDesired: true})
 		got := patchSchemasUnit(t, srv, id, `{"schemas":"alpha,delta"}`)
 		e := got.SchemasEdit
-		if e == nil || e.CaptureRestarted || e.CaptureRestartError != ErrCaptureLockWaiting.Error() || e.CheckError == "" {
+		if e == nil || e.Capture != SchemasCaptureLockWaiting || e.CaptureDetail != ErrCaptureLockWaiting.Error() || e.CheckError == "" {
 			t.Errorf("schemas_edit = %+v", e)
 		}
 		if got.Schemas != "alpha,delta" {
@@ -171,4 +171,43 @@ func shortRestartWait(t *testing.T) {
 	settle, hold := sourceLoginSettle, sourceLoginHold
 	sourceLoginSettle, sourceLoginHold = 150*time.Millisecond, 10*time.Millisecond
 	t.Cleanup(func() { sourceLoginSettle, sourceLoginHold = settle, hold })
+}
+
+// Each way a restart can end, as the edit's answer says it.
+func TestSchemasEditCaptureOutcomes(t *testing.T) {
+	shortRestartWait(t)
+	for _, c := range []struct {
+		name    string
+		restart func(string) error
+		status  MonitorStatus
+		want    string
+	}{
+		{"reached the source", nil, MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}, SchemasCaptureRestarted},
+		{"not reached yet", func(string) error { return nil }, MonitorStatus{State: "pending"}, SchemasCaptureStarting},
+		{"still stopping", func(string) error { return ErrCaptureStillStopping }, MonitorStatus{State: "running"}, SchemasCaptureStarting},
+		{"another run holds it", func(string) error { return ErrCaptureLockWaiting }, MonitorStatus{State: "running"}, SchemasCaptureLockWaiting},
+		{"start refused", func(string) error { return errors.New("dial tcp: connection refused") }, MonitorStatus{State: "running"}, SchemasCaptureFailed},
+		{"failed after the start", func(string) error { return nil }, MonitorStatus{State: "failed", LastError: "Access denied"}, SchemasCaptureFailed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, ctrl := newFinderServer(t, readableschemas.Result{All: true}, nil)
+			ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
+			id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha", MonitorDesired: true})
+			ctrl.restart = func(id string) error {
+				ctrl.status = c.status
+				if c.restart != nil {
+					return c.restart(id)
+				}
+				return nil
+			}
+			got := patchSchemasUnit(t, srv, id, `{"schemas":"alpha,delta"}`).SchemasEdit
+			if got == nil || got.Capture != c.want {
+				t.Fatalf("schemas_edit = %+v, want capture %q", got, c.want)
+			}
+			if (c.want == SchemasCaptureRestarted) != (got.CaptureDetail == "") {
+				t.Errorf("capture_detail = %q", got.CaptureDetail)
+			}
+			t.Logf("%s: %+v", c.name, *got)
+		})
+	}
 }

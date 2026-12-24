@@ -10,7 +10,7 @@ import (
 // #3780: `server edit --schemas` says what the change did to the recording,
 // not only that the list was saved.
 func TestSchemasEditText(t *testing.T) {
-	stop := "bintrail-console server stop shop-mysql.dbs; bintrail-console server start shop-mysql.dbs"
+	refresh := "press Refresh schema snapshot on its page in the web console (server stop then server start also does it, and acknowledges a recorded capture loss)."
 	for _, c := range []struct {
 		name  string
 		e     ctlSchemasEdit
@@ -18,20 +18,24 @@ func TestSchemasEditText(t *testing.T) {
 		want  []string
 		not   []string
 	}{
-		{"restarted", ctlSchemasEdit{CaptureRestarted: true}, true,
+		{"restarted", ctlSchemasEdit{Capture: "restarted"}, true,
 			[]string{"Recording restarted with this list.\n"}, []string{"Not recorded", "not being recorded"}},
 		{"not being recorded", ctlSchemasEdit{}, false,
 			[]string{"It is not being recorded; the list applies when it starts:  bintrail-console server start shop-mysql.dbs\n"}, []string{"restarted"}},
 		{"quiet when already said", ctlSchemasEdit{}, true, nil, []string{"not being recorded"}},
-		{"restart failed", ctlSchemasEdit{CaptureRestartError: "the capture is still stopping"}, true,
-			[]string{"The recording did not restart with this list: the capture is still stopping\n", "Until it does, it records the list from before:  " + stop}, []string{"Recording restarted"}},
-		{"not visible", ctlSchemasEdit{CaptureRestarted: true, NotVisible: []string{"delta"}}, true,
+		{"starting", ctlSchemasEdit{Capture: "starting", CaptureDetail: "the capture has not reached the source yet"}, true,
+			[]string{"Recording is restarting with this list (the capture has not reached the source yet). bintrail-console server list shows when it runs.\n"}, []string{"Nothing is recorded", "list from before"}},
+		{"failed", ctlSchemasEdit{Capture: "failed", CaptureDetail: "Error 1045: Access denied"}, true,
+			[]string{"Recording restarted with this list and stopped: Error 1045: Access denied\nNothing is recorded until that is fixed.\n"}, nil},
+		{"lock waiting", ctlSchemasEdit{Capture: "lock_waiting", CaptureDetail: "this server's capture is waiting for its lock on the index, which another run holds"}, true,
+			[]string{"Not restarted: this server's capture is waiting", "Until then, the recording keeps the list from before.\n"}, nil},
+		{"not visible", ctlSchemasEdit{Capture: "restarted", NotVisible: []string{"delta"}}, true,
 			[]string{`Not recorded: "delta". dbtrail_shop sees no database of that name on the source.`,
 				"A database made later is recorded from its first table if dbtrail_shop can read it.",
-				"If it exists, give dbtrail_shop SELECT on it, then:  " + stop}, nil},
-		{"not readable", ctlSchemasEdit{CaptureRestarted: true, NotReadable: []string{"o'brien shop"}}, true,
-			[]string{`Not recorded: "o'brien shop". dbtrail_shop cannot read it. Give dbtrail_shop SELECT on it, then:  ` + stop}, nil},
-		{"not checked", ctlSchemasEdit{CaptureRestarted: true, CheckError: "dial tcp: i/o timeout"}, true,
+				"If it exists, give dbtrail_shop SELECT on it, then " + refresh}, nil},
+		{"not readable", ctlSchemasEdit{Capture: "restarted", NotReadable: []string{"o'brien shop"}}, true,
+			[]string{`Not recorded: "o'brien shop". dbtrail_shop cannot read it. Give dbtrail_shop SELECT on it, then ` + refresh}, nil},
+		{"not checked", ctlSchemasEdit{Capture: "restarted", CheckError: "dial tcp: i/o timeout"}, true,
 			[]string{"Whether dbtrail_shop can read the databases added could not be checked: dial tcp: i/o timeout\n"}, nil},
 	} {
 		got := schemasEditText(c.e, "shop-mysql.dbs", "dbtrail_shop", c.quiet)
@@ -48,7 +52,7 @@ func TestSchemasEditText(t *testing.T) {
 		}
 	}
 	// A name the shell would split is quoted in the commands it prints.
-	if got := schemasEditText(ctlSchemasEdit{NotVisible: []string{"x"}}, "my shop", "u", true); !strings.Contains(got, "server stop 'my shop'; bintrail-console server start 'my shop'") {
+	if got := schemasEditText(ctlSchemasEdit{}, "my shop", "u", false); !strings.Contains(got, "server start 'my shop'") {
 		t.Errorf("unquoted server name:\n%s", got)
 	}
 }
@@ -75,20 +79,26 @@ func TestServerEditSchemasSaysWhatItRecords(t *testing.T) {
 		return out.String(), err
 	}
 	t.Run("restarted", func(t *testing.T) {
-		out, err := run(t, map[string]any{"capture_restarted": true})
+		out, err := run(t, map[string]any{"capture": "restarted"})
 		if err != nil || !strings.Contains(out, "Changed \"shop\": schemas alpha,o'brien shop,delta.\nRecording restarted with this list.\n") {
 			t.Errorf("err %v, output:\n%s", err, out)
 		}
 	})
 	t.Run("not visible", func(t *testing.T) {
-		out, err := run(t, map[string]any{"capture_restarted": true, "not_visible": []string{"delta"}})
+		out, err := run(t, map[string]any{"capture": "restarted", "not_visible": []string{"delta"}})
 		if err != nil || !strings.Contains(out, `Not recorded: "delta". dbtrail_shop sees no database of that name on the source.`) {
 			t.Errorf("err %v, output:\n%s", err, out)
 		}
 	})
-	t.Run("restart failed", func(t *testing.T) {
-		out, err := run(t, map[string]any{"capture_restart_error": "the capture is still stopping"})
-		if err == nil || !strings.Contains(out, "The recording did not restart with this list") {
+	t.Run("still starting: not an error", func(t *testing.T) {
+		out, err := run(t, map[string]any{"capture": "starting", "capture_detail": "the capture is still stopping; it starts again by itself, with the login saved now, once it has"})
+		if err != nil || !strings.Contains(out, "Recording is restarting with this list") {
+			t.Errorf("err %v, output:\n%s", err, out)
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		out, err := run(t, map[string]any{"capture": "failed", "capture_detail": "Error 1045: Access denied"})
+		if err == nil || !strings.Contains(out, "Nothing is recorded until that is fixed") {
 			t.Errorf("err %v, output:\n%s", err, out)
 		}
 	})

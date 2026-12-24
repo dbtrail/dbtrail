@@ -970,16 +970,18 @@ dbtrail server edit shop --schemas ""             # every schema again
 A change of address, user or password stops recording, saves, runs the checks
 against the new login and starts again. If a check fails the change stays
 saved and recording stays stopped, with the fix printed; `dbtrail server start
-shop` starts it once fixed. A change of `--schemas` on a MySQL or MariaDB
-server being recorded restarts the recording from where it was, with the new
-list, and the changes of a database added are recorded from then on (not the
-ones before). The command names an added database DBTrail's user cannot see
-or read: nothing of it is recorded until the user can, and after that GRANT
-`server stop` then `server start` picks it up. A database created later is
-recorded from its first table, if the user can read it. `server stop` and
-`server start` do just that. The
+shop` starts it once fixed. `server stop` and `server start` do just that. The
 name is also what SQL clients give DBTrail's port (`psql` as the database,
 `mysql` as the user), so a rename changes how they connect.
+
+A change of `--schemas` on a MySQL or MariaDB server being recorded restarts
+the recording from where it was, with the new list: the changes of a database
+added are recorded from then on, not the ones before. The command names an
+added database DBTrail's user cannot see or read; nothing of it is recorded
+until the user can. After that GRANT, **Refresh schema snapshot** on the
+server's page picks it up (`server stop` then `server start` does too, and
+acknowledges a recorded capture loss). A database created later is recorded
+from its first table, if the user can read it.
 
 **S3.** Two places, each optional:
 

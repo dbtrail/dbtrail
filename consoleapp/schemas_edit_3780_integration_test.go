@@ -34,10 +34,9 @@ type schemasFixture struct {
 type schemasEditAnswer struct {
 	Schemas     string `json:"schemas"`
 	SchemasEdit *struct {
-		CaptureRestarted    bool     `json:"capture_restarted"`
-		CaptureRestartError string   `json:"capture_restart_error"`
-		NotVisible          []string `json:"not_visible"`
-		NotReadable         []string `json:"not_readable"`
+		Capture     string   `json:"capture"`
+		NotVisible  []string `json:"not_visible"`
+		NotReadable []string `json:"not_readable"`
 	} `json:"schemas_edit"`
 }
 
@@ -134,14 +133,23 @@ func (f *schemasFixture) total(schema string) int {
 
 func (f *schemasFixture) waitOnce(what, schema string, ids ...int) {
 	f.t.Helper()
-	waitRestart(f.t, what, func() bool {
+	count := func() (once int, seen []int) {
 		for _, id := range ids {
-			if f.events(schema, id) != 1 {
-				return false
+			c := f.events(schema, id)
+			seen = append(seen, c)
+			if c == 1 {
+				once++
 			}
 		}
-		return true
-	})
+		return once, seen
+	}
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if once, _ := count(); once == len(ids) {
+			return
+		}
+	}
+	once, seen := count()
+	f.t.Fatalf("timed out waiting for %s: %d of %d changes of %s recorded once (events per change: %v)", what, once, len(ids), schema, seen)
 }
 
 func (f *schemasFixture) snapshotID() int {
@@ -210,7 +218,7 @@ func runSchemasEditWhileRecording(t *testing.T, srcBase string, flavor string, m
 	f.waitOnce("the added schema's changes after the edit", delta, seq(6, 10)...)
 	f.waitOnce("the odd name's changes after the edit", odd, seq(1, 3)...)
 	f.waitOnce("alpha around the restart", alpha, seq(1, 10)...)
-	if got.SchemasEdit == nil || !got.SchemasEdit.CaptureRestarted || got.SchemasEdit.CaptureRestartError != "" {
+	if got.SchemasEdit == nil || got.SchemasEdit.Capture != console.SchemasCaptureRestarted {
 		t.Errorf("schemas_edit = %+v, want the capture restarted", got.SchemasEdit)
 	}
 	if e := got.SchemasEdit; e != nil && (len(e.NotVisible) > 0 || len(e.NotReadable) > 0) {
@@ -329,7 +337,7 @@ func TestIntegrationSchemasEditWhileStoppedMariaDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := f.patchSchemas(alpha + "," + eps)
-	if got.SchemasEdit != nil && (got.SchemasEdit.CaptureRestarted || got.SchemasEdit.CaptureRestartError != "") {
+	if got.SchemasEdit != nil && got.SchemasEdit.Capture != "" {
 		t.Errorf("a stopped capture was restarted: %+v", *got.SchemasEdit)
 	}
 	f.insert(alpha, 2)
