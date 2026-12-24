@@ -119,7 +119,7 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 - a `DEFAULT` that is an expression or a function (`CURRENT_TIMESTAMP`, `(id + 1)`, `UUID()`), or a `DEFAULT` on a type not in the table above (a date, a decimal, an `ENUM`), or an empty string `DEFAULT`;
 - a generated column, `AUTO_INCREMENT`, `SERIAL`, a column that is part of the primary key, `TIMESTAMP`, `ZEROFILL`, `INVISIBLE`, or a column with its own `CHARACTER SET` or `COLLATE`;
-- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP`, `MODIFY`, `CHANGE`, `RENAME` and `ADD INDEX`, or the same column added twice;
+- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP` (a window that only drops columns is [handled on its own](#updating-a-copy-past-a-dropped-column)), `MODIFY`, `CHANGE`, `RENAME` and `ADD INDEX`, or the same column added twice;
 - a statement that cannot be read (the same rules as in [the section above](#restoring-to-before-a-column-was-added)), or with no binlog position, or a backup with none;
 - a statement capture has not passed yet: the update reaches it only once a row change, on any table, was captured after it. On a source with no writes after the `ALTER TABLE`, the table refuses until one comes;
 - a type, nullability or column order in the statement that differs from the newest schema snapshot;
@@ -153,6 +153,24 @@ Everything else refuses as before, and the refusal adds why:
 - capture lost changes inside the window, or the source did not answer what the older rows hold.
 
 **The update comes right away.** A scheduled PostgreSQL server does not wait for its next slot: once a minute the schedule looks for a table shape capture recorded since its last look, and when capture has indexed past it, it starts an update then. Only an update, never a full read, and only when no other snapshot job is running for the server. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot, too. Until that update is published the PostgreSQL port sends statements on the table to the source (`copy_shape_differs`); with it, that lasts about as long as the update takes. The first change of each table after capture restarts also records a shape, which starts one such update more.
+
+---
+
+## Updating a Copy Past a Dropped Column
+
+On a MySQL source, an update of the copy whose window holds an `ALTER TABLE ... DROP COLUMN` no longer refuses the table either ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)). The table is written again from the previous copy without the column, and the source is not read. There is no value to work out: the rows keep what they had in every other column, a row changed before the statement loses the dropped column's value with the rest, and a row changed after it never had one.
+
+The published `CREATE TABLE` has no line for the column. When a key or a constraint named it, MySQL changed those too (the column leaves every index that had it, and an index left with no column is dropped), so the copy then stores the definition capture recorded after the statement ([see below](#the-copys-definition-after-a-schema-change)); without one, the table refuses as before. With table deltas on, the run writes a new base file and the next update starts a new chain from it.
+
+The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
+
+- a dropped column of the primary key;
+- any other DDL on the table inside the window, a statement that drops a column and does something else, or a window that also adds a column;
+- `DROP COLUMN IF EXISTS`, and a statement that cannot be read, by the same rules as for an added column;
+- a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;
+- a MariaDB source, and a system-versioned table.
+
+This update comes at the server's next scheduled slot, not right away as for an added column. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
 
 ---
 

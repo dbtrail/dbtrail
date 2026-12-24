@@ -29,8 +29,9 @@ import (
 // uses), which capture's saved position has passed, starts an update right
 // away.
 //
-// Only that statement: any other change of a table's columns still refuses
-// the table and has it read again from the source (#3749), and starting that
+// Only that statement. One that only drops columns is applied by an update
+// too (#3749), at the slot. Any other change of a table's columns still
+// refuses the table and has it read again from the source, and starting that
 // read early is the opposite of what this is for. Such statements, and ones
 // that cannot be placed by binlog position, are passed over: the slot
 // handles them as before. Capture must have saved its position at or past
