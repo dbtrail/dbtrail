@@ -167,6 +167,7 @@ The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of
 - a dropped column of the primary key or of a unique key (in a table with no primary key, a unique key is what tells its rows apart);
 - any other DDL on the table inside the window, a statement that drops a column and does something else, or a window that also adds a column;
 - `DROP COLUMN IF EXISTS`, and a statement that cannot be read, by the same rules as for an added column;
+- a statement with no row change indexed after it, on any table: an update ends at the newest indexed row change, so on a source with no writes between the `ALTER TABLE` and the update the statement is past the update's end, and the table is read again from the source as before;
 - a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;
 - a MariaDB source, and a system-versioned table.
 
