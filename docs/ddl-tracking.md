@@ -156,6 +156,29 @@ Everything else refuses as before, and the refusal adds why:
 
 ---
 
+## The Copy's Definition After a Schema Change
+
+A copy's table carries the `CREATE TABLE` of the source, which a restore, a drill and an export write out. An update of the copy kept the one of the last full read unless a column changed, so after an `ALTER TABLE` that changes no column (an index, a default, a foreign key) a table restored from the copy came back with the definition it had at that read ([#3757](https://github.com/dbtrail/dbtrail/issues/3757)).
+
+On MySQL and MariaDB, capture now reads `SHOW CREATE TABLE` after each `ALTER TABLE` it records, and after a `RENAME TABLE` for each table it gives a recorded name to (the swap gh-ost and pt-online-schema-change end with), and stores it with the statement in `schema_changes`, with the binlog position right after the read. The next update of the copy stores that definition and writes the table again from the previous copy, rows unchanged; with table deltas on, that run writes a new base file and the next update starts a new chain from it. A run that stores one says `the table's definition changed since the backup file was written` in its log.
+
+The definition is read when capture reaches the statement, which can be well after it ran when capture is behind, so it can hold later changes too. An update uses it only when it cannot be wrong about the rows:
+
+- it is the one recorded with the table's newest schema change before the update's cut;
+- no other schema change of the table is recorded after that statement and before the read: the next update uses the one read after it;
+- capture has saved its position past the read, so every schema change up to there is on record;
+- its columns are the ones the update publishes, in the same order, with the same types, character sets, collations and `NULL`-ness.
+
+Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`). What still does not reach the copy before its next full read:
+
+- a change of a column's character set or collation, or of the table's default character set, which changes how the column lines are written;
+- a standalone `CREATE INDEX` or `DROP INDEX`, which capture does not record as a change of the table. When a later recorded change brings a definition, it holds them;
+- a definition read with capture behind can hold an index that was created or dropped after the update's cut: such a change touches no row, and the next update stores the definition read after it;
+- a full-table `reconstruct` to a point in time, which writes the definition the snapshot it starts from has;
+- a MariaDB system-versioned table, which keeps the definition it has.
+
+
+
 ## The schema_changes Table
 
 ```sql
