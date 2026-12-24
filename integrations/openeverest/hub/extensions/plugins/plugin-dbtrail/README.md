@@ -11,7 +11,7 @@ give the plugin the DBTrail token each one needs:
 | In the tab | What it does | Token |
 | --- | --- | --- |
 | **History** | Lists the database's recent changes, with the row before and after, and writes the SQL that undoes the ones you select. It never runs that SQL. | history |
-| **Turn on DBTrail** | Lists the databases of the instance, adds the ones you choose to DBTrail and starts recording them, with the account OpenEverest publishes for it. | registration |
+| **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. You choose which of the instance's databases it records (one on PostgreSQL). | registration |
 | **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. | registration |
 
 Creating DBTrail's own login is the one thing that changes something in the
@@ -103,8 +103,9 @@ The plugin connects to the database over TLS, and by default
 OpenEverest publishes for the instance. On OpenEverest 2.0.0-alpha.1 with
 `provider-percona-xtradb-cluster` 0.5.1, that CA does not verify the XtraDB
 Cluster server's certificate, so the plugin does not connect and the tab says
-it cannot confirm the database's identity and does not offer Turn on DBTrail. If the databases include Percona
-XtraDB Cluster instances, run this after the install:
+it cannot confirm the database's identity and does not offer Turn on DBTrail.
+If the databases include Percona XtraDB Cluster instances, run this after the
+install:
 
 ```bash
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
