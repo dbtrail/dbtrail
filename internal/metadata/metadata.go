@@ -2562,7 +2562,10 @@ func DescribeExcluded(excluded []ExcludedTable) string {
 // EnsureResolver returns a Resolver loaded from the latest snapshot, taking a
 // new snapshot automatically if none exists (requires sourceDB != nil). That
 // first snapshot leaves out tables it cannot capture and warns about them
-// (TakeCaptureSnapshot, #3369); it refuses only when no table is left.
+// (TakeCaptureSnapshot, #3369); it refuses only when no table is left. When
+// a snapshot exists but holds no table of a schema in scope that the source
+// has tables in (the list was widened since, #3780), a new one is taken first;
+// that step never refuses (snapshotForScope).
 func EnsureResolver(indexDB, sourceDB *sql.DB, schemas []string) (*Resolver, error) {
 	var snapshotID int
 	if err := indexDB.QueryRow(
@@ -2590,6 +2593,9 @@ func EnsureResolver(indexDB, sourceDB *sql.DB, schemas []string) (*Resolver, err
 				"snapshot_id", stats.SnapshotID)
 		}
 		snapshotID = stats.SnapshotID
+	} else if sourceDB != nil {
+		// A list of schemas wider than the snapshot's (#3780).
+		snapshotID = snapshotForScope(indexDB, sourceDB, snapshotID, schemas)
 	}
 
 	return NewResolver(indexDB, snapshotID)
