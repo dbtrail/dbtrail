@@ -258,7 +258,7 @@ func TestFold_droppedColumnStillRefused_3749(t *testing.T) {
 		seed   func(t *testing.T, f *fold3520)
 		want   string
 	}{
-		{"a key names it and no definition is recorded", orders3749Keyed, seedWindow3749, "that this update can use: there is none"},
+		{"a key names it and no definition is recorded", orders3749Keyed, seedWindow3749, "that this update can use: capture recorded no definition with the newest schema change"},
 		{"a key names it and capture has not saved its read of the definition", orders3749Keyed, func(t *testing.T, f *fold3520) {
 			seedWindow3749(t, f)
 			testutil.MustExec(t, f.db, `UPDATE schema_changes SET table_definition = 'CREATE TABLE x', definition_read_file = 'binlog.000001', definition_read_pos = 900000
