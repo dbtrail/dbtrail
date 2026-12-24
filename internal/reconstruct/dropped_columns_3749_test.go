@@ -111,6 +111,8 @@ func TestBuildDroppedColumnsPlan_3749(t *testing.T) {
 			why: "flag is part of a unique key"},
 		{name: "part of a unique key beside the primary key", create: uniqueToo, snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag"),
 			why: "flag is part of a unique key"},
+		{name: "a unique key only named like it", create: strings.Replace(dropBase3749, "  PRIMARY KEY (`id`)\n", "  PRIMARY KEY (`id`),\n  UNIQUE KEY `flag` (`note`)\n", 1),
+			snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag"), cols: "flag"},
 		{name: "not in the backup", create: dropBase3749, snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag", "ghost"),
 			why: "the backup does not have it"},
 		{name: "still in the snapshot", create: dropBase3749, snap: snapshot3749("id", "note", "flag", "extra"), drops: drops3749("flag"),

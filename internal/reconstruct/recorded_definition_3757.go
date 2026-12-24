@@ -85,6 +85,9 @@ type recordedDef struct {
 	// Fresh, with a reason and no Text, says the statement is one of this
 	// update's own window: no earlier update has said the reason yet.
 	Fresh bool
+	// Same, with no Text and no reason, says the recorded definition was
+	// read and is the statement the update already has.
+	Same bool
 }
 
 // recordedDefinition returns the definition capture recorded for schema.table
@@ -178,7 +181,7 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 	case !ok:
 		return none, "the definition recorded at " + at + " cannot be written the way a schema file holds one", nil
 	case same:
-		return none, "", nil
+		return recordedDef{Same: true}, "", nil
 	}
 	return recordedDef{Text: out, At: at, From: fmt.Sprintf("%s:%d", stmt.File, stmt.Pos)}, "", nil
 }

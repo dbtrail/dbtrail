@@ -254,8 +254,12 @@ func buildDroppedColumnsPlan(createSQL string, names *metadata.TableMeta, drops 
 	body := strings.SplitN(out, "\n", 2)
 	if len(body) == 2 {
 		for _, line := range strings.Split(body[1], "\n") {
+			// What follows the line's first parenthesis: before it comes
+			// the name of the key or the constraint, which may be a
+			// dropped column's and says nothing about it.
+			_, inside, _ := strings.Cut(strings.ToLower(line), "(")
 			for _, name := range plan.Columns {
-				if !strings.Contains(strings.ToLower(line), "`"+strings.ToLower(strings.ReplaceAll(name, "`", "``"))+"`") {
+				if !strings.Contains(inside, "`"+strings.ToLower(strings.ReplaceAll(name, "`", "``"))+"`") {
 					continue
 				}
 				head := strings.ToUpper(strings.TrimSpace(line))

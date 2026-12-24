@@ -1936,6 +1936,10 @@ func ReconstructTable(
 				if dropped != nil {
 					dropped.CreateTableSQL = def.Text
 				}
+			case def.Same:
+				// The recorded definition is the backup's less the column
+				// lines: the server changed no other line.
+				noRecorded = ""
 			case why != "":
 				noRecorded = why
 				// A reason that stays would be said at every update until
@@ -1952,7 +1956,7 @@ func ReconstructTable(
 		// A dropped column that a key or a constraint named: the backup's
 		// statement less its line is not the table's definition, and only
 		// the one capture recorded is (#3749).
-		if dropped != nil && dropped.NeedsRecorded != "" && recorded.Text == "" {
+		if dropped != nil && dropped.NeedsRecorded != "" && recorded.Text == "" && noRecorded != "" {
 			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
 				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded, noRecorded)
 		}

@@ -252,6 +252,29 @@ func TestFold_droppedColumnOfAKey_3749(t *testing.T) {
 	}
 }
 
+// A comment names the dropped column, so the recorded definition is asked
+// for, and it is the backup's less the column's line: the update publishes.
+func TestFold_droppedColumnNamedInAComment_3749(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	create := strings.Replace(orders3749Create, "`status` varchar(32) DEFAULT NULL,", "`status` varchar(32) DEFAULT NULL COMMENT 'was (`flag`)',", 1)
+	f := newFold3749(t, create)
+	seedWindow3749(t, f)
+	after := strings.Replace(strings.TrimSuffix(create[strings.Index(create, "CREATE TABLE"):], ";\n"), "  `flag` int NOT NULL,\n", "", 1)
+	testutil.MustExec(t, f.db, `UPDATE schema_changes SET table_definition = ?, definition_read_file = 'binlog.000001', definition_read_pos = 260
+		WHERE ddl_query = ?`, after, dropFlag3749)
+	_, failures, err := f.run(t, 30*time.Minute, true)
+	if err != nil || len(failures) > 0 {
+		t.Fatalf("update: err=%v failures=%+v", err, failures)
+	}
+	got, columns, def := state3749(t, f, 30*time.Minute)
+	if want := []string{"1=a", "2=b-before", "3=c-after", "7=g-after"}; !equalStrings(got, want) || !equalStrings(columns, []string{"id", "status"}) {
+		t.Errorf("state = %v, columns %v", got, columns)
+	}
+	if !strings.Contains(def, "COMMENT 'was (`flag`)'") || strings.Contains(def, "`flag` int") {
+		t.Errorf("published CREATE TABLE:\n%s", def)
+	}
+}
+
 // What cannot be proven keeps the refusal, which still names the column and
 // now says why.
 func TestFold_droppedColumnStillRefused_3749(t *testing.T) {
@@ -428,7 +451,9 @@ func TestFold_twoDroppedColumns_3749(t *testing.T) {
 		}, "dropped more than once"},
 	} {
 		for _, deltas := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/deltas=%v", tc.name, deltas), func(t *testing.T) {
+			// No "=" in the name: it ends up in the temp folder's path, and
+			// DuckDB reads a folder named key=value as a partition column.
+			t.Run(tc.name+map[bool]string{false: ", deltas off", true: ", deltas on"}[deltas], func(t *testing.T) {
 				f := newFold3749(t, orders3749Two, "extra")
 				tc.seed(t, f)
 				_, failures, err := f.run(t, 30*time.Minute, deltas)
