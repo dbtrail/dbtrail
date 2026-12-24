@@ -177,7 +177,7 @@ Otherwise the table keeps the definition it has, and the log says why (`the defi
 - a full-table `reconstruct` to a point in time, which writes the definition the snapshot it starts from has;
 - a MariaDB system-versioned table, which keeps the definition it has.
 
-
+---
 
 ## The schema_changes Table
 
