@@ -1912,10 +1912,11 @@ func ReconstructTable(
 					added.CreateTableSQL = def.Text
 				}
 			case why != "":
-				// A reason that stays is said at every update until the
-				// table's next schema change or full read, so at Debug.
+				// A reason that stays would be said at every update until
+				// the table's next schema change or full read: at Info by
+				// the update whose window holds the statement, then Debug.
 				level := slog.LevelDebug
-				if def.Passing {
+				if def.Passing || def.Fresh {
 					level = slog.LevelInfo
 				}
 				slog.Log(ctx, level, "the definition capture recorded after a schema change is not used; the snapshot keeps the one it has",
@@ -2282,7 +2283,7 @@ func ReconstructTable(
 
 	// Said here, past every step that publishes the table as it was.
 	if recorded.Text != "" {
-		slog.Info("the table's definition changed since the backup file was written; the snapshot stores the one capture recorded",
+		slog.Info("the table's definition changed since the backup file was written; the update writes the table again with the one capture recorded",
 			"schema", schema, "table", table, "recorded", recorded.At)
 	}
 

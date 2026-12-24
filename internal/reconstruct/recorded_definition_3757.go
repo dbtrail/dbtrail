@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -81,6 +82,9 @@ type recordedDef struct {
 	// definition. Any other reason stays until the table's next schema
 	// change or full read.
 	Passing bool
+	// Fresh, with a reason and no Text, says the statement is one of this
+	// update's own window: no earlier update has said the reason yet.
+	Fresh bool
 }
 
 // recordedDefinition returns the definition capture recorded for schema.table
@@ -103,6 +107,9 @@ type recordedDef struct {
 // the DDL mark would have left out.
 func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQL string, w DDLWindow, floor *query.BinlogPos, fullRead time.Time) (recordedDef, string, error) {
 	var none recordedDef
+	// Where this update's own events start, kept to tell a statement of
+	// this update from one a previous update already said its reason for.
+	start := w.Anchor
 	if floor != nil {
 		w.Anchor = floor
 	}
@@ -122,6 +129,7 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 		return none, why, nil
 	}
 	at := newest.at()
+	none.Fresh = start == nil || !(query.BinlogPos{File: newest.File, Pos: newest.Pos}).AtOrBefore(*start)
 	if newest.Schema != schema || newest.Table != table {
 		// The index's collation folds case and accents: Shop.orders is not
 		// shop.orders, and SHOW CREATE TABLE names no schema to tell them by.
@@ -148,7 +156,11 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 	if why != "" {
 		return none, "", errors.New(why)
 	}
-	if !sameBinlogSequence(st.pos.File, newest.ReadAt.File) || !newest.ReadAt.AtOrBefore(st.pos) {
+	if !sameBinlogSequence(st.pos.File, newest.ReadAt.File) {
+		return none, fmt.Sprintf("capture saves its position in another binlog sequence (%s) than the one the definition recorded at %s was read in (%s), so whether it is past that read cannot be told",
+			st.pos.File, at, newest.ReadAt.File), nil
+	}
+	if !newest.ReadAt.AtOrBefore(st.pos) {
 		return recordedDef{Passing: true}, fmt.Sprintf("capture has not saved a position past %s:%d, where the definition recorded at %s was read, so a schema change before it may not be on record yet; a later update uses it",
 			newest.ReadAt.File, newest.ReadAt.Pos, at), nil
 	}
@@ -255,6 +267,13 @@ func newestPlacedDefinition(rows []recordedDefinitionRow, w DDLWindow, fullRead 
 	for i := range rows {
 		r := &rows[i]
 		if r.beforeFullRead(fullRead) {
+			if p := (query.BinlogPos{File: r.File, Pos: r.Pos}); r.hasPos() && sameBinlogSequence(r.File, w.Anchor.File) && !p.AtOrBefore(*w.Anchor) && p.AtOrBefore(*w.Cut) {
+				// By its position it is in the window; by its time it is
+				// not. A statement that ran for hours, or a source that is
+				// a delayed replica, looks the same as an old numbering.
+				slog.Debug("a recorded schema change is left out of the definition check: it ran well before the table's last full read",
+					"table", r.Table, "type", r.Type, "at", r.at(), "full_read", fullRead.UTC().Format(time.RFC3339))
+			}
 			continue
 		}
 		if w.place(r.destructiveDDL) == ddlOutside {
@@ -405,7 +424,8 @@ var partitionClauseRe = regexp.MustCompile(`(?is)\n\s*(/\*!\d+\s+)?PARTITION\s+B
 // in what is not worth writing the table again for: the AUTO_INCREMENT
 // counter, and the partitioning. A table whose partitions are added and
 // dropped on a schedule would otherwise be rewritten in full after each one;
-// its stored partition list stays the one of its last rewrite or full read.
+// its stored partition list stays the one of the last definition stored for
+// it, or of its last full read.
 func sameDefinition(a, b string) bool {
 	norm := func(s string) string {
 		s = partitionClauseRe.ReplaceAllString(s, "")

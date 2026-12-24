@@ -1575,8 +1575,11 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 		if cols, err := baseline.ParseSchemaText(in.CreateTableSQL); err == nil {
 			reserved = reservedDeltaColumn(cols)
 		}
-		return rewriteWithEmptyDelta(ctx, p, in, newBase,
-			"the table's definition changed since the backup file was written (recorded "+p.recorded.At+")", reserved != "", rep)
+		if err := rewriteWithEmptyDelta(ctx, p, in, newBase,
+			"the table's definition changed since the backup file was written (recorded "+p.recorded.At+")", reserved != "", rep); err != nil {
+			return fmt.Errorf("write the table again with the definition recorded at %s: %w", p.recorded.At, err)
+		}
+		return nil
 	}
 
 	hasAnchor := p.cfg.cut != nil || (p.anchorMeta.BinlogFile != "" && p.anchorMeta.BinlogPos > 0)
