@@ -49,6 +49,7 @@ func TestIntegrationUpdateStoresRecordedDefinition_3757(t *testing.T) {
 					testutil.MustExec(t, r.src, "UPDATE "+s.table+" SET val = 'after' WHERE id = 3")
 				}
 				r.captured(t)
+				waitReadSaved3757(t, r)
 				if st := r.refresh(r.req); st.State != "succeeded" {
 					t.Fatalf("%s: the update: %q (%s)", s.stmt, st.State, st.LastError)
 				}
@@ -109,6 +110,28 @@ func statementHead3757(t *testing.T, def string) string {
 	return def[:i]
 }
 
+// waitReadSaved3757 waits until capture has saved a position past every
+// definition it recorded for the rig's source. The test MySQL is shared, so
+// the server is well ahead of the statement when capture reads it, and an
+// update right away leaves the definition for the next one (which the retry
+// test covers): this makes the update after a statement the one that uses it.
+func waitReadSaved3757(t *testing.T, r *rereadRig) {
+	t.Helper()
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		var n int
+		err := r.index.QueryRow(`SELECT COUNT(*) FROM schema_changes sc JOIN stream_state ss ON ss.id = 1
+			WHERE sc.schema_name = ? AND sc.table_definition IS NOT NULL
+			  AND (sc.definition_read_file > ss.binlog_file
+			    OR (sc.definition_read_file = ss.binlog_file AND sc.definition_read_pos > ss.binlog_position))`, r.srcName).Scan(&n)
+		if err == nil && n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("capture did not save a position past the definitions it read (%d left, %v)", n, err)
+		}
+	}
+}
+
 // A definition one update leaves out for a passing reason is used by a later
 // one: the update publishes past the statement, and the file's definition
 // floor stays before it. Capture behind is played by moving the recorded read
@@ -125,6 +148,7 @@ func TestIntegrationUpdateRetriesARecordedDefinition_3757(t *testing.T) {
 			testutil.MustExec(t, r.src, "ALTER TABLE items ADD INDEX ix_later (n)")
 			testutil.MustExec(t, r.src, "UPDATE items SET val = 'after' WHERE id = 3")
 			r.captured(t)
+			waitReadSaved3757(t, r)
 			const ahead = 1 << 40
 			testutil.MustExec(t, r.index, "UPDATE schema_changes SET definition_read_pos = definition_read_pos + ? WHERE schema_name = ? AND table_name = 'items' AND table_definition IS NOT NULL", ahead, r.srcName)
 			if st := r.refresh(r.req); st.State != "succeeded" {
@@ -138,6 +162,7 @@ func TestIntegrationUpdateRetriesARecordedDefinition_3757(t *testing.T) {
 			testutil.MustExec(t, r.index, "UPDATE schema_changes SET definition_read_pos = definition_read_pos - ? WHERE schema_name = ? AND table_name = 'items' AND table_definition IS NOT NULL", ahead, r.srcName)
 			testutil.MustExec(t, r.src, "UPDATE items SET val = 'later' WHERE id = 4")
 			r.captured(t)
+			waitReadSaved3757(t, r)
 			if st := r.refresh(r.req); st.State != "succeeded" {
 				t.Fatalf("the next update: %q (%s)", st.State, st.LastError)
 			}
