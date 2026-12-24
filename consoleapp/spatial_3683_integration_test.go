@@ -281,6 +281,7 @@ func spatialStaysOnSource(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string
 		{stmt: "SELECT side, id, ST_AsText(g), ST_X(g) FROM plain", by: bySpatial, copyOnMySQL: true},
 		{stmt: "SELECT side, id FROM plain WHERE ST_Y(g) > 0", by: bySpatial, copyOnMySQL: true},
 		{stmt: "SELECT side, id, ST_Distance(g, ST_GeomFromText('POINT(4 6)')) FROM plain", by: bySpatial, copyOnMySQL: true},
+		{stmt: "SELECT side, id, ST_Distance_Sphere(g, ST_GeomFromText('POINT(4 6)')) FROM plain", by: bySpatial, copyOnMySQL: true},
 		{stmt: "SELECT side, id, ST_AsText(Point(id, id)) FROM places", by: bySpatial},
 		{stmt: "SELECT side, id, MBRContains(g, g) FROM places", by: bySpatial},
 		// Casts to a spatial type: MySQL takes them since 8.0.24, MariaDB

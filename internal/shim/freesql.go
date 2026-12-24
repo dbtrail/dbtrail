@@ -1040,6 +1040,11 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 			if why := h.spatialSourceAsked(ctx); why != "" {
 				return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialSource+": "+why)
 			}
+			if readrouter.NeedsSameMath(text) {
+				if why := h.spatialMathDiffers(ctx); why != "" {
+					return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialMath+": "+why)
+				}
+			}
 			if readrouter.NeedsSpatialExtension(text) {
 				if why := h.spatialUnready(); why != "" {
 					h.routeWarn("spatial", "Engine Routing: a statement with ST_Contains, ST_Within or ST_Intersects was forwarded to mysql because the copy cannot use DuckDB's spatial extension: "+why, nil)
@@ -1145,6 +1150,13 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 		// all of it. Not a fault, and not to be paid for again. MySQL gets the
 		// whole time limit, as if the statement had gone to it first, so this
 		// is read before the limit is: the copy may have spent all of it.
+		if strings.Contains(err.Error(), sqlsandbox.SpatialRefusalMath) {
+			// Not a value: the copy's machine, for every statement with the
+			// function (#3713).
+			h.spatialCopyMath = true
+			h.routeWarn("spatial-math-copy", spatialMathCopy, nil)
+			return ops.forwardAnew(RouteReasonVeto, "veto: "+readrouter.VetoSpatialMath+": "+shortErr(err))
+		}
 		h.rememberSpatial(spatialFP)
 		h.routeWarn("spatial-value", "Engine Routing: the copy started an expensive spatial statement and met a value it does not answer as MySQL does, so MySQL answered it; "+
 			"statements of the same shape go straight to MySQL for the rest of this connection", err, "statement", spatialFP)

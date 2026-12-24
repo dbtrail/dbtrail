@@ -53,6 +53,8 @@ grep -q -- '--- PASS: TestIntegrationFlashbackCaptureWatermark_realGTIDSets_2085
   || { echo "FATAL: the capture watermark test over real GTID sets did not run (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationSpatialOnCopyAnswersAsMySQL ' "$log" \
   || { echo "FATAL: the copy's spatial answers were not compared with MySQL's (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestIntegrationDistanceSphereOnCopyAnswersAsMySQL ' "$log" \
+  || { echo "FATAL: the copy's ST_Distance_Sphere was not compared with MySQL's (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationSpatialStaysOnMySQL ' "$log" \
   || { echo "FATAL: the spatial statements the copy must not answer were not run against MySQL (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationSQLCompareGeneratedNames ' "$log" \
