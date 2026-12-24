@@ -258,8 +258,15 @@ func buildDroppedColumnsPlan(createSQL string, names *metadata.TableMeta, drops 
 				if !strings.Contains(strings.ToLower(line), "`"+strings.ToLower(strings.ReplaceAll(name, "`", "``"))+"`") {
 					continue
 				}
-				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(line)), "PRIMARY") {
+				head := strings.ToUpper(strings.TrimSpace(line))
+				if strings.HasPrefix(head, "PRIMARY") {
 					return nil, name + " is part of the primary key"
+				}
+				// A unique key over NOT NULL columns is what tells rows
+				// apart in a table with no primary key, and the changes
+				// indexed before the statement carry the key it had then.
+				if strings.HasPrefix(head, "UNIQUE") {
+					return nil, name + " is part of a unique key"
 				}
 				if plan.NeedsRecorded == "" {
 					plan.NeedsRecorded = fmt.Sprintf("%s is named by another line of the table's definition (%s)", name, strings.TrimSuffix(strings.TrimSpace(line), ","))

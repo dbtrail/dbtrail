@@ -1919,10 +1919,13 @@ func ReconstructTable(
 		// change in the window (#3757), when its columns are the ones above.
 		// A system-versioned table (MariaDB) keeps its own: its definition
 		// carries the period columns, which the check above leaves out.
+		// Why no recorded definition is used, for the refusal below.
+		noRecorded := "there is none"
 		if sv == nil {
 			def, why, err := recordedDefinition(ctx, db, schema, table, createSQL, ddlWin, definitionFloor(bmeta), baseline.SourceReadOf(bmeta).At)
 			switch {
 			case err != nil:
+				noRecorded = "it could not be read: " + err.Error()
 				slog.Warn("could not check for a definition capture recorded after a schema change; the snapshot keeps the one it has",
 					"schema", schema, "table", table, "error", err)
 			case def.Text != "":
@@ -1934,6 +1937,7 @@ func ReconstructTable(
 					dropped.CreateTableSQL = def.Text
 				}
 			case why != "":
+				noRecorded = why
 				// A reason that stays would be said at every update until
 				// the table's next schema change or full read: at Info by
 				// the update whose window holds the statement, then Debug.
@@ -1949,8 +1953,8 @@ func ReconstructTable(
 		// statement less its line is not the table's definition, and only
 		// the one capture recorded is (#3749).
 		if dropped != nil && dropped.NeedsRecorded != "" && recorded.Text == "" {
-			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use",
-				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded)
+			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
+				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded, noRecorded)
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in

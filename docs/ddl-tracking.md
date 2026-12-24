@@ -164,7 +164,7 @@ The published `CREATE TABLE` has no line for the column. When a key or a constra
 
 The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
 
-- a dropped column of the primary key;
+- a dropped column of the primary key or of a unique key (in a table with no primary key, a unique key is what tells its rows apart);
 - any other DDL on the table inside the window, a statement that drops a column and does something else, or a window that also adds a column;
 - `DROP COLUMN IF EXISTS`, and a statement that cannot be read, by the same rules as for an added column;
 - a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;

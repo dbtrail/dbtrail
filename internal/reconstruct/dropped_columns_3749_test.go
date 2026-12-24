@@ -87,6 +87,9 @@ func TestWithoutColumnLines_3749(t *testing.T) {
 func TestBuildDroppedColumnsPlan_3749(t *testing.T) {
 	keyed := strings.Replace(dropBase3749, "  PRIMARY KEY (`id`)\n", "  PRIMARY KEY (`id`),\n  KEY `ix_flag` (`flag`,`note`)\n", 1)
 	composite := strings.Replace(dropBase3749, "PRIMARY KEY (`id`)", "PRIMARY KEY (`id`,`flag`)", 1)
+	// No primary key: the unique key is what tells the rows apart.
+	unique := strings.Replace(dropBase3749, "PRIMARY KEY (`id`)", "UNIQUE KEY `uk` (`id`,`flag`)", 1)
+	uniqueToo := strings.Replace(dropBase3749, "  PRIMARY KEY (`id`)\n", "  PRIMARY KEY (`id`),\n  UNIQUE KEY `uk` (`flag`)\n", 1)
 	for _, c := range []struct {
 		name   string
 		create string
@@ -104,6 +107,10 @@ func TestBuildDroppedColumnsPlan_3749(t *testing.T) {
 			needs: "KEY `ix_flag` (`flag`,`note`)"},
 		{name: "part of the primary key", create: composite, snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag"),
 			why: "flag is part of the primary key"},
+		{name: "part of the unique key that tells rows apart", create: unique, snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag"),
+			why: "flag is part of a unique key"},
+		{name: "part of a unique key beside the primary key", create: uniqueToo, snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag"),
+			why: "flag is part of a unique key"},
 		{name: "not in the backup", create: dropBase3749, snap: snapshot3749("id", "note", "extra"), drops: drops3749("flag", "ghost"),
 			why: "the backup does not have it"},
 		{name: "still in the snapshot", create: dropBase3749, snap: snapshot3749("id", "note", "flag", "extra"), drops: drops3749("flag"),
