@@ -1848,6 +1848,7 @@ func ReconstructTable(
 	// then fills in.
 	createSQL := bmeta.CreateTableSQL
 	var added *addedColumnsPlan
+	var dropped *droppedColumnsPlan
 	// recorded is the definition capture recorded that this run publishes in
 	// place of the backup's (#3757); its Text is "" when it publishes the
 	// backup's.
@@ -1891,10 +1892,28 @@ func ReconstructTable(
 					plan, why = nil, "with them added, the table still differs from the schema snapshot: "+perr.Error()
 				}
 			}
-			if plan == nil {
+			// Columns dropped inside the window leave the copy the same way
+			// (#3749), when nothing was added as well.
+			if plan == nil && why == "" {
+				in := addedColumnsInput{
+					DB: db, Schema: schema, Table: table, CreateSQL: createSQL, Names: namesTM,
+					SystemVersioned: sv != nil, Window: ddlWin,
+				}
+				drop, dwhy := planDroppedColumns(ctx, in)
+				if drop != nil {
+					if perr := checkBaselineSchemaCurrent(drop.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
+						drop, dwhy = nil, "without them, the table still differs from the schema snapshot: "+perr.Error()
+					}
+				}
+				if drop == nil {
+					return nil, explainDroppedColumns(explainUnplacedColumns(err, unplaced), dwhy)
+				}
+				createSQL, dropped = drop.CreateTableSQL, drop
+			} else if plan == nil {
 				return nil, explainAddedColumns(explainUnplacedColumns(err, unplaced), why)
+			} else {
+				createSQL, added = plan.CreateTableSQL, plan
 			}
-			createSQL, added = plan.CreateTableSQL, plan
 		}
 		// The definition capture recorded after the table's newest schema
 		// change in the window (#3757), when its columns are the ones above.
@@ -1911,6 +1930,9 @@ func ReconstructTable(
 				if added != nil {
 					added.CreateTableSQL = def.Text
 				}
+				if dropped != nil {
+					dropped.CreateTableSQL = def.Text
+				}
 			case why != "":
 				// A reason that stays would be said at every update until
 				// the table's next schema change or full read: at Info by
@@ -1922,6 +1944,13 @@ func ReconstructTable(
 				slog.Log(ctx, level, "the definition capture recorded after a schema change is not used; the snapshot keeps the one it has",
 					"schema", schema, "table", table, "reason", why)
 			}
+		}
+		// A dropped column that a key or a constraint named: the backup's
+		// statement less its line is not the table's definition, and only
+		// the one capture recorded is (#3749).
+		if dropped != nil && dropped.NeedsRecorded != "" && recorded.Text == "" {
+			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use",
+				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded)
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in
@@ -1944,6 +1973,11 @@ func ReconstructTable(
 			} else if err := checkBaselineSchemaCurrent(createSQL, namesTM, t, schema, table); err != nil {
 				return nil, explainUnplacedColumns(err, unplaced)
 			}
+		}
+		if dropped != nil {
+			slog.Info("columns dropped since the backup are taken out of the copy from the recorded ALTER TABLE; "+
+				"the table is written again from the copy, not read from the source",
+				"schema", schema, "table", table, "columns", dropped.names())
 		}
 		if added != nil {
 			slog.Info("columns added since the backup are filled in from the recorded ALTER TABLE; "+
@@ -2101,6 +2135,11 @@ func ReconstructTable(
 		// cannot happen; if it does, refuse as before (#3520).
 		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were added since the backup, and capture has not passed the full read yet",
 			ErrSchemaChanged, schema, table, added.names())
+	}
+	if idw.postpone && dropped != nil {
+		// The same, for columns dropped (#3749).
+		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, and capture has not passed the full read yet",
+			ErrSchemaChanged, schema, table, dropped.names())
 	}
 	if idw.postpone {
 		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, readAt, rep)
@@ -2306,6 +2345,7 @@ func ReconstructTable(
 			repeats:       idw.repeats,
 			ddlMark:       stampMark,
 			added:         added,
+			dropped:       dropped,
 			recorded:      recorded,
 			stagedAdopted: res.staged,
 		}, rep)
@@ -2333,7 +2373,7 @@ func ReconstructTable(
 	// Nor with columns added in the window (#3520): the file carried would
 	// keep the old CREATE TABLE and lack them.
 	// Nor with a definition capture recorded (#3757), for the same reason.
-	if added == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
+	if added == nil && dropped == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
 		linked, cerr := carryForward(ctx, baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
@@ -2368,6 +2408,7 @@ func ReconstructTable(
 		LocalBaselinePath: localPath,
 		CreateTableSQL:    createSQL,
 		Added:             added,
+		Dropped:           dropped,
 		DefinitionFrom:    recorded.From,
 		Schema:            schema,
 		Table:             table,
@@ -2606,7 +2647,19 @@ func prepareMerge(ctx context.Context, in mergeInput) ([]string, error) {
 	// event time); a genuinely-NULL value is present in the map with a nil value
 	// and passes through untouched. Aggregated over the whole change map — not
 	// the old per-row×column slog.Warn.
-	if missing := droppedBaselineColumns(in.ImageColumns, in.SawImage, colNames); len(missing) > 0 {
+	missing := droppedBaselineColumns(in.ImageColumns, in.SawImage, colNames)
+	if in.Dropped != nil && len(missing) > 0 {
+		// The columns dropped inside the window are expected to be absent
+		// from the images after the DROP (#3749); only they are.
+		kept := missing[:0]
+		for _, col := range missing {
+			if !in.Dropped.has(col) {
+				kept = append(kept, col)
+			}
+		}
+		missing = kept
+	}
+	if len(missing) > 0 {
 		return nil, fmt.Errorf(
 			"full-table reconstruct: %s.%s has baseline column(s) %s absent from delta-event row images "+
 				"(dropped from the source table after the baseline snapshot); emitting would mix schema epochs — "+
@@ -2699,6 +2752,10 @@ type mergeInput struct {
 	// fills in (#3520). CreateTableSQL is then the NEW statement, with them;
 	// the backup file lacks them, and a row without one gets its fill.
 	Added *addedColumnsPlan
+	// Dropped, when set, is the columns dropped inside the window that this
+	// merge leaves out (#3749). CreateTableSQL is then the NEW statement,
+	// without them; the backup file still has them.
+	Dropped *droppedColumnsPlan
 	// Narrowings checks each emitted row against the narrowing ALTERs in the
 	// window (#2735); nil checks nothing.
 	Narrowings *CharsetNarrowings

@@ -282,6 +282,11 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 				}
 			}
 		}
+		if in.Dropped != nil {
+			// And with the columns it leaves out (#3749): the statement
+			// the file was written under.
+			fileCols = in.Dropped.FileColumns
+		}
 		if err := checkSchemaMatchesBaseline(fileCols, colNames, in.Schema, in.Table); err != nil {
 			return err
 		}

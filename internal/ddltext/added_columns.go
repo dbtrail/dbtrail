@@ -68,31 +68,7 @@ type AddedColumnDef struct {
 // reads exactly the statements AddedColumns reads, and no others.
 func AddedColumnDefs(queryStr, defaultSchema string) (tbl event.DDLTable, defs []AddedColumnDef, ok bool) {
 	none := event.DDLTable{}
-	if strings.Contains(queryStr, "/*!") || strings.Contains(queryStr, "/*M!") ||
-		strings.ContainsRune(queryStr, '\\') ||
-		strings.Contains(queryStr, strings.TrimSpace(event.QueryTextTruncationMarker)) {
-		return none, nil, false
-	}
-	// A text stored cut short can end inside a comment, and what the comment
-	// hides may be the clause that matters: the index server, outside strict
-	// mode, cuts a value at the first byte that is not valid UTF-8.
-	// U+FFFD: the index repaired bytes that were not UTF-8 (#2632), so a
-	// name may not be the one the server read.
-	if !utf8.ValidString(queryStr) || strings.ContainsRune(queryStr, utf8.RuneError) ||
-		strings.Contains(queryStr, "#") || strings.Contains(queryStr, "--") ||
-		!blockCommentsClosed(queryStr) {
-		return none, nil, false
-	}
-	m := VerbRe.FindStringSubmatch(NormalizeUpTo(queryStr, len(queryStr)+1))
-	if m == nil || !strings.HasPrefix(strings.ToUpper(m[1]), "ALTER") {
-		return none, nil, false
-	}
-	sc := Scanner{S: m[2]}
-	tbl, ok = sc.QualifiedName(defaultSchema)
-	if !ok {
-		return none, nil, false
-	}
-	clauses, ok := splitDDLClauses(sc.S[sc.I:])
+	tbl, clauses, ok := alterClauses(queryStr, defaultSchema)
 	if !ok {
 		return none, nil, false
 	}
@@ -130,6 +106,45 @@ func AddedColumnDefs(queryStr, defaultSchema string) (tbl event.DDLTable, defs [
 		return none, nil, false
 	}
 	return tbl, defs, true
+}
+
+// alterClauses reads an ALTER TABLE's table and its clauses, cut at the commas
+// outside quotes and parentheses, for a reader that must account for every
+// byte (AddedColumnDefs, DroppedColumns). ok is false for a statement that
+// is not an ALTER and for every text AddedColumns' comment lists as not
+// read: an executable comment, a backslash, the truncation marker, a line
+// comment, a block comment left open, bytes that are not UTF-8.
+func alterClauses(queryStr, defaultSchema string) (tbl event.DDLTable, clauses []string, ok bool) {
+	none := event.DDLTable{}
+	if strings.Contains(queryStr, "/*!") || strings.Contains(queryStr, "/*M!") ||
+		strings.ContainsRune(queryStr, '\\') ||
+		strings.Contains(queryStr, strings.TrimSpace(event.QueryTextTruncationMarker)) {
+		return none, nil, false
+	}
+	// A text stored cut short can end inside a comment, and what the comment
+	// hides may be the clause that matters: the index server, outside strict
+	// mode, cuts a value at the first byte that is not valid UTF-8.
+	// U+FFFD: the index repaired bytes that were not UTF-8 (#2632), so a
+	// name may not be the one the server read.
+	if !utf8.ValidString(queryStr) || strings.ContainsRune(queryStr, utf8.RuneError) ||
+		strings.Contains(queryStr, "#") || strings.Contains(queryStr, "--") ||
+		!blockCommentsClosed(queryStr) {
+		return none, nil, false
+	}
+	m := VerbRe.FindStringSubmatch(NormalizeUpTo(queryStr, len(queryStr)+1))
+	if m == nil || !strings.HasPrefix(strings.ToUpper(m[1]), "ALTER") {
+		return none, nil, false
+	}
+	sc := Scanner{S: m[2]}
+	tbl, ok = sc.QualifiedName(defaultSchema)
+	if !ok {
+		return none, nil, false
+	}
+	clauses, ok = splitDDLClauses(sc.S[sc.I:])
+	if !ok {
+		return none, nil, false
+	}
+	return tbl, clauses, true
 }
 
 // blockCommentsClosed reports whether every /* in s is closed by a */ after
