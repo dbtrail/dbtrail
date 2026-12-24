@@ -262,7 +262,7 @@ func buildDroppedColumnsPlan(createSQL string, names *metadata.TableMeta, drops 
 					return nil, name + " is part of the primary key"
 				}
 				if plan.NeedsRecorded == "" {
-					plan.NeedsRecorded = fmt.Sprintf("%s is named by another line of the table's definition (%s)", name, strings.TrimSpace(line))
+					plan.NeedsRecorded = fmt.Sprintf("%s is named by another line of the table's definition (%s)", name, strings.TrimSuffix(strings.TrimSpace(line), ","))
 				}
 			}
 		}
