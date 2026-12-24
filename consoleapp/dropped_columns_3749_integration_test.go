@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,11 +144,17 @@ func wantSource3749(t *testing.T, r *rereadRig) {
 			posdel, upserts := baseline.TableDeltaGlobs(p)
 			src = "(" + baseline.TableDeltaStateSQL("'"+p+"'", "'"+posdel+"'", "'"+upserts+"'", p, "") + ")"
 		}
-		gotCols, got := read(ddb, "SELECT * FROM "+src+" ORDER BY id")
+		// A file's columns are not in the table's order (its CREATE TABLE
+		// says the order), so they are compared as a set and read by name.
 		wantCols, want := read(r.src, "SELECT * FROM "+table+" ORDER BY id")
-		if !reflect.DeepEqual(gotCols, wantCols) {
+		gotCols, _ := read(ddb, "SELECT * FROM "+src+" LIMIT 0")
+		a, b := slices.Clone(gotCols), slices.Clone(wantCols)
+		slices.Sort(a)
+		slices.Sort(b)
+		if !reflect.DeepEqual(a, b) {
 			t.Fatalf("%s: the snapshot has the columns %v and the source %v", table, gotCols, wantCols)
 		}
+		_, got := read(ddb, "SELECT \""+strings.Join(wantCols, "\", \"")+"\" FROM "+src+" ORDER BY id")
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: the snapshot holds %d rows and the source %d, or their values differ:\n%v\n%v", table, len(got), len(want), got, want)
 		}
