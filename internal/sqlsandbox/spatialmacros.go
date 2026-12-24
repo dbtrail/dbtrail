@@ -9,7 +9,8 @@ package sqlsandbox
 // The copy holds a geometry as MySQL stores it: 4 bytes of SRID, then the
 // geometry as WKB (little endian). Every macro reads those 4 bytes of every
 // value, so a row in another SRID is refused wherever it is.
-// ST_Distance_Sphere, the one that takes SRID 4326 too, is in spheremath.go.
+// Two take SRID 4326 too: ST_Distance_Sphere, in spheremath.go, and
+// ST_Distance of two points, in ellipsoidmath.go.
 //
 // Compared with MySQL 8.0.46, 8.4.13 and 9.7.4 on DuckDB 1.5.6, over random
 // geometries and over points put on, beside and between the sides and corners

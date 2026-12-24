@@ -25,20 +25,30 @@ type mathRouter struct {
 	// "none" no row, "null" a NULL among them, "-" an error.
 	answer string
 	probed int
+	// The same of the distances of ST_Distance in SRID 4326.
+	answer4326 string
+	probed4326 int
 }
 
 func (r *mathRouter) Forward(ctx context.Context, stmt string, sink readrouter.RowSink) (*mysql.Result, error) {
-	if stmt != sqlsandbox.SphereProbeSQL() {
+	var row []any
+	var answer string
+	switch stmt {
+	case sqlsandbox.SphereProbeSQL():
+		r.probed++
+		row, answer = answersRow(sqlsandbox.SphereProbeAnswers()), r.answer
+	case sqlsandbox.EllipsoidProbeSQL():
+		r.probed4326++
+		row, answer = answersRow(sqlsandbox.EllipsoidProbeAnswers()), r.answer4326
+	default:
 		return r.spatialRouter.Forward(ctx, stmt, sink)
 	}
-	r.probed++
-	row := sphereAnswers()
-	switch r.answer {
+	switch answer {
 	case "-":
 		return nil, errors.New("no answer")
 	case "digit":
 		v, _ := strconv.ParseFloat(string(row[200].([]byte)), 64)
-		row[200] = []byte(strconv.FormatFloat(math.Nextafter(v, 0), 'g', -1, 64))
+		row[200] = []byte(strconv.FormatFloat(math.Nextafter(v, math.Inf(1)), 'g', -1, 64))
 	case "null":
 		row[200] = nil
 	case "none":
@@ -49,11 +59,10 @@ func (r *mathRouter) Forward(ctx context.Context, stmt string, sink readrouter.R
 	return sourceRows(sink, make([]string, len(row)), [][]any{row})
 }
 
-// sphereAnswers are the answers of the source the copy is checked against:
-// the only row in which none differs.
-func sphereAnswers() []any {
+// answersRow is the row of a source whose answers are these.
+func answersRow(answers []float64) []any {
 	var row []any
-	for _, d := range sqlsandbox.SphereProbeAnswers() {
+	for _, d := range answers {
 		row = append(row, []byte(strconv.FormatFloat(d, 'g', -1, 64)))
 	}
 	return row
