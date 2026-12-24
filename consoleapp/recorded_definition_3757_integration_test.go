@@ -65,6 +65,8 @@ func TestIntegrationUpdateStoresRecordedDefinition_3757(t *testing.T) {
 				// The statement is one the server runs.
 				stmt := strings.TrimSuffix(def[len(heads[s.table]):], ";\n")
 				copyName := s.table + "_restored"
+				// A foreign key's name is the schema's, so the copy's is another.
+				stmt = strings.ReplaceAll(stmt, "CONSTRAINT `", "CONSTRAINT `restored_")
 				testutil.MustExec(t, r.src, strings.Replace(stmt, "CREATE TABLE `"+s.table+"`", "CREATE TABLE `"+copyName+"`", 1))
 				testutil.MustExec(t, r.src, "DROP TABLE "+copyName)
 				r.wantSource(t)
