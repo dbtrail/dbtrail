@@ -63,6 +63,14 @@ type recordedDefinitionRow struct {
 	ReadAt     query.BinlogPos
 }
 
+// beforeFullRead reports whether the statement ran well before the table's
+// last full read: it is in that read's definition already, and its position
+// is another numbering's (see recordedDefinition's fullRead), so it neither
+// brings a definition nor stands between a statement and its read.
+func (r recordedDefinitionRow) beforeFullRead(fullRead time.Time) bool {
+	return !fullRead.IsZero() && r.DetectedAt.Before(fullRead.Add(-definitionClockSlack))
+}
+
 // recordedDef is a definition capture recorded that an update publishes:
 // Text is the schema file to store, At says where it was recorded, and From
 // is the statement's position, the file's new definition floor.
@@ -127,7 +135,7 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 		return none, fmt.Sprintf("the definition recorded at %s was read at %s:%d, which is not after the statement", at, newest.ReadAt.File, newest.ReadAt.Pos), nil
 	}
 	for _, r := range rows {
-		if !r.hasPos() || !sameBinlogSequence(r.File, stmt.File) {
+		if r.beforeFullRead(fullRead) || !r.hasPos() || !sameBinlogSequence(r.File, stmt.File) {
 			continue
 		}
 		p := query.BinlogPos{File: r.File, Pos: r.Pos}
@@ -246,8 +254,7 @@ func newestPlacedDefinition(rows []recordedDefinitionRow, w DDLWindow, fullRead 
 	var newest *recordedDefinitionRow
 	for i := range rows {
 		r := &rows[i]
-		if !fullRead.IsZero() && r.DetectedAt.Before(fullRead.Add(-definitionClockSlack)) {
-			// In the last full read's definition already; see fullRead.
+		if r.beforeFullRead(fullRead) {
 			continue
 		}
 		if w.place(r.destructiveDDL) == ddlOutside {

@@ -58,6 +58,7 @@ func TestWithoutAutoIncrement_3757(t *testing.T) {
 
 // One recorded row of the table, as loadRecordedDefinitions reads it.
 type defRow3757 struct {
+	at       time.Time // when it ran; time.Unix(1, 0) when zero
 	schema   string // "shop" when empty
 	id       int64
 	pos      int64
@@ -92,7 +93,11 @@ func mockRecorded3757(t *testing.T, captureAt int64, text string, rows ...defRow
 		if schema == "" {
 			schema = "shop"
 		}
-		r.AddRow(d.id, time.Unix(1, 0), "binlog.000007", d.pos, schema, "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def != nil, rf, rp)
+		at := d.at
+		if at.IsZero() {
+			at = time.Unix(1, 0)
+		}
+		r.AddRow(d.id, at, "binlog.000007", d.pos, schema, "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def != nil, rf, rp)
 	}
 	mock.ExpectQuery("FROM schema_changes").WillReturnRows(r)
 	if captureAt > 0 {
@@ -151,6 +156,8 @@ func TestRecordedDefinition_3757(t *testing.T) {
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}},
 		{name: "ran a little before the last full read, by the clocks", captureAt: 900, reads: true, fullRead: time.Unix(1, 0).Add(10 * time.Minute),
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
+		{name: "a row from an old numbering between the statement and its read", captureAt: 900, reads: true, fullRead: time.Unix(90000, 0),
+			rows: []defRow3757{{id: 1, pos: 310, typ: "DROP TABLE"}, {id: 2, at: time.Unix(95000, 0), pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "another schema by case", rows: []defRow3757{{schema: "Shop", id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "was recorded for Shop.items"},
 		{name: "capture has not saved the read's place", captureAt: 310, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
