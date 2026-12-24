@@ -675,6 +675,14 @@ func fetchFloor(snapshotTime time.Time, bmeta baseline.DumpMetadata, prev *table
 	switch {
 	case prev != nil:
 		since = prev.Meta.SnapshotTimestamp
+		// The definition's floor stays the BASE's (#3757): the base's footer
+		// is what holds the CREATE TABLE, and a pair moves the position
+		// below past statements whose definition is not stored yet. Said
+		// here, before the position is replaced, so every file written from
+		// this anchor carries the base's floor and not the pair's place.
+		if p := definitionFloor(bmeta); p != nil {
+			anchor.DefinitionFrom = fmt.Sprintf("%s:%d", p.File, p.Pos)
+		}
 		// Position and id come from the SAME footer: a stamp names the last
 		// id applied up to that position, and pairing it with another file's
 		// position would floor the fetch on an id that position never saw.

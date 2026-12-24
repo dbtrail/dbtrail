@@ -266,3 +266,25 @@ func TestDefinitionFloor_3757(t *testing.T) {
 		}
 	}
 }
+
+// A file written from a base and its chain carries the BASE's floor, not the
+// last pair's place: the pair is past statements whose definition the base
+// does not store yet.
+func TestDefinitionFromFor_baseWithChainKeepsBaseFloor_3757(t *testing.T) {
+	t0 := time.Unix(5000, 0)
+	pair := &tableDelta{Meta: baseline.DumpMetadata{BinlogFile: "binlog.000003", BinlogPos: 5000, SnapshotTimestamp: t0}}
+	dump := baseline.DumpMetadata{BinlogFile: "binlog.000003", BinlogPos: 900}
+	_, anchor := fetchFloor(t0, dump, pair)
+	if got := definitionFromFor(mergeInput{SourceBaseline: baselineMeta{Metadata: anchor}}); got != "binlog.000003:900" {
+		t.Fatalf("over a dump and a pair: %q, want the dump's place", got)
+	}
+	stored := dump
+	stored.DefinitionFrom = "binlog.000003:1200"
+	_, anchor = fetchFloor(t0, stored, pair)
+	if got := definitionFromFor(mergeInput{SourceBaseline: baselineMeta{Metadata: anchor}}); got != "binlog.000003:1200" {
+		t.Fatalf("over a base that stored one and a pair: %q", got)
+	}
+	if anchor.BinlogPos != 5000 {
+		t.Fatalf("the fetch no longer resumes from the pair: %d", anchor.BinlogPos)
+	}
+}
