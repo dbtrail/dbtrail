@@ -1893,7 +1893,7 @@ func ReconstructTable(
 		// A system-versioned table (MariaDB) keeps its own: its definition
 		// carries the period columns, which the check above leaves out.
 		if sv == nil {
-			def, why, err := recordedDefinition(ctx, db, schema, table, createSQL, ddlWin, definitionFloor(bmeta))
+			def, why, err := recordedDefinition(ctx, db, schema, table, createSQL, ddlWin, definitionFloor(bmeta), baseline.SourceReadOf(bmeta).At)
 			switch {
 			case err != nil:
 				slog.Warn("could not check for a definition capture recorded after a schema change; the snapshot keeps the one it has",
@@ -2677,9 +2677,9 @@ type mergeInput struct {
 	// definition CreateTableSQL is (#3757), "" when it is the source's:
 	// the file's MetaKeyDefinitionFrom then carries the source's floor.
 	DefinitionFrom string
-	Schema            string
-	Table             string
-	PKCols            []metadata.ColumnMeta
+	Schema         string
+	Table          string
+	PKCols         []metadata.ColumnMeta
 	// Added, when set, is the columns added inside the window that this merge
 	// fills in (#3520). CreateTableSQL is then the NEW statement, with them;
 	// the backup file lacks them, and a row without one gets its fill.

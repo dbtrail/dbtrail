@@ -2,9 +2,9 @@ package reconstruct
 
 import (
 	"context"
-	"errors"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +121,7 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		want      string // the text used
 		why       string // part of the reason, "" when none
 		floor     int64  // the file's definition floor, 0 for none
+		fullRead  time.Time
 		err       bool
 	}{
 		{name: "nothing recorded"},
@@ -142,6 +143,10 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		{name: "left out once, found from the floor", captureAt: 900, floor: 50,
 			rows: []defRow3757{{id: 1, pos: 80, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "before the floor", floor: 300, rows: []defRow3757{{id: 1, pos: 250, typ: "ALTER TABLE", def: ix, readPos: 320}}},
+		{name: "ran long before the last full read", fullRead: time.Unix(1, 0).Add(2 * time.Hour),
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, why: "from another numbering"},
+		{name: "ran a little before the last full read, by the clocks", captureAt: 900, fullRead: time.Unix(1, 0).Add(10 * time.Minute),
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "another schema by case", rows: []defRow3757{{schema: "Shop", id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "was recorded for Shop.items"},
 		{name: "capture has not saved the read's place", captureAt: 310, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
@@ -160,7 +165,7 @@ func TestRecordedDefinition_3757(t *testing.T) {
 			if c.floor > 0 {
 				floor = &query.BinlogPos{File: "binlog.000007", Pos: uint64(c.floor)}
 			}
-			got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), floor)
+			got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), floor, c.fullRead)
 			if got.Text != c.want || (c.why == "") != (why == "") || !strings.Contains(why, c.why) || err != nil {
 				t.Fatalf("got %q, why %q, err %v; want %q, why containing %q", got.Text, why, err, c.want, c.why)
 			}
@@ -185,16 +190,16 @@ func TestRecordedDefinition_nothingToDo_3757(t *testing.T) {
 	defer db.Close()
 	w := window3757()
 	w.Cut = nil
-	if got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, w, nil); got.Text != "" || why != "" || err != nil {
+	if got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, w, nil, time.Time{}); got.Text != "" || why != "" || err != nil {
 		t.Fatalf("no cut: %+v %q %v", got, why, err)
 	}
 	mock.ExpectQuery("FROM schema_changes").WillReturnError(&mysqldriver.MySQLError{Number: 1054})
-	if got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), nil); got.Text != "" || why != "" || err != nil {
+	if got, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), nil, time.Time{}); got.Text != "" || why != "" || err != nil {
 		t.Fatalf("no definition columns: %+v %q %v", got, why, err)
 	}
 	// A read that fails is an error, not one more reason.
 	mock.ExpectQuery("FROM schema_changes").WillReturnError(errors.New("connection reset"))
-	if _, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), nil); err == nil || why != "" {
+	if _, why, err := recordedDefinition(ctx, db, "shop", "items", base3757, window3757(), nil, time.Time{}); err == nil || why != "" {
 		t.Fatalf("a failed read: %q %v", why, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

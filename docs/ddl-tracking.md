@@ -169,7 +169,7 @@ The definition is read when capture reaches the statement, which can be well aft
 - capture has saved its position past the read, so every schema change up to there is on record;
 - its columns are the ones the update publishes, in the same order, with the same types, character sets, collations and `NULL`-ness.
 
-Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`). What still does not reach the copy before its next full read:
+Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`). A definition left out because capture had not passed its read yet is stored by a later update: each table's file records which schema change its definition is current to (`bintrail.definition_from` in its footer), apart from how far its rows are. What still does not reach the copy before its next full read:
 
 - a change of a column's character set or collation, or of the table's default character set, which changes how the column lines are written;
 - a standalone `CREATE INDEX` or `DROP INDEX`, which capture does not record as a change of the table. When a later recorded change brings a definition, it holds them;

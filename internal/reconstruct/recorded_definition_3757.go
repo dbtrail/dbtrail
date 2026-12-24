@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 
@@ -30,11 +31,13 @@ import (
 // to the read position, not only the statement's. So it is used only when it
 // cannot be wrong about anything the rows depend on, and is late at worst:
 //
-//   - The newest recorded statement of the table inside the update's window,
-//     placed by binlog position (after the snapshot's anchor, at or before
-//     the cut), is the one whose text is used. Every statement the window
-//     holds must have a position in the anchor's sequence, or the newest
-//     cannot be told.
+//   - The newest recorded statement of the table, placed by binlog position
+//     after the file's definition floor (definitionFloor) and at or before
+//     the cut, is the one whose text is used. The floor is not the file's
+//     anchor: an update that leaves a definition out for a passing reason
+//     still moves the anchor past the statement, and a later update must
+//     find it. Every statement placed there must have a position in the
+//     floor's sequence, or the newest cannot be told.
 //   - No other statement of the table is recorded after it and at or before
 //     its read position: such a statement may be in the text (a later
 //     change, or another table that took the name), and is the next update's.
@@ -46,7 +49,9 @@ import (
 //     CREATE INDEX, a change made with sql_log_bin=0) can still be in the
 //     text, and must not change the rows' shape.
 //
-// Anything else keeps the definition the table has, as before.
+// Anything else keeps the definition the table has, as before. A file that
+// stores one is written with the statement's position as its floor
+// (MetaKeyDefinitionFrom), and every file written from it carries that on.
 
 // recordedDefinitionRow is one schema_changes row of the table with what
 // capture recorded with it.
@@ -75,7 +80,13 @@ type recordedDef struct {
 // definition one update left out for a passing reason (capture not yet past
 // its read) is recorded before the next snapshot's mark, and must still be
 // found by the update after it.
-func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQL string, w DDLWindow, floor *query.BinlogPos) (recordedDef, string, error) {
+//
+// fullRead is when the table was last read from the source (zero when not
+// known). A statement that ran well before it is in that read's definition
+// already; one that still sorts past the floor comes from a numbering that
+// started over under the same file name (a new source, RESET MASTER), which
+// the DDL mark would have left out.
+func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQL string, w DDLWindow, floor *query.BinlogPos, fullRead time.Time) (recordedDef, string, error) {
 	var none recordedDef
 	if floor != nil {
 		w.Anchor = floor
@@ -100,6 +111,10 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 		// The index's collation folds case and accents: Shop.orders is not
 		// shop.orders, and SHOW CREATE TABLE names no schema to tell them by.
 		return none, fmt.Sprintf("the newest schema change in the window (%s) was recorded for %s.%s", at, newest.Schema, newest.Table), nil
+	}
+	if !fullRead.IsZero() && newest.DetectedAt.Before(fullRead.Add(-definitionClockSlack)) {
+		return none, fmt.Sprintf("the newest schema change in the window (%s %s) ran before the table was last read in full (%s), so its binlog position is from another numbering",
+			newest.Type, at, fullRead.UTC().Format(time.RFC3339)), nil
 	}
 	if !newest.Definition.Valid || newest.ReadAt.File == "" || newest.ReadAt.Pos == 0 {
 		return none, fmt.Sprintf("capture recorded no definition with the newest schema change of the table (%s %s)", newest.Type, at), nil
@@ -139,6 +154,11 @@ func recordedDefinition(ctx context.Context, db *sql.DB, schema, table, createSQ
 	}
 	return recordedDef{Text: out, At: at, From: fmt.Sprintf("%s:%d", stmt.File, stmt.Pos)}, "", nil
 }
+
+// definitionClockSlack is how far before the table's last full read a
+// statement may have run, by the source's clock against the reader's, and
+// still be taken for one after it.
+const definitionClockSlack = time.Hour
 
 // definitionFloor is the position after which a definition capture recorded
 // is not in the file's CREATE TABLE yet: its MetaKeyDefinitionFrom, which a
