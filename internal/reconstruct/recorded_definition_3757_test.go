@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ type defRow3757 struct {
 var defCols3757 = []string{"id", "detected_at", "binlog_file", "binlog_pos", "schema_name", "table_name",
 	"ddl_type", "ddl_query", "snapshot_id", "after", "before", "table_definition", "definition_read_file", "definition_read_pos"}
 
-func mockRecorded3757(t *testing.T, captureAt int64, text string, rows ...defRow3757) (*sql.DB, sqlmock.Sqlmock) {
+func mockRecorded3757(t *testing.T, captureAt, pick int64, rows ...defRow3757) (*sql.DB, sqlmock.Sqlmock) {
 	t.Helper()
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -104,8 +105,12 @@ func mockRecorded3757(t *testing.T, captureAt int64, text string, rows ...defRow
 		mock.ExpectQuery("FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_file", "binlog_position", "capture_skips"}).
 			AddRow("mysql", "binlog.000007", captureAt, nil))
 	}
-	if text != "" {
-		mock.ExpectQuery("SELECT table_definition FROM schema_changes WHERE id").WillReturnRows(sqlmock.NewRows([]string{"table_definition"}).AddRow(text))
+	// The text is the one of the row asked for by id, and of no other.
+	for _, d := range rows {
+		if text, ok := d.def.(string); ok && d.id == pick {
+			mock.ExpectQuery("SELECT table_definition FROM schema_changes WHERE id").WithArgs(pick).
+				WillReturnRows(sqlmock.NewRows([]string{"table_definition"}).AddRow(text))
+		}
 	}
 	return db, mock
 }
@@ -130,14 +135,15 @@ func TestRecordedDefinition_3757(t *testing.T) {
 		why       string // part of the reason, "" when none
 		floor     int64  // the file's definition floor, 0 for none
 		fullRead  time.Time
-		reads     bool // the definition's text is read
+		reads     bool  // the definition's text is read
+		pick      int64 // the id of the row it is read from, 1 when 0
 		err       bool
 	}{
 		{name: "nothing recorded"},
 		{name: "used", captureAt: 900, reads: true, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
-		{name: "the newest of two", captureAt: 900, reads: true,
+		{name: "the newest of two", captureAt: 900, reads: true, pick: 2,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "ALTER TABLE", def: ix2, readPos: 520}}, want: ix2 + ";\n"},
-		{name: "a statement read twice", captureAt: 900, reads: true,
+		{name: "a statement read twice", captureAt: 900, reads: true, pick: 2,
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 300, typ: "ALTER TABLE", def: ix2, readPos: 700}}, want: ix2 + ";\n"},
 		{name: "before the anchor", rows: []defRow3757{{id: 1, pos: 90, typ: "ALTER TABLE", def: ix, readPos: 95}}},
 		{name: "after the cut", rows: []defRow3757{{id: 1, pos: 1200, typ: "ALTER TABLE", def: ix, readPos: 1300}}},
@@ -156,7 +162,7 @@ func TestRecordedDefinition_3757(t *testing.T) {
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}},
 		{name: "ran a little before the last full read, by the clocks", captureAt: 900, reads: true, fullRead: time.Unix(1, 0).Add(10 * time.Minute),
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
-		{name: "a row from an old numbering between the statement and its read", captureAt: 900, reads: true, fullRead: time.Unix(90000, 0),
+		{name: "a row from an old numbering between the statement and its read", captureAt: 900, reads: true, pick: 2, fullRead: time.Unix(90000, 0),
 			rows: []defRow3757{{id: 1, pos: 310, typ: "DROP TABLE"}, {id: 2, at: time.Unix(95000, 0), pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix + ";\n"},
 		{name: "another schema by case", rows: []defRow3757{{schema: "Shop", id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
 			why: "was recorded for Shop.items"},
@@ -171,16 +177,16 @@ func TestRecordedDefinition_3757(t *testing.T) {
 			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=77", 1), readPos: 320}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			// The text read is the newest row's that holds one.
-			text := ""
+			pick, from := int64(0), ""
 			if c.reads {
+				pick = max(c.pick, 1)
 				for _, r := range c.rows {
-					if d, ok := r.def.(string); ok {
-						text = d
+					if r.id == pick {
+						from = fmt.Sprintf("binlog.000007:%d", r.pos)
 					}
 				}
 			}
-			db, mock := mockRecorded3757(t, c.captureAt, text, c.rows...)
+			db, mock := mockRecorded3757(t, c.captureAt, pick, c.rows...)
 			var floor *query.BinlogPos
 			if c.floor > 0 {
 				floor = &query.BinlogPos{File: "binlog.000007", Pos: uint64(c.floor)}
@@ -189,8 +195,8 @@ func TestRecordedDefinition_3757(t *testing.T) {
 			if got.Text != c.want || (c.why == "") != (why == "") || !strings.Contains(why, c.why) || err != nil {
 				t.Fatalf("got %q, why %q, err %v; want %q, why containing %q", got.Text, why, err, c.want, c.why)
 			}
-			if c.want != "" && got.From == "" {
-				t.Fatalf("no floor to store with %q", got.Text)
+			if c.want != "" && got.From != from {
+				t.Fatalf("the floor to store with %q is %q, want %q", got.Text, got.From, from)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)
