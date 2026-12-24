@@ -3,9 +3,15 @@
 package consoleapp
 
 import (
+	"database/sql"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
 
@@ -46,7 +52,7 @@ func TestIntegrationUpdateDropsAColumn_3749(t *testing.T) {
 				stmt := strings.TrimSuffix(def[len(statementHead3757(t, def)):], ";\n")
 				testutil.MustExec(t, r.src, strings.Replace(stmt, "CREATE TABLE `"+table+"`", "CREATE TABLE `"+table+"_restored`", 1))
 				testutil.MustExec(t, r.src, "DROP TABLE "+table+"_restored")
-				r.wantSource(t)
+				wantSource3749(t, r)
 			}
 
 			// Rows changed before the DROP and after it, in one window.
@@ -84,5 +90,66 @@ func TestIntegrationUpdateDropsAColumn_3749(t *testing.T) {
 			update("the update after")
 			check("the update after", "orders")
 		})
+	}
+}
+
+// wantSource3749 compares every table of the newest snapshot with the
+// source, whatever columns each has: their names, in order, and every row.
+// A table with a delta chain is read through it.
+func wantSource3749(t *testing.T, r *rereadRig) {
+	t.Helper()
+	ddb, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ddb.Close()
+	read := func(db *sql.DB, q string) (cols []string, out []string) {
+		t.Helper()
+		rows, err := db.Query(q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		defer rows.Close()
+		if cols, err = rows.Columns(); err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			vals, ptrs := make([]any, len(cols)), make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatal(err)
+			}
+			for i, v := range vals {
+				if b, ok := v.([]byte); ok {
+					vals[i] = string(b)
+				}
+			}
+			out = append(out, fmt.Sprint(vals...))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return cols, out
+	}
+	for _, table := range rereadRigTables {
+		p, _, _, err := reconstruct.FindBaseline(r.ctx, r.local, r.srcName, table, time.Now().UTC().Add(time.Minute))
+		if err != nil {
+			t.Fatalf("FindBaseline(%s): %v", table, err)
+		}
+		src := fmt.Sprintf("parquet_scan('%s')", p)
+		if chain, err := baseline.ListTableDelta(r.ctx, p); err == nil && chain != nil {
+			posdel, upserts := baseline.TableDeltaGlobs(p)
+			src = "(" + baseline.TableDeltaStateSQL("'"+p+"'", "'"+posdel+"'", "'"+upserts+"'", p, "") + ")"
+		}
+		gotCols, got := read(ddb, "SELECT * FROM "+src+" ORDER BY id")
+		wantCols, want := read(r.src, "SELECT * FROM "+table+" ORDER BY id")
+		if !reflect.DeepEqual(gotCols, wantCols) {
+			t.Fatalf("%s: the snapshot has the columns %v and the source %v", table, gotCols, wantCols)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: the snapshot holds %d rows and the source %d, or their values differ:\n%v\n%v", table, len(got), len(want), got, want)
+		}
 	}
 }
