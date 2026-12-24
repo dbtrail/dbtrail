@@ -177,6 +177,12 @@ type CopyOptions struct {
 	// other. The routing port sets it, for a statement sent as text whose
 	// source may be MySQL 8. Off, every spatial call is the veto list's.
 	MySQLSpatial bool
+	// MySQLDistance4326, with MySQLSpatial, writes ST_Distance as the macro
+	// that takes two points in SRID 4326 too (#3713), and takes a point
+	// written in the statement with that SRID. The routing port sets it when
+	// the source computes those distances as the copy does. Off, ST_Distance
+	// is answered in SRID 0 alone.
+	MySQLDistance4326 bool
 }
 
 // ForCopy returns the statement the copy is sent: every backtick-quoted name
@@ -211,7 +217,7 @@ func ForCopyOpts(stmt string, o CopyOptions) (text, refusal string) {
 		return stmt, vetoHintComment
 	}
 	if o.MySQLSpatial {
-		wrapped, ok := wrapSpatial(stmt)
+		wrapped, ok := wrapSpatial(stmt, o.MySQLDistance4326)
 		if !ok {
 			return stmt, vetoSpatial
 		}

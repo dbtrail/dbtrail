@@ -553,7 +553,7 @@ func (h *Handler) routeStatement(currentDB, qstr string) (*mysql.Result, error) 
 		decide: func() (readrouter.Decision, error) { return h.router.Decide(ctx, qstr) },
 		runCopy: func(reason string, unchangedWithin time.Duration) (*mysql.Result, error) {
 			o := h.copyOpts()
-			o.MySQLSpatial = h.heavy.spatial
+			o.MySQLSpatial, o.MySQLDistance4326 = h.heavy.spatial, h.heavy.distance4326
 			text, err := copyText(qstr, o)
 			if err != nil {
 				return nil, err
@@ -942,7 +942,7 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 	// asked again below, once there is a connection to it.
 	opts := h.copyOpts()
 	if mysql8, known := h.spatialSource(); ops.text && (mysql8 || !known) {
-		opts.MySQLSpatial = true
+		opts.MySQLSpatial, opts.MySQLDistance4326 = true, true
 	}
 	if v := readrouter.VetoOpts(qstr, opts); v != "" {
 		if !ops.text || readrouter.HardVetoOpts(qstr, opts) != "" {
@@ -1045,13 +1045,31 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 					return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialMath+": "+why)
 				}
 			}
+			if readrouter.MayMeet4326(text) {
+				// The text does not say the SRID of its columns. When the
+				// source is another, the copy still answers over SRID 0, as
+				// it did before it took 4326, and refuses the rest.
+				if why, answered := h.ellipsoidMathDiffers(ctx); why != "" {
+					opts.MySQLDistance4326 = false
+					if _, _, held := spatialCopyText(qstr, opts); held != "" {
+						// A point in SRID 4326 is written in it.
+						return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialEllipsoid+": "+why)
+					}
+					if !answered {
+						// The next one asks again (ellipsoidAsks), so a
+						// value in 4326 this one meets is not to keep its
+						// shape off the copy.
+						spatialFP = ""
+					}
+				}
+			}
 			if readrouter.NeedsSpatialExtension(text) {
 				if why := h.spatialUnready(); why != "" {
 					h.routeWarn("spatial", "Engine Routing: a statement with ST_Contains, ST_Within or ST_Intersects was forwarded to mysql because the copy cannot use DuckDB's spatial extension: "+why, nil)
 					return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialExtension)
 				}
 			}
-			h.heavy.spatial = true
+			h.heavy.spatial, h.heavy.distance4326 = true, opts.MySQLDistance4326
 		}
 	}
 	// And the transaction once more (#2607). The port opens its connection to
@@ -1157,9 +1175,18 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 			h.routeWarn("spatial-math-copy", spatialMathCopy, nil)
 			return ops.forwardAnew(RouteReasonVeto, "veto: "+readrouter.VetoSpatialMath+": "+shortErr(err))
 		}
-		h.rememberSpatial(spatialFP)
-		h.routeWarn("spatial-value", "Engine Routing: the copy started an expensive spatial statement and met a value it does not answer as MySQL does, so MySQL answered it; "+
-			"statements of the same shape go straight to MySQL for the rest of this connection", err, "statement", spatialFP)
+		if strings.Contains(err.Error(), sqlsandbox.SpatialRefusalEllipsoid) {
+			// The same of ST_Distance, which the copy goes on answering over
+			// SRID 0.
+			h.ellipsoidCopyMath = true
+			h.routeWarn("spatial-ellipsoid-copy", ellipsoidMathCopy, err)
+			return ops.forwardAnew(RouteReasonVeto, "veto: "+readrouter.VetoSpatialEllipsoid+": "+shortErr(err))
+		}
+		if spatialFP != "" {
+			h.rememberSpatial(spatialFP)
+			h.routeWarn("spatial-value", "Engine Routing: the copy started an expensive spatial statement and met a value it does not answer as MySQL does, so MySQL answered it; "+
+				"statements of the same shape go straight to MySQL for the rest of this connection", err, "statement", spatialFP)
+		}
 		return ops.forwardAnew(RouteReasonCopySpatialValue, readrouter.VetoSpatialValue+": "+shortErr(err))
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (err != nil && ctx.Err() != nil) {

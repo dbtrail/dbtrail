@@ -45,28 +45,31 @@ import (
 //go:embed spheremath.txt
 var sphereMathText string
 
-// spherePair is two points of SRID 0 and the distance MySQL 8.0.46 gives.
-type spherePair struct{ x1, y1, x2, y2, d float64 }
+// mathPair is two points, longitude first, and the distance MySQL gives:
+// 8.0.46's, of SRID 0, in spheremath.txt.
+type mathPair struct{ x1, y1, x2, y2, d float64 }
 
-var spherePairs = sync.OnceValue(func() []spherePair {
-	var out []spherePair
-	for line := range strings.Lines(sphereMathText) {
+var spherePairs = sync.OnceValue(func() []mathPair { return readMathPairs("spheremath.txt", sphereMathText) })
+
+func readMathPairs(name, text string) []mathPair {
+	var out []mathPair
+	for line := range strings.Lines(text) {
 		var n [5]float64
 		f := strings.Fields(line)
 		if len(f) != len(n) {
-			panic("spheremath.txt: " + line)
+			panic(name + ": " + line)
 		}
 		for i := range f {
 			v, err := strconv.ParseFloat(f[i], 64)
 			if err != nil {
-				panic("spheremath.txt: " + err.Error())
+				panic(name + ": " + err.Error())
 			}
 			n[i] = v
 		}
-		out = append(out, spherePair{n[0], n[1], n[2], n[3], n[4]})
+		out = append(out, mathPair{n[0], n[1], n[2], n[3], n[4]})
 	}
 	return out
-})
+}
 
 // exact is v as a DOUBLE literal of both engines: with an exponent, as neither
 // reads one without as a DECIMAL.
@@ -98,8 +101,9 @@ func SphereProbeAnswers() []float64 {
 // SphereProbeDiffer counts the distances that are not the ones the copy is
 // checked against, in the row MySQL answered to SphereProbeSQL. A row that is
 // not one of as many numbers is an error: no answer, and not another digit.
-func SphereProbeDiffer(row []string) (int, error) {
-	pairs := spherePairs()
+func SphereProbeDiffer(row []string) (int, error) { return probeDiffer(spherePairs(), row) }
+
+func probeDiffer(pairs []mathPair, row []string) (int, error) {
 	if len(row) != len(pairs) {
 		return 0, fmt.Errorf("it answered %d distances, where %d were asked for", len(row), len(pairs))
 	}
@@ -120,7 +124,7 @@ func SphereProbeDiffer(row []string) (int, error) {
 // when this machine does not give the distances of pairs. A pair the formula
 // itself refuses, as a library may round the root of two antipodal points above
 // 1, is one it does not give: any other error is the session's.
-func defineSphere(ctx context.Context, conn *sql.Conn, pairs []spherePair) error {
+func defineSphere(ctx context.Context, conn *sql.Conn, pairs []mathPair) error {
 	if _, err := conn.ExecContext(ctx, sphereFormula); err != nil {
 		return err
 	}
@@ -174,11 +178,7 @@ CREATE OR REPLACE TEMP MACRO _bintrail_st_sphere(x1, y1, x2, y2, r) AS (
 // names it: read as text in each place, a million distances took 47 seconds.
 // The lambda reads a too, so its parameter has a name no column has. DuckDB
 // 1.5.6 told a column named c from a parameter named c all the same.
-const sphereMacro = `CREATE OR REPLACE TEMP MACRO _bintrail_st_number(g, o) AS (
-  CAST(CAST(g[o+7:o+7] || g[o+6:o+6] || g[o+5:o+5] || g[o+4:o+4] || g[o+3:o+3] || g[o+2:o+2] || g[o+1:o+1] || g[o:o] AS BIT) AS DOUBLE)
-);
-CREATE OR REPLACE TEMP MACRO _bintrail_st_srid4326(g) AS (typeof(g) = 'BLOB' AND g[1:5] = '\xE6\x10\x00\x00\x01'::BLOB);
-CREATE OR REPLACE TEMP MACRO _bintrail_st_distance_sphere(a, b) AS (
+const sphereMacro = spatialBytesMacros + `CREATE OR REPLACE TEMP MACRO _bintrail_st_distance_sphere(a, b) AS (
   CASE WHEN a IS NULL OR b IS NULL THEN NULL
   WHEN NOT _bintrail_st_same_math() THEN error('` + SpatialRefusalMath + `')
   WHEN NOT (_bintrail_st_srid0(a) AND _bintrail_st_srid0(b) OR _bintrail_st_srid4326(a) AND _bintrail_st_srid4326(b))
@@ -194,3 +194,11 @@ CREATE OR REPLACE TEMP MACRO _bintrail_st_distance_sphere(a, b) AS (
         _bintrail_st_radians0(_bintrail_c[1]), _bintrail_st_radians0(_bintrail_c[2]), _bintrail_st_radians0(_bintrail_c[3]), _bintrail_st_radians0(_bintrail_c[4]), 6370986e0) END
   )[1] END
 );`
+
+// spatialBytesMacros read a geometry's bytes, for the two distances that take
+// SRID 4326.
+const spatialBytesMacros = `CREATE OR REPLACE TEMP MACRO _bintrail_st_number(g, o) AS (
+  CAST(CAST(g[o+7:o+7] || g[o+6:o+6] || g[o+5:o+5] || g[o+4:o+4] || g[o+3:o+3] || g[o+2:o+2] || g[o+1:o+1] || g[o:o] AS BIT) AS DOUBLE)
+);
+CREATE OR REPLACE TEMP MACRO _bintrail_st_srid4326(g) AS (typeof(g) = 'BLOB' AND g[1:5] = '\xE6\x10\x00\x00\x01'::BLOB);
+`
