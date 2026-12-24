@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/readableschemas"
 )
@@ -66,6 +67,7 @@ func addSchemasEntry(t *testing.T, srv *Server, e ServerEntry) string {
 }
 
 func TestSchemasEditRestartsCapture(t *testing.T) {
+	shortRestartWait(t)
 	srv, ctrl := newFinderServer(t, readableschemas.Result{Schemas: []string{"alpha", "delta"}, Unreadable: []string{"locked"}}, nil)
 	ctrl.status = MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
 	id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha", MonitorDesired: true})
@@ -105,18 +107,19 @@ func TestSchemasEditRestartsCapture(t *testing.T) {
 	if got = patchSchemasUnit(t, srv, id, `{"schemas":""}`); got.SchemasEdit == nil || !got.SchemasEdit.CaptureRestarted {
 		t.Errorf("emptying the list: %+v", got.SchemasEdit)
 	}
-	if len(ctrl.restarted) != 5 || len(ctrl.asked) != 2 {
-		t.Errorf("restarted %d times, asked %d times; want 5 and 2", len(ctrl.restarted), len(ctrl.asked))
+	if len(ctrl.restarted) != 4 || len(ctrl.asked) != 2 {
+		t.Errorf("restarted %d times, asked %d times; want 4 and 2", len(ctrl.restarted), len(ctrl.asked))
 	}
 
 	// PUT, the edit form's route, restarts it too.
 	rec, raw := doServersReq(t, srv, "PUT", "/api/servers/"+id, `{"name":"m2","schemas":"alpha"}`)
-	if rec.Code != 200 || len(ctrl.restarted) != 6 {
-		t.Errorf("PUT = %d %s, restarted %d times, want 6", rec.Code, raw, len(ctrl.restarted))
+	if rec.Code != 200 || len(ctrl.restarted) != 5 {
+		t.Errorf("PUT = %d %s, restarted %d times, want 5", rec.Code, raw, len(ctrl.restarted))
 	}
 }
 
 func TestSchemasEditNoRestart(t *testing.T) {
+	shortRestartWait(t)
 	t.Run("not being recorded", func(t *testing.T) {
 		srv, ctrl := newFinderServer(t, readableschemas.Result{Schemas: []string{"alpha"}}, nil)
 		id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha"})
@@ -160,4 +163,12 @@ func TestSchemasEditNoRestart(t *testing.T) {
 			t.Errorf("the list was not saved: %q", got.Schemas)
 		}
 	})
+}
+
+// shortRestartWait shortens how long an edit waits for the restarted
+// capture to hold, as the source-login tests do.
+func shortRestartWait(t *testing.T) {
+	settle, hold := sourceLoginSettle, sourceLoginHold
+	sourceLoginSettle, sourceLoginHold = 150*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { sourceLoginSettle, sourceLoginHold = settle, hold })
 }

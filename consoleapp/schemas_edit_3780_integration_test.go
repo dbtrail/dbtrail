@@ -121,12 +121,12 @@ func (f *schemasFixture) events(schema string, id int) int {
 	return n
 }
 
-// total is how many events of schema.items the index holds below the
-// sentinel ids waitStreamLive writes.
+// total is how many events of schema.items the index holds for ids below
+// 50: the sentinels waitStreamLive writes and the liveness row 50 are left out.
 func (f *schemasFixture) total(schema string) int {
 	f.t.Helper()
 	var n int
-	if err := f.idx.QueryRow("SELECT COUNT(*) FROM binlog_events WHERE CAST(schema_name AS BINARY) = CAST(? AS BINARY) AND table_name = 'items' AND CAST(pk_values AS UNSIGNED) < 900000", schema).Scan(&n); err != nil {
+	if err := f.idx.QueryRow("SELECT COUNT(*) FROM binlog_events WHERE CAST(schema_name AS BINARY) = CAST(? AS BINARY) AND table_name = 'items' AND CAST(pk_values AS UNSIGNED) < 50", schema).Scan(&n); err != nil {
 		f.t.Fatal(err)
 	}
 	return n
@@ -237,7 +237,8 @@ func runSchemasEditWhileRecording(t *testing.T, srcBase string, flavor string, m
 	if err := f.sup.RestartCapture(f.ctx, f.id); err != nil {
 		t.Fatal(err)
 	}
-	waitStreamLive(t, f.src, f.idx, alpha, "items", "id")
+	f.insert(alpha, 50)
+	f.waitOnce("alpha after a restart with the list unchanged", alpha, 50)
 	if after := f.snapshotID(); after != before {
 		t.Errorf("a restart with the list unchanged took snapshot %d after %d", after, before)
 	}
