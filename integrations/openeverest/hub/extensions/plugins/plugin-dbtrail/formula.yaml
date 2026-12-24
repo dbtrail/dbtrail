@@ -47,7 +47,7 @@ spec:
       channels:
         stable:
           ref: oci://ghcr.io/dbtrail/charts/plugin-dbtrail
-          version: "0.174.0"
+          version: "0.175.0"
 
   install:
     prerequisites:

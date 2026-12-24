@@ -53,7 +53,7 @@ It must print the chart, with `version: <X.Y.Z>` and `appVersion: <X.Y.Z>`.
 
 ## 4. Set the version in the entry
 
-The entry names `0.174.0`, the expected first release with Turn on DBTrail and
+The entry names `0.175.0`, the first release where Turn on DBTrail lets the user choose the databases and has
 DBTrail's own login, which the entry describes. If the
 published version is another one, change it in `formula.yaml`
 (`spec.artifacts.chart.channels.stable.version`) and in every `--version`
