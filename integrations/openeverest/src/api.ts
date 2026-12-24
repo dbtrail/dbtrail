@@ -732,7 +732,7 @@ export const turnOnConfirmText = (status: StatusResponse, offer: 'add' | 'start'
     );
   } else if (offered.length) {
     lines.push(
-      'DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.'
+      'DBTrail records only the databases chosen below. A database created later is not recorded.'
     );
   }
   lines.push('It then checks the database and records its changes from that moment on.');

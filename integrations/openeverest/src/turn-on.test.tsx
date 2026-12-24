@@ -473,7 +473,8 @@ describe('Turn on DBTrail: the databases it records', () => {
     const text = t.el.textContent ?? '';
     console.log(`mysql choose: ${text}`);
     expect(text).toContain('The databases DBTrail records');
-    expect(text).toContain('DBTrail records only the databases chosen below. A database created later is not recorded until it is added to this server in DBTrail.');
+    expect(text).toContain('DBTrail records only the databases chosen below. A database created later is not recorded.');
+    expect(text).not.toContain('until it is added');
     expect(text).toContain('Not offered, because DBTrail\'s list of databases cannot hold the name as it is: "a,b" (a comma), " lead" (a space at the start or the end). Rename one to record it.');
     for (const name of ['app', 'Shop', 'we`ird_%']) expect(box(t.el, name)?.checked).toBe(true);
     await toggle(t.el, 'Shop');
@@ -636,7 +637,10 @@ describe('DBTrail card: the databases a MySQL server records', () => {
   };
 
   it('a list: which ones, that the list is fixed, and no command that adds one', async () => {
-    const text = await card(with_({ schemas: ['app', 'my shop'] }));
+    // An older backend still sends the command: the card must not draw it.
+    const text = await card(
+      with_({ schemas: ['app', 'my shop'], schemas_command: "dbtrail server edit --schemas='app,my shop,<database>' db.ns" } as never),
+    );
     console.log(`card, list: ${text}`);
     expect(text).toContain(
       'DBTrail records the databases app, my shop, and no other. A database created later is not recorded. Adding a database to this list is not done from this tab yet.',
