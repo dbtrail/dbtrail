@@ -1840,6 +1840,9 @@ func ReconstructTable(
 	// then fills in.
 	createSQL := bmeta.CreateTableSQL
 	var added *addedColumnsPlan
+	// definedAt is where capture recorded the definition this run publishes
+	// in place of the backup's (#3757), "" when it publishes the backup's.
+	definedAt := ""
 	if cfg.OutputFormat == OutputFormatParquet {
 		// Types only against a schema snapshot taken after this baseline and in
 		// effect at the target (see checkBaselineSchemaCurrent).
@@ -1883,6 +1886,23 @@ func ReconstructTable(
 				return nil, explainAddedColumns(explainUnplacedColumns(err, unplaced), why)
 			}
 			createSQL, added = plan.CreateTableSQL, plan
+		}
+		// The definition capture recorded after the table's newest schema
+		// change in the window (#3757), when its columns are the ones above.
+		if sv == nil {
+			def, at, why := recordedDefinition(ctx, db, schema, table, createSQL, ddlWin)
+			switch {
+			case def != "":
+				createSQL, definedAt = def, at
+				if added != nil {
+					added.CreateTableSQL = def
+				}
+				slog.Info("the table's definition changed since the backup file was written; the snapshot stores the one capture recorded",
+					"schema", schema, "table", table, "recorded", at)
+			case why != "":
+				slog.Info("the definition capture recorded after a schema change is not used; the snapshot keeps the one it has",
+					"schema", schema, "table", table, "recorded", at, "reason", why)
+			}
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in
@@ -2261,6 +2281,8 @@ func ReconstructTable(
 			repeats:       idw.repeats,
 			ddlMark:       stampMark,
 			added:         added,
+			definition:    definitionIf(definedAt, createSQL),
+			definedAt:     definedAt,
 			stagedAdopted: res.staged,
 		}, rep)
 		if err != nil {
@@ -2286,7 +2308,8 @@ func ReconstructTable(
 	// every row without reading it, and the merge below checks each one.
 	// Nor with columns added in the window (#3520): the file carried would
 	// keep the old CREATE TABLE and lack them.
-	if added == nil && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
+	// Nor with a definition capture recorded (#3757), for the same reason.
+	if added == nil && definedAt == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
 		linked, cerr := carryForward(ctx, baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)

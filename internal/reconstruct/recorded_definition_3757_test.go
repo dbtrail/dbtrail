@@ -1,0 +1,176 @@
+package reconstruct
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"strings"
+	"testing"
+	"time"
+
+	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	mysqldriver "github.com/go-sql-driver/mysql"
+
+	"github.com/dbtrail/dbtrail/internal/query"
+)
+
+const base3757 = "CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `val` varchar(40) NOT NULL,\n  `n` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=51 DEFAULT CHARSET=utf8mb4"
+
+func withKey3757(key string) string {
+	return strings.Replace(base3757, "  PRIMARY KEY (`id`)\n", "  PRIMARY KEY (`id`),\n  "+key+"\n", 1)
+}
+
+func TestSameColumns_3757(t *testing.T) {
+	for _, c := range []struct {
+		name, def string
+		ok        bool
+	}{
+		{"an index added", withKey3757("KEY `ix_n` (`n`)"), true},
+		{"a default set", strings.Replace(base3757, "`n` int NOT NULL,", "`n` int NOT NULL DEFAULT '7',", 1), true},
+		{"a foreign key", withKey3757("CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `orders` (`id`) ON DELETE CASCADE"), true},
+		{"a column more", strings.Replace(base3757, "`n` int NOT NULL,", "`n` int NOT NULL,\n  `m` int DEFAULT NULL,", 1), false},
+		{"a type changed", strings.Replace(base3757, "`n` int NOT NULL,", "`n` bigint NOT NULL,", 1), false},
+		{"null-ness changed", strings.Replace(base3757, "`n` int NOT NULL,", "`n` int DEFAULT NULL,", 1), false},
+		{"a collation named", strings.Replace(base3757, "`val` varchar(40) NOT NULL", "`val` varchar(40) COLLATE utf8mb4_bin NOT NULL", 1), false},
+		{"columns in another order", strings.Replace(strings.Replace(base3757, "  `val` varchar(40) NOT NULL,\n", "", 1), "`n` int NOT NULL,", "`n` int NOT NULL,\n  `val` varchar(40) NOT NULL,", 1), false},
+		{"another table", strings.Replace(base3757, "`items`", "`orders`", 1), false},
+		{"the same table in other case", strings.Replace(base3757, "`items`", "`Items`", 1), true},
+		{"not a CREATE TABLE", "CREATE VIEW `items` AS SELECT 1", false},
+	} {
+		why := sameColumns(c.def, base3757, "items")
+		if (why == "") != c.ok {
+			t.Errorf("%s: %q, want ok=%v", c.name, why, c.ok)
+		}
+	}
+}
+
+func TestWithoutAutoIncrement_3757(t *testing.T) {
+	a := withoutAutoIncrement(base3757)
+	b := withoutAutoIncrement(strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=9000", 1))
+	c := withoutAutoIncrement(strings.Replace(base3757, " AUTO_INCREMENT=51", "", 1))
+	if a != b || a != c {
+		t.Fatalf("a counter alone tells the texts apart:\n%s\n%s\n%s", a, b, c)
+	}
+}
+
+// One recorded row of the table, as loadRecordedDefinitions reads it.
+type defRow3757 struct {
+	id       int64
+	pos      int64
+	typ      string
+	def      any // string or nil
+	readPos  int64
+	readFile string
+}
+
+var defCols3757 = []string{"id", "detected_at", "binlog_file", "binlog_pos", "schema_name", "table_name",
+	"ddl_type", "ddl_query", "snapshot_id", "after", "before", "table_definition", "definition_read_file", "definition_read_pos"}
+
+func mockRecorded3757(t *testing.T, captureAt int64, rows ...defRow3757) (*sql.DB, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	r := sqlmock.NewRows(defCols3757)
+	for _, d := range rows {
+		file := d.readFile
+		if file == "" && d.readPos > 0 {
+			file = "binlog.000007"
+		}
+		var rf, rp driver.Value
+		if file != "" {
+			rf, rp = file, d.readPos
+		}
+		// By time every row is outside the window: they are placed by position.
+		r.AddRow(d.id, time.Unix(1, 0), "binlog.000007", d.pos, "shop", "items", d.typ, "ALTER TABLE items ...", nil, false, true, d.def, rf, rp)
+	}
+	mock.ExpectQuery("FROM schema_changes").WillReturnRows(r)
+	if captureAt > 0 {
+		mock.ExpectQuery("FROM stream_state").WillReturnRows(sqlmock.NewRows([]string{"flavor", "binlog_file", "binlog_position", "capture_skips"}).
+			AddRow("mysql", "binlog.000007", captureAt, nil))
+	}
+	return db, mock
+}
+
+func window3757() DDLWindow {
+	return DDLWindow{
+		Since: time.Unix(1000, 0), Until: time.Unix(2000, 0),
+		Anchor: &query.BinlogPos{File: "binlog.000007", Pos: 100},
+		Cut:    &query.BinlogPos{File: "binlog.000007", Pos: 1000},
+	}
+}
+
+func TestRecordedDefinition_3757(t *testing.T) {
+	ix := withKey3757("KEY `ix_n` (`n`)")
+	ix2 := withKey3757("KEY `ix_m` (`n`,`id`)")
+	ctx := context.Background()
+	for _, c := range []struct {
+		name      string
+		captureAt int64
+		rows      []defRow3757
+		want      string // the text used
+		why       string // part of the reason, "" when none
+	}{
+		{name: "nothing recorded"},
+		{name: "used", captureAt: 900, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}}, want: ix},
+		{name: "the newest of two", captureAt: 900,
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "ALTER TABLE", def: ix2, readPos: 520}}, want: ix2},
+		{name: "a statement read twice", captureAt: 900,
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 300, typ: "ALTER TABLE", def: ix2, readPos: 700}}, want: ix2},
+		{name: "before the anchor", rows: []defRow3757{{id: 1, pos: 90, typ: "ALTER TABLE", def: ix, readPos: 95}}},
+		{name: "after the cut", rows: []defRow3757{{id: 1, pos: 1200, typ: "ALTER TABLE", def: ix, readPos: 1300}}},
+		{name: "the newest is after the cut",
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 1250}, {id: 2, pos: 1200, typ: "ALTER TABLE", def: ix2, readPos: 1250}},
+			why: "another schema change of the table (ALTER TABLE"},
+		{name: "no definition with the newest", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}, {id: 2, pos: 500, typ: "RENAME TABLE"}},
+			why: "capture recorded no definition"},
+		{name: "another table took the name before the read",
+			rows: []defRow3757{{id: 1, pos: 300, typ: "RENAME TABLE", def: ix, readPos: 700}, {id: 2, pos: 600, typ: "DROP TABLE"}},
+			why: "another schema change of the table (DROP TABLE"},
+		{name: "capture has not saved the read's place", captureAt: 310, rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320}},
+			why: "capture has not saved a position past"},
+		{name: "read in another sequence", rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: ix, readPos: 320, readFile: "mysql-bin.000001"}},
+			why: "not after the statement"},
+		{name: "a later column change in the text", captureAt: 900,
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "`n` int NOT NULL,", "`n` bigint NOT NULL,", 1), readPos: 320}},
+			why: "differs from the snapshot's"},
+		{name: "the same text but the counter", captureAt: 900,
+			rows: []defRow3757{{id: 1, pos: 300, typ: "ALTER TABLE", def: strings.Replace(base3757, "AUTO_INCREMENT=51", "AUTO_INCREMENT=77", 1), readPos: 320}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock := mockRecorded3757(t, c.captureAt, c.rows...)
+			got, _, why := recordedDefinition(ctx, db, "shop", "items", base3757, window3757())
+			if got != c.want || (c.why == "") != (why == "") || !strings.Contains(why, c.why) {
+				t.Fatalf("got %q, why %q; want %q, why containing %q", got, why, c.want, c.why)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A run with no positional window, or an index from before #3757, records
+// nothing and reads nothing it does not need.
+func TestRecordedDefinition_nothingToDo_3757(t *testing.T) {
+	ctx := context.Background()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	w := window3757()
+	w.Cut = nil
+	if got, at, why := recordedDefinition(ctx, db, "shop", "items", base3757, w); got != "" || at != "" || why != "" {
+		t.Fatalf("no cut: %q %q %q", got, at, why)
+	}
+	mock.ExpectQuery("FROM schema_changes").WillReturnError(&mysqldriver.MySQLError{Number: 1054})
+	if got, at, why := recordedDefinition(ctx, db, "shop", "items", base3757, window3757()); got != "" || at != "" || why != "" {
+		t.Fatalf("no definition columns: %q %q %q", got, at, why)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

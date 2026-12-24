@@ -1463,6 +1463,10 @@ type tableDeltaPublish struct {
 	// added is the columns added inside the window, filled in by a rewrite
 	// (#3520); nil when there are none.
 	added *addedColumnsPlan
+	// definition is the CREATE TABLE capture recorded after a schema change
+	// in the window (#3757), stored by a rewrite; "" when the table keeps its
+	// own. definedAt is where it was recorded.
+	definition, definedAt string
 	// stagedAdopted is the stage directory basePath was taken from (#3681,
 	// adoptStagedBase), "" when the base is the previous snapshot's. prev is
 	// then nil: the stage's file already holds the chain it was folded from,
@@ -1560,6 +1564,18 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 		}
 		return rewriteWithEmptyDelta(ctx, p, in, newBase,
 			"column(s) "+p.added.names()+" added since the backup file was written", reserved != "", rep)
+	}
+
+	// A definition recorded after a schema change (#3757): the same, for the
+	// one CREATE TABLE every reader of the table reads, the base's.
+	if p.definition != "" {
+		in.CreateTableSQL = p.definition
+		reserved := ""
+		if cols, err := baseline.ParseSchemaText(in.CreateTableSQL); err == nil {
+			reserved = reservedDeltaColumn(cols)
+		}
+		return rewriteWithEmptyDelta(ctx, p, in, newBase,
+			"the table's definition changed since the backup file was written (recorded "+p.definedAt+")", reserved != "", rep)
 	}
 
 	hasAnchor := p.cfg.cut != nil || (p.anchorMeta.BinlogFile != "" && p.anchorMeta.BinlogPos > 0)
