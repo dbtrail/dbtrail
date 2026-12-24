@@ -160,7 +160,7 @@ Everything else refuses as before, and the refusal adds why:
 
 On a MySQL source, an update of the copy whose window holds an `ALTER TABLE ... DROP COLUMN` no longer refuses the table either ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)). The table is written again from the previous copy without the column, and the source is not read. There is no value to work out: the rows keep what they had in every other column, a row changed before the statement loses the dropped column's value with the rest, and a row changed after it never had one.
 
-The published `CREATE TABLE` has no line for the column. When a key or a constraint named it, MySQL changed those too (the column leaves every index that had it, and an index left with no column is dropped), so the copy then stores the definition capture recorded after the statement ([see below](#the-copys-definition-after-a-schema-change)); without one, the table refuses as before. With table deltas on, the run writes a new base file and the next update starts a new chain from it.
+The published `CREATE TABLE` has no line for the column. When an index named it, MySQL changed the index too (the column leaves every index that had it, and an index left with no column is dropped), so the copy then stores the definition capture recorded after the statement ([see below](#the-copys-definition-after-a-schema-change)); without one, the table refuses as before. With table deltas on, the run writes a new base file and the next update starts a new chain from it.
 
 The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
 

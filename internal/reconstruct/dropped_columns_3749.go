@@ -272,6 +272,13 @@ func buildDroppedColumnsPlan(createSQL string, names *metadata.TableMeta, drops 
 				if strings.HasPrefix(head, "UNIQUE") {
 					return nil, name + " is part of a unique key"
 				}
+				// MySQL refuses to drop a column the partitioning uses.
+				// Should a line of it name one all the same, a recorded
+				// definition is no proof: comparing two definitions leaves
+				// the partitioning out.
+				if strings.HasPrefix(head, "/*!") || strings.HasPrefix(head, "PARTITION") {
+					return nil, name + " is named by the table's partitioning"
+				}
 				if plan.NeedsRecorded == "" {
 					plan.NeedsRecorded = fmt.Sprintf("%s is named by another line of the table's definition (%s)", name, strings.TrimSuffix(strings.TrimSpace(line), ","))
 				}
