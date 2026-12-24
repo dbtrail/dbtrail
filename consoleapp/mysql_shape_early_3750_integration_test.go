@@ -55,7 +55,7 @@ func TestIntegrationScheduleEarly_addedColumnUpdatesNow_3750(t *testing.T) {
 	if got := r.sup.Status(e.ID).Since; got != firstRead {
 		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
 	}
-	if !strings.Contains(st.LastUpdateWhy, "adds columns") {
+	if !strings.Contains(st.LastUpdateWhy, "adds or drops columns") {
 		t.Fatalf("LastUpdateWhy = %q, want the added column named as the reason", st.LastUpdateWhy)
 	}
 
@@ -86,6 +86,53 @@ func TestIntegrationScheduleEarly_addedColumnUpdatesNow_3750(t *testing.T) {
 	if st := b.ScheduleState(e.ID); st.Running || len(h.List(e.ID)) != before {
 		t.Fatalf("a tick with nothing new started a job: %+v", st)
 	}
+}
+
+// The same for a dropped column (#3749): the tick a minute after the DROP
+// starts the update that takes the column out of the copy, with no full
+// read, and the copy has the source's rows.
+func TestIntegrationScheduleEarly_droppedColumnUpdatesNow_3749(t *testing.T) {
+	r := newRereadRig(t)
+	h, err := console.OpenBaselineHistory(t.TempDir() + "/h.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.sup.history = h
+	firstRead := r.sup.Status(r.req.ServerID).Since
+	e, ok := r.reg.Get(r.req.ServerID)
+	if !ok {
+		t.Fatal("the rig's server is not in its registry")
+	}
+	e.BackupSchedule = &console.BackupSchedule{Every: "1h", At: "00:00"}
+	if err := r.reg.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	forgetMySQLShape(t)
+	b := newBackupScheduler(r.sup, r.reg, true, true)
+	b.window = nil
+	t0 := time.Now().UTC().Truncate(time.Hour)
+	b.tick(context.Background(), t0.Add(5*time.Second)) // observes the slot, and the first look records
+
+	testutil.MustExec(t, r.src, "UPDATE orders SET n = n + 100, val = 'before' WHERE id = 5")
+	testutil.MustExec(t, r.src, "ALTER TABLE orders DROP COLUMN n")
+	testutil.MustExec(t, r.src, "UPDATE orders SET val = 'after' WHERE id = 6")
+	r.captured(t)
+	r.savedPast(t)
+
+	st := scheduleSlot(t, b, e.ID, t0.Add(65*time.Second))
+	if st.LastMethod != console.BackupMethodRefresh || st.Last == nil || st.Last.State != "succeeded" || !st.Last.Published {
+		t.Fatalf("the tick after the DROP ended with %+v; want an update, published", st)
+	}
+	if got := r.sup.Status(e.ID).Since; got != firstRead {
+		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
+	}
+	if !strings.Contains(st.LastUpdateWhy, "adds or drops columns") {
+		t.Fatalf("LastUpdateWhy = %q, want the dropped column named as the reason", st.LastUpdateWhy)
+	}
+	if def := footer3757(t, r, "orders"); strings.Contains(def, "`n`") {
+		t.Fatalf("the copy's definition of orders still has n:\n%s", def)
+	}
+	wantSource3749(t, r)
 }
 
 // savedPast waits for capture to save its position at or past the newest
