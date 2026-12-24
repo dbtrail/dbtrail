@@ -117,7 +117,9 @@ func SphereProbeDiffer(row []string) (int, error) {
 }
 
 // defineSphere makes _bintrail_st_distance_sphere, which refuses every value
-// when this machine does not give the distances of pairs.
+// when this machine does not give the distances of pairs. A pair the formula
+// itself refuses, as a library may round the root of two antipodal points above
+// 1, is one it does not give: any other error is the session's.
 func defineSphere(ctx context.Context, conn *sql.Conn, pairs []spherePair) error {
 	if _, err := conn.ExecContext(ctx, sphereFormula); err != nil {
 		return err
@@ -132,9 +134,10 @@ func defineSphere(ctx context.Context, conn *sql.Conn, pairs []spherePair) error
 	var n, differ int
 	if err := conn.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (d IS DISTINCT FROM _bintrail_st_sphere(
   _bintrail_st_radians0(x1), _bintrail_st_radians0(y1), _bintrail_st_radians0(x2), _bintrail_st_radians0(y2), 6370986e0))
-FROM (VALUES `+b.String()+`) v(x1, y1, x2, y2, d)`).Scan(&n, &differ); err != nil {
+FROM (VALUES `+b.String()+`) v(x1, y1, x2, y2, d)`).Scan(&n, &differ); err != nil && !strings.Contains(err.Error(), spatialRefusalRange) {
 		return err
 	}
+	// After a refusal n is 0.
 	same := n > 0 && n == len(pairs) && differ == 0
 	_, err := conn.ExecContext(ctx, "CREATE OR REPLACE TEMP MACRO _bintrail_st_same_math() AS ("+strconv.FormatBool(same)+");\n"+sphereMacro)
 	return err

@@ -154,3 +154,20 @@ func TestRouter_distanceSphere(t *testing.T) {
 		}
 	}
 }
+
+// A question cut by the client, or by the statement's time, is not told as a
+// source that does not answer, and leaves that warning for one that does not.
+func TestSpatialMathDiffers_cancelled(t *testing.T) {
+	var logs bytes.Buffer
+	h := NewHandler(nil, slog.New(slog.NewTextHandler(&logs, nil)))
+	r := &mathRouter{spatialRouter: &spatialRouter{fakeRouter: heavyPlan(), mysql8: true}, answer: "-"}
+	h.BindRouter(r, RouterConfig{MaxCopyAge: time.Minute})
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if why := h.spatialMathDiffers(cancelled); why == "" || strings.Contains(logs.String(), "level=WARN") {
+		t.Errorf("cancelled: %q, want a reason and no warning:\n%s", why, logs.String())
+	}
+	if why := h.spatialMathDiffers(context.Background()); why == "" || r.probed != 2 || strings.Count(logs.String(), "the source did not answer the distances") != 1 {
+		t.Errorf("then no answer: %q, asked %d times, want 2 and one warning:\n%s", why, r.probed, logs.String())
+	}
+}

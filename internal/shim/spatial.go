@@ -128,7 +128,10 @@ func (h *Handler) spatialMathDiffers(ctx context.Context) string {
 		differ, err = sqlsandbox.SphereProbeDiffer(row)
 	}
 	if err != nil {
-		h.routeWarn("spatial-math", spatialMathUnread, err)
+		// A client that left, or its time over, says nothing of the source.
+		if ctx.Err() == nil {
+			h.routeWarn("spatial-math", spatialMathUnread, err)
+		}
 		return "it did not answer the distances it was asked for (" + shortErr(err) + ")"
 	}
 	why := ""
