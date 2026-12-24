@@ -103,10 +103,15 @@ func (s *Server) applySchemasEdit(base context.Context, old, saved ServerEntry) 
 			if s.monitorCtrl.Status(saved.ID).State != "stopped" {
 				out.Capture = SchemasCaptureRestarted
 			}
-		case sourceLoginErrNotReachedYet, sourceLoginErrWaitCut, sourceLoginErrStillStopping:
-			out.Capture, out.CaptureDetail = SchemasCaptureStarting, r.msg
+		// The texts of these three are a login change's ("with the login
+		// saved now", an API path to follow): said here for a list.
+		case sourceLoginErrNotReachedYet, sourceLoginErrWaitCut:
+			out.Capture, out.CaptureDetail = SchemasCaptureStarting, "it has not reached the source yet"
+		case sourceLoginErrStillStopping:
+			out.Capture, out.CaptureDetail = SchemasCaptureStarting, "the capture from before is still stopping; it starts with this list by itself once it has"
 		case sourceLoginErrLockWaiting:
-			out.Capture, out.CaptureDetail = SchemasCaptureLockWaiting, r.msg
+			out.Capture, out.CaptureDetail = SchemasCaptureLockWaiting,
+				"another DBTrail process holds this server's capture and records the list it started with; this one starts with the new list once that one lets go"
 		default:
 			out.Capture, out.CaptureDetail = SchemasCaptureFailed, r.msg
 		}

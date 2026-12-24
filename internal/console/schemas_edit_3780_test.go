@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,7 +157,7 @@ func TestSchemasEditNoRestart(t *testing.T) {
 		id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha", MonitorDesired: true})
 		got := patchSchemasUnit(t, srv, id, `{"schemas":"alpha,delta"}`)
 		e := got.SchemasEdit
-		if e == nil || e.Capture != SchemasCaptureLockWaiting || e.CaptureDetail != ErrCaptureLockWaiting.Error() || e.CheckError == "" {
+		if e == nil || e.Capture != SchemasCaptureLockWaiting || !strings.Contains(e.CaptureDetail, "another DBTrail process holds") || e.CheckError == "" {
 			t.Errorf("schemas_edit = %+v", e)
 		}
 		if got.Schemas != "alpha,delta" {
