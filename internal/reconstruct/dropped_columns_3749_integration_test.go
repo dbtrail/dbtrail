@@ -41,11 +41,12 @@ const dropFlag3749 = "ALTER TABLE orders DROP COLUMN flag"
 
 // newFold3749 is the #3520 rig with the table the other way round: the
 // backup and the schema snapshot before the window have flag.
-func newFold3749(t *testing.T, create string) *fold3520 {
+// extra names nullable int columns the backup has after status.
+func newFold3749(t *testing.T, create string, extra ...string) *fold3520 {
 	t.Helper()
 	f := newFold3520(t)
 	testutil.MustExec(t, f.db, `DELETE FROM schema_snapshots`)
-	f.snapshot(t, 1, -time.Hour, true)
+	f.snapshot(t, 1, -time.Hour, true, extra...)
 	snapDir := filepath.Join(f.root, strings.ReplaceAll(f.h0.Format(time.RFC3339), ":", "-"))
 	cols, err := baseline.ParseSchemaText(create)
 	if err != nil {
@@ -64,7 +65,10 @@ func newFold3749(t *testing.T, create string) *fold3520 {
 		t.Fatalf("baseline.NewWriter: %v", err)
 	}
 	for _, r := range [][]string{{"1", "10", "a"}, {"2", "20", "b"}, {"3", "30", "c"}, {"4", "40", "d"}} {
-		if err := w.WriteRow(r, []bool{false, false, false}); err != nil {
+		for range extra {
+			r = append(r, "9")
+		}
+		if err := w.WriteRow(r, make([]bool, len(r))); err != nil {
 			t.Fatalf("WriteRow: %v", err)
 		}
 	}
@@ -263,7 +267,12 @@ func TestFold_droppedColumnStillRefused_3749(t *testing.T) {
 			seedWindow3749(t, f)
 			testutil.MustExec(t, f.db, `UPDATE schema_changes SET table_definition = 'CREATE TABLE x', definition_read_file = 'binlog.000001', definition_read_pos = 900000
 				WHERE ddl_query = ?`, dropFlag3749)
-		}, "that this update can use: capture"},
+		}, "that this update can use: capture has not saved a position past binlog.000001:900000"},
+		{"another column changed its type and nothing recorded it", orders3749Create, func(t *testing.T, f *fold3520) {
+			seedWindow3749(t, f)
+			f.snapshot(t, 3, 20*time.Minute, false)
+			testutil.MustExec(t, f.db, `UPDATE schema_snapshots SET column_type = 'varchar(64)' WHERE snapshot_id = 3 AND column_name = 'status'`)
+		}, "without them, the table still differs from the schema snapshot"},
 		{"a unique key has it", strings.Replace(orders3749Keyed, "  KEY `ix_only`", "  UNIQUE KEY `ix_only`", 1), seedWindow3749, "flag is part of a unique key"},
 		{"the statement does more", orders3749Create, func(t *testing.T, f *fold3520) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
@@ -335,5 +344,115 @@ func TestFold_droppedColumnStillRefused_3749(t *testing.T) {
 				t.Errorf("refusal = %q, want it to name flag and say %q", msg, tc.want)
 			}
 		})
+	}
+}
+
+// The backup with a second column to drop, after status.
+const orders3749Two = "CREATE TABLE `orders` (\n" +
+	"  `id` int NOT NULL,\n" +
+	"  `flag` int NOT NULL,\n" +
+	"  `status` varchar(32) DEFAULT NULL,\n" +
+	"  `extra` int DEFAULT NULL,\n" +
+	"  PRIMARY KEY (`id`)\n" +
+	") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n"
+
+// The table already has a delta chain with rows in it when the column is
+// dropped: the rewrite starts from the base and the chain, whose files still
+// have the column.
+func TestFold_droppedColumnOverAChain_3749(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	f := newFold3749(t, orders3749Create)
+	f.event(t, 2*time.Minute, 100, 2, "1", `{"id":1,"flag":11,"status":"a1"}`)
+	f.event(t, 3*time.Minute, 200, 3, "4", "")
+	reps, failures, err := f.run(t, 5*time.Minute, true)
+	if err != nil || len(failures) > 0 || len(reps) != 1 || !reps[0].TableDelta {
+		t.Fatalf("the update before the DROP must write a delta pair: err=%v failures=%+v reps=%+v", err, failures, reps)
+	}
+	f.event(t, 8*time.Minute, 350, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
+	f.ddl(t, 10*time.Minute, 500, dropFlag3749, 2)
+	f.snapshot(t, 2, 10*time.Minute, false)
+	f.event(t, 15*time.Minute, 650, 2, "3", `{"id":3,"status":"c-after"}`)
+	reps, failures, err = f.run(t, 30*time.Minute, true)
+	if err != nil || len(failures) > 0 {
+		t.Fatalf("the update with the DROP: err=%v failures=%+v", err, failures)
+	}
+	if len(reps) != 1 || !strings.Contains(reps[0].DeltaCompacted, "flag dropped") {
+		t.Errorf("the table must be rewritten for the dropped column; report: %+v", reps)
+	}
+	got, columns, create := state3749(t, f, 30*time.Minute)
+	if want := []string{"1=a1", "2=b-before", "3=c-after"}; !equalStrings(got, want) || !equalStrings(columns, []string{"id", "status"}) {
+		t.Errorf("state = %v, columns %v", got, columns)
+	}
+	if strings.Contains(create, "flag") {
+		t.Errorf("published CREATE TABLE still has flag:\n%s", create)
+	}
+}
+
+// Two columns dropped in one window, by two statements and by one: each
+// statement's schema snapshot must show the table as that statement left it.
+func TestFold_twoDroppedColumns_3749(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	const dropExtra = "ALTER TABLE orders DROP COLUMN extra, ALGORITHM=INSTANT"
+	two := func(firstSnapshotHasExtra bool) func(t *testing.T, f *fold3520) {
+		return func(t *testing.T, f *fold3520) {
+			f.event(t, 5*time.Minute, 100, 2, "1", `{"id":1,"flag":11,"status":"a1","extra":1}`)
+			f.ddl(t, 10*time.Minute, 250, dropFlag3749, 2)
+			if firstSnapshotHasExtra {
+				f.snapshot(t, 2, 10*time.Minute, false, "extra")
+			} else {
+				f.snapshot(t, 2, 10*time.Minute, false)
+			}
+			f.event(t, 12*time.Minute, 300, 2, "2", `{"id":2,"status":"b-mid","extra":5}`)
+			f.ddl(t, 13*time.Minute, 450, dropExtra, 3)
+			f.snapshot(t, 3, 13*time.Minute, false)
+			f.event(t, 15*time.Minute, 600, 2, "3", `{"id":3,"status":"c-after"}`)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		seed func(t *testing.T, f *fold3520)
+		want string // a refusal, or "" to publish
+	}{
+		{"two statements", two(true), ""},
+		{"one statement", func(t *testing.T, f *fold3520) {
+			f.event(t, 5*time.Minute, 100, 2, "1", `{"id":1,"flag":11,"status":"a1","extra":1}`)
+			f.ddl(t, 10*time.Minute, 250, "ALTER TABLE orders DROP flag, DROP extra", 2)
+			f.snapshot(t, 2, 10*time.Minute, false)
+			f.event(t, 12*time.Minute, 300, 2, "2", `{"id":2,"status":"b-mid"}`)
+			f.event(t, 15*time.Minute, 600, 2, "3", `{"id":3,"status":"c-after"}`)
+		}, ""},
+		{"capture read the first statement after the second ran", two(false), "does not show the table as that statement left it"},
+		{"the same column dropped twice", func(t *testing.T, f *fold3520) {
+			two(true)(t, f)
+			f.ddl(t, 14*time.Minute, 550, dropExtra, 3)
+		}, "dropped more than once"},
+	} {
+		for _, deltas := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deltas=%v", tc.name, deltas), func(t *testing.T) {
+				f := newFold3749(t, orders3749Two, "extra")
+				tc.seed(t, f)
+				_, failures, err := f.run(t, 30*time.Minute, deltas)
+				if tc.want != "" {
+					msg := fmt.Sprint(err)
+					if err == nil && len(failures) == 1 {
+						msg, err = failures[0].Err.Error(), failures[0].Err
+					}
+					if !errors.Is(err, reconstruct.ErrSchemaChanged) || !strings.Contains(msg, tc.want) {
+						t.Fatalf("want a refusal saying %q, got: %s", tc.want, msg)
+					}
+					return
+				}
+				if err != nil || len(failures) > 0 {
+					t.Fatalf("update: err=%v failures=%+v", err, failures)
+				}
+				got, columns, create := state3749(t, f, 30*time.Minute)
+				if want := []string{"1=a1", "2=b-mid", "3=c-after", "4=d"}; !equalStrings(got, want) || !equalStrings(columns, []string{"id", "status"}) {
+					t.Errorf("state = %v, columns %v", got, columns)
+				}
+				if strings.Contains(create, "flag") || strings.Contains(create, "extra") {
+					t.Errorf("published CREATE TABLE:\n%s", create)
+				}
+			})
+		}
 	}
 }
