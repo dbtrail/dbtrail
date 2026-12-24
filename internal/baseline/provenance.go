@@ -38,6 +38,13 @@ const (
 	// dumps and on folds written before the key existed: readers fall back to
 	// the snapshot's own time.
 	MetaKeyCreateTableAsOf = "bintrail.create_table_as_of"
+	// MetaKeyDefinitionFrom is the binlog position ("file:pos") after which
+	// a definition capture recorded after a schema change (#3757) is not in
+	// the embedded CREATE TABLE yet: the statement whose definition a fold
+	// stored, carried forward by every fold after it. Absent on dumps, which
+	// read the definition with the rows at their own anchor, and on folds
+	// written before the key existed: readers fall back to the anchor.
+	MetaKeyDefinitionFrom = "bintrail.definition_from"
 	// MetaKeyMydumperFormat is written only by the mydumper dump path. Kept as
 	// a named constant because it is the one POSITIVE signal that dates a
 	// pre-#1545 MySQL dump, which carries no producer key at all.
@@ -170,6 +177,9 @@ func readProvenance(path string, m *DumpMetadata, lookup func(string) (string, b
 	}
 	if v, ok := lookup(MetaKeyCreateTableAsOf); ok {
 		m.CreateTableAsOf = parseFooterTime(path, MetaKeyCreateTableAsOf, v)
+	}
+	if v, ok := lookup(MetaKeyDefinitionFrom); ok {
+		m.DefinitionFrom = v
 	}
 	if v, ok := lookup(MetaKeyLastDumpAt); ok {
 		m.LastDumpAt = parseFooterTime(path, MetaKeyLastDumpAt, v)

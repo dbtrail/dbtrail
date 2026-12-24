@@ -156,6 +156,33 @@ Everything else refuses as before, and the refusal adds why:
 
 ---
 
+## The Copy's Definition After a Schema Change
+
+A copy's table carries the `CREATE TABLE` of the source, which a restore, a drill and an export write out. An update of the copy kept the one of the last full read unless a column changed, so after an `ALTER TABLE` that changes no column (an index, a default, a foreign key) a table restored from the copy came back with the definition it had at that read ([#3757](https://github.com/dbtrail/dbtrail/issues/3757)).
+
+On MySQL and MariaDB, capture now reads `SHOW CREATE TABLE` after each `ALTER TABLE` it records, and after a `RENAME TABLE` for each table it gives a recorded name to (the swap gh-ost and pt-online-schema-change end with), and stores it with the statement in `schema_changes`, with the binlog position right after the read. The next update of the copy stores the definition recorded with an `ALTER TABLE` and writes the table again from the previous copy, rows unchanged; with table deltas on, that run writes a new base file and the next update starts a new chain from it. A run that stores one says `the table's definition changed since the backup file was written` in its log. Writing the table again needs room for a second copy of it, and a download when the copy is in object storage; an update that cannot do it fails for that table, names the definition in the error, and tries again at the next update.
+
+A `RENAME TABLE` is different: an update whose window holds one is still refused for that table, because its rows changed with no row events, and the read of the table from the source that follows brings its definition with its rows. That covers a table rebuilt by gh-ost or pt-online-schema-change.
+
+The definition is read when capture reaches the statement, which can be well after it ran when capture is behind, so it can hold later changes too. An update uses it only when it cannot be wrong about the rows:
+
+- it is the one recorded with the table's newest schema change before the update's cut;
+- no other schema change of the table is recorded after that statement and before the read: the next update uses the one read after it;
+- capture has saved its position past the read, so every schema change up to there is on record;
+- its column lines say what the update publishes: the same columns in the same order, each with the same type, `NULL`-ness, and character set and collation where the line names one. The table's default character set at the end of the statement is not compared.
+
+Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`; once at info level, by the update whose window holds the statement, and at debug level after that when the reason will not go away by itself). A definition left out because capture had not passed its read yet is stored by a later update: each table's file records which schema change its definition is current to (`bintrail.definition_from` in its footer), apart from how far its rows are. What still does not reach the copy before its next full read:
+
+- a change that makes a column's line name another character set or collation: the columns then differ from the ones the update publishes;
+- a change of the table's partitions alone (`ADD PARTITION`, `DROP PARTITION`, `REORGANIZE`): it is not worth writing the whole table again after each one, so the stored partition list is the one of the last definition stored for the table, or of its last full read;
+- a statement that started more than an hour before the table's last full read and finished after it (a long `ALTER TABLE`), or one applied in that hour on a source that is a replica running hours behind: by its time it reads as older than the full read;
+- a standalone `CREATE INDEX` or `DROP INDEX`, which capture does not record as a change of the table. When a later recorded change brings a definition, it holds them;
+- a definition read with capture behind can hold an index that was created or dropped after the update's cut: such a change touches no row, and the next update stores the definition read after it;
+- a full-table `reconstruct` to a point in time, which writes the definition the snapshot it starts from has;
+- a MariaDB system-versioned table, which keeps the definition it has.
+
+---
+
 ## The schema_changes Table
 
 ```sql
