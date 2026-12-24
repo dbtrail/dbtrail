@@ -52,7 +52,7 @@ func TestIntegrationSpatialDistance4326AnswersAsMySQL(t *testing.T) {
 	}
 	for i := range 6000 {
 		x, y, u, v := 180-r.Float64()*360, 90-r.Float64()*180, 180-r.Float64()*360, 90-r.Float64()*180
-		switch i % 10 {
+		switch i % 11 {
 		case 1: // the same point
 			u, v = x, y
 		case 2: // the other end of the world
@@ -72,14 +72,18 @@ func TestIntegrationSpatialDistance4326AnswersAsMySQL(t *testing.T) {
 			u, v = math.Round((x*0.999+0.01)*1e6)/1e6, math.Round((y+0.05*r.Float64())*1e6)/1e6
 		case 9:
 			x, y, u, v = math.Round(x), math.Round(y), math.Round(u), math.Round(v)
+		case 10: // from less than a millimeter to a few meters apart
+			near := func() float64 { return math.Pow(10, -10+5*r.Float64()) * float64(1-2*r.Intn(2)) }
+			x, y = x*0.99, y*0.99
+			u, v = x+near()*float64(r.Intn(4)), y+near()*float64(r.Intn(4)) // one in four, the same meridian or parallel
 		}
 		add("world", pt(4326, x, y), pt(4326, u, v))
 		add("plane", pt(0, x, y), pt(0, u, v))
 	}
 	for _, x := range []float64{-180, 0, 180} {
-		for _, y := range []float64{-90, 0, 90} {
+		for _, y := range []float64{-90, 0, 10, 90} {
 			for _, u := range []float64{-180, 0, 180} {
-				for _, v := range []float64{-90, 0, 90} {
+				for _, v := range []float64{-90, 0, 20, 90} {
 					add("world", pt(4326, x, y), pt(4326, u, v))
 				}
 			}
@@ -104,7 +108,7 @@ func TestIntegrationSpatialDistance4326AnswersAsMySQL(t *testing.T) {
 		"etrs": {pt(4258, 1, 2), pt(4258, 3, 4)}, "wide": {pt(4326, 1, 2), pt(4326, 200, 4)}, "west": {pt(4326, -180.5, 2), pt(4326, 1, 4)},
 		"high": {pt(4326, 1, 2), pt(4326, 1, 90.5)}, "nan": {pt(4326, math.NaN(), 2), pt(4326, 1, 2)}, "nanlat": {pt(4326, 1, 2), pt(4326, 1, math.NaN())},
 		"inf": {pt(4326, 1, 2), pt(4326, 1, math.Inf(1))}, "line": {pt(4326, 1, 2), "ST_GeomFromText('LINESTRING(1 1,2 2)', 4326)"},
-		"multi": {pt(4326, 1, 2), "ST_GeomFromText('MULTIPOINT((1 1),(2 2))', 4326)"}, "nullline": {"NULL", "ST_GeomFromText('LINESTRING(1 1,2 2)', 4326)"},
+		"multi": {pt(4326, 1, 2), "ST_GeomFromText('MULTIPOINT((1 1),(2 2))', 4326)"}, "nullwide": {"NULL", pt(4326, 200, 4)}, "nullnan": {pt(4326, 1, math.NaN()), "NULL"}, "nullline": {"NULL", "ST_GeomFromText('LINESTRING(1 1,2 2)', 4326)"},
 	} {
 		add(table, p[0], p[1])
 		add(table, pt(0, 1, 2), pt(0, 3, 4)) // the plan of one row is a cheap one, and MySQL's
@@ -128,6 +132,9 @@ func TestIntegrationSpatialDistance4326AnswersAsMySQL(t *testing.T) {
 		{of("plane"), "copy", "copy"},
 		{of("world"), "copy", "value"},
 		{of("alike"), "copy", "value"},
+		// MySQL reads the NULL first: no error, whatever the other is.
+		{of("nullwide"), "copy", "value"},
+		{of("nullnan"), "copy", "value"},
 		{"SELECT side, id, st_DISTANCE ( `h` , g ) AS `g` FROM `world` WHERE id + 0 > 1", "copy", "value"},
 		{"SELECT side, id FROM world WHERE id + 0 > 5 AND ST_Distance(g, h) = 0", "copy", "value"},
 		{"SELECT side, id FROM world WHERE ST_Distance(g, h) > 20003000", "copy", "value"},
@@ -184,7 +191,7 @@ func TestIntegrationSpatialDistance4326AnswersAsMySQL(t *testing.T) {
 	if n := strings.Count(logs.String(), "the source computes ST_Distance in SRID 4326 otherwise than the copy"); n != want {
 		t.Errorf("%d warnings that the source computes it otherwise, want %d", n, want)
 	}
-	for _, never := range []string{"the source did not answer the distances", "gives ST_Distance in SRID 4326 other last digits"} {
+	for _, never := range []string{"the source did not answer the distances", "does not give MySQL's distances for ST_Distance"} {
 		if strings.Contains(logs.String(), never) {
 			t.Errorf("the log says %q", never)
 		}

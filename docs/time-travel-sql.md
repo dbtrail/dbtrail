@@ -4099,7 +4099,9 @@ opposite sides of the Earth, by up to kilometers. The images of MySQL 8.4.13 and
 once per connection, and the copy still answers `ST_Distance` over points in
 SRID 0. The copy finds the SRID of a column by reading it, so the first statement of
 each shape over a column in SRID 4326 is tried on the copy and then answered by
-MySQL, as above.
+MySQL, as above. A source that does not answer the 256 distances is asked again
+by the next statement, and after three times in a row it is taken for one that
+differs, for the rest of the connection.
 
 A statement MySQL fails with an error can get an answer from the copy, when
 another condition leaves out the row that fails: with a line in row 7,

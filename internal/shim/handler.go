@@ -251,6 +251,7 @@ type Handler struct {
 	spatialMath       spatialAsked
 	spatialCopyMath   bool
 	ellipsoidMath     spatialAsked
+	ellipsoidSilent   ellipsoidSilent
 	ellipsoidCopyMath bool
 
 	// answerNotes: this connection's client is the mysql client or MySQL

@@ -27,7 +27,7 @@ func TestRouter_distance4326(t *testing.T) {
 		copied  = "copy/expensive_plan"
 	)
 	warnings := map[string]string{
-		"unread": "level=WARN msg=\"" + ellipsoidMathUnread, "other": "level=WARN msg=\"" + ellipsoidMathOther, "own": "level=WARN msg=\"" + ellipsoidMathCopy,
+		"unread": "level=WARN msg=\"" + ellipsoidMathUnread, "other": "level=WARN msg=\"" + ellipsoidMathOther, "own": "level=WARN msg=\"" + ellipsoidMathCopy, "silent": "level=WARN msg=\"" + ellipsoidMathSilent, "sphere": "level=WARN msg=\"" + spatialMathOther,
 		"value": "level=WARN msg=\"Engine Routing: the copy started an expensive spatial statement and met a value",
 	}
 	own := errors.New("Invalid Input Error: " + sqlsandbox.SpatialRefusalEllipsoid)
@@ -41,8 +41,9 @@ func TestRouter_distance4326(t *testing.T) {
 		probed       int
 	}
 	for name, c := range map[string]struct {
-		steps []step
-		warns string // the warnings due, once each
+		steps  []step
+		warns  string // the warnings due, once each
+		sphere string // what the source answers of ST_Distance_Sphere
 	}{
 		"as the copy": {steps: []step{
 			{stmt: "SELECT id, ST_X(g) FROM t", observed: copied, macro: "_bintrail_st_x(", probed: 0},
@@ -62,15 +63,40 @@ func TestRouter_distance4326(t *testing.T) {
 			{stmt: cols, observed: "mysql/copy_spatial_value", probed: 1}, // not tried
 			{stmt: cols + " WHERE k = 1", observed: copied, macro: off, probed: 1},
 		}},
-		"no answer, then one": {warns: "unread", steps: []step{
+		"no answer twice, then one": {warns: "unread", steps: []step{
 			// The value may be one the copy answers once the source has: the
 			// shape is not kept.
 			{stmt: cols, answer: "-", copyErr: value, observed: "mysql/copy_spatial_value", macro: off, probed: 1},
 			{stmt: lit, answer: "null", observed: "mysql/veto", log: "distance 201 of its answer is", probed: 2},
-			{stmt: cols, answer: "rows", observed: copied, macro: off, probed: 3},
-			{stmt: lit, answer: "none", observed: "mysql/veto", log: "it answered 0 rows", probed: 4},
-			{stmt: cols, observed: copied, macro: on, probed: 5},
-			{stmt: lit, observed: copied, macro: on, probed: 5},
+			{stmt: cols, observed: copied, macro: on, probed: 3},
+			{stmt: lit, observed: copied, macro: on, probed: 3},
+		}},
+		"no answer at all": {warns: "unread silent value", steps: []step{
+			{stmt: cols, answer: "rows", copyErr: value, observed: "mysql/copy_spatial_value", macro: off, log: "it answered 2 rows", probed: 1},
+			{stmt: cols, answer: "none", copyErr: value, observed: "mysql/copy_spatial_value", macro: off, probed: 2},
+			{stmt: cols, answer: "-", copyErr: value, observed: "mysql/copy_spatial_value", macro: off, probed: 3},
+			// No more questions, and no more tries of that shape. One that
+			// would be answered now is not asked for either.
+			{stmt: cols, observed: "mysql/copy_spatial_value", probed: 3},
+			{stmt: cols + " WHERE k = 1", copyErr: value, observed: "mysql/copy_spatial_value", macro: off, probed: 3},
+			{stmt: cols + " WHERE k = 2", observed: "mysql/copy_spatial_value", probed: 3},
+			{stmt: lit, observed: "mysql/veto", log: "it did not answer the distances", probed: 3},
+			{stmt: lit0, observed: copied, macro: off, probed: 3},
+			{stmt: sphere, observed: copied, macro: "_bintrail_st_distance_sphere(", probed: 3},
+		}},
+		"no answer, over SRID 0 alone": {warns: "unread silent", steps: []step{
+			{stmt: cols, answer: "-", observed: copied, macro: off, probed: 1},
+			{stmt: cols, answer: "-", observed: copied, macro: off, probed: 2},
+			{stmt: cols, answer: "-", observed: copied, macro: off, probed: 3},
+			{stmt: cols, answer: "-", observed: copied, macro: off, probed: 3},
+			{stmt: cols, answer: "-", observed: copied, macro: off, probed: 3},
+		}},
+		"both otherwise": {warns: "other sphere", sphere: "digit", steps: []step{
+			{stmt: sphere, answer: "digit", observed: "mysql/veto", log: readrouter.VetoSpatialMath, probed: 0},
+			{stmt: cols, answer: "digit", observed: copied, macro: off, probed: 1},
+			{stmt: "SELECT id, ST_Distance(g, h), ST_Distance_Sphere(g, h) FROM t", answer: "digit", observed: "mysql/veto", log: readrouter.VetoSpatialMath, probed: 1},
+			{stmt: sphere, answer: "digit", observed: "mysql/veto", log: readrouter.VetoSpatialMath, probed: 1},
+			{stmt: lit, answer: "digit", observed: "mysql/veto", log: readrouter.VetoSpatialEllipsoid, probed: 1},
 		}},
 		"the copy's own machine is another": {warns: "own", steps: []step{
 			{stmt: cols, copyErr: own, observed: "mysql/veto", macro: on, log: readrouter.VetoSpatialEllipsoid, probed: 1},
@@ -83,7 +109,7 @@ func TestRouter_distance4326(t *testing.T) {
 		h := NewHandler(nil, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 		f := &spatialCopy{copyAnswer(), false}
 		h.BindFreeSQL(f)
-		r := &mathRouter{spatialRouter: &spatialRouter{fakeRouter: heavyPlan(), mysql8: true}}
+		r := &mathRouter{spatialRouter: &spatialRouter{fakeRouter: heavyPlan(), mysql8: true}, answer: c.sphere}
 		var observed []string
 		config := RouterConfig{MaxCopyAge: time.Minute,
 			Observe: func(side RouteSide, reason RouteReason) { observed = append(observed, string(side)+"/"+string(reason)) }}
@@ -110,7 +136,19 @@ func TestRouter_distance4326(t *testing.T) {
 				t.Errorf("%s: %d warnings %q, want %d", name, warned[k], k, want)
 			}
 		}
-		// Another connection to the source is asked again.
+		// Another connection to the source is asked again, as many times.
+		if name == "no answer at all" {
+			again := &mathRouter{spatialRouter: &spatialRouter{fakeRouter: heavyPlan(), mysql8: true}, answer4326: "-"}
+			h.BindRouter(again, config)
+			for range 5 {
+				if _, err := h.HandleQuery(lit); err != nil {
+					t.Error(err)
+				}
+			}
+			if again.probed4326 != ellipsoidAsks {
+				t.Errorf("another source that does not answer: asked %d times, want %d", again.probed4326, ellipsoidAsks)
+			}
+		}
 		if name == "as the copy" {
 			again := &mathRouter{spatialRouter: &spatialRouter{fakeRouter: heavyPlan(), mysql8: true}, answer4326: "digit"}
 			observed = nil
@@ -155,10 +193,12 @@ func TestEllipsoidMathDiffers_cancelled(t *testing.T) {
 	h.BindRouter(r, RouterConfig{MaxCopyAge: time.Minute})
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if why, answered := h.ellipsoidMathDiffers(cancelled); why == "" || answered || strings.Contains(logs.String(), "level=WARN") {
-		t.Errorf("cancelled: %q, answered %v, want a reason and no warning:\n%s", why, answered, logs.String())
+	for range ellipsoidAsks { // not counted as a source that does not answer
+		if why, answered := h.ellipsoidMathDiffers(cancelled); why == "" || answered || strings.Contains(logs.String(), "level=WARN") {
+			t.Errorf("cancelled: %q, answered %v, want a reason and no warning:\n%s", why, answered, logs.String())
+		}
 	}
-	if why, answered := h.ellipsoidMathDiffers(context.Background()); why == "" || answered || r.probed4326 != 2 || strings.Count(logs.String(), ellipsoidMathUnread) != 1 {
-		t.Errorf("then no answer: %q, asked %d times, want 2 and one warning:\n%s", why, r.probed4326, logs.String())
+	if why, answered := h.ellipsoidMathDiffers(context.Background()); why == "" || answered || r.probed4326 != ellipsoidAsks+1 || strings.Count(logs.String(), ellipsoidMathUnread) != 1 {
+		t.Errorf("then no answer: %q, asked %d times, want 4 and one warning:\n%s", why, r.probed4326, logs.String())
 	}
 }

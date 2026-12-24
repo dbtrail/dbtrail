@@ -38,11 +38,21 @@ func TestSpatialMacros_distance4326(t *testing.T) {
 		{srid4326("POINT(-180 10)"), srid4326("POINT(180 20)"), bits(1106504.8787380527)},
 		{srid4326("POINT(180 10)"), srid4326("POINT(-180 20)"), bits(1106504.8787380527)},
 		{srid4326("POINT(0 10)"), srid4326("POINT(0 20)"), bits(1106504.878738054)},
+		{srid4326("POINT(-180 10)"), srid4326("POINT(1 20)"), bits(16683951.637622835)},
+		{srid4326("POINT(180 10)"), srid4326("POINT(1 20)"), bits(16683951.637622833)},
+		{srid4326("POINT(-180 90)"), srid4326("POINT(180 -90)"), bits(20003917.35695591)},
+		// A centimeter or a few meters apart. MySQL's formula gives 0 when the
+		// cosine of the angle between the two rounds to 1.
+		{srid4326("POINT(10 0)"), srid4326("POINT(10.0000001 0)"), bits(0)},
+		{srid4326("POINT(180 45)"), srid4326("POINT(-179.9999999 45.0000001)"), bits(0)},
+		{srid4326("POINT(-74.08 4.6)"), srid4326("POINT(-74.08 4.6000001)"), bits(0.011058022733777761)},
+		{srid4326("POINT(-74.08 4.6)"), srid4326("POINT(-74.0799 4.6001)"), bits(15.665642739623825)},
 		{srid4326("POINT(1 -90)"), srid4326("POINT(1 90)"), bits(20003917.356955886)},
 		{srid4326("POINT(1 90)"), srid4326("POINT(1 -90)"), bits(20003917.356955886)},
 		{"NULL::BLOB", srid4326("POINT(21 11)"), "<nil>"},
 		{srid4326("POINT(21 11)"), "NULL::BLOB", "<nil>"},
 		{"NULL::BLOB", srid4326("POINT(200 11)"), "<nil>"},
+		{"from_hex('" + ellipsoidPoint(math.NaN(), 2)[2:] + "')", "NULL::BLOB", "<nil>"},
 		{"NULL::BLOB", "NULL::BLOB", "<nil>"},
 		// SRID 0, on a plane.
 		{srid0("POINT(0 0)"), srid0("POINT(3 4)"), bits(5)},
@@ -122,8 +132,8 @@ func ellipsoidConn(t *testing.T) *sql.Conn {
 	return conn
 }
 
-// On a machine that gives one pair another last digit, the macro answers
-// nothing in SRID 4326, and SRID 0 as before.
+// On a machine that gives one pair another last digit, or fails on one, the
+// macro answers nothing in SRID 4326, and SRID 0 as before.
 func TestSpatialMacros_anotherMathLibrary4326(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the distances are the ones of MySQL's Linux images")
@@ -131,16 +141,18 @@ func TestSpatialMacros_anotherMathLibrary4326(t *testing.T) {
 	ctx, conn, pairs := context.Background(), ellipsoidConn(t), ellipsoidPairs()
 	last := append([]mathPair(nil), pairs...)
 	last[len(last)-1].d = math.Nextafter(last[len(last)-1].d, 0)
+	failing := append([]mathPair{{x1: math.NaN()}}, pairs...) // an error of the engine's
 	for name, c := range map[string]struct {
 		pairs []mathPair
 		same  bool
-	}{"this one": {pairs, true}, "one digit in the last pair": {last, false}} {
+		why   string
+	}{"this one": {pairs, true, ""}, "one digit in the last pair": {last, false, ""}, "an error": {failing, false, "(Binder Error"}, "no pairs": {nil, false, "("}} {
 		if err := defineEllipsoid(ctx, conn, c.pairs); err != nil {
 			t.Fatal(err)
 		}
 		var d sql.NullFloat64
 		err := conn.QueryRowContext(ctx, "SELECT _bintrail_st_distance_4326("+srid4326("POINT(20 10)")+", "+srid4326("POINT(21 11)")+")").Scan(&d)
-		if c.same && (err != nil || d.Float64 != 155618.71651335616) || !c.same && (err == nil || !strings.Contains(err.Error(), SpatialRefusalEllipsoid)) {
+		if c.same && (err != nil || d.Float64 != 155618.71651335616) || !c.same && (err == nil || !strings.Contains(err.Error(), SpatialRefusalEllipsoid) || !strings.Contains(err.Error(), c.why)) {
 			t.Errorf("%s: %v, %v", name, d, err)
 		}
 		if err := conn.QueryRowContext(ctx, "SELECT _bintrail_st_distance_4326("+srid0("POINT(0 0)")+", "+srid0("POINT(3 4)")+")").Scan(&d); err != nil || d.Float64 != 5 {
@@ -149,10 +161,6 @@ func TestSpatialMacros_anotherMathLibrary4326(t *testing.T) {
 		if err := conn.QueryRowContext(ctx, "SELECT _bintrail_st_distance_4326(NULL::BLOB, "+srid4326("POINT(21 11)")+")").Scan(&d); err != nil || d.Valid {
 			t.Errorf("%s: of NULL, %v, %v", name, d, err)
 		}
-	}
-	// No pair to compare is an error, and not a yes.
-	if err := defineEllipsoid(ctx, conn, nil); err == nil {
-		t.Error("no pairs: no error")
 	}
 }
 

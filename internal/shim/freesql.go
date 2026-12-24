@@ -1056,8 +1056,9 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 						return ops.forward(RouteReasonVeto, "veto: "+readrouter.VetoSpatialEllipsoid+": "+why)
 					}
 					if !answered {
-						// The next one asks again, so a value in 4326 this
-						// one meets is not to keep its shape off the copy.
+						// The next one asks again (ellipsoidAsks), so a
+						// value in 4326 this one meets is not to keep its
+						// shape off the copy.
 						spatialFP = ""
 					}
 				}
@@ -1178,7 +1179,7 @@ func (h *Handler) route(ctx context.Context, qstr string, ops routeOps) (*mysql.
 			// The same of ST_Distance, which the copy goes on answering over
 			// SRID 0.
 			h.ellipsoidCopyMath = true
-			h.routeWarn("spatial-ellipsoid-copy", ellipsoidMathCopy, nil)
+			h.routeWarn("spatial-ellipsoid-copy", ellipsoidMathCopy, err)
 			return ops.forwardAnew(RouteReasonVeto, "veto: "+readrouter.VetoSpatialEllipsoid+": "+shortErr(err))
 		}
 		if spatialFP != "" {

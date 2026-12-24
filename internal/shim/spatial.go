@@ -104,10 +104,24 @@ const (
 // The same three for ST_Distance in SRID 4326. Over SRID 0 the copy goes on
 // answering it.
 const (
-	ellipsoidMathUnread = "Engine Routing: the source did not answer the distances its ST_Distance in SRID 4326 is compared by, so the copy could answer an expensive statement with it over points in SRID 0 alone; the next one asks again"
-	ellipsoidMathOther  = "Engine Routing: the source computes ST_Distance in SRID 4326 otherwise than the copy in the last digits, as MySQL 8.0 does on x86-64, so mysql answers every statement that calls it over that SRID on this connection"
-	ellipsoidMathCopy   = "Engine Routing: the math library of the machine the copy runs on gives ST_Distance in SRID 4326 other last digits than MySQL's, so mysql answers every statement that calls it over that SRID on this connection"
+	ellipsoidMathUnread = "Engine Routing: the source did not answer the distances its ST_Distance in SRID 4326 is compared by, so mysql answers a statement that calls it over that SRID; the next one asks again, up to three in a row. Until then, one over a column is tried on the copy first, which answers it when the column is in SRID 0"
+	ellipsoidMathSilent = "Engine Routing: the source did not answer the distances its ST_Distance in SRID 4326 is compared by three times in a row, so it is not asked again and mysql answers every statement that calls it over that SRID on this connection" + ellipsoidMathTried
+	ellipsoidMathOther  = "Engine Routing: the source computes ST_Distance in SRID 4326 otherwise than the copy in the last digits (MySQL 8.0 on x86-64 does, for example), so mysql answers every statement that calls it over that SRID on this connection" + ellipsoidMathTried
+	ellipsoidMathCopy   = "Engine Routing: the machine the copy runs on does not give MySQL's distances for ST_Distance in SRID 4326, so mysql answers every statement that calls it over that SRID on this connection" + ellipsoidMathTried
+	// A column's SRID is in its values and not in the statement.
+	ellipsoidMathTried = ". One over a column is tried on the copy first, which answers it when the column is in SRID 0; when it is not, statements of the same shape go straight to mysql from then on"
 )
+
+// ellipsoidAsks is how many times in a row a source is asked for those
+// distances and does not answer, before it is not asked again: until then each
+// statement asks, and one over a column in SRID 4326 runs on the copy first.
+const ellipsoidAsks = 3
+
+// ellipsoidSilent counts them, for one connection to the source.
+type ellipsoidSilent struct {
+	router Router
+	times  int
+}
 
 // spatialMathDiffers says why the copy does not answer ST_Distance_Sphere for
 // the server behind h.router, or "" when that server's math library rounds as
@@ -127,13 +141,26 @@ func (h *Handler) spatialMathDiffers(ctx context.Context) string {
 // ellipsoidMathDiffers is spatialMathDiffers for ST_Distance in SRID 4326
 // (sqlsandbox's ellipsoidmath.go, #3713), with distances of its own: the ones
 // of ST_Distance_Sphere are the same on every source that differs in this.
-// answered is false when the source is to be asked again.
+// answered is false when the source is to be asked again: a source that does
+// not answer ellipsoidAsks times in a row is taken for another.
 func (h *Handler) ellipsoidMathDiffers(ctx context.Context) (why string, answered bool) {
 	if h.ellipsoidCopyMath {
 		return "the copy's machine rounds otherwise, as it said earlier on this connection", true
 	}
-	return h.mathDiffers(ctx, &h.ellipsoidMath, mathQuestion{key: "spatial-ellipsoid", unread: ellipsoidMathUnread, other: ellipsoidMathOther,
+	why, answered = h.mathDiffers(ctx, &h.ellipsoidMath, mathQuestion{key: "spatial-ellipsoid", unread: ellipsoidMathUnread, other: ellipsoidMathOther,
 		sql: sqlsandbox.EllipsoidProbeSQL, answers: sqlsandbox.EllipsoidProbeAnswers, differ: sqlsandbox.EllipsoidProbeDiffer})
+	if answered || ctx.Err() != nil {
+		return why, answered
+	}
+	if h.ellipsoidSilent.router != h.router {
+		h.ellipsoidSilent = ellipsoidSilent{router: h.router}
+	}
+	if h.ellipsoidSilent.times++; h.ellipsoidSilent.times < ellipsoidAsks {
+		return why, false
+	}
+	h.routeWarn("spatial-ellipsoid-silent", ellipsoidMathSilent, nil, "why", why)
+	h.ellipsoidMath = spatialAsked{router: h.router, why: why}
+	return why, true
 }
 
 // mathQuestion is the distances a source's math is compared by, and what is

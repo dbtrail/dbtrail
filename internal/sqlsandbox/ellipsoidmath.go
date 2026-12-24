@@ -88,9 +88,9 @@ func EllipsoidProbeAnswers() []float64 {
 func EllipsoidProbeDiffer(row []string) (int, error) { return probeDiffer(ellipsoidPairs(), row) }
 
 // defineEllipsoid makes _bintrail_st_distance_4326, which refuses two points in
-// SRID 4326 when this machine does not give the distances of pairs. Unlike
-// the sphere's, the formula has no refusal of its own to tell from an error of
-// the session: its arc cosine is of a number held between -1 and 1.
+// SRID 4326 when this machine does not give the distances of pairs. An error of
+// the formula is such a machine too, and is told in the refusal: the session
+// goes on, and SRID 0 with it. One whose time is over fails on the next line.
 func defineEllipsoid(ctx context.Context, conn *sql.Conn, pairs []mathPair) error {
 	if _, err := conn.ExecContext(ctx, ellipsoidFormula); err != nil {
 		return err
@@ -103,12 +103,15 @@ func defineEllipsoid(ctx context.Context, conn *sql.Conn, pairs []mathPair) erro
 		fmt.Fprintf(&b, "(%s,%s,%s,%s,%s)", exact(p.x1), exact(p.y1), exact(p.x2), exact(p.y2), exact(p.d))
 	}
 	var n, differ int
+	refusal := SpatialRefusalEllipsoid
 	if err := conn.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (d IS DISTINCT FROM _bintrail_st_ellipsoid(x1, y1, x2, y2))
 FROM (VALUES `+b.String()+`) v(x1, y1, x2, y2, d)`).Scan(&n, &differ); err != nil {
-		return err
+		n = 0
+		refusal += " (" + strings.ReplaceAll(err.Error(), "'", "''") + ")"
 	}
-	same := n == len(pairs) && differ == 0
-	_, err := conn.ExecContext(ctx, "CREATE OR REPLACE TEMP MACRO _bintrail_st_same_ellipsoid() AS ("+strconv.FormatBool(same)+");\n"+ellipsoidMacro)
+	same := n > 0 && n == len(pairs) && differ == 0
+	_, err := conn.ExecContext(ctx, "CREATE OR REPLACE TEMP MACRO _bintrail_st_same_ellipsoid() AS ("+strconv.FormatBool(same)+");\n"+
+		"CREATE OR REPLACE TEMP MACRO _bintrail_st_refuse_ellipsoid() AS (error('"+refusal+"'));\n"+ellipsoidMacro)
 	return err
 }
 
@@ -160,7 +163,7 @@ CREATE OR REPLACE TEMP MACRO _bintrail_st_ellipsoid(x1, y1, x2, y2) AS (
 const ellipsoidMacro = spatialBytesMacros + `CREATE OR REPLACE TEMP MACRO _bintrail_st_point4326(g) AS (_bintrail_st_srid4326(g) AND _bintrail_st_ispoint(g));
 CREATE OR REPLACE TEMP MACRO _bintrail_st_distance_4326(a, b) AS (
   CASE WHEN _bintrail_st_point4326(a) AND _bintrail_st_point4326(b) THEN
-    CASE WHEN NOT _bintrail_st_same_ellipsoid() THEN error('` + SpatialRefusalEllipsoid + `')
+    CASE WHEN NOT _bintrail_st_same_ellipsoid() THEN _bintrail_st_refuse_ellipsoid()
     ELSE list_transform(
       [[_bintrail_st_number(a, 10), _bintrail_st_number(a, 18), _bintrail_st_number(b, 10), _bintrail_st_number(b, 18)]],
       lambda _bintrail_c: CASE
