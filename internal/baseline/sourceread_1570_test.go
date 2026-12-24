@@ -247,6 +247,7 @@ func TestFooterReaders_agreeOnEveryKey(t *testing.T) {
 		"MetaKeyDerivedFromPath":   "/b/2026-06-03T03-00-00Z/shop/t.parquet",
 		"MetaKeySnapshotTimestamp": "2026-06-10T03:00:00Z",
 		"MetaKeyCreateTableAsOf":   "2026-06-01T03:00:00Z",
+		"MetaKeyDefinitionFrom":    "binlog.000009:4321",
 		"MetaKeyMydumperFormat":    "csv",
 		"MetaKeyDeltaChainStart":   "2026-06-09T03:00:00Z",
 		"MetaKeyDeltaBaseAnchor":   "binlog.000009:3000",

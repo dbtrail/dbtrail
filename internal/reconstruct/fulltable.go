@@ -675,6 +675,14 @@ func fetchFloor(snapshotTime time.Time, bmeta baseline.DumpMetadata, prev *table
 	switch {
 	case prev != nil:
 		since = prev.Meta.SnapshotTimestamp
+		// The definition's floor stays the BASE's (#3757): the base's footer
+		// is what holds the CREATE TABLE, and a pair moves the position
+		// below past statements whose definition is not stored yet. Said
+		// here, before the position is replaced, so every file written from
+		// this anchor carries the base's floor and not the pair's place.
+		if p := definitionFloor(bmeta); p != nil {
+			anchor.DefinitionFrom = fmt.Sprintf("%s:%d", p.File, p.Pos)
+		}
 		// Position and id come from the SAME footer: a stamp names the last
 		// id applied up to that position, and pairing it with another file's
 		// position would floor the fetch on an id that position never saw.
@@ -1840,6 +1848,10 @@ func ReconstructTable(
 	// then fills in.
 	createSQL := bmeta.CreateTableSQL
 	var added *addedColumnsPlan
+	// recorded is the definition capture recorded that this run publishes in
+	// place of the backup's (#3757); its Text is "" when it publishes the
+	// backup's.
+	var recorded recordedDef
 	if cfg.OutputFormat == OutputFormatParquet {
 		// Types only against a schema snapshot taken after this baseline and in
 		// effect at the target (see checkBaselineSchemaCurrent).
@@ -1883,6 +1895,33 @@ func ReconstructTable(
 				return nil, explainAddedColumns(explainUnplacedColumns(err, unplaced), why)
 			}
 			createSQL, added = plan.CreateTableSQL, plan
+		}
+		// The definition capture recorded after the table's newest schema
+		// change in the window (#3757), when its columns are the ones above.
+		// A system-versioned table (MariaDB) keeps its own: its definition
+		// carries the period columns, which the check above leaves out.
+		if sv == nil {
+			def, why, err := recordedDefinition(ctx, db, schema, table, createSQL, ddlWin, definitionFloor(bmeta), baseline.SourceReadOf(bmeta).At)
+			switch {
+			case err != nil:
+				slog.Warn("could not check for a definition capture recorded after a schema change; the snapshot keeps the one it has",
+					"schema", schema, "table", table, "error", err)
+			case def.Text != "":
+				createSQL, recorded = def.Text, def
+				if added != nil {
+					added.CreateTableSQL = def.Text
+				}
+			case why != "":
+				// A reason that stays would be said at every update until
+				// the table's next schema change or full read: at Info by
+				// the update whose window holds the statement, then Debug.
+				level := slog.LevelDebug
+				if def.Passing || def.Fresh {
+					level = slog.LevelInfo
+				}
+				slog.Log(ctx, level, "the definition capture recorded after a schema change is not used; the snapshot keeps the one it has",
+					"schema", schema, "table", table, "reason", why)
+			}
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in
@@ -2242,6 +2281,12 @@ func ReconstructTable(
 		WarnBaselineFirstEventGap(flavor, anchorMeta, *fold.First, start, startOK, hist, schema, table)
 	}
 
+	// Said here, past every step that publishes the table as it was.
+	if recorded.Text != "" {
+		slog.Info("the table's definition changed since the backup file was written; the update writes the table again with the one capture recorded",
+			"schema", schema, "table", table, "recorded", recorded.At)
+	}
+
 	// ── 5a. Table deltas (#1638) take over publication entirely ────────────
 	// Behind every refusal above, for the reason 5b states for itself.
 	if cfg.TableDeltas && cfg.OutputFormat == OutputFormatParquet {
@@ -2261,6 +2306,7 @@ func ReconstructTable(
 			repeats:       idw.repeats,
 			ddlMark:       stampMark,
 			added:         added,
+			recorded:      recorded,
 			stagedAdopted: res.staged,
 		}, rep)
 		if err != nil {
@@ -2286,7 +2332,8 @@ func ReconstructTable(
 	// every row without reading it, and the merge below checks each one.
 	// Nor with columns added in the window (#3520): the file carried would
 	// keep the old CREATE TABLE and lack them.
-	if added == nil && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
+	// Nor with a definition capture recorded (#3757), for the same reason.
+	if added == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
 		linked, cerr := carryForward(ctx, baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
@@ -2321,6 +2368,7 @@ func ReconstructTable(
 		LocalBaselinePath: localPath,
 		CreateTableSQL:    createSQL,
 		Added:             added,
+		DefinitionFrom:    recorded.From,
 		Schema:            schema,
 		Table:             table,
 		PKCols:            pkCols,
@@ -2640,9 +2688,13 @@ func checkPostBaselineColumns(in mergeInput, changes map[string]*query.ResultRow
 type mergeInput struct {
 	LocalBaselinePath string
 	CreateTableSQL    string
-	Schema            string
-	Table             string
-	PKCols            []metadata.ColumnMeta
+	// DefinitionFrom is the position of the schema change whose recorded
+	// definition CreateTableSQL is (#3757), "" when it is the source's:
+	// the file's MetaKeyDefinitionFrom then carries the source's floor.
+	DefinitionFrom string
+	Schema         string
+	Table          string
+	PKCols         []metadata.ColumnMeta
 	// Added, when set, is the columns added inside the window that this merge
 	// fills in (#3520). CreateTableSQL is then the NEW statement, with them;
 	// the backup file lacks them, and a row without one gets its fill.
