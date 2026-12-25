@@ -287,14 +287,14 @@ type baselineState struct {
 	Published   bool         `json:"published"`
 	DiskRefused bool         `json:"disk_refused"`
 	Failure     *copyFailure `json:"failure"`
+	Progress    *struct {
+		Line string `json:"line"`
+	} `json:"progress"`
 	// LeftOutTables is decoded into empty structs: only how many there are
 	// is kept, never their names. LeftOutOmitted counts the ones DBTrail did
 	// not list.
 	LeftOutTables  []struct{} `json:"left_out_tables"`
 	LeftOutOmitted int        `json:"left_out_tables_omitted"`
-	Progress    *struct {
-		Line string `json:"line"`
-	} `json:"progress"`
 }
 
 // copyFailure is the part of DBTrail's SnapshotFailure the plugin reads: the
