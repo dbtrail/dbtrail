@@ -287,6 +287,10 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 			// the file was written under.
 			fileCols = in.Dropped.FileColumns
 		}
+		if in.Renamed != nil {
+			// Or renames (#3749): the file has the old names.
+			fileCols = in.Renamed.FileColumns
+		}
 		if err := checkSchemaMatchesBaseline(fileCols, colNames, in.Schema, in.Table); err != nil {
 			return err
 		}
@@ -343,6 +347,12 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 	}, func(rowMap map[string]any) error {
 		// A row without an added column existed at its ADD, or is the
 		// image of a change before it (#3520).
+		// A row with a renamed column under its old name is the file's, or
+		// the image of a change before the rename (#3749).
+		rowMap, err := in.Renamed.apply(rowMap)
+		if err != nil {
+			return fmt.Errorf("%s.%s: %w", in.Schema, in.Table, err)
+		}
 		return w.WriteRow(in.Added.fill(rowMap), in.Schema, in.Table)
 	})
 	if err != nil {
