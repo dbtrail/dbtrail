@@ -20050,6 +20050,45 @@ function readableSchemasLines(res) {
   return out;
 }
 
+// schemasEditSaid is what a change of a server's Schemas did to its recording
+// (schemas_edit in the answer to a save, #3780): { said, problem }, a line to
+// add to "Server updated" and one that needs somebody. Both empty when the
+// save did not change the list. The same facts as `server edit` prints
+// (schemasEditText), with this page's buttons for its commands.
+function schemasEditSaid(saved) {
+  const e = saved && saved.schemas_edit;
+  if (!e) return { said: "", problem: "" };
+  const upTo = (names) => names.slice(0, 20).map((n) => JSON.stringify(n)).join(", ") +
+    (names.length > 20 ? ", and " + (names.length - 20) + " more" : "");
+  const list = (k) => Array.isArray(e[k]) ? e[k] : [];
+  const user = saved.source_user || "DBTrail's user";
+  const restart = "press Stop and then Start on this server (Stop marks a recorded capture loss as read)";
+  // A capture that runs reads a database again only when it starts.
+  const reread = e.capture && e.capture !== "stopped" ? ", then " + restart + "." : ".";
+  let said = "";
+  const bad = [];
+  switch (e.capture || "") {
+    case "restarted": said = "Recording restarted with the new list."; break;
+    case "starting": said = "Recording is restarting with the new list: " + e.capture_detail + "."; break;
+    case "retrying": bad.push("Recording restarted with the new list and stopped: " + e.capture_detail + ". DBTrail starts it again by itself."); break;
+    case "failed": bad.push("Recording restarted with the new list and stopped: " + e.capture_detail + ". Nothing is recorded until that is fixed."); break;
+    case "lock_waiting": bad.push("The recording keeps the list from before: " + e.capture_detail + "."); break;
+    case "next_start": bad.push("The recording keeps the list from before until it is started again: " + restart + "."); break;
+    default: said = "The list applies when recording starts.";
+  }
+  const missing = list("missing"), unseen = list("not_visible"), unread = list("not_readable"), unknown = list("not_in_snapshot");
+  if (missing.length) bad.push("Not recorded: " + upTo(missing) + ". The source has no database of that name. One made later with that name is recorded from its first table.");
+  if (unseen.length) bad.push("Not recorded: " + upTo(unseen) + ". " + user + " sees no database of that name on the source. If it exists, give " + user + " SELECT on it" + reread);
+  missing.concat(unseen).forEach((n) => {
+    const as = e.spelled_as && e.spelled_as[n];
+    if (as) bad.push("The source has " + JSON.stringify(as) + ": names are compared with their case, so write it that way in Schemas.");
+  });
+  if (unread.length) bad.push("Not recorded: " + upTo(unread) + ". " + user + " cannot read it. Give " + user + " SELECT on it" + reread);
+  if (unknown.length) bad.push("Not recorded: " + upTo(unknown) + ". DBTrail could not read the definitions of its tables; DBTrail's log says why. To try again, " + restart + ".");
+  if (e.check_error) bad.push("Whether the databases added are recorded could not be checked: " + e.check_error);
+  return { said, problem: bad.join(" ") };
+}
+
 function connectNotice(res) {
   const checks = (res.doctor && res.doctor.checks) || [];
   const count = (k, one, many) => k + " " + (k === 1 ? one : many);
@@ -20300,6 +20339,9 @@ async function saveServer(form) {
     if (form.elements.forward_capture) form.elements.forward_capture.checked = false;
   }
   let saved;
+  // A change of Schemas answers once the recording restarted, which takes a
+  // few seconds.
+  if (id) formMsg("Saving…", false);
   try {
     saved = await api(id ? "/api/servers/" + encodeURIComponent(id) : "/api/servers", { method: id ? "PUT" : "POST", body });
   } catch (err) {
@@ -20311,6 +20353,9 @@ async function saveServer(form) {
     openNotice({ tone: "err", title: "Could not save", lines: [why], button: "Back to the form" });
     return;
   }
+  // Read before saveCaptureChoice, whose answer has no schemas_edit.
+  const schemasNote = schemasEditSaid(saved);
+  if (schemasNote.problem) toastError((saved.name || "This server") + ": the list of schemas was saved. " + schemasNote.problem);
   if (!removing) {
     captureNote = await saveCaptureChoice(want, hadYes, saved);
     if (captureNote.server) saved = captureNote.server;
@@ -20373,7 +20418,8 @@ async function saveServer(form) {
   if (why) noCaptureNotes[saved.id] = why;
   await refreshServersList();
   if (why && !document.getElementById("srv-status-" + saved.id)) toastError(why);
-  toast((id ? "Server updated" : "Server added") + (why ? "; it will not capture changes yet" : "") + (captureNote.said ? "." + captureNote.said : ""), captureNote.said ? 9000 : 0);
+  const more = (schemasNote.said ? " " + schemasNote.said : "") + captureNote.said;
+  toast((id ? "Server updated" : "Server added") + (why ? "; it will not capture changes yet" : "") + (more ? "." + more : ""), more ? 9000 : 0);
 }
 
 // saveCaptureChoice sends the answer about the capture account (#3054) for a

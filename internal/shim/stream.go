@@ -62,7 +62,8 @@ type streamWriter struct {
 // (fieldType→MYSQL_TYPE_VAR_STRING, formatField→Charset 33). Declaring it
 // upfront sidesteps the buffered path's per-first-row type inference, which a
 // streamer can't do without a full scan; the trade-off (numeric columns render
-// as string-typed rather than typed) is documented on the streaming path.
+// as string-typed rather than typed) is documented on the streaming path. A
+// binary column is declared after, by timeTravelFloats.declareBinary.
 func newStreamWriter(conn packetWriter, cols []string) *streamWriter {
 	fields := make([]*mysql.Field, len(cols))
 	for i, c := range cols {
@@ -215,7 +216,8 @@ func (w *streamWriter) finish() (*mysql.Result, error) {
 // the buffered buildImagesResult does — serving the marker's JSON would be
 // silently wrong data on the wire. schema/table/column identify the offending
 // cell in the error. A FLOAT or DOUBLE cell is printed as MySQL prints it
-// (floats, #2851; nil prints none).
+// (floats, #2851; nil prints none), and one of a binary column as its bytes
+// (#3740).
 func (h *Handler) projectCell(floats *timeTravelFloats, schema, table, column string, raw any) (any, error) {
 	if err := cellMarkerError(schema, table, column, raw); err != nil {
 		return nil, err

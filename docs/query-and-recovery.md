@@ -466,8 +466,10 @@ Keep `-s` when the folder holds two databases with a table of the same name (`sh
 **To restore over the original**, which replaces the live table with the past: without `-B`, myloader loads each table into the database its file name gives, and `-o` drops a table that is already there first.
 
 ```sh
-myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -o
+myloader -h your-host -u your-user -p your-password -d pitr-output -s shop -o --max-threads-for-schema-creation 1
 ```
+
+Keep `--max-threads-for-schema-creation 1` with `-o` when tables of the folder are joined by a foreign key. myloader drops and creates tables from four threads by default, and MySQL can stop the `DROP TABLE` of two such tables running at once with error 1213, "Deadlock found when trying to get lock". myloader 1.0.3 tries the statement again and most runs then finish, but when the second try is stopped too it prints `Drop table ... failed: retry 1 of 10` and waits without end, with some of the tables replaced and others still as they were ([#3765](https://github.com/dbtrail/dbtrail/issues/3765)). With one thread the drops run one after another, and the error did not come up in thousands of repeated loads on MySQL 8.0, 8.4 and 9.7; the rows are still loaded from `--threads` threads. If a run does stay there, stop it (it does not exit on `SIGTERM`; use `kill -9`), remove the `resume` file it left in the folder, without which the next run stops at "Resume file found but --resume has not been provided", and run the command above again: `-o` drops what the first run created.
 
 With the `mysql` client, give the original database (`mysql ... shop < pitr-output/shop.orders.00000.sql`) once its table is dropped or emptied. Look at the rows in a scratch database first: the past may hold data you no longer want.
 

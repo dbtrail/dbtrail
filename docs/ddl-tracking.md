@@ -20,9 +20,19 @@ DDL tracking solves three problems:
 
 ## Stream Mode: Auto-Snapshot
 
-In stream mode (`bintrail stream`), a DDL means the source schema just changed. Since we're connected to the live server, `information_schema` already reflects the new schema — the perfect moment to take a snapshot.
+In stream mode (`bintrail stream`), a DDL means the source schema just changed. Since we're connected to the live server, `information_schema` has the new schema as soon as the statement commits.
 
 When a DDL is detected, DBTrail automatically takes a new snapshot from the live server, swaps the parser over to the fresh schema, and records the DDL in the `schema_changes` table with the new `snapshot_id`. No manual intervention is needed.
+
+### The statement commits first
+
+MySQL sends a statement to its replicas once it is in the binary log, and commits it in its data dictionary after that. In between, `information_schema` still answers with the schema from before the statement. The gap is very short on an idle server, longer on a busy one, and with semi-synchronous replication it lasts until a replica answers (`rpl_semi_sync_source_timeout`, 10 seconds by default, if none does).
+
+So before it takes the snapshot, DBTrail runs `SHOW CREATE TABLE` on the table the statement names (for a `RENAME TABLE`, on its new name). The server answers it only once the statement has committed ([#3732](https://github.com/dbtrail/dbtrail/issues/3732)).
+
+- If another DDL statement on the same table is running by then and holds its lock, capture waits for that one too. No change is lost, and capture falls behind until it ends. The log says `capture is waiting for a DDL statement to finish on the source` every 10 seconds.
+- `DROP TABLE` is not waited for: no rows follow for a table that is gone.
+- If the server refuses `SHOW CREATE TABLE` (a missing privilege), the log says so and the snapshot is taken without the wait.
 
 ### Error handling
 
@@ -130,7 +140,7 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 An online schema change tool (`pt-online-schema-change`, `gh-ost`) ends with a `RENAME TABLE`, which still refuses. A full-table `reconstruct` to a dump refuses as before.
 
-**The update comes right away** ([#3750](https://github.com/dbtrail/dbtrail/issues/3750)). A scheduled MySQL server does not wait for its next slot: once a minute the schedule looks at the statements capture recorded since its last look. For an `ALTER TABLE` that only adds columns, it starts an update as soon as a row change after the statement is indexed and capture has saved its position up to it, which is what the update needs to fill the column in. Only an update, never a full read, and only when no other snapshot job is running for the server; a busy server is looked at again the next minute. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot. Any other `ALTER TABLE` does not start one, because the update would refuse the table and read it again from the source; it waits for the slot as before. On a source with no writes after the `ALTER TABLE`, nothing starts until one comes. A MariaDB server is not looked at.
+**The update comes right away** ([#3750](https://github.com/dbtrail/dbtrail/issues/3750)). A scheduled MySQL server does not wait for its next slot: once a minute the schedule looks at the statements capture recorded since its last look. For an `ALTER TABLE` that only adds columns, or only drops them ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)), it starts an update as soon as a row change after the statement is indexed and capture has saved its position up to it, which is what the update needs to fill the column in or take it out. Only an update, never a full read, and only when no other snapshot job is running for the server; a busy server is looked at again the next minute. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot. Any other `ALTER TABLE` does not start one, because the update would refuse the table and read it again from the source; it waits for the slot as before. On a source with no writes after the `ALTER TABLE`, nothing starts until one comes. A MariaDB server is not looked at.
 
 ### On a PostgreSQL source
 
@@ -171,7 +181,7 @@ The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of
 - a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;
 - a MariaDB source, and a system-versioned table.
 
-This update comes at the server's next scheduled slot, not right away as for an added column. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
+On a scheduled server this update comes right away, by the rule in [The update comes right away](#updating-a-copy-past-an-added-column) above: within about a minute of a row change indexed after the statement, unless another snapshot job is running for the server. The update itself never reads the source; when it fails, the table waits for its slot, as described there. When an index named the column and capture has not yet saved its position past its read of the table's definition, that update fails without publishing anything, and the slot's update takes the column out, or reads the table again if it still cannot. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
 
 ---
 

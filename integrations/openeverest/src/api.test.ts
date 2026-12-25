@@ -8,6 +8,7 @@ import {
   otherClusterText,
   otherFamilyText,
   stateWords,
+  textBlocks,
   unsupportedText,
 } from './api';
 
@@ -174,5 +175,36 @@ describe('notRecordedText behind a pooler, other databases', () => {
     expect(t).toContain('could not read whether this address is a pgBouncer pooler');
     expect(t).toContain(`(on the Percona operator, ${primary})`);
     expect(t).not.toContain('Add it with');
+  });
+});
+
+describe('textBlocks (#3774)', () => {
+  it('a text with no command is one block, as written', () => {
+    expect(textBlocks('one line.\nanother, with  two spaces inside.')).toEqual([
+      { kind: 'text', text: 'one line.\nanother, with  two spaces inside.' },
+    ]);
+    expect(textBlocks('')).toEqual([]);
+  });
+
+  it('a command on a line of its own, two spaces in, is code without the spaces', () => {
+    expect(
+      textBlocks("Point the server at the primary with this in the DBTrail pod:\n\n  dbtrail server edit --host='a b' db.ns\n\n The rest."),
+    ).toEqual([
+      { kind: 'text', text: 'Point the server at the primary with this in the DBTrail pod:' },
+      { kind: 'code', text: "dbtrail server edit --host='a b' db.ns" },
+      { kind: 'text', text: 'The rest.' },
+    ]);
+  });
+
+  it("a fix of DBTrail's checks: its statements are one block, the prose around them is kept", () => {
+    expect(textBlocks('Run on the source:\n\n  GRANT A ON *.* TO u;\n  FLUSH PRIVILEGES;\n\nA lets it read.\n\nB too.')).toEqual([
+      { kind: 'text', text: 'Run on the source:' },
+      { kind: 'code', text: 'GRANT A ON *.* TO u;\nFLUSH PRIVILEGES;' },
+      { kind: 'text', text: 'A lets it read.\n\nB too.' },
+    ]);
+  });
+
+  it('a paragraph with one line that is not indented is text', () => {
+    expect(textBlocks('Do this:\n  step one\nthen that')).toEqual([{ kind: 'text', text: 'Do this:\n  step one\nthen that' }]);
   });
 });

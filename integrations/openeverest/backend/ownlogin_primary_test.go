@@ -72,7 +72,7 @@ func TestOwnLoginPostgresHost(t *testing.T) {
 		{name: "DBTrail saved with the published address", provider: ownPercona, published: "db-pgbouncer.ns.svc", saved: "db-pgbouncer.ns.svc",
 			components: ownPGProxy("pgbouncer", 1), code: http.StatusConflict,
 			says: "the DBTrail server db.ns records this database from db-pgbouncer.ns.svc, the address OpenEverest publishes, and not from its primary, db-primary.ns.svc, " +
-				"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with dbtrail server edit --host=db-primary.ns.svc db.ns in the DBTrail pod, then press the button again. " +
+				"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with this in the DBTrail pod, then press the button again:\n\n  dbtrail server edit --host=db-primary.ns.svc db.ns\n\n" +
 				"If DBTrail's PostgreSQL port forwards this server's queries with the account DBTrail captures with, the edit turns that off"},
 		// #3761 hit before an upgrade: the role the old click left behind,
 		// with this plugin's mark, is replaced on the primary.
@@ -91,12 +91,12 @@ func TestOwnLoginPostgresHost(t *testing.T) {
 
 			code, p, body := h.ownPlan(t)
 			if tc.code != http.StatusOK {
-				if code != tc.code || !strings.Contains(body, tc.says) {
+				if code != tc.code || !strings.Contains(errorOf(t, body), tc.says) {
 					t.Fatalf("plan: %d %s", code, body)
 				}
 				// The click is refused the same way, before its hash is
 				// even compared.
-				if code, _, body := h.ownApply(t, `{"plan":"any"}`); code != tc.code || !strings.Contains(body, tc.says) {
+				if code, _, body := h.ownApply(t, `{"plan":"any"}`); code != tc.code || !strings.Contains(errorOf(t, body), tc.says) {
 					t.Errorf("click: %d %s", code, body)
 				}
 				seen := fa.seen()

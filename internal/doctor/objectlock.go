@@ -126,7 +126,7 @@ func objectLockVerdict(bucket string, st objectLockState, retain time.Duration) 
 		return CheckResult{
 			Name:   ObjectLockCheckName,
 			Status: StatusWarn,
-			Detail: fmt.Sprintf("bucket %q has Object Lock enabled but NO default retention rule — bintrail uploads set no per-object retention, so new archives are written unlocked", bucket),
+			Detail: fmt.Sprintf("bucket %q has Object Lock enabled but NO default retention rule — DBTrail uploads set no per-object retention, so new archives are written unlocked", bucket),
 			Remediation: "Set a default retention rule so every uploaded archive is locked automatically:\n" +
 				"  aws s3api put-object-lock-configuration --bucket " + bucket + " \\\n" +
 				"    --object-lock-configuration 'ObjectLockEnabled=Enabled,Rule={DefaultRetention={Mode=COMPLIANCE,Days=<retention>}}'\n" +

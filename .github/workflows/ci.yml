@@ -466,7 +466,7 @@ jobs:
   # why only packages with integration-tagged tests, is in
   # scripts/mysql-integration-shard.sh: the last shard takes every package the
   # others do not name, so a new package can never go unrun. Two packages run
-  # in more than one shard each, split by test name (consoleapp in four,
+  # in more than one shard each, split by test name (consoleapp in five,
   # internal/console in two); the `integration` job checks that each one's
   # parts add up to the package. Five shards since 2026-11-29: with
   # three, shards 1 and 3 took 24 to 27 minutes and set the length of the run.
@@ -833,7 +833,7 @@ jobs:
         run: bash scripts/mysql-integration-shard.sh collect /tmp/mysql-it-shards "${{ matrix.mysql }}" /tmp/mysql-it.out
 
       # Two packages run in more than one shard, split by test name
-      # (consoleapp in four, internal/console in two): some shards each run
+      # (consoleapp in five, internal/console in two): some shards each run
       # the tests one pattern matches, another the rest. Over all the logs
       # together, every test each binary lists must have run exactly once,
       # inside a run of its own package, so a change to a split can neither
@@ -1115,6 +1115,11 @@ jobs:
             TestIntegrationLatestPerKeyBinlogOrder2156_mariadb \
             TestIntegrationRemainingSites2156_mariadb \
             TestIntegrationCascadeBinlogOrder2156_mariadb \
+            TestEnsureResolverWidenedListMariaDB_3780 \
+            TestEnsureResolverAddedSchemaKeepsOldTablesMariaDB_3780 \
+            TestIntegrationSchemasEditRecordsMariaDB \
+            TestIntegrationSchemasEditWhileStoppedMariaDB \
+            TestIntegrationSchemasEditAfterAlterWhileStoppedMariaDB \
             TestIntegrationVerifyLiveSourceUnderWrites2150_mariadb; do
             grep -q -- "--- PASS: $name " /tmp/mariadb-it.out \
               || { echo "FATAL: $name did not run and pass in the MariaDB-source job (false-green tripwire)" >&2; exit 1; }

@@ -287,6 +287,7 @@ func TestTailPreviousCopy(t *testing.T) {
 			"text columns compared by bytes": func(t *views.BaselineTable) { t.BinaryText = []string{"status"} },
 			"what a star returns":            func(t *views.BaselineTable) { t.StarDiffers = "a generated column" },
 			"unsigned":                       func(t *views.BaselineTable) { t.Unsigned = []string{"id"} },
+			"binary columns":                 func(t *views.BaselineTable) { t.Binary = []string{"id"} },
 			"definition read":                func(t *views.BaselineTable) { t.SchemaKnown = !t.SchemaKnown },
 		} {
 			edited := in("orders", second)
