@@ -128,7 +128,6 @@ func TestInClusterServiceHostTakesEvilComSvc(t *testing.T) {
 	}
 }
 
-
 // The full read and the routes near PUT /api/servers/{id}/route stay closed
 // to the registration token, with the 403 that lists what it may call: the
 // route list keeps them off, as it keeps PUT /api/servers/{id} off, and the
@@ -548,21 +547,21 @@ func TestRegistrationForwardingOff(t *testing.T) {
 // one breaks every caller that reads it.
 func TestRegistrationCodesAreTheirWords(t *testing.T) {
 	for got, want := range map[string]string{
-		codeBootServer:                    "boot_server",
-		codeUnknownServer:                 "unknown_server",
-		codeNoSource:                      "no_source",
-		codeSourceUnreadable:              "source_unreadable",
-		codeRegistryReadOnly:              "registry_read_only",
-		codeSaveFailed:                    "save_failed",
-		codeBodyTooLarge:                  "body_too_large",
-		codeBodyUnreadable:                "body_unreadable",
-		codeInvalidBody:                   "invalid_body",
-		codeForwardingLoginFailed:         "forwarding_login_failed",
-		codeInvalidForwardingUser:         "invalid_forwarding_user",
-		codeServerChanged:                 "server_changed",
-		reasonRegistrationTokenRoute:      "registration_token_route",
-		reasonRegistrationSourceRefused:   "registration_source_refused",
-		reasonRegistrationFields:          "registration_fields",
+		codeBootServer:                  "boot_server",
+		codeUnknownServer:               "unknown_server",
+		codeNoSource:                    "no_source",
+		codeSourceUnreadable:            "source_unreadable",
+		codeRegistryReadOnly:            "registry_read_only",
+		codeSaveFailed:                  "save_failed",
+		codeBodyTooLarge:                "body_too_large",
+		codeBodyUnreadable:              "body_unreadable",
+		codeInvalidBody:                 "invalid_body",
+		codeForwardingLoginFailed:       "forwarding_login_failed",
+		codeInvalidForwardingUser:       "invalid_forwarding_user",
+		codeServerChanged:               "server_changed",
+		reasonRegistrationTokenRoute:    "registration_token_route",
+		reasonRegistrationSourceRefused: "registration_source_refused",
+		reasonRegistrationFields:        "registration_fields",
 	} {
 		if got != want {
 			t.Errorf("code %q, want %q", got, want)
@@ -595,5 +594,33 @@ func TestRegistrationTokenSaveFailedIsFixed(t *testing.T) {
 	rec = regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", monTestAccess, `{"capture_account":true}`)
 	if msg, code := errorOf(t, rec.Body); rec.Code != http.StatusInternalServerError || code != codeSaveFailed || msg == registrationSaveFailedMessage {
 		t.Errorf("access token = %d %s, want 500 with the real error", rec.Code, rec.Body)
+	}
+}
+
+// A source edited to an outside name after the first check and before the
+// save is refused by the check under the registry's lock: 403, one audit
+// event, nothing saved.
+func TestRegistrationTokenRouteSourceEditedBeforeTheSave(t *testing.T) {
+	sink := installFakeSink(t)
+	srv, _ := newRegistrationRouteServer(t)
+	e := addRouteServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	registrationCaptureBeforeSave = func(id string) {
+		if err := srv.cm.reg.UpdateWith(id, func(cur ServerEntry) (ServerEntry, bool) {
+			cur.SourceDSN = regPGOutside
+			return cur, true
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { registrationCaptureBeforeSave = nil })
+	rec := regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", regTestToken, `{"capture_account":true}`)
+	if msg, code := errorOf(t, rec.Body); rec.Code != http.StatusForbidden || code != reasonRegistrationSourceRefused || msg != errNotInCluster.Error() {
+		t.Fatalf("= %d %s, want 403 %q", rec.Code, rec.Body, reasonRegistrationSourceRefused)
+	}
+	if got, _ := srv.cm.reg.Get(e.ID); got.ForwardWithCaptureAccount {
+		t.Error("the answer was saved for a source edited to an outside name")
+	}
+	if evs := sink.all(); len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Detail["reason"] != reasonRegistrationSourceRefused {
+		t.Errorf("audit events %+v, want one authz.denied", evs)
 	}
 }

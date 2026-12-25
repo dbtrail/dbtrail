@@ -267,6 +267,12 @@ func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id s
 	return saved, warning, true
 }
 
+// registrationCaptureBeforeSave, when set, runs in registrationCaptureAnswer
+// between the first check of the source and the save. Only a test sets it,
+// to edit the server in that window: the check under the registry's lock is
+// what refuses then.
+var registrationCaptureBeforeSave func(id string)
+
 // sourceRefusal is registrationSourceRefusal's answer when it comes back
 // from under the registry's lock.
 type sourceRefusal struct{ error }
@@ -315,6 +321,9 @@ func (s *Server) registrationCaptureAnswer(w http.ResponseWriter, r *http.Reques
 			return &sourceRefusal{err}
 		}
 		return nil
+	}
+	if registrationCaptureBeforeSave != nil {
+		registrationCaptureBeforeSave(id)
 	}
 	saved, warning, ok := s.storeCaptureAnswer(w, r, id, true, allow)
 	if !ok {
