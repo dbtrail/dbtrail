@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -137,7 +138,7 @@ func TestSchemasEditNoRestart(t *testing.T) {
 		id := addSchemasEntry(t, srv, ServerEntry{Name: "p", Flavor: FlavorPostgres, SourceDSN: "postgres://u:p@h/db", SourceSlot: "s", SourcePublication: "p", Schemas: "public", MonitorDesired: true})
 		ctrl.status = MonitorStatus{State: "running"}
 		got := patchSchemasUnit(t, srv, id, `{"schemas":"public,sales"}`)
-		if len(ctrl.restarted) != 0 || got.SchemasEdit != nil || len(ctrl.asked) != 0 {
+		if e := got.SchemasEdit; len(ctrl.restarted) != 0 || len(ctrl.asked) != 0 || e == nil || e.Capture != SchemasCaptureNextStart {
 			t.Errorf("a PostgreSQL edit: restarted %q, asked %d, %+v", ctrl.restarted, len(ctrl.asked), got.SchemasEdit)
 		}
 	})
@@ -187,6 +188,9 @@ func TestSchemasEditCaptureOutcomes(t *testing.T) {
 		{"not reached yet", func(string) error { return nil }, MonitorStatus{State: "pending"}, SchemasCaptureStarting},
 		{"still stopping", func(string) error { return ErrCaptureStillStopping }, MonitorStatus{State: "running"}, SchemasCaptureStarting},
 		{"another run holds it", func(string) error { return ErrCaptureLockWaiting }, MonitorStatus{State: "running"}, SchemasCaptureLockWaiting},
+		{"stopped meanwhile", nil, MonitorStatus{State: "stopped"}, SchemasCaptureStopped},
+		{"failed and retrying", nil, MonitorStatus{State: "failed", LastError: "connection refused (retrying)"}, SchemasCaptureRetrying},
+		{"start refused, retrying", func(string) error { return errors.New("connection refused") }, MonitorStatus{State: "failed", LastError: "connection refused (retrying)"}, SchemasCaptureRetrying},
 		{"start refused", func(string) error { return errors.New("dial tcp: connection refused") }, MonitorStatus{State: "running"}, SchemasCaptureFailed},
 		{"failed after the start", func(string) error { return nil }, MonitorStatus{State: "failed", LastError: "Access denied"}, SchemasCaptureFailed},
 	} {
@@ -205,10 +209,88 @@ func TestSchemasEditCaptureOutcomes(t *testing.T) {
 			if got == nil || got.Capture != c.want {
 				t.Fatalf("schemas_edit = %+v, want capture %q", got, c.want)
 			}
-			if (c.want == SchemasCaptureRestarted) != (got.CaptureDetail == "") {
+			if strings.Contains(got.CaptureDetail, "(retrying)") {
+				t.Errorf("capture_detail = %q", got.CaptureDetail)
+			}
+			if (c.want == SchemasCaptureRestarted || c.want == SchemasCaptureStopped) != (got.CaptureDetail == "") {
 				t.Errorf("capture_detail = %q", got.CaptureDetail)
 			}
 			t.Logf("%s: %+v", c.name, *got)
 		})
 	}
+}
+
+// checkerCtrl also answers AddedSchemasChecker.
+type checkerCtrl struct {
+	*finderCtrl
+	source      []string
+	notHeld     []string
+	err         error
+	askedNotIn  [][]string
+	askedSource int
+}
+
+func (c *checkerCtrl) SourceSchemas(context.Context, ServerEntry) ([]string, error) {
+	c.askedSource++
+	return c.source, c.err
+}
+
+func (c *checkerCtrl) SchemasNotInSnapshot(_ context.Context, _ ServerEntry, schemas []string) ([]string, error) {
+	c.askedNotIn = append(c.askedNotIn, schemas)
+	return c.notHeld, c.err
+}
+
+// What the edit says of each added database, beyond "restarted".
+func TestSchemasEditChecksAdded(t *testing.T) {
+	shortRestartWait(t)
+	up := MonitorStatus{State: "running", SourceConnected: true, CaptureConnected: true}
+	run := func(t *testing.T, res readableschemas.Result, c *checkerCtrl, st MonitorStatus, list string) *schemasEdit {
+		srv, finder := newFinderServer(t, res, nil)
+		finder.restart = func(string) error { finder.status = st; return nil }
+		c.finderCtrl = finder
+		srv.monitorCtrl = c
+		id := addSchemasEntry(t, srv, ServerEntry{Name: "m", Schemas: "alpha", MonitorDesired: true})
+		got := patchSchemasUnit(t, srv, id, `{"schemas":"`+list+`"}`).SchemasEdit
+		if got == nil {
+			t.Fatal("no schemas_edit")
+		}
+		return got
+	}
+	t.Run("a user that reads everything: a name that does not exist, or in another case", func(t *testing.T) {
+		c := &checkerCtrl{source: []string{"alpha", "Shop", "delta"}}
+		got := run(t, readableschemas.Result{All: true}, c, up, "alpha,shop,typo,delta")
+		if !slices.Equal(got.Missing, []string{"shop", "typo"}) || got.SpelledAs["shop"] != "Shop" || len(got.SpelledAs) != 1 {
+			t.Errorf("schemas_edit = %+v", *got)
+		}
+		if len(c.askedNotIn) != 1 || !slices.Equal(c.askedNotIn[0], []string{"delta"}) {
+			t.Errorf("asked the snapshot about %q, want delta only", c.askedNotIn)
+		}
+	})
+	t.Run("a listed user, another case", func(t *testing.T) {
+		c := &checkerCtrl{}
+		got := run(t, readableschemas.Result{Schemas: []string{"alpha", "Shop"}}, c, up, "alpha,shop")
+		if !slices.Equal(got.NotVisible, []string{"shop"}) || got.SpelledAs["shop"] != "Shop" || c.askedSource != 0 || len(c.askedNotIn) != 0 {
+			t.Errorf("schemas_edit = %+v", *got)
+		}
+	})
+	t.Run("the snapshot does not hold it", func(t *testing.T) {
+		c := &checkerCtrl{notHeld: []string{"delta"}}
+		got := run(t, readableschemas.Result{Schemas: []string{"alpha", "delta"}}, c, up, "alpha,delta")
+		if !slices.Equal(got.NotInSnapshot, []string{"delta"}) {
+			t.Errorf("schemas_edit = %+v", *got)
+		}
+	})
+	t.Run("the snapshot is not asked before the capture runs", func(t *testing.T) {
+		c := &checkerCtrl{notHeld: []string{"delta"}}
+		got := run(t, readableschemas.Result{Schemas: []string{"alpha", "delta"}}, c, MonitorStatus{State: "pending"}, "alpha,delta")
+		if got.Capture != SchemasCaptureStarting || len(c.askedNotIn) != 0 || len(got.NotInSnapshot) != 0 {
+			t.Errorf("schemas_edit = %+v", *got)
+		}
+	})
+	t.Run("could not be checked", func(t *testing.T) {
+		c := &checkerCtrl{err: errors.New("i/o timeout")}
+		if got := run(t, readableschemas.Result{All: true}, c, up, "alpha,delta"); got.CheckError != "i/o timeout" {
+			t.Errorf("schemas_edit = %+v", *got)
+		}
+	})
 }

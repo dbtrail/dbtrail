@@ -121,3 +121,9 @@ grep -q -- '--- PASS: TestIntegrationVerifyLiveSourceUnpausedByDefault2150 ' "$l
   || { echo "FATAL: live-source verify without --pause-writes (the default) did not run: is the GTID source in the shard that runs internal/streamrun? (false-green tripwire)" >&2; exit 1; }
 grep -q -- '--- PASS: TestIntegrationVerifyLiveSourceQuietAfterBaseline2150 ' "$log" \
   || { echo "FATAL: live-source verify on a quiet source after a baseline did not run: is the GTID source in the shard that runs internal/streamrun? (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestIntegrationSchemasEditRecordsMySQL ' "$log" \
+  || { echo "FATAL: recording a schema added to a server's list did not run (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestEnsureResolverAddedSchemaKeepsOldTablesMySQL_3780 ' "$log" \
+  || { echo "FATAL: the schema snapshot that keeps the tables it had when a schema is added did not run (false-green tripwire)" >&2; exit 1; }
+grep -q -- '--- PASS: TestEnsureResolverEmptyListKeepsOldTables_3780 ' "$log" \
+  || { echo "FATAL: the schema snapshot of an empty list when a schema is created did not run (false-green tripwire)" >&2; exit 1; }

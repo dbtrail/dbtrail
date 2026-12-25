@@ -34,9 +34,12 @@ type schemasFixture struct {
 type schemasEditAnswer struct {
 	Schemas     string `json:"schemas"`
 	SchemasEdit *struct {
-		Capture     string   `json:"capture"`
-		NotVisible  []string `json:"not_visible"`
-		NotReadable []string `json:"not_readable"`
+		Capture       string   `json:"capture"`
+		NotVisible    []string `json:"not_visible"`
+		NotReadable   []string `json:"not_readable"`
+		Missing       []string `json:"missing"`
+		NotInSnapshot []string `json:"not_in_snapshot"`
+		CheckError    string   `json:"check_error"`
 	} `json:"schemas_edit"`
 }
 
@@ -218,10 +221,11 @@ func runSchemasEditWhileRecording(t *testing.T, srcBase string, flavor string, m
 	f.waitOnce("the added schema's changes after the edit", delta, seq(6, 10)...)
 	f.waitOnce("the odd name's changes after the edit", odd, seq(1, 3)...)
 	f.waitOnce("alpha around the restart", alpha, seq(1, 10)...)
-	if got.SchemasEdit == nil || got.SchemasEdit.Capture != console.SchemasCaptureRestarted {
-		t.Errorf("schemas_edit = %+v, want the capture restarted", got.SchemasEdit)
+	// On a slow machine the answer comes before the capture reached the source.
+	if e := got.SchemasEdit; e == nil || (e.Capture != console.SchemasCaptureRestarted && e.Capture != console.SchemasCaptureStarting) {
+		t.Errorf("schemas_edit = %+v, want the capture restarted", e)
 	}
-	if e := got.SchemasEdit; e != nil && (len(e.NotVisible) > 0 || len(e.NotReadable) > 0) {
+	if e := got.SchemasEdit; e != nil && (len(e.NotVisible)+len(e.NotReadable)+len(e.Missing)+len(e.NotInSnapshot) > 0 || e.CheckError != "") {
 		t.Errorf("schemas_edit names a readable schema as not recorded: %+v", *e)
 	}
 
@@ -235,6 +239,9 @@ func runSchemasEditWhileRecording(t *testing.T, srcBase string, flavor string, m
 	got = f.patchSchemas(strings.Join([]string{alpha, delta, odd, later}, ","))
 	if minimalUser && (got.SchemasEdit == nil || !slices.Equal(got.SchemasEdit.NotVisible, []string{later})) {
 		t.Errorf("schemas_edit = %+v, want %s named as not visible", got.SchemasEdit, later)
+	}
+	if !minimalUser && (got.SchemasEdit == nil || !slices.Equal(got.SchemasEdit.Missing, []string{later})) {
+		t.Errorf("schemas_edit = %+v, want %s named as missing", got.SchemasEdit, later)
 	}
 	makeSchemas(t, admin, later)
 	f.insert(later, seq(1, 3)...)
@@ -354,5 +361,72 @@ func TestIntegrationSchemasEditWhileStoppedMariaDB(t *testing.T) {
 	f.waitOnce("alpha across the stop", alpha, 1, 2, 3)
 	if got := f.total(alpha); got != 3 {
 		t.Errorf("alpha holds %d events, want 3", got)
+	}
+}
+
+// The blocker of the review of #3781. Capture stops, the tables it records are
+// written and then altered, a schema is added, and capture starts: it resumes
+// from before the ALTER, so those rows must be read with the tables as they
+// were. A start that read every table again dropped the ones of a table that
+// got a column and stored the ones of a renamed column under its new name.
+func TestIntegrationSchemasEditAfterAlterWhileStoppedMariaDB(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	testutil.SkipIfNoMariaDB(t)
+	srcBase := testutil.MariaDBBaseDSN()
+	n := time.Now().UnixNano() % 1e9
+	alpha, eps := fmt.Sprintf("alpha_a%d", n), fmt.Sprintf("eps_a%d", n)
+	admin, err := sql.Open("mysql", srcBase+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.Close() })
+	makeSchemas(t, admin, alpha, eps)
+	testutil.MustExec(t, admin, "CREATE TABLE "+qname(alpha)+".renamed (id INT PRIMARY KEY, name VARCHAR(20))")
+	f := newSchemasFixture(t, srcBase, srcBase+"/", alpha, console.FlavorMariaDB, alpha)
+	desire := func(on bool) {
+		if err := f.reg.UpdateWith(f.id, func(e console.ServerEntry) (console.ServerEntry, bool) { e.MonitorDesired = on; return e, true }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.insert(alpha, 1)
+	f.waitOnce("alpha before the stop", alpha, 1)
+	desire(false)
+	if err := f.sup.Stop(f.ctx, f.id); err != nil {
+		t.Fatal(err)
+	}
+
+	f.insert(alpha, 2, 3)
+	testutil.MustExec(t, admin, "INSERT INTO "+qname(alpha)+".renamed VALUES (1, 'before')")
+	testutil.MustExec(t, admin, "ALTER TABLE "+qname(alpha)+".items ADD COLUMN extra INT")
+	testutil.MustExec(t, admin, "ALTER TABLE "+qname(alpha)+".renamed CHANGE name title VARCHAR(20)")
+	testutil.MustExec(t, admin, "INSERT INTO "+qname(alpha)+".items VALUES (4, 40)")
+	f.patchSchemas(alpha + "," + eps)
+	desire(true)
+	entry, _ := f.reg.Get(f.id)
+	if err := f.sup.Start(f.ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	f.insert(eps, 1)
+	testutil.MustExec(t, admin, "INSERT INTO "+qname(alpha)+".renamed VALUES (2, 'after')")
+	f.waitOnce("the schema added while stopped", eps, 1)
+	f.waitOnce("alpha across the ALTER made while stopped", alpha, 1, 2, 3, 4)
+	image := func(id int) (row string) {
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			err := f.idx.QueryRow("SELECT row_after FROM binlog_events WHERE schema_name = ? AND table_name = 'renamed' AND pk_values = ?", alpha, fmt.Sprint(id)).Scan(&row)
+			if err == nil {
+				return row
+			}
+			if err != sql.ErrNoRows {
+				t.Fatal(err)
+			}
+		}
+		t.Fatalf("renamed id %d is not in the index", id)
+		return ""
+	}
+	if got := image(1); !strings.Contains(got, `"name": "before"`) {
+		t.Errorf("the row written before the rename is %s, want it under the name column", got)
+	}
+	if got := image(2); !strings.Contains(got, `"title": "after"`) {
+		t.Errorf("the row written after the rename is %s, want it under the title column", got)
 	}
 }

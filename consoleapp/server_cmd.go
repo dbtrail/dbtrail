@@ -917,8 +917,8 @@ type ctlServer struct {
 	SourcePort string `json:"source_port"`
 	SourceUser string `json:"source_user"`
 	Schemas    string `json:"schemas,omitempty"`
-	// SchemasEdit: in the answer to an edit that changed the schemas of a
-	// MySQL or MariaDB server, what it did to the capture (#3780).
+	// SchemasEdit: in the answer to an edit that changed the schemas, what
+	// it did to the capture (#3780).
 	SchemasEdit *ctlSchemasEdit `json:"schemas_edit,omitempty"`
 	// HasRoute and RouteUser are the forwarding account, when one is set.
 	HasRoute  bool   `json:"has_route,omitempty"`

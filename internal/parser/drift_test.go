@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-mysql-org/go-mysql/replication"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
@@ -453,13 +454,43 @@ func TestEventPredatesSnapshot_theSnapshotsOwnSecond(t *testing.T) {
 		"the second after":          {at(time.Second), false},
 		"an hour before":            {at(-time.Hour), true},
 	} {
-		if got := eventPredatesSnapshot(c.ev, r); got != c.want {
+		if got := eventPredatesSnapshot(c.ev, r, "s", "t"); got != c.want {
 			t.Errorf("%s: predates = %v, want %v", name, got, c.want)
 		}
 	}
 	// A snapshot on a whole second: the second before it is wholly older.
 	whole := timedOrdersResolver(snap.Truncate(time.Second))
-	if !eventPredatesSnapshot(at(-time.Second), whole) || eventPredatesSnapshot(at(0), whole) {
+	if !eventPredatesSnapshot(at(-time.Second), whole, "s", "t") || eventPredatesSnapshot(at(0), whole, "s", "t") {
 		t.Error("a snapshot on a whole second: the second before must predate it and its own second must not")
+	}
+}
+
+// A snapshot that added schemas to an earlier one (#3780) holds tables read at
+// different times: each event is compared with the time of its own table.
+func TestEventPredatesSnapshot_perTableTimes_3780(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	early := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	late := early.Add(48 * time.Hour)
+	columns := sqlmock.NewRows([]string{"schema_name", "table_name", "column_name", "ordinal_position", "column_key", "data_type", "column_type", "is_generated", "is_identity_always", "character_set_name", "is_nullable"})
+	for _, s := range []string{"added", "old"} {
+		columns.AddRow(s, "t", "id", 1, "PRI", "int", "int", false, false, "", "NO")
+	}
+	mock.ExpectQuery("SELECT schema_name, table_name, column_name").WillReturnRows(columns)
+	mock.ExpectQuery("SELECT MIN").WillReturnRows(sqlmock.NewRows([]string{"min", "max"}).AddRow(early, late))
+	mock.ExpectQuery("GROUP BY").WillReturnRows(sqlmock.NewRows([]string{"s", "t", "at"}).AddRow("added", "t", late).AddRow("old", "t", early))
+	mock.ExpectQuery("snapshot_exclusions").WillReturnRows(sqlmock.NewRows([]string{"schema_name", "table_name", "reason"}))
+	r, err := metadata.NewResolver(db, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	between := &replication.BinlogEvent{Header: &replication.EventHeader{Timestamp: uint32(early.Add(time.Hour).Unix())}}
+	for schema, want := range map[string]bool{"old": false, "added": true, "not in the snapshot": false} {
+		if got := eventPredatesSnapshot(between, r, schema, "t"); got != want {
+			t.Errorf("an event between both reads, on %q: predates = %v, want %v", schema, got, want)
+		}
 	}
 }

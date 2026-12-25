@@ -10,7 +10,7 @@ import (
 // #3780: `server edit --schemas` says what the change did to the recording,
 // not only that the list was saved.
 func TestSchemasEditText(t *testing.T) {
-	refresh := "press Refresh schema snapshot on its page in the web console (server stop then server start also does it, and acknowledges a recorded capture loss)."
+	const again = " (stopping marks a recorded capture loss as read):  bintrail-console server stop shop-mysql.dbs && bintrail-console server start shop-mysql.dbs\n"
 	for _, c := range []struct {
 		name  string
 		e     ctlSchemasEdit
@@ -32,11 +32,25 @@ func TestSchemasEditText(t *testing.T) {
 		{"not visible", ctlSchemasEdit{Capture: "restarted", NotVisible: []string{"delta"}}, true,
 			[]string{`Not recorded: "delta". dbtrail_shop sees no database of that name on the source.`,
 				"A database made later is recorded from its first table if dbtrail_shop can read it.",
-				"If it exists, give dbtrail_shop SELECT on it, then " + refresh}, nil},
+				"If it exists, give dbtrail_shop SELECT on it, then" + again}, nil},
 		{"not readable", ctlSchemasEdit{Capture: "restarted", NotReadable: []string{"o'brien shop"}}, true,
-			[]string{`Not recorded: "o'brien shop". dbtrail_shop cannot read it. Give dbtrail_shop SELECT on it, then ` + refresh}, nil},
+			[]string{`Not recorded: "o'brien shop". dbtrail_shop cannot read it. Give dbtrail_shop SELECT on it, then` + again}, nil},
 		{"not checked", ctlSchemasEdit{Capture: "restarted", CheckError: "dial tcp: i/o timeout"}, true,
-			[]string{"Whether dbtrail_shop can read the databases added could not be checked: dial tcp: i/o timeout\n"}, nil},
+			[]string{"Whether the databases added are recorded could not be checked: dial tcp: i/o timeout\n"}, nil},
+		{"retrying", ctlSchemasEdit{Capture: "retrying", CaptureDetail: "dial tcp: connection refused"}, true,
+			[]string{"Recording restarted with this list and stopped: dial tcp: connection refused\nDBTrail starts it again by itself."}, []string{"until that is fixed"}},
+		{"stopped meanwhile", ctlSchemasEdit{Capture: "stopped"}, true,
+			[]string{"It was stopped meanwhile and is not being recorded; the list applies when it starts:  bintrail-console server start shop-mysql.dbs\n"}, nil},
+		{"PostgreSQL", ctlSchemasEdit{Capture: "next_start"}, true,
+			[]string{"Not applied yet: the recording keeps the list from before until it is started again" + again}, []string{"restarted with"}},
+		{"missing, another case", ctlSchemasEdit{Capture: "restarted", Missing: []string{"shop"}, SpelledAs: map[string]string{"shop": "Shop"}}, true,
+			[]string{`Not recorded: "shop". The source has no database of that name.`, `The source has "Shop": names are compared with their case`}, []string{"SELECT"}},
+		{"not in the snapshot", ctlSchemasEdit{Capture: "restarted", NotInSnapshot: []string{"delta"}}, true,
+			[]string{`Not recorded: "delta". DBTrail could not read the definitions of its tables; DBTrail's log says why. To try again` + again}, nil},
+		{"not readable, not being recorded", ctlSchemasEdit{NotReadable: []string{"locked"}}, true,
+			[]string{"Give dbtrail_shop SELECT on it.\n"}, []string{"server stop"}},
+		{"not readable, the command starts it", ctlSchemasEdit{Capture: schemasCaptureStartsBelow, NotReadable: []string{"locked"}}, true,
+			[]string{"Give dbtrail_shop SELECT on it, then" + again}, []string{"Recording"}},
 	} {
 		got := schemasEditText(c.e, "shop-mysql.dbs", "dbtrail_shop", c.quiet)
 		t.Logf("%s:\n%s", c.name, got)
@@ -99,6 +113,12 @@ func TestServerEditSchemasSaysWhatItRecords(t *testing.T) {
 	t.Run("failed", func(t *testing.T) {
 		out, err := run(t, map[string]any{"capture": "failed", "capture_detail": "Error 1045: Access denied"})
 		if err == nil || !strings.Contains(out, "Nothing is recorded until that is fixed") {
+			t.Errorf("err %v, output:\n%s", err, out)
+		}
+	})
+	t.Run("retrying by itself: not an error", func(t *testing.T) {
+		out, err := run(t, map[string]any{"capture": "retrying", "capture_detail": "dial tcp: connection refused"})
+		if err != nil || !strings.Contains(out, "starts it again by itself") {
 			t.Errorf("err %v, output:\n%s", err, out)
 		}
 	})

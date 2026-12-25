@@ -2,12 +2,14 @@ package consoleapp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -311,6 +313,7 @@ func runServerEdit(ctx context.Context, c *ctlClient, name string, f editFlags, 
 	if e := saved.SchemasEdit; e != nil {
 		// Stopped for the change, so nothing was restarted: only what
 		// the list cannot record is said (#3780).
+		e.Capture = schemasCaptureStartsBelow
 		fmt.Fprint(out, schemasEditText(*e, savedName(s, saved), saved.SourceUser, true))
 	}
 	started, err := startRecording(ctx, c, s.ID, out)
@@ -548,12 +551,19 @@ func runSnapshotLocation(ctx context.Context, c *ctlClient, name string, f locFl
 
 // ctlSchemasEdit is console's schemasEdit as the command reads it.
 type ctlSchemasEdit struct {
-	Capture       string   `json:"capture,omitempty"`
-	CaptureDetail string   `json:"capture_detail,omitempty"`
-	NotReadable   []string `json:"not_readable,omitempty"`
-	NotVisible    []string `json:"not_visible,omitempty"`
-	CheckError    string   `json:"check_error,omitempty"`
+	Capture       string            `json:"capture,omitempty"`
+	CaptureDetail string            `json:"capture_detail,omitempty"`
+	NotReadable   []string          `json:"not_readable,omitempty"`
+	NotVisible    []string          `json:"not_visible,omitempty"`
+	Missing       []string          `json:"missing,omitempty"`
+	SpelledAs     map[string]string `json:"spelled_as,omitempty"`
+	NotInSnapshot []string          `json:"not_in_snapshot,omitempty"`
+	CheckError    string            `json:"check_error,omitempty"`
 }
+
+// schemasCaptureStartsBelow is the Capture of an edit whose command starts the
+// recording itself, right after, and says so then.
+const schemasCaptureStartsBelow = "starts_below"
 
 // notRecordingNewList: the capture does not record the list just saved,
 // and will not by itself (a failed start, or another run holding the
@@ -569,35 +579,61 @@ func (e ctlSchemasEdit) notRecordingNewList() bool {
 // on the source.
 func schemasEditText(e ctlSchemasEdit, server, user string, quiet bool) string {
 	var b strings.Builder
+	name := shellWord(server)
+	start := "bintrail-console server start " + name
+	// Works on every server in every state, unlike the web console's Refresh
+	// schema snapshot, which is on the page only while changes are skipped.
+	again := "bintrail-console server stop " + name + " && " + start
+	const acked = " (stopping marks a recorded capture loss as read)"
+	names := func(l []string) string { return console.NamesUpTo(l, console.MaxNamesSaid, true) }
 	switch e.Capture {
 	case console.SchemasCaptureRestarted:
 		b.WriteString("Recording restarted with this list.\n")
 	case console.SchemasCaptureStarting:
 		fmt.Fprintf(&b, "Recording is restarting with this list (%s). bintrail-console server list shows when it runs.\n", e.CaptureDetail)
+	case console.SchemasCaptureRetrying:
+		fmt.Fprintf(&b, "Recording restarted with this list and stopped: %s\nDBTrail starts it again by itself. bintrail-console server list shows when it runs.\n", e.CaptureDetail)
 	case console.SchemasCaptureFailed:
 		fmt.Fprintf(&b, "Recording restarted with this list and stopped: %s\nNothing is recorded until that is fixed.\n", e.CaptureDetail)
 	case console.SchemasCaptureLockWaiting:
 		fmt.Fprintf(&b, "Not restarted: %s\nUntil then, the recording keeps the list from before.\n", e.CaptureDetail)
+	case console.SchemasCaptureNextStart:
+		fmt.Fprintf(&b, "Not applied yet: the recording keeps the list from before until it is started again%s:  %s\n", acked, again)
+	case console.SchemasCaptureStopped:
+		fmt.Fprintf(&b, "It was stopped meanwhile and is not being recorded; the list applies when it starts:  %s\n", start)
 	case "":
 		if !quiet {
-			fmt.Fprintf(&b, "It is not being recorded; the list applies when it starts:  bintrail-console server start %s\n", shellWord(server))
+			fmt.Fprintf(&b, "It is not being recorded; the list applies when it starts:  %s\n", start)
 		}
 	}
-	// The way to have a database read again without acknowledging a
-	// recorded capture loss, which server stop does.
-	refresh := "press Refresh schema snapshot on its page in the web console (server stop then server start also does it, and acknowledges a recorded capture loss)"
+	// What makes a running capture read a database again; a stopped one does
+	// at its start.
+	reread := ""
+	if e.Capture != "" && e.Capture != console.SchemasCaptureStopped {
+		reread = ", then" + acked + ":  " + again
+	}
+	if len(e.Missing) > 0 {
+		fmt.Fprintf(&b, "Not recorded: %s. The source has no database of that name. One made later with that name is recorded from its first table.\n", names(e.Missing))
+	}
 	if len(e.NotVisible) > 0 {
 		fmt.Fprintf(&b, "Not recorded: %s. %s sees no database of that name on the source. "+
 			"A database made later is recorded from its first table if %s can read it. "+
-			"If it exists, give %s SELECT on it, then %s.\n",
-			console.NamesUpTo(e.NotVisible, console.MaxNamesSaid, true), user, user, user, refresh)
+			"If it exists, give %s SELECT on it%s\n", names(e.NotVisible), user, user, user, cmp.Or(reread, "."))
+	}
+	for _, n := range slices.Concat(e.Missing, e.NotVisible) {
+		if as := e.SpelledAs[n]; as != "" {
+			fmt.Fprintf(&b, "The source has %q: names are compared with their case, so write it that way in --schemas.\n", as)
+		}
 	}
 	if len(e.NotReadable) > 0 {
-		fmt.Fprintf(&b, "Not recorded: %s. %s cannot read it. Give %s SELECT on it, then %s.\n",
-			console.NamesUpTo(e.NotReadable, console.MaxNamesSaid, true), user, user, refresh)
+		fmt.Fprintf(&b, "Not recorded: %s. %s cannot read it. Give %s SELECT on it%s\n", names(e.NotReadable), user, user, cmp.Or(reread, "."))
+	}
+	if len(e.NotInSnapshot) > 0 {
+		fmt.Fprintf(&b, "Not recorded: %s. DBTrail could not read the definitions of its tables; DBTrail's log says why. To try again%s:  %s\n",
+			names(e.NotInSnapshot), acked, again)
 	}
 	if e.CheckError != "" {
-		fmt.Fprintf(&b, "Whether %s can read the databases added could not be checked: %s\n", user, e.CheckError)
+		fmt.Fprintf(&b, "Whether the databases added are recorded could not be checked: %s\n", e.CheckError)
 	}
 	return b.String()
 }

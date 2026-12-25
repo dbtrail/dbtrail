@@ -143,6 +143,10 @@ type Resolver struct {
 	// event (before it).
 	snapshotTime time.Time
 	tables       map[string]*TableMeta // key: "schema.table"
+	// tableTimes is when each table ("schema.table") was read from the source,
+	// for a snapshot that added schemas to an earlier one (#3780); nil when
+	// every table was read at snapshotTime. See SnapshotTimeOf.
+	tableTimes map[string]time.Time
 	// excluded maps "schema.table" → validation reason for tables a DEGRADED
 	// snapshot (TakeSnapshotExcludingInvalid, #1051) deliberately left out.
 	// It lets consumers tell "excluded by validation — re-snapshotting
@@ -215,19 +219,25 @@ func NewResolver(db *sql.DB, snapshotID int) (*Resolver, error) {
 
 	r := &Resolver{snapshotID: snapshotID, tables: make(map[string]*TableMeta)}
 
-	// Snapshot creation time (all rows of one snapshot share it; MIN is
-	// defensive). Best-effort: a failure leaves it zero (unknown), which the
+	// Snapshot creation time. All rows of one snapshot share it, except in one
+	// that added schemas to an earlier snapshot (#3780): there it is the
+	// earlier one's, and tableTimes has each table's own. Best-effort: a failure leaves it zero (unknown), which the
 	// #700 drift guard treats as STRICT — silently flipping historical
 	// events from warn-and-proceed to hard-error — so the cause must be in
 	// the logs, never swallowed.
-	var snapTime sql.NullTime
+	var snapTime, lastTime sql.NullTime
 	if err := db.QueryRow(
-		"SELECT MIN(snapshot_time) FROM schema_snapshots WHERE snapshot_id = ?",
-		snapshotID).Scan(&snapTime); err != nil {
+		"SELECT MIN(snapshot_time), MAX(snapshot_time) FROM schema_snapshots WHERE snapshot_id = ?",
+		snapshotID).Scan(&snapTime, &lastTime); err != nil {
 		slog.Warn("could not read the snapshot's creation time — the schema-drift guard will treat ALL diverging events as stale (hard error), including historical ones",
 			"snapshot_id", snapshotID, "error", err)
 	} else if snapTime.Valid {
 		r.snapshotTime = snapTime.Time
+		if lastTime.Time.After(snapTime.Time) {
+			if r.tableTimes, err = snapshotTableTimes(db, snapshotID); err != nil {
+				return nil, fmt.Errorf("failed to read when the tables of snapshot %d were read: %w", snapshotID, err)
+			}
+		}
 	}
 
 	// Validation exclusions of a degraded snapshot (#1051). Best-effort like
@@ -535,6 +545,17 @@ func (r *Resolver) SnapshotID() int { return r.snapshotID }
 // SnapshotTime returns the snapshot's creation time; zero when unknown
 // (resolvers built by NewResolverFromTables without an explicit time).
 func (r *Resolver) SnapshotTime() time.Time { return r.snapshotTime }
+
+// SnapshotTimeOf is when the definition of schema.table the snapshot holds was
+// read from the source. It differs from SnapshotTime only in a snapshot that
+// added schemas to an earlier one (#3780). For a table the snapshot does not
+// hold it is SnapshotTime.
+func (r *Resolver) SnapshotTimeOf(schema, table string) time.Time {
+	if t, ok := r.tableTimes[schema+"."+table]; ok {
+		return t
+	}
+	return r.snapshotTime
+}
 
 // TableCount returns the number of tables in this resolver.
 func (r *Resolver) TableCount() int { return len(r.tables) }
@@ -1595,6 +1616,18 @@ func fetchColumnRows(sourceDB *sql.DB, schemas []string) ([]columnRow, error) {
 }
 
 func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode) (SnapshotStats, error) {
+	return takeSnapshotOnto(sourceDB, indexDB, schemas, mode, 0)
+}
+
+// takeSnapshotOnto is takeSnapshot, and with keep set the new snapshot also
+// holds everything snapshot keep holds, copied as stored (#3780). schemas are
+// then ones keep holds nothing of (snapshotMissesSchemas), and only they are
+// read from the source: a capture that resumes from an older position still
+// reads the changes of the schemas it had with their tables as they were. The
+// rows copied keep their snapshot_time, so Resolver.SnapshotTimeOf tells when
+// each table was read. A source with no column to show for schemas is
+// ErrNoColumnsVisible, and nothing is written.
+func takeSnapshotOnto(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode, keep int) (SnapshotStats, error) {
 	// ── 1. Query information_schema on the source server ─────────────────────
 	var (
 		query string
@@ -1650,6 +1683,9 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 	srcRows.Close() // close early before the write transaction
 
 	if len(columns) == 0 {
+		if keep > 0 {
+			return SnapshotStats{}, ErrNoColumnsVisible
+		}
 		return SnapshotStats{}, fmt.Errorf(
 			"no columns found for the requested schemas — if the schema has no tables yet, " +
 				"create at least one table first; otherwise check --schemas and source server permissions")
@@ -1710,10 +1746,12 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 				exclusions[i].pkColumn = SuggestPKColumn(columnsByKey[key])
 			}
 		}
-		if len(columns) == 0 || (mode == snapshotForCapture && baseTableCount <= len(reasonByKey)) {
+		if keep == 0 && (len(columns) == 0 || (mode == snapshotForCapture && baseTableCount <= len(reasonByKey))) {
 			// Nothing capturable remains — an empty snapshot would silently
 			// blind the resolver to every table, so this stays a hard error.
 			// For capture, views left over do not count (TakeCaptureSnapshot).
+			// On top of a snapshot that holds tables it is not empty: the
+			// tables left out are recorded as such.
 			return SnapshotStats{}, nothingToCaptureError(nonInnoDB, noPK, extCols)
 		}
 		sort.Slice(exclusions, func(i, j int) bool {
@@ -1757,7 +1795,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 	// DDL is an implicit commit in MySQL, so the lazy table creation must
 	// happen BEFORE the write transaction opens.
 	exclusionsHavePKColumn := false
-	if len(exclusions) > 0 {
+	if len(exclusions) > 0 || keep > 0 {
 		var exErr error
 		if exclusionsHavePKColumn, exErr = ensureSnapshotExclusionsTable(context.Background(), indexDB); exErr != nil {
 			return SnapshotStats{}, exErr
@@ -1765,7 +1803,7 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 	}
 	// Same reason for fk_constraints (#1839): an index an older build created
 	// keys schema names without case or accents. A missing table is a no-op.
-	if len(fkRows) > 0 {
+	if len(fkRows) > 0 || keep > 0 {
 		MigrateFKConstraintsNamesBestEffort(context.Background(), indexDB)
 	}
 
@@ -1804,6 +1842,12 @@ func takeSnapshot(sourceDB, indexDB *sql.DB, schemas []string, mode snapshotMode
 	}
 
 	snapshotTime := time.Now().UTC()
+
+	if keep > 0 {
+		if err = copySnapshot(tx, keep, nextID, exclusionsHavePKColumn); err != nil {
+			return SnapshotStats{}, err
+		}
+	}
 
 	// Batch in groups of 500 rows to stay within default max_allowed_packet.
 	const batchSize = 500
