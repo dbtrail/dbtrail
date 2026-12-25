@@ -45,16 +45,18 @@ func TestRouterFleetPanelSaysRefused(t *testing.T) {
 	}
 	servers := map[string]RouterServerNumbers{"s1": {Copy: 4, Reasons: map[string]uint64{}, Answers: map[string]RouteAnswers{"copy": {Count: 4}}, SQLMode: "fresh", SQLModeFrom: "default"}}
 	ready := &fakeRouter{readyCode: 200, readyBody: `{"ready":true}`, doc: routerDocID(t, "proc-a", "2026-12-10T10:00:00Z", servers)}
-	down := httptest.NewServer(http.NotFoundHandler())
-	downURL := down.URL
-	down.Close()
-	list, err := ParseRouterURLs(ready.server(t).URL + "," + refusing(401, "a token is asked for") + "," + refusing(403, "beyond its own machine only with a token") + "," + downURL)
+	pgOK := &fakeRouter{readyCode: 200, readyBody: `{"ready":true}`, doc: `{"version":1,"listen":":5433","counting_since":"2026-12-10T10:00:00Z","servers":{"p":{"copy":2,"answers":{"copy":{"count":2}}}},"per_server_mode":true}`}
+	// Every server that answers, of both lists, is started before the one
+	// that does not (downRouterURL).
+	answering := ready.server(t).URL + "," + refusing(401, "a token is asked for") + "," + refusing(403, "beyond its own machine only with a token")
+	pgAnswering := pgOK.server(t).URL + "," + refusing(403, "no token")
+	downURL := downRouterURL(t)
+	list, err := ParseRouterURLs(answering + "," + downURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mysqlView := (&Server{routerURL: list}).routerView(context.Background())
-	pgOK := &fakeRouter{readyCode: 200, readyBody: `{"ready":true}`, doc: `{"version":1,"listen":":5433","counting_since":"2026-12-10T10:00:00Z","servers":{"p":{"copy":2,"answers":{"copy":{"count":2}}}},"per_server_mode":true}`}
-	plist, err := ParseRouterURLs(pgOK.server(t).URL + "," + refusing(403, "no token") + "," + downURL)
+	plist, err := ParseRouterURLs(pgAnswering + "," + downURL)
 	if err != nil {
 		t.Fatal(err)
 	}
