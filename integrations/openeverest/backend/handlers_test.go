@@ -121,9 +121,12 @@ type fakeDBTrail struct {
 	// /api/servers/{id}/baseline and /first-run; baselineStatus and
 	// firstRunStatus, when set, the status they answer with instead. With
 	// none set, the baseline answers a read that succeeded.
-	baselineRaw, firstRunRaw       string
-	baselineStatus, firstRunStatus int
-	baselineCalls, firstRunCalls   atomic.Int32
+	baselineRaw, firstRunRaw, copyJobsRaw          string
+	baselineStatus, firstRunStatus, copyJobsStatus int
+	baselineCalls, firstRunCalls, copyJobsCalls    atomic.Int32
+	// baselineHang and firstRunHang: the route never answers (until the
+	// plugin gives up on it).
+	baselineHang, firstRunHang bool
 	// misuse records a request the plugin must never send: a cookie, a
 	// login, a token on a route it may not call.
 	misuse atomic.Value
@@ -179,11 +182,11 @@ func (h *history) seen() []historyCall {
 
 func (f *fakeDBTrail) handler() http.Handler {
 	mux := http.NewServeMux()
-	monitoringRoutes := []string{"GET /api/servers", "GET /api/servers/{}/monitor", "GET /api/servers/{}/baseline", "GET /api/servers/{}/first-run"}
+	monitoringRoutes := []string{"GET /api/servers", "GET /api/servers/{}/monitor", "GET /api/servers/{}/baseline", "GET /api/servers/{}/first-run", "GET /api/servers/{}/copy-jobs"}
 	historyRoutes := []string{"GET /api/servers", "GET /api/events", "POST /api/recover"}
 	routeOf := func(r *http.Request) string {
 		p := r.URL.Path
-		for _, tail := range []string{"/monitor", "/baseline", "/first-run"} {
+		for _, tail := range []string{"/monitor", "/baseline", "/first-run", "/copy-jobs"} {
 			if strings.HasPrefix(p, "/api/servers/") && strings.HasSuffix(p, tail) {
 				p = "/api/servers/{}" + tail
 			}
@@ -335,6 +338,10 @@ func (f *fakeDBTrail) handler() http.Handler {
 			return
 		}
 		f.baselineCalls.Add(1)
+		if f.baselineHang {
+			<-r.Context().Done()
+			return
+		}
 		answer(w, f.baselineStatus, f.baselineRaw, baselineSucceeded)
 	})
 	mux.HandleFunc("/api/servers/{id}/first-run", func(w http.ResponseWriter, r *http.Request) {
@@ -342,7 +349,18 @@ func (f *fakeDBTrail) handler() http.Handler {
 			return
 		}
 		f.firstRunCalls.Add(1)
+		if f.firstRunHang {
+			<-r.Context().Done()
+			return
+		}
 		answer(w, f.firstRunStatus, f.firstRunRaw, firstRunWaiting)
+	})
+	mux.HandleFunc("/api/servers/{id}/copy-jobs", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		f.copyJobsCalls.Add(1)
+		answer(w, f.copyJobsStatus, f.copyJobsRaw, `{"jobs":[],"cap":40}`)
 	})
 	return mux
 }

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -81,6 +82,12 @@ type server struct {
 	// openAdmin opens a session as the account OpenEverest publishes, for
 	// the own-login button (ownlogin.go); replaced in tests.
 	openAdmin func(ctx context.Context, conn *connection, encrypt bool, family string) (adminSession, error)
+
+	// copyBudget bounds the reads of a copy's state together (0 for
+	// dbtrailRequestTimeout; tests set it), and copyLog keeps what was last
+	// logged about each server's copy (copy.go).
+	copyBudget time.Duration
+	copyLog    copyLogs
 }
 
 type captureView struct {
@@ -607,6 +614,13 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// A panic here would take the whole plugin down, not one answer.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("dbtrail copy of server %s: the plugin failed reading it: %v\n%s", only.ID, r, debug.Stack())
+				cp = copyView{State: copyUnknown, Reason: "The plugin failed while reading whether a copy exists; its log says why."}
+			}
+		}()
 		cp = s.readCopy(ctx, only.ID, only.Name)
 	}()
 	st, err := s.dbtrail.monitor(ctx, only.ID)

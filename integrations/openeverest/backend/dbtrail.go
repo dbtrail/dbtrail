@@ -96,8 +96,13 @@ func newDBTrailClient(base, token string) *dbtrailClient {
 // notAPI is a 200 that is not DBTrail's web interface answering: another
 // service behind dbtrail.url, or a proxy's page.
 func (c *dbtrailClient) notAPI(path string) error {
-	return fmt.Errorf("DBTrail's web interface at %s answered something that is not its API to GET %s: check that dbtrail.url names DBTrail's web interface", c.base, path)
+	return &notAPIError{text: fmt.Sprintf("DBTrail's web interface at %s answered something that is not its API to GET %s: check that dbtrail.url names DBTrail's web interface", c.base, path)}
 }
+
+// notAPIError is notAPI's error, so a caller can tell it apart.
+type notAPIError struct{ text string }
+
+func (e *notAPIError) Error() string { return e.text }
 
 // errDBTrailToken is the web interface refusing the token (HTTP 401).
 var errDBTrailToken = errors.New("DBTrail's web interface refused the plugin's monitoring token")
@@ -282,6 +287,11 @@ type baselineState struct {
 	Published   bool         `json:"published"`
 	DiskRefused bool         `json:"disk_refused"`
 	Failure     *copyFailure `json:"failure"`
+	// LeftOutTables is decoded into empty structs: only how many there are
+	// is kept, never their names. LeftOutOmitted counts the ones DBTrail did
+	// not list.
+	LeftOutTables  []struct{} `json:"left_out_tables"`
+	LeftOutOmitted int        `json:"left_out_tables_omitted"`
 	Progress    *struct {
 		Line string `json:"line"`
 	} `json:"progress"`
@@ -349,6 +359,36 @@ func (c *dbtrailClient) firstRun(ctx context.Context, id string) (firstRunReport
 		r.Steps = *out.Steps
 	}
 	return r, nil
+}
+
+// earlierCopy says whether DBTrail's copy-job history for the server (GET
+// /api/servers/{id}/copy-jobs, copyJobDTO in internal/console/copy_jobs_api.go)
+// names a run that left a copy: a full read or an update of it, which
+// DBTrail keeps in a file that outlives a restart. Only "published" is
+// decoded; error, summary, why and skip_reason can name tables.
+//
+// A run that left a copy means one exists now: DBTrail's retention never
+// removes the newest snapshot, and the history keeps the newest successful
+// full read whatever its cap (capRecords, internal/console/baseline_history.go).
+func (c *dbtrailClient) earlierCopy(ctx context.Context, id string) (bool, error) {
+	path := "/api/servers/" + url.PathEscape(id) + "/copy-jobs"
+	var out struct {
+		Jobs *[]struct {
+			Published bool `json:"published"`
+		} `json:"jobs"`
+	}
+	if err := c.get(ctx, path, &out); err != nil {
+		return false, err
+	}
+	if out.Jobs == nil {
+		return false, c.notAPI(path)
+	}
+	for _, j := range *out.Jobs {
+		if j.Published {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // normHost reduces a host to compare it: lower case, no trailing dot, and a

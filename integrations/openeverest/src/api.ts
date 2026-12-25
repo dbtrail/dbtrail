@@ -97,6 +97,15 @@ export interface CopyState {
   reason?: string;
   // The command that takes the full read in the DBTrail pod.
   command?: string;
+  // While a read runs or after one failed: an earlier run left a copy, which
+  // reports keep reading (earlier), or whether one did is not known
+  // (earlier_unknown).
+  earlier?: boolean;
+  earlier_unknown?: boolean;
+  // DBTrail refuses full reads: they are turned off where it starts.
+  reads_off?: boolean;
+  // How many tables the last read left out of the copy.
+  left_out?: number;
 }
 
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
@@ -117,29 +126,47 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
 };
 
 // copyText is what the Reports row says, one paragraph per entry.
-export const copyText = (c: CopyState): string[] => {
+// portRefused: DBTrail's PostgreSQL port does not serve this server, so no
+// connection line will come when the read ends.
+export const copyText = (c: CopyState, portRefused = false): string[] => {
   const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
+  const reason = c.reason ? ` ${c.reason}` : '';
+  const ifWorked = 'If reports worked before this read, they still read the earlier copy.';
   switch (c.state) {
     case 'ready':
-      return ["Reports are ready: they read DBTrail's copy of this database."];
+      return ["Reports are ready: they read DBTrail's copy of this database.", ...(c.reason ? [c.reason] : [])];
     case 'reading': {
-      const out = [
-        'DBTrail is reading the whole database into the copy that reports read. ' +
-          'The command that connects to it shows here when the read ends.',
-      ];
+      const out = c.earlier
+        ? ['DBTrail is reading the database again. Reports keep reading the earlier copy.']
+        : [
+            'DBTrail is reading the whole database into the copy that reports read.' +
+              (portRefused ? '' : ' The command that connects to it shows here when the read ends.'),
+          ];
       if (c.line) out.push(`Progress: ${c.line}`);
+      if (c.earlier_unknown) out.push(ifWorked);
       return out;
     }
     case 'none':
       return [
         'Reports need a first full read of this database into DBTrail\'s copy. ' +
           'It reads every table DBTrail records once, and loads the database while it runs.',
-        `In this version the tab does not start it. Run ${run}.`,
+        c.reads_off
+          ? "Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail."
+          : `In this version the tab does not start it. Run ${run}.`,
       ];
     case 'failed':
-      return [`DBTrail's last full read of this database failed.${c.reason ? ` ${c.reason}` : ''} To try again, run ${run}.`];
+      if (c.earlier) {
+        return [
+          `DBTrail's last full read failed. Reports keep reading the earlier copy.${reason}`,
+          `Trying again is optional. To try it now, run ${run}.`,
+        ];
+      }
+      return [
+        `DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`,
+        ...(c.earlier_unknown ? [ifWorked] : []),
+      ];
   }
-  return [`The plugin could not tell whether reports are ready.${c.reason ? ` ${c.reason}` : ''}`];
+  return [`The plugin could not tell whether reports are ready.${reason}`];
 };
 
 // statusRefetchInterval reads the status again every 10 seconds while the

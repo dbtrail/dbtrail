@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The answers below have the shape of DBTrail's own (BaselineStatus in
@@ -71,92 +76,206 @@ const firstRunCouldNotCheckRaw = `{"complete":false,"steps":[` + firstRunCapture
 
 const firstRunCheckError = `{"complete":false,"steps":null,"check_error":"dial tcp 10.0.0.9:3306: connect: connection refused"}`
 
-// A PostgreSQL server DBTrail cannot capture yet lists no snapshot step.
+// A server DBTrail lists no snapshot step for (one whose location another
+// server writes too, or a PostgreSQL one it cannot capture yet).
 const firstRunNoSnapshotStep = `{"complete":false,"steps":[` + firstRunCaptureSteps + `]}`
 
-func TestStatusCopyStates(t *testing.T) {
-	cases := []struct {
-		name                           string
-		baseline, firstRun             string
-		baselineStatus, firstRunStatus int
-		state, line, reason, command   string
-		portLine                       bool
-		wantFirstRun                   bool
-	}{
-		{name: "a read succeeded", baseline: baselineSucceeded, state: copyReady, portLine: true},
-		{name: "published, then the upload failed", baseline: baselinePublishedUploadFailed, state: copyReady, portLine: true},
-		{name: "reading", baseline: baselineRunning, state: copyReading, line: progressLineText},
-		{name: "reading, no progress yet", baseline: baselineRunningNoProgress, state: copyReading},
-		{name: "failed, any cause", baseline: baselineFailed, state: copyFailed,
-			reason: "To see why, run dbtrail snapshot status shop in the DBTrail pod.", command: "dbtrail snapshot run shop"},
-		// A read the backup schedule started may be the first one: no line.
-		{name: "a scheduled read failed", baseline: baselineFailedScheduled, state: copyFailed,
-			reason: "To see why, run dbtrail snapshot status shop in the DBTrail pod.", command: "dbtrail snapshot run shop"},
-		{name: "failed for a permission", baseline: baselineFailedPermission, state: copyFailed, command: "dbtrail snapshot run shop",
-			reason: "The account DBTrail reads the database with lacks a permission the full read needs. Run this on the database: " + grantText},
-		{name: "failed for mydumper", baseline: baselineFailedMydumper, state: copyFailed, command: "dbtrail snapshot run shop",
-			reason: "The full read needs mydumper 0.16.0 or later in the DBTrail pod."},
-		{name: "failed for disk", baseline: baselineFailedDisk, state: copyFailed, command: "dbtrail snapshot run shop",
-			reason: "DBTrail's disk has no room for the copy. Give DBTrail's volume more space."},
-		// DBTrail restarted: its memory says idle, its folders hold a copy.
-		{name: "restart with a copy", baseline: baselineIdle, firstRun: firstRunDone, state: copyReady, portLine: true, wantFirstRun: true},
-		{name: "no copy", baseline: baselineIdle, firstRun: firstRunWaiting, state: copyNone, command: "dbtrail snapshot run shop", wantFirstRun: true},
-		{name: "no copy, reads from the web off", baseline: baselineIdle, firstRun: firstRunBlocked, state: copyNone, command: "dbtrail snapshot run shop", wantFirstRun: true},
-		{name: "first-run reading", baseline: baselineIdle, firstRun: firstRunRunning, state: copyReading, wantFirstRun: true},
-		{name: "first-run failed", baseline: baselineIdle, firstRun: firstRunFailed, state: copyFailed, wantFirstRun: true,
-			reason: "To see why, run dbtrail snapshot status shop in the DBTrail pod.", command: "dbtrail snapshot run shop"},
-		{name: "index unreadable", baseline: baselineIdle, firstRun: firstRunCheckError, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "DBTrail could not read this server's index to say whether a copy exists."},
-		{name: "folders unreadable", baseline: baselineIdle, firstRun: firstRunCouldNotCheckRaw, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "DBTrail could not read its snapshot folders to say whether a copy exists."},
-		{name: "no snapshot step", baseline: baselineIdle, firstRun: firstRunNoSnapshotStep, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "DBTrail did not say whether a copy exists."},
-		// The first-run list answers and the baseline does not (reads from the
-		// web interface off: 403), and the other way round.
-		{name: "baseline 403, copy found", baselineStatus: 403, firstRun: firstRunDone, state: copyReady, portLine: true, wantFirstRun: true},
-		{name: "baseline 500, no copy", baselineStatus: 500, firstRun: firstRunWaiting, state: copyNone, command: "dbtrail snapshot run shop", wantFirstRun: true},
-		{name: "baseline not DBTrail's", baseline: `{}`, firstRun: firstRunDone, state: copyReady, portLine: true, wantFirstRun: true},
-		{name: "baseline idle, first-run 500", baseline: baselineIdle, firstRunStatus: 500, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "DBTrail did not answer whether a copy exists."},
-		{name: "first-run not DBTrail's", baseline: baselineIdle, firstRun: `{"steps":[]}`, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "DBTrail did not answer whether a copy exists."},
-		{name: "older DBTrail: 404 on both", baselineStatus: 404, firstRunStatus: 404, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "This DBTrail does not answer whether a copy exists (HTTP 404): it may be older than this plugin."},
-		{name: "both fail", baselineStatus: 500, firstRunStatus: 502, state: copyUnknown, portLine: true, wantFirstRun: true,
-			reason: "DBTrail did not answer whether a copy exists."},
+const firstRunPaused = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"paused"}]}`
+
+// A read that published, and left two tables out by name and one more by
+// count only.
+const baselineLeftOut = `{"baseline":{"state":"succeeded","published":true,"tables":9,` +
+	`"left_out_tables":[{"name":"shop.` + secretTable + `","verdict":"left-out","reason":"its name cannot be read back"},` +
+	`{"name":"shop.` + secretTable + `_2","verdict":"left-out"}],"left_out_tables_omitted":1}}`
+
+const baselineNotAGrant = `{"baseline":{"state":"failed","last_error":"` + failedText + `","failure":{"kind":"missing_permission","grant":"REVOKE ALL ON shop.` + secretTable + ` FROM 'x'@'%';","server":"shop"}}}`
+
+// copyJobsPublished is DBTrail's copy-job history (copyJobDTO,
+// internal/console/copy_jobs_api.go) for a server whose last full read failed
+// after an update had left a copy. Its free texts name a table.
+const copyJobsPublished = `{"jobs":[` +
+	`{"kind":"dump","trigger":"scheduled","outcome":"failed","started_at":"2026-12-20T03:00:00Z","finished_at":"2026-12-20T03:01:00Z",` +
+	`"why":"weekly full read of shop.` + secretTable + `","error":"` + failedText + `","summary":"` + failedText + `"},` +
+	`{"kind":"refresh","trigger":"scheduled","outcome":"ok","started_at":"2026-12-19T03:00:00Z","finished_at":"2026-12-19T03:04:00Z",` +
+	`"published":true,"snapshot_time":"2026-12-19T03:00:00Z","tables":12,"rows":48211}],"cap":40}`
+
+// copyJobsNonePublished: one run, which failed and left nothing.
+const copyJobsNonePublished = `{"jobs":[{"kind":"dump","outcome":"failed","started_at":"2026-12-20T03:00:00Z","error":"` + failedText + `","summary":"` + failedText + `"}],"cap":40}`
+
+// copyFixture is testdata/copy-states.json, which reports.test.tsx reads too.
+type copyFixture struct {
+	Copy     map[string]any `json:"copy"`
+	PortLine bool           `json:"port_line"`
+	Text     []string       `json:"text"`
+}
+
+func loadCopyFixtures(t *testing.T) map[string]copyFixture {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/copy-states.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, "percona-xtradb-cluster")
-			h.dt.baselineRaw, h.dt.baselineStatus = tc.baseline, tc.baselineStatus
-			h.dt.firstRunRaw, h.dt.firstRunStatus = tc.firstRun, tc.firstRunStatus
-			code, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
-			if code != http.StatusOK {
-				t.Fatalf("code %d: %s", code, body)
+	var f struct {
+		Cases map[string]copyFixture `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f.Cases
+}
+
+// copyBlock is the raw "copy" block of a status answer, decoded as JSON
+// values so its field names are compared, not the plugin's own struct.
+func copyBlock(t *testing.T, body string) (map[string]any, string) {
+	t.Helper()
+	var resp struct {
+		DBTrail map[string]json.RawMessage `json:"dbtrail"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("decode: %v: %s", err, body)
+	}
+	raw, ok := resp.DBTrail["copy"]
+	if !ok {
+		return nil, ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m, string(raw)
+}
+
+type copyCase struct {
+	name                                   string
+	baseline, firstRun, jobs               string
+	baselineStatus, firstRunStatus, jobsSt int
+	// The reads the case must make past the baseline.
+	wantFirstRun, wantJobs bool
+	// mysqlOnly: a cause DBTrail sends only for MySQL and MariaDB
+	// (snapshotFailureOf in consoleapp/snapshot_failure.go).
+	mysqlOnly bool
+}
+
+var copyCases = []copyCase{
+	{name: "a read succeeded", baseline: baselineSucceeded},
+	{name: "succeeded, not published", baseline: `{"baseline":{"state":"succeeded","tables":3}}`},
+	{name: "published, then the upload failed", baseline: baselinePublishedUploadFailed},
+	{name: "ready with tables left out", baseline: baselineLeftOut},
+	{name: "reading, first read", baseline: baselineRunning, jobs: copyJobsNonePublished, wantJobs: true},
+	{name: "reading, no progress yet", baseline: baselineRunningNoProgress, wantJobs: true},
+	// A full read DBTrail runs again (by hand, or the schedule's) over a copy
+	// an earlier run left: reports keep reading that one.
+	{name: "reading again over an earlier copy", baseline: baselineRunning, jobs: copyJobsPublished, wantJobs: true},
+	{name: "reading, history refused", baseline: baselineRunning, jobsSt: 403, wantJobs: true},
+	{name: "failed, any cause", baseline: baselineFailed, jobs: copyJobsNonePublished, wantJobs: true},
+	{name: "a scheduled read failed over an earlier copy", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantJobs: true},
+	{name: "failed, history unreadable", baseline: baselineFailed, jobsSt: 500, wantJobs: true},
+	{name: "failed for a permission", baseline: baselineFailedPermission, wantJobs: true, mysqlOnly: true},
+	{name: "failed, a grant that is not one", baseline: baselineNotAGrant, wantJobs: true, mysqlOnly: true},
+	{name: "failed, a grant too long to show whole", wantJobs: true, mysqlOnly: true,
+		baseline: `{"baseline":{"state":"failed","failure":{"kind":"missing_permission","grant":"GRANT RELOAD ON *.* TO '` + strings.Repeat("a", 300) + `'@'%';"}}}`},
+	{name: "failed for mydumper", baseline: baselineFailedMydumper, wantJobs: true, mysqlOnly: true},
+	{name: "failed for disk", baseline: baselineFailedDisk, wantJobs: true},
+	// DBTrail restarted: its memory says idle, its folders hold a copy.
+	{name: "restart with a copy", baseline: baselineIdle, firstRun: firstRunDone, wantFirstRun: true},
+	{name: "no copy", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	// Reads from the web interface off: the baseline route answers 403, and
+	// `snapshot run` would be refused the same way.
+	{name: "no copy, reads from the web off", baselineStatus: 403, firstRun: firstRunBlocked, wantFirstRun: true},
+	{name: "no copy, a step with a reason", baseline: baselineIdle, firstRun: firstRunBlocked, wantFirstRun: true},
+	{name: "first-run reading", baseline: baselineIdle, firstRun: firstRunRunning, wantFirstRun: true, wantJobs: true},
+	{name: "first-run failed", baseline: baselineIdle, firstRun: firstRunFailed, wantFirstRun: true, wantJobs: true},
+	{name: "index unreadable", baseline: baselineIdle, firstRun: firstRunCheckError, wantFirstRun: true},
+	{name: "folders unreadable", baseline: baselineIdle, firstRun: firstRunCouldNotCheckRaw, wantFirstRun: true},
+	{name: "no snapshot step", baseline: baselineIdle, firstRun: firstRunNoSnapshotStep, wantFirstRun: true},
+	{name: "a step state the plugin does not know", baseline: baselineIdle, firstRun: firstRunPaused, wantFirstRun: true},
+	{name: "baseline 403, copy found", baselineStatus: 403, firstRun: firstRunDone, wantFirstRun: true},
+	{name: "baseline 500, no copy", baselineStatus: 500, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "baseline not DBTrail's", baseline: `{}`, firstRun: firstRunDone, wantFirstRun: true},
+	{name: "baseline HTML with 200", baseline: `<html><body>a proxy</body></html>`, firstRun: firstRunDone, wantFirstRun: true},
+	{name: "baseline state in upper case", baseline: `{"baseline":{"state":"Running"}}`, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "baseline idle, first-run 500", baseline: baselineIdle, firstRunStatus: 500, wantFirstRun: true},
+	{name: "baseline idle, first-run 403", baseline: baselineIdle, firstRunStatus: 403, wantFirstRun: true},
+	{name: "first-run not DBTrail's", baseline: baselineIdle, firstRun: `{"steps":[]}`, wantFirstRun: true},
+	{name: "404 on both", baselineStatus: 404, firstRunStatus: 404, wantFirstRun: true},
+	{name: "both fail", baselineStatus: 500, firstRunStatus: 502, wantFirstRun: true},
+	{name: "401 on both", baselineStatus: 401, firstRunStatus: 401, wantFirstRun: true},
+}
+
+// copyHangCase is the fixture case of TestStatusCopyBudget.
+const copyHangCase = "a DBTrail that never answers"
+
+func TestCopyFixtureEveryCaseRuns(t *testing.T) {
+	fixtures := loadCopyFixtures(t)
+	seen := map[string]bool{copyHangCase: true}
+	for _, tc := range copyCases {
+		if _, ok := fixtures[tc.name]; !ok {
+			t.Errorf("case %q has no fixture", tc.name)
+		}
+		seen[tc.name] = true
+	}
+	for name := range fixtures {
+		if !seen[name] {
+			t.Errorf("fixture %q is not run", name)
+		}
+	}
+}
+
+func TestStatusCopyStates(t *testing.T) {
+	fixtures := loadCopyFixtures(t)
+	for _, family := range []string{familyMySQL, familyPostgres} {
+		for _, tc := range copyCases {
+			if tc.mysqlOnly && family == familyPostgres {
+				continue
 			}
-			d := resp.DBTrail
-			// The rest of the card draws whatever the copy's reads did.
-			if d.Server == nil || d.Server.State != "running" || d.Error != "" || !resp.Capture.Checked {
-				t.Fatalf("card: %s", body)
-			}
-			c := d.Copy
-			if c == nil {
-				t.Fatalf("no copy: %s", body)
-			}
-			if c.State != tc.state || c.Line != tc.line || c.Reason != tc.reason || c.Command != tc.command {
-				t.Errorf("copy = %+v, want state %q line %q reason %q command %q", *c, tc.state, tc.line, tc.reason, tc.command)
-			}
-			if (d.PortLine != "") != tc.portLine {
-				t.Errorf("port line %q, want shown=%v", d.PortLine, tc.portLine)
-			}
-			if got := h.dt.firstRunCalls.Load() > 0; got != tc.wantFirstRun {
-				t.Errorf("first-run read = %v, want %v", got, tc.wantFirstRun)
-			}
-			if strings.Contains(body, secretTable) {
-				t.Errorf("a table name reached the tab: %s", body)
-			}
-			t.Logf("copy: %s", mustJSON(t, c))
-		})
+			t.Run(family+"/"+tc.name, func(t *testing.T) {
+				var h *harness
+				if family == familyPostgres {
+					h = pgHarness(t, nil)
+					h.dt.servers = []dbtrailServer{{ID: "p1", Name: "shop", HasSource: true, SourceHost: "db-pgbouncer.ns.svc", SourcePort: "5432", SourceDatabase: "shop"}}
+				} else {
+					h = newHarness(t, "percona-xtradb-cluster")
+				}
+				h.dt.baselineRaw, h.dt.baselineStatus = tc.baseline, tc.baselineStatus
+				h.dt.firstRunRaw, h.dt.firstRunStatus = tc.firstRun, tc.firstRunStatus
+				h.dt.copyJobsRaw, h.dt.copyJobsStatus = tc.jobs, tc.jobsSt
+				code, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+				if code != http.StatusOK {
+					t.Fatalf("code %d: %s", code, body)
+				}
+				d := resp.DBTrail
+				// The rest of the card draws whatever the copy's reads did.
+				if d.Server == nil || d.Server.State != "running" || d.Error != "" {
+					t.Fatalf("card: %s", body)
+				}
+				want := fixtures[tc.name]
+				got, raw := copyBlock(t, body)
+				if !reflect.DeepEqual(got, want.Copy) {
+					t.Errorf("copy = %s, want %s", raw, mustJSON(t, want.Copy))
+				}
+				if (d.PortLine != "") != want.PortLine {
+					t.Errorf("port line %q, want shown=%v", d.PortLine, want.PortLine)
+				}
+				if family == familyPostgres && d.PortLine != "" && !strings.Contains(d.PortLine, "psql") {
+					t.Errorf("port line on PostgreSQL: %s", d.PortLine)
+				}
+				if g := h.dt.firstRunCalls.Load() > 0; g != tc.wantFirstRun {
+					t.Errorf("first-run read = %v, want %v", g, tc.wantFirstRun)
+				}
+				if g := h.dt.copyJobsCalls.Load() > 0; g != tc.wantJobs {
+					t.Errorf("copy-jobs read = %v, want %v", g, tc.wantJobs)
+				}
+				if strings.Contains(body, secretTable) {
+					t.Errorf("a table name reached the tab: %s", body)
+				}
+				// Someone looking at a PostgreSQL database is not told about
+				// MySQL, and not about mydumper, which DBTrail runs only for it.
+				if family == familyPostgres && (strings.Contains(raw, "MySQL") || strings.Contains(raw, "mydumper")) {
+					t.Errorf("PostgreSQL copy text names MySQL: %s", raw)
+				}
+				t.Logf("copy: %s", raw)
+			})
+		}
 	}
 }
 
@@ -167,6 +286,79 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// A DBTrail that never answers the copy's reads: unknown, with that reason,
+// the line kept, the card drawn, and all in one budget, not one per read.
+func TestStatusCopyBudget(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	const budget = 300 * time.Millisecond
+	h.srv.copyBudget = budget
+	h.dt.baselineHang, h.dt.firstRunHang = true, true
+	start := time.Now()
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	took := time.Since(start)
+	want := loadCopyFixtures(t)[copyHangCase]
+	got, raw := copyBlock(t, body)
+	if !reflect.DeepEqual(got, want.Copy) || resp.DBTrail.PortLine == "" || resp.DBTrail.Server == nil || resp.DBTrail.Server.State != "running" {
+		t.Fatalf("copy %s: %s", raw, body)
+	}
+	if took < budget || took > budget*17/10 {
+		t.Errorf("answered in %s, want one budget of %s", took, budget)
+	}
+}
+
+// A panic while reading the copy gives unknown and leaves the plugin up.
+func TestStatusCopyPanic(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	copyReadStarts = func() { panic("a test panic") }
+	t.Cleanup(func() { copyReadStarts = func() {} })
+	code, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	c := resp.DBTrail.Copy
+	if code != http.StatusOK || c == nil || c.State != copyUnknown || resp.DBTrail.PortLine == "" ||
+		c.Reason != "The plugin failed while reading whether a copy exists; its log says why." {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+// The log says what was set aside, once per change, and never a token.
+func TestCopyLogOncePerChange(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.baselineStatus, h.dt.firstRunRaw = 403, firstRunCheckError
+	for range 3 {
+		h.status(t, "namespace=ns&instance=db", "tok")
+	}
+	out := buf.String()
+	if n := strings.Count(out, "dbtrail copy of server id1:"); n != 1 {
+		t.Errorf("logged %d times:\n%s", n, out)
+	}
+	for _, want := range []string{"state unknown", "GET /api/servers/id1/baseline: DBTrail answered HTTP 403", "check_error set"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	h.dt.firstRunRaw = firstRunPaused
+	h.status(t, "namespace=ns&instance=db", "tok")
+	if out := buf.String(); strings.Count(out, "dbtrail copy of server id1:") != 2 || !strings.Contains(out, `state "paused"`) {
+		t.Errorf("a change is not logged:\n%s", out)
+	}
+	h.dt.baselineStatus, h.dt.baselineRaw = 0, `{"baseline":{"state":"Running"}}`
+	h.dt.firstRunRaw = firstRunCouldNotCheckRaw
+	h.status(t, "namespace=ns&instance=db", "tok")
+	out = buf.String()
+	for _, want := range []string{`state "Running"`, "could not check its snapshot folders"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{"mon-tok-1234", "secret-pw", "10.0.0.9"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("the log carries %q:\n%s", secret, out)
+		}
+	}
 }
 
 // The copy is read only for the one server that records the instance: not
@@ -183,7 +375,7 @@ func TestStatusCopyOnlyForOneServer(t *testing.T) {
 	if resp.DBTrail.Registered || resp.DBTrail.Copy != nil {
 		t.Errorf("not registered: %+v", resp.DBTrail)
 	}
-	if n := h.dt.baselineCalls.Load() + h.dt.firstRunCalls.Load(); n != 0 {
+	if n := h.dt.baselineCalls.Load() + h.dt.firstRunCalls.Load() + h.dt.copyJobsCalls.Load(); n != 0 {
 		t.Errorf("copy reads = %d, want 0", n)
 	}
 	h.srv.dbtrail = nil
@@ -229,24 +421,29 @@ func TestStatusCopyCommandQuoted(t *testing.T) {
 	}
 }
 
-// DBTrail's texts the tab shows are cut to one line.
+// DBTrail's texts the tab shows are one line; a progress line is cut to
+// maxCopyText, and a statement is shown whole or not at all.
 func TestCopyTextsBounded(t *testing.T) {
-	long := strings.Repeat("GRANT SELECT ON a.b TO 'x'@'%';\n", 200)
-	v, ok := copyFromBaseline(baselineState{State: "failed", Failure: &copyFailure{Kind: "missing_permission", Grant: long}}, "cmd")
-	if !ok || strings.Contains(v.Reason, "\n") || len([]rune(v.Reason)) > 200+maxCopyText+3 || !strings.HasSuffix(v.Reason, "...") {
-		t.Errorf("reason: %d %q", len(v.Reason), v.Reason)
-	}
 	line := strings.Repeat("reading the tables: 1 of 2 read\n", 100)
-	v, _ = copyFromBaseline(baselineState{State: "running", Progress: &struct {
+	v, _ := copyFromBaseline(baselineState{State: "running", Progress: &struct {
 		Line string `json:"line"`
 	}{Line: line}}, "cmd")
-	if strings.Contains(v.Line, "\n") || len([]rune(v.Line)) != maxCopyText+3 {
+	want := string([]rune(strings.Join(strings.Fields(line), " "))[:maxCopyText]) + "..."
+	if v.Line != want {
 		t.Errorf("line: %d %q", len(v.Line), v.Line)
 	}
-	// A grant of spaces says no statement: the generic sentence.
-	v, _ = copyFromBaseline(baselineState{State: "failed", Failure: &copyFailure{Kind: "missing_permission", Grant: "  "}}, "cmd")
-	if v.Reason != "To see why, run cmd in the DBTrail pod." {
-		t.Errorf("blank grant: %q", v.Reason)
+	// A grant of spaces says no statement: the generic sentence. So does one
+	// over the bound, which is never cut.
+	for _, g := range []string{"  ", "GRANT SELECT ON *.* TO '" + strings.Repeat("x", maxCopyText) + "'@'%';"} {
+		v, _ = copyFromBaseline(baselineState{State: "failed", Failure: &copyFailure{Kind: "missing_permission", Grant: g}}, "cmd")
+		if v.Reason != "To see why, run cmd in the DBTrail pod." {
+			t.Errorf("grant %.20q: %q", g, v.Reason)
+		}
+	}
+	// One that fits, on several lines, is shown on one.
+	v, _ = copyFromBaseline(baselineState{State: "failed", Failure: &copyFailure{Kind: "missing_permission", Grant: "GRANT RELOAD\n  ON *.* TO 'd'@'%';"}}, "cmd")
+	if !strings.HasSuffix(v.Reason, "Run this on the database: GRANT RELOAD ON *.* TO 'd'@'%';") {
+		t.Errorf("grant on lines: %q", v.Reason)
 	}
 	v, _ = copyFromBaseline(baselineState{State: "failed", Failure: &copyFailure{Kind: "mydumper_too_old"}}, "cmd")
 	if v.Reason != "The full read needs a newer mydumper in the DBTrail pod." {
@@ -275,17 +472,32 @@ func TestStatusCopyReadBesideMonitor(t *testing.T) {
 		}
 	}))
 	defer s.Close()
+	defer close(release)
 	h.srv.dbtrail = newDBTrailClient(s.URL, "mon-tok-1234")
 	done := make(chan statusResponse, 1)
 	go func() {
 		_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
 		done <- resp
 	}()
-	// Both are asked before either answers.
-	got := map[string]bool{<-seen: true, <-seen: true}
-	close(release)
-	resp := <-done
-	if !got["monitor"] || !got["baseline"] || resp.DBTrail.Copy == nil || resp.DBTrail.Copy.State != copyReady {
-		t.Fatalf("seen %v, copy %+v", got, resp.DBTrail.Copy)
+	// Both are asked before either answers; asked one after the other, the
+	// second never comes while the first waits.
+	got := map[string]bool{}
+	for len(got) < 2 {
+		select {
+		case p := <-seen:
+			got[p] = true
+		case <-time.After(3 * time.Second):
+			t.Fatalf("asked only %v while the first read waited: the reads are not side by side", got)
+		}
+	}
+	release <- struct{}{}
+	release <- struct{}{}
+	select {
+	case resp := <-done:
+		if resp.DBTrail.Copy == nil || resp.DBTrail.Copy.State != copyReady {
+			t.Fatalf("copy %+v", resp.DBTrail.Copy)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer")
 	}
 }

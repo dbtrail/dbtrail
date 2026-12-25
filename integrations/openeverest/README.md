@@ -44,7 +44,8 @@ plugin backend -> the database: its settings (read only), and, to create
                   DBTrail's own login, that account and its grants
 plugin backend -> DBTrail's web interface, with its read-only monitoring token:
                   GET /api/servers, and for the one server that records the
-                  database GET /api/servers/{id}/monitor, /baseline and /first-run
+                  database GET /api/servers/{id}/monitor, /baseline, /first-run
+                  and /copy-jobs
 plugin backend -> DBTrail's web interface, with its history token (only when set):
                   GET /api/events, POST /api/recover, for one server
 plugin backend -> DBTrail's web interface, with its registration token (only when
@@ -174,22 +175,25 @@ row of the tab says where that stands, read with the monitoring token:
 
 | Row | What it means | Connection line |
 | --- | --- | --- |
-| Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. | Not shown |
-| Reading the database | A full read is running. The row shows DBTrail's progress line and the tab reads the state every 10 seconds instead of 30. | Not shown |
-| Ready | A copy exists. | Shown |
-| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. | Not shown |
-| Not known | DBTrail did not say, for example a DBTrail too old to answer. | Shown, as before the plugin read the copy |
+| Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
+| Reading the database | A full read is running. The row shows DBTrail's progress line and the tab reads the state every 10 seconds instead of 30. When an earlier run left a copy, the row says reports keep reading it. | Shown when an earlier run left a copy |
+| Ready | A copy exists. When the read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. | Shown |
+| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When an earlier run left a copy, the row says reports keep reading it and that trying again is optional. | Shown when an earlier run left a copy |
+| Not known | DBTrail did not say, and the row says what happened: it answered an HTTP error, refused the token, did not answer in time, or does not know the server. | Shown, as before the plugin read the copy |
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
 DBTrail process ran, and, when that says nothing ran (as after a restart of
 DBTrail, which forgets it), `GET /api/servers/{id}/first-run`, whose snapshot
-step DBTrail fills from its snapshot folders. The tab never shows DBTrail's
-error text for a failed read, nor the tables a read left out: both can name
-tables.
-
-While a later read runs, or after one fails, the row hides the connection
-line even when an earlier copy still answers: neither route says whether one
-exists, and the backup schedule also takes a server's first read.
+step DBTrail fills from its snapshot folders. While a read runs or after one
+failed, it also reads `GET /api/servers/{id}/copy-jobs`, DBTrail's history of
+copy jobs, which it keeps on disk, to see whether an earlier full read or
+update left a copy. DBTrail never deletes the newest copy and its history
+always keeps the newest full read that worked, so a run that left a copy
+means one exists. When the history cannot be read, the connection line stays
+hidden and the row adds that reports that worked before the read still read
+the earlier copy. The three reads share one limit of 5 seconds. The tab never
+shows DBTrail's error texts nor the names of the tables a read left out: they
+can name tables.
 
 In this version the first full read is a command. The tab does not start it.
 

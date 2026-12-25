@@ -5,8 +5,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { copyText, statusRefetchInterval } from './api';
 import type { CopyState, StatusResponse } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
+// The same file the backend's TestStatusCopyStates checks its answers
+// against: each case's copy block, whether the connection line comes with
+// it, and every paragraph the row shows for it.
+import fixtures from '../backend/testdata/copy-states.json';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+interface CopyCase {
+  copy: CopyState;
+  port_line: boolean;
+  text: string[];
+}
+const cases = fixtures.cases as unknown as Record<string, CopyCase>;
+const fx = (name: string): CopyState => {
+  const c = cases[name];
+  if (!c) throw new Error(`no fixture ${name}`);
+  return c.copy;
+};
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
@@ -22,31 +38,6 @@ afterEach(async () => {
 const mysqlLine = 'kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p';
 const pgLine =
   "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'";
-
-// The copies the backend sends, as its Go tests print them (copy_test.go).
-const copies: Record<string, CopyState> = {
-  ready: { state: 'ready' },
-  reading: {
-    state: 'reading',
-    line: 'reading the tables: 52.0 GiB of about 180.0 GiB read (about 1.2 GiB/min), about 1 hour 45 minutes left for this part; the copy is written from them next',
-  },
-  readingNoLine: { state: 'reading' },
-  none: { state: 'none', command: 'dbtrail snapshot run shop' },
-  failed: { state: 'failed', reason: 'To see why, run dbtrail snapshot status shop in the DBTrail pod.', command: 'dbtrail snapshot run shop' },
-  failedPermission: {
-    state: 'failed',
-    reason:
-      "The account DBTrail reads the database with lacks a permission the full read needs. Run this on the database: GRANT RELOAD, BACKUP_ADMIN ON *.* TO 'dbtrail'@'%';",
-    command: 'dbtrail snapshot run shop',
-  },
-  unknown: { state: 'unknown', reason: 'DBTrail did not answer whether a copy exists.' },
-  unknown404: { state: 'unknown', reason: 'This DBTrail does not answer whether a copy exists (HTTP 404): it may be older than this plugin.' },
-  newer: { state: 'resting' },
-};
-
-// The backend's rule: the line comes with ready and unknown (a state this
-// tab does not know is one) only.
-const lineWith = (c: CopyState) => c.state === 'ready' || c.state === 'unknown' || c.state === 'resting';
 
 const card = (family: 'mysql' | 'postgres', copy: CopyState | undefined, portLine: string | undefined): StatusResponse => ({
   provider: family === 'postgres' ? 'provider-percona-postgresql' : 'percona-xtradb-cluster',
@@ -77,66 +68,85 @@ const unmount = async () => {
   host = null;
 };
 
+const paragraphs = (el: HTMLElement): string[] =>
+  Array.from(el.querySelectorAll('[data-testid="reports-text"]')).map((p) => p.textContent ?? '');
+
 describe('Reports row', () => {
-  it('says every state in plain words, with the line only where the backend sends it', async () => {
+  it('shows every paragraph of every case whole, beside the line the backend sends', async () => {
+    expect(Object.keys(cases).length).toBeGreaterThan(30);
     for (const family of ['mysql', 'postgres'] as const) {
-      for (const [name, c] of Object.entries(copies)) {
-        const line = lineWith(c) ? (family === 'postgres' ? pgLine : mysqlLine) : undefined;
-        const el = await show(card(family, c, line));
-        const row = el.querySelector('[data-testid="reports-row"]');
-        expect(row, name).not.toBeNull();
-        const text = row?.textContent ?? '';
-        console.log(`reports row (${family}, ${name}): ${text}`);
-        // Someone looking at a PostgreSQL database is not told about MySQL.
-        if (family === 'postgres') expect(text, name).not.toContain('MySQL');
-        expect(text, name).not.toContain('undefined');
+      for (const [name, c] of Object.entries(cases)) {
+        // The backend's rule, as TestStatusCopyStates checks it on its own
+        // answers: the tab only shows what it is sent.
+        const line = c.port_line ? (family === 'postgres' ? pgLine : mysqlLine) : undefined;
+        const el = await show(card(family, c.copy, line));
+        const got = paragraphs(el);
+        console.log(`reports row (${family}, ${name}): ${got.join(' | ')}`);
+        expect(got, name).toEqual(c.text);
         const whole = el.textContent ?? '';
-        if (line) {
-          expect(whole, name).toContain(line);
-          expect(whole, name).toContain("Reports read the copy through DBTrail's port");
-        } else {
-          expect(whole, name).not.toContain('-P 3309');
-          expect(whole, name).not.toContain('port=5433');
-          expect(whole, name).not.toContain("through DBTrail's port");
-        }
+        if (line) expect(whole, name).toContain(line);
+        else expect(whole, name).not.toContain("through DBTrail's port");
         await unmount();
       }
     }
   });
 
+  it('never says MySQL on a PostgreSQL database, except for the causes DBTrail sends only for MySQL', () => {
+    const mysqlOnly = ['failed for a permission', 'failed for mydumper'];
+    for (const [name, c] of Object.entries(cases)) {
+      if (mysqlOnly.includes(name)) continue;
+      for (const p of c.text) {
+        expect(p, name).not.toContain('MySQL');
+        expect(p, name).not.toContain('mydumper');
+      }
+    }
+  });
+
   it('chips', async () => {
-    const labels: Record<string, string> = {
-      ready: 'Ready',
-      reading: 'Reading the database',
-      none: 'Not prepared',
-      failed: 'Failed',
-      unknown: 'Not known',
-      newer: 'Not known',
-    };
-    for (const [name, want] of Object.entries(labels)) {
-      const el = await show(card('postgres', copies[name], undefined));
+    const labels: [CopyState, string][] = [
+      [fx('a read succeeded'), 'Ready'],
+      [fx('reading, first read'), 'Reading the database'],
+      [fx('reading again over an earlier copy'), 'Reading the database'],
+      [fx('no copy'), 'Not prepared'],
+      [fx('failed, any cause'), 'Failed'],
+      [fx('404 on both'), 'Not known'],
+      [{ state: 'resting' }, 'Not known'],
+    ];
+    for (const [copy, want] of labels) {
+      const el = await show(card('postgres', copy, undefined));
       const chips = Array.from(el.querySelectorAll('[data-testid="reports-row"] .MuiChip-label')).map((c) => c.textContent);
-      expect(chips, name).toEqual([want]);
+      expect(chips, copy.state).toEqual([want]);
       await unmount();
     }
   });
 
-  it('none: the first full read, its cost and the command', () => {
-    expect(copyText(copies.none)).toEqual([
+  it('a state this tab does not know reads as not known', () => {
+    expect(copyText({ state: 'resting' })).toEqual(['The plugin could not tell whether reports are ready.']);
+  });
+
+  it('with no command from the backend, names the command with a placeholder', () => {
+    expect(copyText({ state: 'none' })).toEqual([
       "Reports need a first full read of this database into DBTrail's copy. It reads every table DBTrail records once, and loads the database while it runs.",
-      'In this version the tab does not start it. Run dbtrail snapshot run shop in the DBTrail pod.',
+      'In this version the tab does not start it. Run dbtrail snapshot run <server> in the DBTrail pod.',
+    ]);
+    expect(copyText({ state: 'failed' })).toEqual([
+      "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run <server> in the DBTrail pod.",
     ]);
   });
 
-  it('reading: the progress line when DBTrail sends one, nothing in its place when not', () => {
-    expect(copyText(copies.reading)[1]).toBe(`Progress: ${copies.reading.line}`);
-    expect(copyText(copies.readingNoLine)).toHaveLength(1);
-  });
-
-  it('failed: the reason and the command', () => {
-    expect(copyText(copies.failed)).toEqual([
-      "DBTrail's last full read of this database failed. To see why, run dbtrail snapshot status shop in the DBTrail pod. To try again, run dbtrail snapshot run shop in the DBTrail pod.",
+  it('PostgreSQL port refused: no promise of a line, and the reason', async () => {
+    expect(copyText(fx('reading, no progress yet'), true)).toEqual([
+      'DBTrail is reading the whole database into the copy that reports read.',
     ]);
+    const status = card('postgres', fx('a read succeeded'), undefined);
+    status.dbtrail.port_refused = 'the PostgreSQL port does not serve server "shop"';
+    const el = await show(status);
+    expect(el.textContent).toContain('Reports cannot read the copy through DBTrail\'s port yet: the PostgreSQL port does not serve server "shop"');
+    expect(el.textContent).not.toContain('port=5433');
+    await unmount();
+    const reading = card('postgres', fx('reading, no progress yet'), undefined);
+    reading.dbtrail.port_refused = 'the PostgreSQL port does not serve server "shop"';
+    expect(paragraphs(await show(reading))).toEqual(['DBTrail is reading the whole database into the copy that reports read.']);
   });
 
   it('a backend that sends no copy: no row, and the line as before', async () => {
@@ -144,31 +154,25 @@ describe('Reports row', () => {
     expect(el.querySelector('[data-testid="reports-row"]')).toBeNull();
     expect(el.textContent).toContain(mysqlLine);
   });
-
-  it('PostgreSQL port refused: the reason, no line, beside a ready copy', async () => {
-    const status = card('postgres', copies.ready, undefined);
-    status.dbtrail.port_refused = 'the PostgreSQL port does not serve server "shop"';
-    const el = await show(status);
-    expect(el.textContent).toContain('Reports cannot read the copy through DBTrail\'s port yet: the PostgreSQL port does not serve server "shop"');
-    expect(el.textContent).not.toContain('port=5433');
-  });
 });
 
 describe('statusRefetchInterval', () => {
   const q = (copy?: CopyState) => ({ state: { data: copy === undefined ? undefined : card('mysql', copy, undefined) } });
   it('10 s while reading, 30 s otherwise', () => {
-    expect(statusRefetchInterval(q(copies.reading))).toBe(10_000);
-    for (const name of ['ready', 'none', 'failed', 'unknown', 'newer']) {
-      expect(statusRefetchInterval(q(copies[name])), name).toBe(30_000);
+    expect(statusRefetchInterval(q(fx('reading, first read')))).toBe(10_000);
+    expect(statusRefetchInterval(q(fx('reading again over an earlier copy')))).toBe(10_000);
+    for (const name of ['a read succeeded', 'no copy', 'failed, any cause', '404 on both']) {
+      expect(statusRefetchInterval(q(fx(name))), name).toBe(30_000);
     }
+    expect(statusRefetchInterval(q({ state: 'resting' }))).toBe(30_000);
     expect(statusRefetchInterval(q())).toBe(30_000);
-    expect(statusRefetchInterval({ state: { data: { ...card('mysql', undefined, undefined) } } })).toBe(30_000);
+    expect(statusRefetchInterval({ state: { data: card('mysql', undefined, undefined) } })).toBe(30_000);
   });
 
   it('the tab asks again after 10 s while reading, and waits 30 s once ready', async () => {
     vi.useFakeTimers();
     let asked = 0;
-    let copy: CopyState = copies.reading;
+    let copy: CopyState = fx('reading, first read');
     const pluginFetch = async (path: string): Promise<Response> => {
       if (path.startsWith('/api/status')) asked++;
       return new Response(JSON.stringify(card('mysql', copy, undefined)), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -194,7 +198,7 @@ describe('statusRefetchInterval', () => {
     expect(host.textContent).toContain('Reading the database');
     await advance(10_000);
     expect(asked).toBe(2);
-    copy = copies.ready;
+    copy = fx('a read succeeded');
     await advance(10_000);
     expect(asked).toBe(3);
     expect(host.textContent).toContain('Reports are ready');
