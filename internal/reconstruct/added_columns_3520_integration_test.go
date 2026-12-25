@@ -343,6 +343,7 @@ func TestFold_addedColumnStillRefused_3520(t *testing.T) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"status":"b-before"}`)
 			f.ddl(t, 10*time.Minute, 900, addFlag3520, 2)
 			f.snapshot(t, 2, 10*time.Minute, true)
+			f.captureState(t, "mysql", 600, "{}")
 		}, "capture has not passed"},
 		{"an expression default", func(t *testing.T, f *fold3520) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"status":"b-before"}`)

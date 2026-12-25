@@ -191,6 +191,7 @@ func TestFold_renamedColumnStillRefused_3749(t *testing.T) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
 			f.ddl(t, 10*time.Minute, 900, renameFlag3749, 2)
 			snapshotRenamed3749(t, f, 2, 10*time.Minute)
+			f.captureState(t, "mysql", 600, "{}")
 		}, "capture has not passed"},
 		{"the rename's snapshot still has the old name", orders3749Create, func(t *testing.T, f *fold3520) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
