@@ -848,7 +848,7 @@ func TestAddAutoNamedIfRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := ServerEntry{DSN: "u:p@tcp(127.0.0.1:9)/b", SourceDSN: "other:pw@tcp(DB.shop.svc.cluster.local.:3306)/"}
-	_, err = reg.AddAutoNamedIf(e, "b", func(servers []ServerEntry) error { return registrationDuplicateSource(servers, e) })
+	_, err = reg.AddAutoNamedIf(e, "b", func(servers []ServerEntry) error { return registrationDuplicateSource(servers, ServerEntry{}, e) })
 	var exists *sourceExistsError
 	if !errors.As(err, &exists) || exists.name != "a" || len(reg.List()) != 1 {
 		t.Errorf("err %v and %d servers, want the existing server named and nothing added", err, len(reg.List()))
@@ -949,6 +949,7 @@ func TestRegistrationCodesAreTheirWords(t *testing.T) {
 		reasonRegistrationSnapshotUnknown: "registration_snapshot_unknown",
 		reasonRegistrationReadFailed:      "registration_read_failed",
 		reasonRegistrationSourceExists:    "registration_source_exists",
+		reasonRegistrationSourceUnknown:   "registration_source_unknown",
 		reasonRegistrationSourceRefused:   "registration_source_refused",
 		reasonRegistrationFields:          "registration_fields",
 	} {
@@ -1010,5 +1011,124 @@ func TestRegistrationTokenAddRacingAnotherAdd(t *testing.T) {
 	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw"}`)
 	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusConflict || code != reasonRegistrationSourceExists || len(srv.cm.reg.List()) != 1 {
 		t.Errorf("= %d %s with %d servers, want 409 %q and only the racing server", rec.Code, rec.Body, len(srv.cm.reg.List()), reasonRegistrationSourceExists)
+	}
+}
+
+// registrationDuplicateSource over the stored side: only an address the
+// token could send itself is compared; any other same-family address, in the
+// registry or the command-line server's, refuses with
+// registration_source_unknown; another family does not block.
+func TestRegistrationDuplicateSourceStoredSide(t *testing.T) {
+	pgNew := ServerEntry{Flavor: FlavorPostgres, SourceDSN: regPGInCluster} // pg.shop.svc:5432
+	myNew := ServerEntry{Flavor: FlavorMySQL, SourceDSN: regTestSource}     // db.shop.svc:3306
+	odd := []struct {
+		name string
+		e    ServerEntry
+		new  ServerEntry
+	}{
+		{"MySQL short name db.shop", ServerEntry{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.shop:3306)/"}, myNew},
+		{"MySQL bare name db", ServerEntry{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db:3306)/"}, myNew},
+		{"MySQL IP", ServerEntry{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(10.96.0.12:3306)/"}, myNew},
+		{"MySQL DSN that does not parse", ServerEntry{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.shop.svc:3306"}, myNew},
+		{"PostgreSQL host parameter", ServerEntry{Flavor: FlavorPostgres, SourceDSN: "postgres://repl@x/app?host=pg.shop.svc"}, pgNew},
+		{"PostgreSQL two hosts", ServerEntry{Flavor: FlavorPostgres, SourceDSN: "postgres://repl@a.x.svc:5432,pg.shop.svc:5432/app"}, pgNew},
+		{"PostgreSQL short name", ServerEntry{Flavor: FlavorPostgres, SourceDSN: "postgres://repl@pg.shop:5432/app"}, pgNew},
+		{"PostgreSQL IP", ServerEntry{Flavor: FlavorPostgres, SourceDSN: "postgres://repl@10.96.0.12:5432/app"}, pgNew},
+		{"PostgreSQL keyword form", ServerEntry{Flavor: FlavorPostgres, SourceDSN: "host=pg.shop.svc port=5432"}, pgNew},
+	}
+	for _, c := range odd {
+		stored := c.e
+		stored.Name, stored.ID = "old", "o1"
+		boot := c.e
+		boot.ID = bootServerID
+		for where, err := range map[string]error{
+			"registry":     registrationDuplicateSource([]ServerEntry{stored}, ServerEntry{}, c.new),
+			"command line": registrationDuplicateSource(nil, boot, c.new),
+		} {
+			if code, ok := registrationDuplicateCode(err); !ok || code != reasonRegistrationSourceUnknown || err.Error() != errSourceNotComparable.Error() {
+				t.Errorf("%s in the %s: %v, want %q", c.name, where, err, reasonRegistrationSourceUnknown)
+			}
+		}
+		// The same odd entry of the other family does not block.
+		other := pgNew
+		if c.new.Flavor == FlavorPostgres {
+			other = myNew
+		}
+		if err := registrationDuplicateSource([]ServerEntry{stored}, ServerEntry{}, other); err != nil {
+			t.Errorf("%s, other family: %v, want allowed", c.name, err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		stored []ServerEntry
+		boot   ServerEntry
+		e      ServerEntry
+		want   string
+	}{
+		{"a comparable server on another host", []ServerEntry{{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.other.svc:3306)/"}}, ServerEntry{}, myNew, ""},
+		{"a match beside an odd one", []ServerEntry{{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db:3306)/"}, {Name: "old", ID: "o1", Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(DB.shop.svc.cluster.local.:3306)/"}}, ServerEntry{}, myNew, reasonRegistrationSourceExists},
+		{"a server with no source", []ServerEntry{{Flavor: FlavorMySQL}}, ServerEntry{}, myNew, ""},
+		{"the command-line server, MySQL", nil, ServerEntry{ID: bootServerID, Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.shop.svc.cluster.local:3306)/"}, myNew, reasonRegistrationSourceExists},
+		{"the command-line server, PostgreSQL", nil, ServerEntry{ID: bootServerID, Flavor: FlavorPostgres, SourceDSN: "postgres://repl@pg.shop.svc.cluster.local/app"}, pgNew, reasonRegistrationSourceExists},
+		{"the command-line server, other database", nil, ServerEntry{ID: bootServerID, Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.blog.svc:3306)/"}, myNew, ""},
+		{"no command-line server", nil, ServerEntry{}, myNew, ""},
+	} {
+		err := registrationDuplicateSource(c.stored, c.boot, c.e)
+		code, _ := registrationDuplicateCode(err)
+		if code != c.want || (c.want == "") != (err == nil) {
+			t.Errorf("%s: %v (%q), want %q", c.name, err, code, c.want)
+		}
+	}
+}
+
+// The command-line server's source through the create: the token cannot
+// register the database this process already captures.
+func TestRegistrationTokenAddsNotTheBootDatabase(t *testing.T) {
+	clearStores(t)
+	reg, err := LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(Config{
+		Listen: regTestHost, Token: monTestAccess, RegistrationToken: regTestToken, Registry: reg,
+		MonitorCtrl: &stubMonitorCtrl{}, BootSourceDSN: "repl:" + monTestSourceSecret + "@tcp(db.shop.svc:3306)/",
+		AuthPath: filepath.Join(t.TempDir(), "auth.yaml"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"source_host":"db.shop.svc.cluster.local","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, body)
+	msg, code := errorOf(t, rec.Body)
+	if rec.Code != http.StatusConflict || code != reasonRegistrationSourceExists || !strings.Contains(msg, bootServerID) || len(reg.List()) != 0 {
+		t.Errorf("= %d %s with %d servers, want 409 %q naming the command-line server", rec.Code, rec.Body, len(reg.List()), reasonRegistrationSourceExists)
+	}
+	if rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.blog.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`); rec.Code != http.StatusCreated {
+		t.Errorf("another database = %d %s, want 201", rec.Code, rec.Body)
+	}
+}
+
+// A stored source that cannot be read refuses the token's create, with its
+// code and the server named, and adds nothing; a person still adds it.
+func TestRegistrationTokenAddRefusedOnAnUnreadableSource(t *testing.T) {
+	srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+	old, err := srv.cm.reg.Add(ServerEntry{Name: "handmade", DSN: "u:p@tcp(127.0.0.1:9)/hm", SourceDSN: "repl:pw@tcp(db.other.svc:3306)/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.cm.reg.UpdateWith(old.ID, func(cur ServerEntry) (ServerEntry, bool) {
+		cur.SourceDSN = "repl:pw@tcp(db.other.svc:3306"
+		return cur, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, body)
+	msg, code := errorOf(t, rec.Body)
+	if rec.Code != http.StatusConflict || code != reasonRegistrationSourceUnknown || msg != errSourceNotComparable.Error() || len(srv.cm.reg.List()) != 1 {
+		t.Errorf("= %d %s, want 409 %q with the fixed sentence", rec.Code, rec.Body, reasonRegistrationSourceUnknown)
+	}
+	if rec := regDo(t, srv, "POST", "/api/servers", monTestAccess, body); rec.Code != http.StatusCreated {
+		t.Errorf("access token = %d %s, want 201", rec.Code, rec.Body)
 	}
 }

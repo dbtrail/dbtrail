@@ -209,21 +209,65 @@ func registrationSourceKey(e ServerEntry) (string, bool) {
 	return e.Family() + "|" + normalizeSourceHost(host) + "|" + strconv.FormatUint(n, 10), true
 }
 
-// registrationDuplicateSource is the *sourceExistsError for the first of
-// servers whose source has e's family, host and port, or nil. The create
-// runs it before it connects and again under the registry's lock
+// reasonRegistrationSourceUnknown is the registration token's refusal of a
+// create when a server of the same family is registered under an address the
+// rule above cannot compare: it refuses rather than guess.
+const reasonRegistrationSourceUnknown = "registration_source_unknown"
+
+// errSourceNotComparable is that refusal. Fixed: it names no server and no
+// address.
+var errSourceNotComparable = errors.New("a database is registered here under an address the registration token cannot compare with this one, so it does not add it: a person adds it on the Servers page")
+
+// registrationDuplicateSource refuses a create by the registration token of
+// e when a stored server, or the server this process captures from the
+// command line (boot, empty SourceDSN when none), of e's family already
+// reads e's database: a *sourceExistsError naming it.
+//
+// Only an address the token itself could send is compared: one host, a
+// Kubernetes service name, no host or port parameters
+// (registrationSourceRefusal, the check on the token's own source). Any
+// other same-family address (an IP, a short name, parameters, several hosts,
+// one that does not parse) refuses with errSourceNotComparable: the rule
+// does not guess whether two spellings reach one database. Servers of the
+// other family and servers with no source are not compared. The create runs
+// it before it connects and again under the registry's lock
 // (Registry.AddAutoNamedIf), so two creates at once cannot both pass.
-func registrationDuplicateSource(servers []ServerEntry, e ServerEntry) error {
+func registrationDuplicateSource(servers []ServerEntry, boot ServerEntry, e ServerEntry) error {
 	key, ok := registrationSourceKey(e)
 	if !ok {
 		return nil
 	}
-	for _, o := range servers {
+	all := append([]ServerEntry(nil), servers...)
+	if boot.SourceDSN != "" {
+		all = append(all, boot)
+	}
+	var unknown error
+	for _, o := range all {
+		if o.SourceDSN == "" || o.Family() != e.Family() {
+			continue
+		}
+		if registrationSourceRefusal(o.SourceFlavor(), o.SourceDSN) != nil {
+			unknown = errSourceNotComparable
+			continue
+		}
 		if k, ok := registrationSourceKey(o); ok && k == key {
 			return &sourceExistsError{name: o.Name, id: o.ID}
 		}
 	}
-	return nil
+	return unknown
+}
+
+// bootSourceEntry is the server given on the command line as
+// registrationDuplicateSource compares it: its source and family, and its id.
+func (s *Server) bootSourceEntry() ServerEntry {
+	if s.bootSourceDSN == "" {
+		return ServerEntry{}
+	}
+	flavor := FlavorMySQL
+	if s.bootFamily() == FamilyPostgres || strings.HasPrefix(s.bootSourceDSN, "postgres://") || strings.HasPrefix(s.bootSourceDSN, "postgresql://") {
+		flavor = FlavorPostgres
+	}
+	return ServerEntry{ID: bootServerID, Name: "the command-line server", Flavor: flavor, SourceDSN: s.bootSourceDSN}
 }
 
 // registrationExpectedRefusal: a refusal a program meets in normal use (a read
@@ -235,4 +279,17 @@ func registrationExpectedRefusal(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// registrationDuplicateCode is the reason of a registrationDuplicateSource
+// refusal; false for any other error.
+func registrationDuplicateCode(err error) (string, bool) {
+	var exists *sourceExistsError
+	switch {
+	case errors.As(err, &exists):
+		return reasonRegistrationSourceExists, true
+	case errors.Is(err, errSourceNotComparable):
+		return reasonRegistrationSourceUnknown, true
+	}
+	return "", false
 }

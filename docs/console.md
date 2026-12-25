@@ -2946,10 +2946,21 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 - One server per database: `POST /api/servers` with this token answers
   `409` with the code `registration_source_exists` when a registered server
   already reads a source of the same family on the same host and port, and
-  the sentence names that server and its id. Hosts compare without letter
-  case and a final dot, and `<service>.<namespace>.svc` is the same host as
+  the sentence names that server and its id. The server this DBTrail
+  captures from the command line (`watch --source-dsn`) counts too. Hosts
+  compare without letter case and a final dot, and
+  `<service>.<namespace>.svc` is the same host as
   `<service>.<namespace>.svc.cluster.local`. Another port or another
-  namespace is another database. The check is made again when the server is
+  namespace is another database. Only an address this token could send
+  itself is compared: one host written as such a service name, with no
+  `host` or `port` parameter. When a saved server of the same family, or
+  the command-line server, has any other address (an IP, a short name such
+  as `db.shop`, parameters, several hosts, one that does not parse), the
+  answer is `409` with `registration_source_unknown` and nothing is added;
+  a person adds the database on the Servers page. This is deliberate: two
+  spellings of an address can reach one database, and the token does not
+  guess, so it refuses rather than risk a second full read of a database
+  already registered. Servers of the other family are not compared. The check is made again when the server is
   saved, so two requests at once add one server. No other route this token
   calls sets or changes a source address. A person can still add a second
   server for one database.
@@ -3069,8 +3080,9 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   line in the log with a fixed reason (`registration_fields`,
   `registration_no_source`, `registration_needs_watch`,
   `registration_source_refused`, `registration_source_tls`,
-  `registration_source_exists`, `registration_snapshot_exists`,
-  `registration_snapshot_unknown`, `registration_read_failed`), the
+  `registration_source_exists`, `registration_source_unknown`,
+  `registration_snapshot_exists`, `registration_snapshot_unknown`,
+  `registration_read_failed`), the
   server's name or id and the caller's address, never the host or a
   password. On `POST /api/servers/{id}/baseline` and
   `PUT /api/servers/{id}/route` every refusal of a request with this token

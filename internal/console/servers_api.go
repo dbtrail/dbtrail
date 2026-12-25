@@ -470,8 +470,9 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		// One server per database: a second one would get its own first full
 		// read. Checked here, before the source is asked, and again under the
 		// registry's lock when the server is added.
-		if err := registrationDuplicateSource(s.cm.reg.List(), entry); err != nil {
-			registrationRefused(w, r, http.StatusConflict, err.Error(), reasonRegistrationSourceExists, entry.Name, "")
+		if err := registrationDuplicateSource(s.cm.reg.List(), s.bootSourceEntry(), entry); err != nil {
+			code, _ := registrationDuplicateCode(err)
+			registrationRefused(w, r, http.StatusConflict, err.Error(), code, entry.Name, "")
 			return
 		}
 	}
@@ -489,13 +490,13 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	var allow func([]ServerEntry) error
 	if registration {
-		allow = func(servers []ServerEntry) error { return registrationDuplicateSource(servers, entry) }
+		boot := s.bootSourceEntry()
+		allow = func(servers []ServerEntry) error { return registrationDuplicateSource(servers, boot, entry) }
 	}
 	added, _, err := s.persistNewEntry(entry, deriveIndex,
 		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req), allow)
-	var exists *sourceExistsError
-	if errors.As(err, &exists) {
-		registrationRefused(w, r, http.StatusConflict, err.Error(), reasonRegistrationSourceExists, entry.Name, "")
+	if code, ok := registrationDuplicateCode(err); ok {
+		registrationRefused(w, r, http.StatusConflict, err.Error(), code, entry.Name, "")
 		return
 	}
 	if err != nil {
