@@ -304,7 +304,10 @@ func (d *eventDecoder) walkPage(ctx context.Context, q string, args []any, versi
 		if !strings.Contains(flags.String, "1") || !foldedBefore(query.BinlogPos{File: file, Pos: pos}, anchor) {
 			continue
 		}
-		c := d.capturedOnly(ts, v)
+		// The change as the decoder is asked about it: its time, its stamped
+		// snapshot and its place in the binlog, which is what says whether a
+		// later statement had run when that snapshot was taken (#3838).
+		c := d.capturedOnly(&query.ResultRow{EventTimestamp: ts, SchemaVersion: v, BinlogFile: file, StartPos: pos})
 		if c == nil {
 			continue
 		}
@@ -313,6 +316,12 @@ func (d *eventDecoder) walkPage(ctx context.Context, q string, args []any, versi
 			late[name] = true
 		}
 		for _, name := range c.enums.Columns() {
+			late[name] = true
+		}
+		// The columns #3838 leaves out of the decoding count here as before
+		// it: an earlier update published them as stored too. Counting them
+		// can only report a table more, never one less.
+		for _, name := range c.left {
 			late[name] = true
 		}
 		var hit []string
