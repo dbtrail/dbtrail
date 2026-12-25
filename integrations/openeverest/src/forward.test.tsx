@@ -200,7 +200,8 @@ describe('a press', () => {
       const result: ForwardResult = { state: c.state, message: c.message, ...('warning' in c ? { warning: c.warning } : {}) };
       // The status read after the press carries no state (the plugin could not
       // read DBTrail's list), so the result stays as it came.
-      const t = await open([pg('not_asked'), pg(undefined)], [{ status: 200, body: result }]);
+      const unread = pg(undefined, { error: "DBTrail's web interface does not answer at http://dbtrail:8080", registered: false, server: undefined, source_user: undefined });
+      const t = await open([pg('not_asked'), unread], [{ status: 200, body: result }]);
       await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
       await settle();
       expect(t.presses()).toEqual([{ path: '/api/forward?k8sCluster=main&namespace=ns&instance=db', method: 'POST' }]);
