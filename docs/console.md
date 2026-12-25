@@ -2943,6 +2943,16 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `POST /api/servers/{id}/monitor/start` with this token answers `403` for a
   server whose host is not such a name, so a server added by hand with
   another address is started only by a person.
+- One server per database: `POST /api/servers` with this token answers
+  `409` with the code `registration_source_exists` when a registered server
+  already reads a source of the same family on the same host and port, and
+  the sentence names that server and its id. Hosts compare without letter
+  case and a final dot, and `<service>.<namespace>.svc` is the same host as
+  `<service>.<namespace>.svc.cluster.local`. Another port or another
+  namespace is another database. The check is made again when the server is
+  saved, so two requests at once add one server. No other route this token
+  calls sets or changes a source address. A person can still add a second
+  server for one database.
 - `POST /api/servers/{id}/source-login` changes the user and password a
   database is captured with ([below](#change-the-user-a-server-is-captured-with)).
   This token gets `403` for a server whose host is not such a service name,
@@ -2965,14 +2975,17 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   global read lock on the source, and a folder that keeps a number of
   snapshots drops the oldest after each one. When the locations cannot be
   read the answer is `503` with `registration_snapshot_unknown`, and
-  nothing starts. A first read that failed and left no snapshot may be
-  asked for again. The host is checked first: `403` for a server whose
-  host is not such a service name. The other checks are a person's, with
-  the same answers. The `202` carries only the read's `state` and
-  `since`, and the read is marked `registration-token` in the server's
-  run history. DBTrail's disk check still refuses a read with no room, as
-  a failed run. The size estimate (`baseline/estimate`) stays closed to
-  this token.
+  nothing starts. When this DBTrail's last full read of the server failed
+  and left no snapshot, the answer is `409` with `registration_read_failed`:
+  a person reads why on the Snapshots page and starts the next one. That
+  state is kept in memory, so after DBTrail restarts the token gets one
+  more attempt. Once the server is found, its host is checked before the
+  server's other settings: `403` for a host that is not such a service
+  name. A server with no source gets the `400` `no_source` a person gets.
+  The `202` carries only the read's `state` and `since`, and the read is
+  marked `registration-token` in the server's run history. DBTrail's disk
+  check still refuses a read with no room, as a failed run. The size
+  estimate (`baseline/estimate`) stays closed to this token.
 - `PUT /api/servers/{id}/route` takes from this token one body only,
   `{"capture_account": true}`: the ports may send to the source, as the
   account DBTrail captures with, what the copy does not answer
@@ -2981,24 +2994,27 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `false`, `null`, `"true"`, an object or an array, a `user` or
   `password`, any other key, a key in another letter case, a byte order
   mark, an empty body or one that is not a single JSON object. A body over
-  4096 bytes is `413` (`body_too_large`). It answers `403` for a server
-  whose host is not such a service name, checked again when the answer is
-  saved, and saves nothing. The answer is the short view of the server
-  below, plus `forwarding`, what the ports do with the server now:
-  `capture_account`, `forwarding_user` (an account of the server's own,
-  used instead) or `off`, with `forwarding_note` saying why. A MySQL or
-  MariaDB server is `off`: the answer is saved, as it is for a person,
-  and the MySQL port forwards only with a forwarding user of its own.
-  When DBTrail has a warning about the capture account, the answer
-  carries one fixed sentence in `capture_account_warning`; the warning
-  itself, which names the account, is shown to a person who saves the
-  setting. The access token and a session keep every body this route
-  takes.
+  4096 bytes is `413` (`body_too_large`), and one that cannot be read is
+  `400` (`body_unreadable`). It answers `403` for a server whose host is
+  not such a service name, checked again when the answer is saved, and
+  saves nothing. A server with no source gets the `400` `no_source` a
+  person gets. The answer is the short view of the server below, plus
+  `forwarding`, what a port does with this server's statements after the
+  answer: `capture_account`, `forwarding_user` (an account of the
+  server's own, used instead) or `off`, with `forwarding_note` saying why.
+  It does not say that a port is listening. A MySQL or MariaDB server is
+  `off`: the answer is saved, as it is for a person, and the MySQL port
+  forwards only with a forwarding user of its own. When DBTrail has a
+  warning about the capture account, the answer carries one fixed sentence
+  in `capture_account_warning`; the warning itself, which names the
+  account, is shown to a person who saves the setting. The access token
+  and a session keep every body this route takes.
 - Codes. Every refusal of `POST /api/servers/{id}/baseline` carries a
   `code` beside the sentence, for any caller: `baseline_trigger_off`
   (`403`, the service was started without
-  `BINTRAIL_CONSOLE_BASELINE_TRIGGER=1`; the Kubernetes charts set it),
-  `read_only_console` (`403`, `serve`), `boot_server` (`409`),
+  `BINTRAIL_CONSOLE_BASELINE_TRIGGER=1`, which is also what `serve`
+  answers; the Kubernetes charts set it), `read_only_console` (`403`, the
+  trigger is on but nothing captures), `boot_server` (`409`),
   `unknown_server` (`404`), `no_source`, `no_local_folder` and
   `pg_no_slot_publication` (`400`), `shared_location` (`409`, the
   snapshot folder is another server's too), `baseline_running` (`409`, a
@@ -3006,10 +3022,16 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   this server runs: an update of the copy, a send to S3, a restore, an
   export or a merge) and `baseline_start_failed` (`500`, the read could not
   start, for example a lock mode in the settings DBTrail does not know).
-  The refusals of `PUT /api/servers/{id}/route` carry `boot_server`,
-  `unknown_server`, `no_source`, `source_unreadable` (`400`),
-  `registry_read_only` (`409`), `save_failed`, `invalid_body` (`400`) and
-  `body_too_large` (`413`). The registration token's own refusals carry
+  The refusals of `PUT /api/servers/{id}/route` carry `boot_server`
+  (`409`), `unknown_server` (`404`), `no_source` and `source_unreadable`
+  (`400`), `registry_read_only` (`409`), `save_failed` (`500`),
+  `invalid_body` and `body_unreadable` (`400`), `body_too_large` (`413`),
+  and on the forwarding user's path `forwarding_login_failed` (`400`, the
+  login was tried and refused), `invalid_forwarding_user` (`400`) and
+  `server_changed` (`409`, the server was edited while the login was
+  tried). With this token the sentence of a `500` is a fixed one, and the
+  error itself is in the service's log. A route outside this token's list
+  is `403` with `registration_token_route`. The token's own refusals carry
   the reasons below.
 - `GET /api/servers` lists, to this token and to the history token, only
   each server's `id`, `name`, `flavor`, `has_source`, `source_host`,
@@ -3044,14 +3066,19 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   source, no capture under `serve`, a source address or its TLS refused) of
   `POST /api/servers`, of a start, of a change of login, of a full read or
   of a change of forwarding is also a
-  warning in the log with a fixed reason (`registration_fields`,
+  line in the log with a fixed reason (`registration_fields`,
   `registration_no_source`, `registration_needs_watch`,
   `registration_source_refused`, `registration_source_tls`,
-  `registration_snapshot_exists`, `registration_snapshot_unknown`) and the
-  server's name or id, never the host or a password. On
-  `POST /api/servers/{id}/baseline` and `PUT /api/servers/{id}/route`
-  every refusal of a request with this token is such a line, with the code
-  above as its reason and the caller's address. A server added, a capture
+  `registration_source_exists`, `registration_snapshot_exists`,
+  `registration_snapshot_unknown`, `registration_read_failed`), the
+  server's name or id and the caller's address, never the host or a
+  password. On `POST /api/servers/{id}/baseline` and
+  `PUT /api/servers/{id}/route` every refusal of a request with this token
+  is such a line, with the code above as its reason. The lines are warnings,
+  except the refusals a program meets in normal use, which are at the info
+  level: `baseline_running`, `baseline_busy`,
+  `registration_snapshot_exists`, `registration_read_failed` and
+  `registration_source_exists`. A server added, a capture
   started, a login changed, a full read started or forwarding with the
   capture account allowed with it is a line in the log naming
   `registration-token` and the server (and, for the last two, the

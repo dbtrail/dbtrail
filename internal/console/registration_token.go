@@ -176,7 +176,11 @@ const (
 // registrationRefused answers a refusal of the registration token and logs
 // it with its reason code and the server's name and id when known.
 func registrationRefused(w http.ResponseWriter, r *http.Request, status int, msg, reason, name, id string) {
-	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
+	level := slog.LevelWarn
+	if registrationExpectedRefusal(reason) {
+		level = slog.LevelInfo
+	}
+	slog.Log(r.Context(), level, "console: registration token refused", "actor", registrationTokenActor,
 		"reason", reason, "server", name, "id", id, "status", status, "remote", r.RemoteAddr)
 	writeJSONErrorCode(w, status, msg, reason)
 }
@@ -302,28 +306,36 @@ func registrationSourceRefusal(flavor, dsn string) error {
 	if dsn == "" {
 		return errors.New(registrationNoSourceMessage)
 	}
-	var host, port string
+	host, _, err := registrationSourceAddr(flavor, dsn)
+	if err != nil {
+		return err
+	}
+	return inClusterServiceHost(host)
+}
+
+// registrationSourceAddr is the host and port capture reads dsn at, as
+// registrationSourceRefusal reads them; dsn is not empty.
+func registrationSourceAddr(flavor, dsn string) (host, port string, err error) {
 	if flavor == FlavorPostgres {
-		var err error
 		if host, port, err = pgSourceHost(dsn); err != nil {
-			return err
+			return "", "", err
 		}
 	} else {
 		cfg, err := mysql.ParseDSN(dsn)
 		if err != nil {
-			return errors.New("the source address could not be read")
+			return "", "", errors.New("the source address could not be read")
 		}
 		if cfg.Net != "tcp" {
-			return errNotInCluster
+			return "", "", errNotInCluster
 		}
 		if host, port, err = net.SplitHostPort(cfg.Addr); err != nil {
-			return errNotInCluster
+			return "", "", errNotInCluster
 		}
 	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return errors.New("the source port must be a number from 1 to 65535")
+		return "", "", errors.New("the source port must be a number from 1 to 65535")
 	}
-	return inClusterServiceHost(host)
+	return host, port, nil
 }
 
 // pgHostKeys are the URL parameters that make pgconn.ParseConfig connect

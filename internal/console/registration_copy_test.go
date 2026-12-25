@@ -7,12 +7,15 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/dbtrail/dbtrail/ext"
+	"github.com/dbtrail/dbtrail/internal/readableschemas"
 )
 
 // The registration token on POST /api/servers/{id}/baseline (the first full
@@ -204,7 +207,8 @@ func TestRegistrationTokenReadsOnlyTheFirstSnapshot(t *testing.T) {
 		{"the folder cannot be read", BaselineStatus{State: "idle"}, func(_ context.Context, src string) (bool, error) {
 			return false, errors.New(src + ": permission denied")
 		}, 503, reasonRegistrationSnapshotUnknown},
-		{"a first read failed and left nothing", BaselineStatus{State: "failed", LastError: "mydumper: exit status 2"}, func(context.Context, string) (bool, error) { return false, nil }, 202, ""},
+		{"a first read failed and left nothing", BaselineStatus{State: "failed", LastError: "mydumper: exit status 2"}, func(context.Context, string) (bool, error) { return false, nil }, 409, reasonRegistrationReadFailed},
+		{"a read failed but the folder holds a snapshot", BaselineStatus{State: "failed"}, func(context.Context, string) (bool, error) { return true, nil }, 409, reasonRegistrationSnapshotExists},
 		{"an empty folder, never read", BaselineStatus{State: "idle"}, nil, 202, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -217,12 +221,18 @@ func TestRegistrationTokenReadsOnlyTheFirstSnapshot(t *testing.T) {
 			if rec.Code != c.code || code != c.reason {
 				t.Fatalf("= %d %s, want %d %q", rec.Code, rec.Body, c.code, c.reason)
 			}
+			if c.code == 202 && len(bctrl.triggered) != 1 {
+				t.Errorf("triggered %+v, want one read", bctrl.triggered)
+			}
 			if c.code != 202 {
 				if len(bctrl.triggered) != 0 {
 					t.Errorf("triggered %+v, want nothing started", bctrl.triggered)
 				}
 				if strings.Contains(msg, e.BaselineDir) || strings.Contains(msg, "permission denied") {
 					t.Errorf("the refusal names the folder or its error: %q", msg)
+				}
+				if strings.Contains(msg, "mydumper") {
+					t.Errorf("the refusal repeats the failed read's error: %q", msg)
 				}
 				// A person still reads it.
 				if rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", monTestAccess, ""); rec.Code != http.StatusAccepted {
@@ -254,6 +264,7 @@ func TestRegistrationTokenFirstReadRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	noSource := addCopyServer(t, srv, ServerEntry{Name: "nosource"})
 	noSlot := addCopyServer(t, pg, ServerEntry{Name: "noslot", SourceDSN: regPGInCluster, Flavor: FlavorPostgres})
 	shared := t.TempDir()
 	sharedA := addCopyServer(t, srv, ServerEntry{Name: "shareda", SourceDSN: regTestSource, BaselineDir: shared})
@@ -273,6 +284,7 @@ func TestRegistrationTokenFirstReadRefusals(t *testing.T) {
 		{srv, "no such server", "nope", 404, codeUnknownServer, ErrUnknownServer.Error()},
 		{srv, "the command-line server", bootServerID, 409, codeBootServer, "command-line server"},
 		{srv, "no folder of its own", noFolder.ID, 400, codeNoLocalFolder, "no local snapshot folder"},
+		{srv, "no source", noSource.ID, 400, codeNoSource, "no source configured"},
 		{pg, "PostgreSQL with no slot or publication", noSlot.ID, 400, codePGNoSlotPublication, "replication slot/publication"},
 		{srv, "a folder another server writes", sharedA.ID, 409, codeSharedLocation, "sharedb"},
 		{off, "the trigger is off", offID, 403, codeBaselineTriggerOff, "BINTRAIL_CONSOLE_BASELINE_TRIGGER=1"},
@@ -332,25 +344,29 @@ func TestRegistrationTokenFirstReadAlreadyRunning(t *testing.T) {
 		buf.Reset()
 		rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "")
 		msg, code := errorOf(t, rec.Body)
-		want := http.StatusConflict
+		want, wantMsg, level := http.StatusConflict, c.err.Error(), "level=INFO"
 		if c.code == codeBaselineStartFailed {
-			want = http.StatusInternalServerError
+			want, wantMsg, level = http.StatusInternalServerError, registrationStartFailedMessage, "level=WARN"
 		}
-		if rec.Code != want || code != c.code || msg != c.err.Error() {
-			t.Errorf("%v: %d %s, want %d %q", c.err, rec.Code, rec.Body, want, c.code)
+		if rec.Code != want || code != c.code || msg != wantMsg {
+			t.Errorf("%v: %d %s, want %d %q %q", c.err, rec.Code, rec.Body, want, c.code, wantMsg)
 		}
 		log := buf.String()
 		if strings.Contains(log, "started with the registration token") {
 			t.Errorf("%v: log says a read started: %q", c.err, log)
 		}
-		if !strings.Contains(log, "registration token refused") || !strings.Contains(log, "reason="+c.code) || !strings.Contains(log, "remote=") {
-			t.Errorf("%v: log = %q, want the refusal with its code and the caller's address", c.err, log)
+		if !strings.Contains(log, level+` msg="console: registration token refused"`) || !strings.Contains(log, "reason="+c.code) ||
+			!strings.Contains(log, "server=shop") || !strings.Contains(log, "remote=192.0.2.1:1234") {
+			t.Errorf("%v: log = %q, want the refusal at %s with its code, the server and the caller's address", c.err, log, level)
 		}
-		// The access token gets the same code.
+		if c.code == codeBaselineStartFailed && !strings.Contains(log, "lock mode in the option file") {
+			t.Errorf("%v: log = %q, want the real error in the log", c.err, log)
+		}
+		// The access token gets the same code, and the real sentence.
 		if rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", monTestAccess, ""); rec.Code != want {
 			t.Errorf("%v: access token = %d", c.err, rec.Code)
-		} else if _, code := errorOf(t, rec.Body); code != c.code {
-			t.Errorf("%v: access token code %q, want %q", c.err, code, c.code)
+		} else if msg, code := errorOf(t, rec.Body); code != c.code || msg != c.err.Error() {
+			t.Errorf("%v: access token %q %q, want %q and the real error", c.err, code, msg, c.code)
 		}
 	}
 }
@@ -646,7 +662,7 @@ func TestRegistrationTokenRouteSourceRefusals(t *testing.T) {
 		{srv, "outside the cluster", pgOut.ID, 403, reasonRegistrationSourceRefused, "Kubernetes service name"},
 		{my, "MySQL outside the cluster", myOut.ID, 403, reasonRegistrationSourceRefused, "Kubernetes service name"},
 		{srv, "source edited to an outside name", edited.ID, 403, reasonRegistrationSourceRefused, "Kubernetes service name"},
-		{srv, "no source", noSource.ID, 403, reasonRegistrationSourceRefused, registrationNoSourceMessage},
+		{srv, "no source", noSource.ID, 400, codeNoSource, "no source database"},
 		{srv, "no such server", "nope", 404, codeUnknownServer, ErrUnknownServer.Error()},
 		{srv, "the command-line server", bootServerID, 409, codeBootServer, "command-line server"},
 	} {
@@ -746,5 +762,253 @@ func TestScopedSessionRouteUnchanged(t *testing.T) {
 	}
 	if got, _ := srv.cm.reg.Get(e.ID); got.RouteDSN == "" || got.ForwardWithCaptureAccount {
 		t.Errorf("session left %q / %v, want a forwarding user and the answer no", got.RouteDSN, got.ForwardWithCaptureAccount)
+	}
+}
+
+// One server per database for the registration token: a second create of a
+// source a registered server reads (same family, host after normalising,
+// port) is refused, so the token cannot get a second first full read.
+// Normalising: case, a final dot, and the short and long service names.
+func TestRegistrationTokenAddsADatabaseOnce(t *testing.T) {
+	body := func(host, port string) string {
+		return `{"source_host":"` + host + `","source_port":"` + port + `","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	}
+	for _, c := range []struct {
+		name, first, second, port2 string
+		want                       int
+	}{
+		{"the same host twice", "db.shop.svc", "db.shop.svc", "3306", 409},
+		{"the long name after the short one", "db.shop.svc", "db.shop.svc.cluster.local", "3306", 409},
+		{"the short name after the long one", "db.shop.svc.cluster.local", "db.shop.svc", "3306", 409},
+		{"a final dot", "db.shop.svc.cluster.local", "db.shop.svc.cluster.local.", "3306", 409},
+		{"other letter case", "db.shop.svc", "DB.Shop.SVC", "3306", 409},
+		{"another port", "db.shop.svc", "db.shop.svc", "3307", 201},
+		{"another namespace", "db.shop.svc", "db.blog.svc", "3306", 201},
+		{"another service", "db.shop.svc", "db2.shop.svc", "3306", 201},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+			if rec := regDo(t, srv, "POST", "/api/servers", regTestToken, body(c.first, "3306")); rec.Code != http.StatusCreated {
+				t.Fatalf("first add = %d %s", rec.Code, rec.Body)
+			}
+			first := onlyEntry(t, srv)
+			rec := regDo(t, srv, "POST", "/api/servers", regTestToken, body(c.second, c.port2))
+			if rec.Code != c.want {
+				t.Fatalf("second add = %d %s, want %d", rec.Code, rec.Body, c.want)
+			}
+			if c.want != http.StatusConflict {
+				return
+			}
+			msg, code := errorOf(t, rec.Body)
+			if code != reasonRegistrationSourceExists || msg != (&sourceExistsError{name: first.Name, id: first.ID}).Error() || !strings.Contains(msg, first.ID) {
+				t.Errorf("refusal %q %q, want %q naming %s (%s)", code, msg, reasonRegistrationSourceExists, first.Name, first.ID)
+			}
+			if n := len(srv.cm.reg.List()); n != 1 {
+				t.Errorf("%d servers after the refusal, want 1", n)
+			}
+			// A person still adds a second server for it.
+			if rec := regDo(t, srv, "POST", "/api/servers", monTestAccess, body(c.second, c.port2)); rec.Code != http.StatusCreated {
+				t.Errorf("access token = %d %s, want 201", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
+// Two creates of one database at once: the check runs under the registry's
+// lock, so exactly one is added.
+func TestRegistrationTokenConcurrentAddsOfOneDatabase(t *testing.T) {
+	srv := newEmptyRegistrationServer(t, &stubMonitorCtrl{})
+	const n = 8
+	codes := make(chan int, n)
+	start := make(chan struct{})
+	for range n {
+		go func() {
+			<-start
+			codes <- regDo(t, srv, "POST", "/api/servers", regTestToken,
+				`{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`).Code
+		}()
+	}
+	close(start)
+	got := map[int]int{}
+	for range n {
+		got[<-codes]++
+	}
+	if got[http.StatusCreated] != 1 || got[http.StatusConflict] != n-1 || len(srv.cm.reg.List()) != 1 {
+		t.Errorf("answers %v and %d servers, want one 201, %d 409 and one server", got, len(srv.cm.reg.List()), n-1)
+	}
+}
+
+// The check under the lock refuses on its own, and adds nothing.
+func TestAddAutoNamedIfRefuses(t *testing.T) {
+	reg, err := LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Add(ServerEntry{Name: "a", DSN: "u:p@tcp(127.0.0.1:9)/a", SourceDSN: regTestSource}); err != nil {
+		t.Fatal(err)
+	}
+	e := ServerEntry{DSN: "u:p@tcp(127.0.0.1:9)/b", SourceDSN: "other:pw@tcp(DB.shop.svc.cluster.local.:3306)/"}
+	_, err = reg.AddAutoNamedIf(e, "b", func(servers []ServerEntry) error { return registrationDuplicateSource(servers, e) })
+	var exists *sourceExistsError
+	if !errors.As(err, &exists) || exists.name != "a" || len(reg.List()) != 1 {
+		t.Errorf("err %v and %d servers, want the existing server named and nothing added", err, len(reg.List()))
+	}
+}
+
+// A server with no source is the normal 400 no_source on both routes, and
+// not a denial of the token's rule: no audit event.
+func TestRegistrationTokenNoSourceIsNotADenial(t *testing.T) {
+	sink := installFakeSink(t)
+	srv, bctrl := newRegistrationCopyServer(t)
+	e := addCopyServer(t, srv, ServerEntry{Name: "nosource"})
+	for _, c := range []struct{ method, path, body string }{
+		{"POST", "/api/servers/" + e.ID + "/baseline", ""},
+		{"PUT", "/api/servers/" + e.ID + "/route", `{"capture_account":true}`},
+	} {
+		rec := regDo(t, srv, c.method, c.path, regTestToken, c.body)
+		if _, code := errorOf(t, rec.Body); rec.Code != http.StatusBadRequest || code != codeNoSource {
+			t.Errorf("%s %s = %d %s, want 400 %q", c.method, c.path, rec.Code, rec.Body, codeNoSource)
+		}
+	}
+	if evs := sink.all(); len(evs) != 0 {
+		t.Errorf("audit events %+v, want none", evs)
+	}
+	if len(bctrl.triggered) != 0 {
+		t.Errorf("triggered %+v", bctrl.triggered)
+	}
+}
+
+// storeCaptureAnswer with an allow that refuses (the re-check under the
+// registry's lock): 403 with its code, one audit event, nothing stored.
+func TestStoreCaptureAnswerAllowRefuses(t *testing.T) {
+	sink := installFakeSink(t)
+	srv, _ := newRegistrationCopyServer(t)
+	e := addCopyServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	req := httptest.NewRequest("PUT", "/api/servers/"+e.ID+"/route", nil)
+	req = req.WithContext(context.WithValue(req.Context(), authKindCtxKey{}, authKindRegistration))
+	rec := httptest.NewRecorder()
+	_, _, ok := srv.storeCaptureAnswer(rec, req, e.ID, true, func(ServerEntry) error { return &sourceRefusal{errNotInCluster} })
+	msg, code := errorOf(t, rec.Body)
+	if ok || rec.Code != http.StatusForbidden || code != reasonRegistrationSourceRefused || msg != errNotInCluster.Error() {
+		t.Errorf("= %v %d %s, want 403 %q", ok, rec.Code, rec.Body, reasonRegistrationSourceRefused)
+	}
+	if evs := sink.all(); len(evs) != 1 || evs[0].Action != "authz.denied" || evs[0].Detail["reason"] != reasonRegistrationSourceRefused {
+		t.Errorf("audit events %+v, want one authz.denied", evs)
+	}
+	if got, _ := srv.cm.reg.Get(e.ID); got.ForwardWithCaptureAccount {
+		t.Error("a refused allow saved the answer")
+	}
+}
+
+// registrationForwarding's two PostgreSQL "off" answers, and no account or
+// address in either.
+func TestRegistrationForwardingOff(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		e    ServerEntry
+		note string
+	}{
+		{"a forwarding account that cannot be read", ServerEntry{Flavor: FlavorPostgres, SourceDSN: regPGInCluster, RouteDSN: "postgres://pg.shop.svc:5432/app"},
+			"the forwarding account saved on this server cannot be read"},
+		{"no yes saved", ServerEntry{Flavor: FlavorPostgres, SourceDSN: regPGInCluster},
+			"the source address is not one the port can forward with as the capture account"},
+	} {
+		state, note := registrationForwarding(c.e)
+		if state != "off" || note != c.note {
+			t.Errorf("%s: %q %q, want off %q", c.name, state, note, c.note)
+		}
+	}
+}
+
+// Every code and reason a program decides by, pinned to its word: renaming
+// one breaks every caller that reads it.
+func TestRegistrationCodesAreTheirWords(t *testing.T) {
+	for got, want := range map[string]string{
+		codeBaselineTriggerOff:            "baseline_trigger_off",
+		codeReadOnlyConsole:               "read_only_console",
+		codeBootServer:                    "boot_server",
+		codeUnknownServer:                 "unknown_server",
+		codeNoSource:                      "no_source",
+		codeNoLocalFolder:                 "no_local_folder",
+		codePGNoSlotPublication:           "pg_no_slot_publication",
+		codeSharedLocation:                "shared_location",
+		codeBaselineRunning:               "baseline_running",
+		codeBaselineBusy:                  "baseline_busy",
+		codeBaselineStartFailed:           "baseline_start_failed",
+		codeSourceUnreadable:              "source_unreadable",
+		codeRegistryReadOnly:              "registry_read_only",
+		codeSaveFailed:                    "save_failed",
+		codeBodyTooLarge:                  "body_too_large",
+		codeBodyUnreadable:                "body_unreadable",
+		codeInvalidBody:                   "invalid_body",
+		codeForwardingLoginFailed:         "forwarding_login_failed",
+		codeInvalidForwardingUser:         "invalid_forwarding_user",
+		codeServerChanged:                 "server_changed",
+		reasonRegistrationTokenRoute:      "registration_token_route",
+		reasonRegistrationSnapshotExists:  "registration_snapshot_exists",
+		reasonRegistrationSnapshotUnknown: "registration_snapshot_unknown",
+		reasonRegistrationReadFailed:      "registration_read_failed",
+		reasonRegistrationSourceExists:    "registration_source_exists",
+		reasonRegistrationSourceRefused:   "registration_source_refused",
+		reasonRegistrationFields:          "registration_fields",
+	} {
+		if got != want {
+			t.Errorf("code %q, want %q", got, want)
+		}
+	}
+}
+
+// A save that fails gives the token a fixed sentence, the error going to the
+// log; the access token keeps the real one.
+func TestRegistrationTokenSaveFailedIsFixed(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	srv, _ := newRegistrationCopyServer(t)
+	e := addCopyServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	dir := filepath.Dir(srv.cm.reg.Path())
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	rec := regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", regTestToken, `{"capture_account":true}`)
+	msg, code := errorOf(t, rec.Body)
+	if rec.Code != http.StatusInternalServerError || code != codeSaveFailed || msg != registrationSaveFailedMessage {
+		t.Fatalf("= %d %s, want 500 %q with the fixed sentence", rec.Code, rec.Body, codeSaveFailed)
+	}
+	if log := buf.String(); !strings.Contains(log, "could not be saved") || !strings.Contains(log, "server=pg") {
+		t.Errorf("log = %q, want the real error with the server", log)
+	}
+	rec = regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", monTestAccess, `{"capture_account":true}`)
+	if msg, code := errorOf(t, rec.Body); rec.Code != http.StatusInternalServerError || code != codeSaveFailed || msg == registrationSaveFailedMessage {
+		t.Errorf("access token = %d %s, want 500 with the real error", rec.Code, rec.Body)
+	}
+}
+
+// racingFinderCtrl adds the same database to the registry while the create
+// asks the source which databases it reads: between the create's first
+// check and its save, the window the check under the lock closes.
+type racingFinderCtrl struct {
+	stubMonitorCtrl
+	add func()
+}
+
+func (c *racingFinderCtrl) ReadableSchemas(context.Context, ServerEntry) (readableschemas.Result, error) {
+	c.add()
+	return readableschemas.Result{Schemas: []string{"shop"}}, nil
+}
+
+func TestRegistrationTokenAddRacingAnotherAdd(t *testing.T) {
+	ctrl := &racingFinderCtrl{}
+	srv := newEmptyRegistrationServer(t, ctrl)
+	ctrl.add = func() {
+		if _, err := srv.cm.reg.Add(ServerEntry{Name: "first", DSN: "u:p@tcp(127.0.0.1:9)/first", SourceDSN: regTestSource}); err != nil {
+			t.Error(err)
+		}
+	}
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw"}`)
+	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusConflict || code != reasonRegistrationSourceExists || len(srv.cm.reg.List()) != 1 {
+		t.Errorf("= %d %s with %d servers, want 409 %q and only the racing server", rec.Code, rec.Body, len(srv.cm.reg.List()), reasonRegistrationSourceExists)
 	}
 }

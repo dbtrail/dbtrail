@@ -441,8 +441,9 @@ func (s *Server) handleBaselineTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 	name = e.Name
 	// The registration token reads into the copy only a source it could have
-	// added: one inside the cluster (registration_token.go).
-	if registration && !registrationMayUseSource(w, r, e) {
+	// added: one inside the cluster (registration_token.go). A server with no
+	// source goes on to the precheck's 400 no_source.
+	if registration && e.SourceDSN != "" && !registrationMayUseSource(w, r, e) {
 		return
 	}
 	if err := baselineTriggerPrecheck(e); err != nil {
@@ -469,7 +470,14 @@ func (s *Server) handleBaselineTrigger(w http.ResponseWriter, r *http.Request) {
 			refuse(http.StatusConflict, err.Error(), baselineBusyCode(err))
 			return
 		}
-		refuse(http.StatusInternalServerError, err.Error(), codeBaselineStartFailed)
+		msg := err.Error()
+		if registration {
+			// The real error is for the log: it can name the source or a
+			// setting the token has no part in.
+			slog.Warn("console: full read could not start (registration token)", "server", name, "id", id, "error", msg)
+			msg = registrationStartFailedMessage
+		}
+		refuse(http.StatusInternalServerError, msg, codeBaselineStartFailed)
 		return
 	}
 	st := s.baselineCtrl.Status(e.ID)

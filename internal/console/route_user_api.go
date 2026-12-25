@@ -84,7 +84,7 @@ func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serve
 	// request of the interface waits on that lock.
 	try := s.tryRouteLogin(r.Context(), id, req)
 	if try.err != "" {
-		writeJSONError(w, http.StatusBadRequest, try.err)
+		writeJSONErrorCode(w, http.StatusBadRequest, try.err, codeForwardingLoginFailed)
 		return
 	}
 	// Worked out and saved under one hold of the registry's lock, from the
@@ -110,10 +110,10 @@ func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serve
 	})
 	switch {
 	case buildErr != nil:
-		writeJSONError(w, http.StatusBadRequest, buildErr.Error())
+		writeJSONErrorCode(w, http.StatusBadRequest, buildErr.Error(), codeInvalidForwardingUser)
 		return
 	case changedErr != nil:
-		writeJSONError(w, http.StatusConflict, changedErr.Error())
+		writeJSONErrorCode(w, http.StatusConflict, changedErr.Error(), codeServerChanged)
 		return
 	case errors.Is(err, ErrUnknownServer):
 		writeJSONErrorCode(w, http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer)
@@ -215,9 +215,11 @@ func (s *Server) saveCaptureAnswer(w http.ResponseWriter, r *http.Request, on bo
 // a *sourceRefusal from it is the registration token's 403. False: the
 // refusal is written, with a code.
 func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id string, on bool, allow func(ServerEntry) error) (ServerEntry, string, bool) {
+	registration := authKindFrom(r.Context()) == authKindRegistration
+	name := ""
 	refuse := func(status int, msg, code string) {
-		if authKindFrom(r.Context()) == authKindRegistration {
-			registrationRefused(w, r, status, msg, code, "", id)
+		if registration {
+			registrationRefused(w, r, status, msg, code, name, id)
 			return
 		}
 		writeJSONErrorCode(w, status, msg, code)
@@ -231,6 +233,7 @@ func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id s
 		refuse(http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer)
 		return ServerEntry{}, "", false
 	}
+	name = old.Name
 	saved, err := s.cm.reg.SetForwardWithCaptureAccountIf(id, on, allow)
 	var refused *sourceRefusal
 	switch {
@@ -245,7 +248,13 @@ func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id s
 		refuse(http.StatusBadRequest, err.Error(), codeSourceUnreadable)
 		return ServerEntry{}, "", false
 	case err != nil:
-		refuse(registryErrStatus(err), err.Error(), registryErrCode(err))
+		status, msg, code := registryErrStatus(err), err.Error(), registryErrCode(err)
+		if registration && status >= http.StatusInternalServerError {
+			// The real error is for the log only (registrationSaveFailedMessage).
+			slog.Warn("console: forwarding answer could not be saved (registration token)", "server", name, "id", id, "error", msg)
+			msg = registrationSaveFailedMessage
+		}
+		refuse(status, msg, code)
 		return ServerEntry{}, "", false
 	}
 	if forwardChanged(old, saved) {
@@ -293,11 +302,15 @@ func (s *Server) registrationCaptureAnswer(w http.ResponseWriter, r *http.Reques
 			registrationRefused(w, r, http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer, "", id)
 			return
 		}
-		if !registrationMayUseSource(w, r, e) {
+		// A server with no source goes on to the save's 400 no_source.
+		if e.SourceDSN != "" && !registrationMayUseSource(w, r, e) {
 			return
 		}
 	}
 	allow := func(e ServerEntry) error {
+		if e.SourceDSN == "" {
+			return nil // refused by the save: errNoSourceToForward
+		}
 		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
 			return &sourceRefusal{err}
 		}
