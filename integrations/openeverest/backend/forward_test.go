@@ -207,14 +207,15 @@ func TestHideURLPasswords(t *testing.T) {
 	for in, want := range map[string]string{
 		"postgres://u:p@ss@host/db":                         "postgres://u@host/db",
 		"postgres://u@host/db":                              "postgres://u@host/db",
-		"postgresql://host/db?user=u&password=S3creta&x=1":  "postgresql://host/db?user=u&password=&x=1",
-		"host=h password=S3creta dbname=d":                  "host=h password= dbname=d",
-		"host=h password='S3 creta' dbname=d":               "host=h password= dbname=d",
-		`host=h PASSWORD="S3 creta" dbname=d`:               "host=h PASSWORD= dbname=d",
+		"postgresql://host/db?user=u&password=S3creta&x=1":  "postgresql://host/db?user=u&password=[password]&x=1",
+		"host=h password=S3creta dbname=d":                  "host=h password=[password] dbname=d",
+		"host=h password='S3 creta' dbname=d":               "host=h password=[password] dbname=d",
+		`host=h PASSWORD="S3 creta" dbname=d`:               "host=h PASSWORD=[password] dbname=d",
 		"write to dba@example.com or see https://e.com/a@b": "write to dba@example.com or see https://e.com/a@b",
 		"two: mysql://a:b@h1/x and postgres://c:d@h2/y":     "two: mysql://a@h1/x and postgres://c@h2/y",
 	} {
-		if got := hideURLPasswords(in); got != want {
+		// Twice is once: send and the plugin's own pass both run it.
+		if got := hideURLPasswords(hideURLPasswords(in)); got != want {
 			t.Errorf("%q = %q, want %q", in, got, want)
 		}
 	}

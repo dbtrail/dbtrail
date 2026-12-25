@@ -144,9 +144,13 @@ func captureForwardingReason(srv dbtrailServer, own, published string) string {
 // before the host ends, so a password holding an @ is taken whole.
 var urlUserInfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#]*)@`)
 
+// hiddenPassword stands for a password= value taken out, as redact writes a
+// known password.
+const hiddenPassword = "[password]"
+
 // passwordValue is a password=value pair, bare or quoted, as a URL query or
 // a key=value connection string writes it.
-var passwordValue = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('[^']*'|"[^"]*"|[^\s&;'"]*)`)
+var passwordValue = regexp.MustCompile(`(?i)(\bpassword[ \t]*=[ \t]*)('[^']*'|"[^"]*"|[^\s&;'"]+)`)
 
 // hideURLPasswords takes out of s the password of every URL
 // (scheme://user:password@host keeps scheme://user@host) and the value of
@@ -162,7 +166,7 @@ func hideURLPasswords(s string) string {
 		}
 		return sub[1] + user + "@"
 	})
-	return passwordValue.ReplaceAllString(s, "${1}")
+	return passwordValue.ReplaceAllString(s, "${1}"+hiddenPassword)
 }
 
 // forwardAsk is one call of the route: where names the instance and the user

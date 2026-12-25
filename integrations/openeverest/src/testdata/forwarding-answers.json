@@ -191,19 +191,19 @@
       "status": 409,
       "body": "{\"error\":\"cannot reach postgresql://host/db?user=u&password=S3creta\"}",
       "state": "refused",
-      "message": "DBTrail did not accept it: cannot reach postgresql://host/db?user=u&password=. Nothing changed."
+      "message": "DBTrail did not accept it: cannot reach postgresql://host/db?user=u&password=[password]. Nothing changed."
     },
     "a password in a key=value string": {
       "status": 409,
       "body": "{\"error\":\"cannot reach host=h password=S3creta dbname=d\"}",
       "state": "refused",
-      "message": "DBTrail did not accept it: cannot reach host=h password= dbname=d. Nothing changed."
+      "message": "DBTrail did not accept it: cannot reach host=h password=[password] dbname=d. Nothing changed."
     },
     "a quoted password": {
       "status": 409,
       "body": "{\"error\":\"cannot reach host=h password='S3 creta' dbname=d\"}",
       "state": "refused",
-      "message": "DBTrail did not accept it: cannot reach host=h password= dbname=d. Nothing changed."
+      "message": "DBTrail did not accept it: cannot reach host=h password=[password] dbname=d. Nothing changed."
     },
     "the published password": {
       "status": 409,

@@ -198,7 +198,9 @@ describe('a press', () => {
   for (const [name, c] of Object.entries(fixtures.answers)) {
     it(name, async () => {
       const result: ForwardResult = { state: c.state, message: c.message, ...('warning' in c ? { warning: c.warning } : {}) };
-      const t = await open([pg('not_asked')], [{ status: 200, body: result }]);
+      // The status read after the press carries no state (the plugin could not
+      // read DBTrail's list), so the result stays as it came.
+      const t = await open([pg('not_asked'), pg(undefined)], [{ status: 200, body: result }]);
       await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
       await settle();
       expect(t.presses()).toEqual([{ path: '/api/forward?k8sCluster=main&namespace=ns&instance=db', method: 'POST' }]);
