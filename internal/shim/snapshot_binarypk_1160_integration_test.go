@@ -117,8 +117,7 @@ func TestSnapshotBaseline_FullTableMerge_BinaryPK(t *testing.T) {
 			"(the pre-#1155 behaviour was a 1526 refusal), got: %v", err)
 	}
 
-	// Key each emitted row by the uppercase hex of its k cell. The wire cell
-	// carries the raw bytes verbatim (fullTableTextCell passes []byte through).
+	// Key each emitted row by the uppercase hex of its k cell.
 	rawRows := rowCells(t, res.Resultset)
 	// Count the RAW resultset before deduplicating into the map: a merge that
 	// emits the same row twice (padded baseline row + stripped event row that
@@ -135,19 +134,13 @@ func TestSnapshotBaseline_FullTableMerge_BinaryPK(t *testing.T) {
 		got[strings.ToUpper(hex.EncodeToString([]byte(cells[0])))] = cells[1]
 	}
 
-	// CURRENT behaviour pinned, per #1160's note: the emitted PK width is
-	// inconsistent by construction — a baseline pass-through row carries the
-	// PADDED 16 bytes (DuckDB scan of the Parquet), while a changed/inserted
-	// row carries the event image's STRIPPED bytes; fullTableTextCell returns
-	// both verbatim (verify's renderCell normalizes, this path does not). A
-	// mydumper restore is unaffected (MySQL re-pads on storage), but a shim
-	// client running SELECT HEX(k) sees interleaved widths. Whether to
-	// normalize is a product decision left open by #1160 — if it lands, update
-	// the two stripped expectations below to the padded spelling.
+	// Every key comes out at its full 16 bytes, as MySQL sends a BINARY(16):
+	// a row read from the baseline holds them, and a changed or inserted one,
+	// whose event image is stripped, is filled back (binaryPrint, #3740).
 	want := map[string]string{
-		kUntouched:        "alice", // padded: never touched, only the baseline merge can produce it
-		kUpdatedStripped:  "bob2",  // stripped: post-baseline UPDATE image wins
-		kInsertedStripped: "dave",  // stripped: post-baseline INSERT appears
+		kUntouched: "alice", // never touched: only the baseline merge can produce it
+		kUpdated:   "bob2",  // the post-baseline UPDATE image wins
+		kInserted:  "dave",  // the post-baseline INSERT appears
 	}
 	if len(got) != len(want) {
 		t.Fatalf("full-table _snapshot returned %d rows %v, want %d %v — a PK that fails to join duplicates "+
