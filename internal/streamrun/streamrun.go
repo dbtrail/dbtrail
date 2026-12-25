@@ -3684,7 +3684,17 @@ func oneRun(ctx context.Context, cfg Config) error {
 			"file", ev.BinlogFile, "pos", ev.EndPos,
 			"ddl_type", ev.DDLType, "schema", ev.Schema, "table", ev.Table)
 
-		stats, snapErr := metadata.TakeSnapshotExcludingInvalid(sourceDB, indexDB, schemas)
+		// The statement can arrive here before the source has committed it,
+		// and the snapshot would then read the schema from before it (#3732).
+		// A table capture does not follow has no rows to lose.
+		var stats metadata.SnapshotStats
+		var snapErr error
+		if schema, table, ok := ddlCommitTable(ev); ok && filters.Matches(schema, table) {
+			snapErr = waitForDDLCommit(ctx, sourceDB, schema, table)
+		}
+		if snapErr == nil {
+			stats, snapErr = metadata.TakeSnapshotExcludingInvalid(sourceDB, indexDB, schemas)
+		}
 		if snapErr != nil {
 			// Best-effort history record of the attempt, then abort — see the
 			// fail-loud rationale above.
