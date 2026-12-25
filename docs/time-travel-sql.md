@@ -2274,7 +2274,11 @@ What this is and is not:
   column keeps the copy's name. That
   port translates only backtick-quoted names and `STRAIGHT_JOIN`, as above.
 - **Where the copy answers differently without an error.** The veto list
-  keeps the known cases on MySQL (`GROUP_CONCAT`, the clock forms the copy
+  keeps the known cases on MySQL (a column position written with a plus
+  sign in `ORDER BY` or `GROUP BY`: `+3`, `(+3)`, `+(3)` and `++3` are the
+  third column on MySQL and a constant on the copy, which would sort by
+  nothing (`3` and `(3)` are the third column on both, and `3+0` a constant
+  on both, so those go to the copy); `GROUP_CONCAT`, the clock forms the copy
   does not have,
   `LIKE`/`REGEXP` (`LIKE` can go to the copy with a server's switch, see
   "LIKE without case" above), `COLLATE`, `DIV`, `||`, `^`, double-quoted string

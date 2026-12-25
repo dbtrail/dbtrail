@@ -19,6 +19,7 @@ const (
 	vetoDateArithmetic   = "date or timestamp, or a group that holds one, next to + or -, or under AVG (a number built from its digits on MySQL; a date, a count of days or an interval on the copy)"
 	vetoLimitComma       = "LIMIT offset, count (the copy only reads LIMIT count OFFSET offset)"
 	vetoOrderByNull      = "ORDER BY NULL (the copy refuses to sort by a constant)"
+	vetoPlusPosition     = "column position with a plus sign in ORDER BY or GROUP BY: +3, (+3) (the third column on MySQL; a constant on the copy, which sorts by nothing)"
 	vetoBinaryIntroducer = "_binary before a string literal (the copy has no such thing)"
 	vetoBitOperator      = "bit operator or function: |, &, >>, BIT_COUNT, BIT_AND, BIT_OR, BIT_XOR (64 unsigned bits on MySQL, signed on the copy; over no rows, a number on MySQL and NULL on the copy)"
 	vetoCastDatetime     = "CAST to DATETIME or TIME (a fraction of a second is rounded on MySQL, cut on MariaDB and kept on the copy)"
@@ -80,6 +81,7 @@ var shapeVetoes = []struct {
 	{vetoDateArithmetic, dateArithmetic},
 	{vetoLimitComma, func(t *shapeText) bool { return limitComma.MatchString(t.all()) }},
 	{vetoOrderByNull, orderByNullKey},
+	{vetoPlusPosition, plusPosition},
 	{vetoBinaryIntroducer, func(t *shapeText) bool { return binaryIntroducer.MatchString(t.all()) }},
 	{vetoBitOperator, func(t *shapeText) bool { return bitOperator.MatchString(t.all()) }},
 	{vetoCastDatetime, func(t *shapeText) bool { return castDatetime.MatchString(t.all()) }},
@@ -153,6 +155,105 @@ func orderByNullKey(t *shapeText) bool {
 		}
 	}
 	return false
+}
+
+// plusPosition reports an item of an ORDER BY or a GROUP BY that is a whole
+// number written with a plus sign, in parentheses or not: +3, + 3, ++3, (+3),
+// +(3), +03 (#3775). MySQL 8.0.46, 8.4.13 and 9.7.4 and MariaDB 11.4 drop the
+// sign and read the column at that place; the copy reads a constant and sorts
+// by nothing, with no error, so under a LIMIT the client gets other rows. In
+// a GROUP BY the copy refuses the statement (the column is not grouped), and
+// the attempt is saved. A place past the select list is an error on MySQL
+// that the copy answers.
+//
+// Not matched: 3, (3) and 03, a position on both sides; +-3, 3+0, +3+0 and
+// +3.0, a constant on both; and -3, a constant on MySQL that the copy refuses
+// as a position out of range, so MySQL answers.
+//
+// One pass over the text: lists holds, for each open parenthesis, whether an
+// ORDER BY or a GROUP BY list is being read right inside it.
+func plusPosition(t *shapeText) bool {
+	lists := []bool{false}
+	word, before := "", "" // the last word, and the one before it, when nothing but white space came after
+	for i, n := 0, t.len(); i < n; {
+		c := t.at(i)
+		top := len(lists) - 1
+		switch {
+		case wordByte(c):
+			j := i
+			for j < n && wordByte(t.at(j)) {
+				j++
+			}
+			before, word = word, t.sub(i, j)
+			i = j
+			switch {
+			case strings.EqualFold(word, "by") && (strings.EqualFold(before, "order") || strings.EqualFold(before, "group")):
+				lists[top] = true
+				if plusPositionAt(t, i) {
+					return true
+				}
+			case strings.EqualFold(word, "select"):
+				// The next query of a UNION: its commas are its own list's.
+				lists[top] = false
+			}
+			continue
+		case sqlSpace(c):
+			i++
+			continue
+		case c == '(':
+			lists = append(lists, false)
+		case c == ')' && top > 0:
+			lists = lists[:top]
+		case c == ',' && lists[top] && plusPositionAt(t, i+1):
+			return true
+		}
+		word, before = "", ""
+		i++
+	}
+	return false
+}
+
+// plusPositionAt reports whether the item that starts at i is a whole number
+// with a plus sign before it, and nothing else but parentheses: after it comes
+// the end of the item or a word (DESC, LIMIT, HAVING). A word that goes on
+// with the expression (+3 IS NULL, a constant on both) is not told apart.
+func plusPositionAt(t *shapeText, i int) bool {
+	n := t.len()
+	open, plus := 0, false
+	for ; i < n; i++ {
+		switch c := t.at(i); {
+		case c == '(':
+			open++
+			continue
+		case c == '+':
+			plus = true
+			continue
+		case sqlSpace(c):
+			continue
+		}
+		break
+	}
+	digits := i
+	for i < n && asciiDigit(t.at(i)) {
+		i++
+	}
+	if !plus || i == digits || i < n && wordByte(t.at(i)) {
+		return false
+	}
+	for ; i < n; i++ {
+		switch c := t.at(i); {
+		case sqlSpace(c):
+			continue
+		case c == ')' && open > 0:
+			open--
+			continue
+		case open > 0:
+			return false
+		default:
+			return c == ',' || c == ')' || c == ';' || wordByte(c)
+		}
+	}
+	return open == 0
 }
 
 // binaryIntroducer is the _binary that MySQL reads before a string literal
