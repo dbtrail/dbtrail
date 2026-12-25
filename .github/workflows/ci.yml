@@ -846,7 +846,10 @@ jobs:
       # consoleapp's tests that need a PostgreSQL skip in these shards and run
       # in the `integration-postgres-source` job, which picks them by name. A
       # test that skipped here for want of a PostgreSQL under a name that job
-      # does not pick would run nowhere (scripts/pg-console-tests.sh).
+      # does not pick would run nowhere (scripts/pg-console-tests.sh). The
+      # same for the other packages these shards split by test name
+      # (internal/reconstruct, internal/console): that job runs their tests
+      # that need a PostgreSQL only when the script's OTHER_TESTS names them.
       - name: The console tests without a PostgreSQL here run in the PostgreSQL job
         if: env.RUN == 'true'
         run: bash scripts/pg-console-tests.sh check-mysql-log /tmp/mysql-it.out
@@ -1383,7 +1386,9 @@ jobs:
       # once (#2813). In the MySQL shards they skip for want of a PostgreSQL,
       # so this is where they run. Which tests, and what proves none was left
       # out or skipped: scripts/pg-console-tests.sh. Nothing here names a
-      # test, so a new one runs without a change to this file. On two
+      # test, so a new one runs without a change to this file. The script
+      # then runs the tests of other packages that need both servers, which
+      # it names one by one (OTHER_TESTS: internal/reconstruct's). On two
       # PostgreSQL versions, 16 and the newest: what they exercise is the
       # console and the wire, and the snapshot under them is tested on every
       # version above, but 18 changed how generated columns travel.
