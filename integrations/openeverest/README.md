@@ -402,7 +402,10 @@ first full read: `dbtrail snapshot run <server>` in the DBTrail pod. The
 [Reports](#reports)). On
 PostgreSQL, DBTrail's port also needs to be told it may send to the database
 what the copy does not answer; until then the tab shows DBTrail's own message,
-with the command, in place of the connection line.
+with the command, in place of the connection line. Turn on DBTrail does not
+give that answer, since DBTrail captures with the account OpenEverest
+publishes; the plugin gives it once DBTrail has its own login (see
+[Forwarding with DBTrail's own login](#forwarding-with-dbtrails-own-login-postgresql)).
 
 To set it up, use a DBTrail release after 0.173.0 (0.173.0 and earlier have no
 registration token), copy the key `registration-token` of its Secret, and name
@@ -597,6 +600,54 @@ on a database DBTrail already has:
 To do it by hand instead, as DBTrail's Kubernetes docs show:
 [MySQL](../../docs/kubernetes.md#a-user-in-your-mysql),
 [PostgreSQL](../../deploy/helm/dbtrail-postgres/README.md#your-postgresql).
+
+### Forwarding with DBTrail's own login (PostgreSQL)
+
+DBTrail's PostgreSQL port answers reports from the copy, and it can send the
+statements the copy cannot answer to the database, logged in as the account
+DBTrail captures with. It does that only once it is told it may. A database
+added with the registration token starts with no answer, so until then the
+port refuses the server and the tab shows DBTrail's message in place of the
+connection line.
+
+The plugin gives that answer only on PostgreSQL, and only while DBTrail
+captures with the login the button above created: never with the account
+OpenEverest publishes, which can do everything. A forwarded statement can do
+only what that login may do: read the tables of the publication.
+
+- **Right after the button**, once DBTrail answers that it uses the new role,
+  the plugin asks DBTrail once (`PUT /api/servers/{id}/route` with the
+  registration token and the body `{"capture_account": true}`, nothing
+  else). The result of the click shows it apart from the login, under
+  "DBTrail's port, asked right after". A failure there does not turn the new
+  login into a failure. When the click has less than 17 seconds left, it does
+  not ask and says to use the button below.
+- **Later**, while DBTrail captures with its own login, the section says what
+  the port does, read from DBTrail's list of servers (`dbtrail.capture_forwarding`
+  in `GET /api/status`: `capture_account`, `forwarding_user`, `off` or
+  `not_asked`). With `not_asked` it shows **Let DBTrail's port forward with
+  dbtrail_\<instance\>** (`POST /api/forward` on the plugin), for the users who
+  may press the button above. It needs the registration token; without it,
+  or without the permission, the section says why and shows no button.
+- The plugin asks only when someone presses, once per press: never while the
+  tab reads the status, every 30 seconds. Each call makes DBTrail log in to
+  the database to check the account. A press while DBTrail was told already
+  answers from DBTrail's list and asks nothing. One press at a time per
+  database, shared with the button above and Turn on DBTrail.
+- What the result says comes from DBTrail's `forwarding` and `code`, never
+  from its sentences: the port may now forward as the login, it forwards with
+  a forwarding user of the server's own, or it does not (with DBTrail's
+  reason). A refusal says what DBTrail refused. A DBTrail without this route
+  answers that it cannot do this; an answer that did not arrive says that how
+  it ended is not known, and the section shows it once the tab reads DBTrail
+  again. DBTrail's fixed warning about the capture account, when it sends one,
+  is shown under the result.
+- It needs a DBTrail release after 0.175.0 (0.175.0 and earlier do not let
+  the registration token give this answer).
+- Between the plugin reading DBTrail's list and its call, a person could
+  change the server's login in DBTrail's web interface. DBTrail's route has no
+  condition the plugin could send, so that window stays; DBTrail then answers
+  for the login saved at that moment.
 
 ## Matching a database to a DBTrail server
 

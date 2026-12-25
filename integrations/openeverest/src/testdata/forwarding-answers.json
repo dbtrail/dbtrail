@@ -155,6 +155,7 @@
     "a forwarding user that cannot be read": {"server": {"has_route": true, "route_unreadable": true}, "capture_forwarding": "off", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the server's settings in DBTrail's web interface say why."},
     "a forwarding user that is the capture account, told": {"server": {"has_route": true, "route_user": "dbtrail_db", "route_is_capture": true, "forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer."},
     "captured with the published account": {"server": {"source_user": "postgres", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
+    "captured with another account": {"server": {"source_user": "app_reader", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
     "no account in the list": {"server": {"source_user": ""}, "capture_forwarding": "", "line": ""}
   }
 }

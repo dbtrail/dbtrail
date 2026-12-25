@@ -180,6 +180,8 @@ func TestForwardRefusedBefore(t *testing.T) {
 	}{
 		{"the published account", func(_ *harness, oc *ownCore) { oc.registrationCore.servers[0]["source_user"] = "postgres" },
 			409, "DBTrail connects to this database as postgres, not with its own login dbtrail_db, so the plugin does not let its port forward with that account. Create DBTrail's own login first, in this section"},
+		{"another account", func(_ *harness, oc *ownCore) { oc.registrationCore.servers[0]["source_user"] = "app_reader" },
+			409, "DBTrail connects to this database as app_reader, not with its own login dbtrail_db"},
 		{"no account listed", func(_ *harness, oc *ownCore) { delete(oc.registrationCore.servers[0], "source_user") },
 			409, "DBTrail's list does not say which account it connects to this database with"},
 		{"not recorded", func(_ *harness, oc *ownCore) { oc.registrationCore.servers = nil },
