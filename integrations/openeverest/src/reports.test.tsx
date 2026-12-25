@@ -8,7 +8,7 @@ import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 // The same file the backend's TestStatusCopyStates checks its answers
 // against: each case's copy block, whether the connection line comes with
 // it, and every paragraph the row shows for it.
-import fixtures from '../backend/testdata/copy-states.json';
+import fixtures from './testdata/copy-states.json';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

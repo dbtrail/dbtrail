@@ -102,7 +102,9 @@ const copyJobsPublished = `{"jobs":[` +
 // copyJobsNonePublished: one run, which failed and left nothing.
 const copyJobsNonePublished = `{"jobs":[{"kind":"dump","outcome":"failed","started_at":"2026-12-20T03:00:00Z","error":"` + failedText + `","summary":"` + failedText + `"}],"cap":40}`
 
-// copyFixture is testdata/copy-states.json, which reports.test.tsx reads too.
+// copyFixture is src/testdata/copy-states.json, which reports.test.tsx reads
+// too. It lives beside the frontend because the image build type-checks the
+// frontend tests with only src/ copied in.
 type copyFixture struct {
 	Copy     map[string]any `json:"copy"`
 	PortLine bool           `json:"port_line"`
@@ -111,7 +113,7 @@ type copyFixture struct {
 
 func loadCopyFixtures(t *testing.T) map[string]copyFixture {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/copy-states.json")
+	raw, err := os.ReadFile("../src/testdata/copy-states.json")
 	if err != nil {
 		t.Fatal(err)
 	}
