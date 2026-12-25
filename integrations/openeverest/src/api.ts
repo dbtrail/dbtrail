@@ -974,6 +974,12 @@ export const reportsResultText = (r: ReportsResult): string[] => {
     case 'ready':
       out.push('DBTrail already has a copy of this database, so no full read was started.');
       break;
+    case 'busy':
+      out.push(
+        `Another job of this database's server runs in DBTrail, so no full read was started.${note(r.read_note)} ` +
+          'Press Prepare reports again when it ends.'
+      );
+      break;
     case 'off':
       out.push('Full reads are turned off where DBTrail starts, so none was started. Turn them on there and restart DBTrail.');
       break;

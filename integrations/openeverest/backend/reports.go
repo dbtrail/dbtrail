@@ -41,8 +41,9 @@ type reportsView struct {
 	// token, the user may update the instance in OpenEverest, and a click
 	// would do Read or Forward.
 	Button bool `json:"button,omitempty"`
-	// Read: a click starts a full read of the database into the copy: there
-	// is no copy, or the last full read failed.
+	// Read: a click starts the first full read of the database into the
+	// copy: there is no copy. After a full read that failed DBTrail refuses
+	// the token another (registration_read_failed), so that is not offered.
 	Read bool `json:"read,omitempty"`
 	// Forward: on PostgreSQL, a click lets DBTrail's port forward as the
 	// login DBTrail captures with, which is DBTrail's own.
@@ -58,7 +59,7 @@ type reportsView struct {
 // serve it. A server with a forwarding account of its own is left alone: the
 // port forwards with that one, whatever is said about the capture account.
 func reportsNeeds(family, instance string, srv dbtrailServer, cp copyView) reportsView {
-	v := reportsView{Read: (cp.State == copyNone && !cp.ReadsOff) || cp.State == copyFailed}
+	v := reportsView{Read: cp.State == copyNone && !cp.ReadsOff}
 	switch forwardStep(family, instance, srv) {
 	case forwardAllow:
 		v.Forward = true
@@ -100,9 +101,11 @@ const (
 	// reportsRunning: one was running already. reportsReady: a copy exists, so
 	// none was started. reportsUnknown: DBTrail did not say whether a copy
 	// exists, so none was started. reportsOff: DBTrail refuses full reads from
-	// its web interface.
+	// its web interface. reportsBusy: another job of the server runs (an
+	// update of the copy, a send to S3, a restore), so none was started.
 	reportsStarted = "started"
 	reportsRunning = "running"
+	reportsBusy    = "busy"
 	reportsReady   = "ready"
 	reportsUnknown = "unknown"
 	reportsOff     = "off"
@@ -150,12 +153,30 @@ func (r reportsResult) logLine() string {
 	return fmt.Sprintf("server %q, full read %s, forwarding %s", r.Server, word(r.Read), word(r.Forward))
 }
 
+// DBTrail's codes the plugin decides by (internal/console/registration_copy.go).
+const (
+	codeTokenRoute     = "registration_token_route"
+	codeReadRunning    = "baseline_running"
+	codeReadBusy       = "baseline_busy"
+	codeSnapshotExists = "registration_snapshot_exists"
+)
+
+// refusalCode is the code DBTrail put beside its refusal ("" when none).
+func refusalCode(err error) string {
+	var se *statusError
+	if errors.As(err, &se) && se.jsonBody {
+		return se.code
+	}
+	return ""
+}
+
 // oldDBTrailRoute says whether err is DBTrail's refusal of a route its
 // registration token does not have: a 403 in DBTrail's own words that names
 // the token's routes (registrationRouteMessage in internal/console).
 func oldDBTrailRoute(err error) bool {
 	var se *statusError
-	return errors.As(err, &se) && se.upstream == http.StatusForbidden && se.jsonBody && se.code == "" &&
+	return errors.As(err, &se) && se.upstream == http.StatusForbidden && se.jsonBody &&
+		(se.code == "" || se.code == codeTokenRoute) &&
 		strings.Contains(se.message, "the registration token only calls")
 }
 
@@ -181,7 +202,9 @@ func (c *registrationClient) firstRead(ctx context.Context, id, password string)
 // captureAccount lets DBTrail's port forward for server id as the account
 // DBTrail captures with. The body is the only one DBTrail takes from the
 // registration token on this route. warning is what DBTrail says about that
-// account's rights ("" when nothing).
+// account's rights ("" when nothing). DBTrail also says what its port does
+// with the server now: when that is "off" the yes changed nothing, and the
+// error carries DBTrail's reason.
 func (c *registrationClient) captureAccount(ctx context.Context, id, password string) (warning string, err error) {
 	if id == "" {
 		return "", badGateway("DBTrail listed this database's server without an id, so the plugin cannot change how its port forwards")
@@ -191,14 +214,23 @@ func (c *registrationClient) captureAccount(ctx context.Context, id, password st
 		CaptureAccount bool `json:"capture_account"`
 	}{true}
 	var out struct {
-		ID      string `json:"id"`
-		Warning string `json:"capture_account_warning"`
+		ID         string `json:"id"`
+		Warning    string `json:"capture_account_warning"`
+		Forwarding string `json:"forwarding"`
+		Note       string `json:"forwarding_note"`
 	}
 	if err := c.send(ctx, http.MethodPut, path, body, password, http.StatusOK, &out); err != nil {
 		return "", err
 	}
 	if out.ID == "" {
 		return "", c.unreadable("PUT " + path)
+	}
+	if out.Forwarding == "off" {
+		why := strings.TrimSpace(out.Note)
+		if why == "" {
+			why = "DBTrail did not say why"
+		}
+		return "", &statusError{status: http.StatusConflict, message: "DBTrail saved the answer and its port still does not forward for this server: " + why}
 	}
 	return out.Warning, nil
 }
@@ -267,10 +299,17 @@ func (s *server) startReports(ctx context.Context, ref instanceRef, family strin
 	switch {
 	case err == nil:
 		res.Read = reportsStarted
+	case refusalCode(err) == codeReadRunning:
+		res.Read = reportsRunning
+	case refusalCode(err) == codeSnapshotExists:
+		// DBTrail found a copy the plugin's reading of it did not.
+		res.Read = reportsReady
+	case refusalCode(err) == codeReadBusy:
+		res.Read, res.ReadNote = reportsBusy, clean(statusText(err))
 	case isStatus(err, http.StatusConflict):
-		// DBTrail answers 409 when something already runs for the server, and
-		// when its snapshot folder is one another server writes too. Its own
-		// state says which.
+		// A 409 with another code or none: a full read that failed before, a
+		// snapshot folder another server writes too, or a DBTrail that sends
+		// no codes, whose own state says whether a read runs.
 		if b, berr := s.dbtrail.baseline(ctx, saved.ID); berr == nil && b.State == "running" {
 			res.Read = reportsRunning
 		} else {

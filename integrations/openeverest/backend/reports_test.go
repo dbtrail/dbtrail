@@ -170,6 +170,21 @@ func TestPrepareReportsReadAnswers(t *testing.T) {
 		{name: "409 of a read that runs", set: func(c *registrationCore) {
 			c.readStatus, c.readError, c.readRace = http.StatusConflict, "a baseline is already running for this server", true
 		}, want: reportsRunning, posts: true},
+		{name: "409 with the code of a read that runs", set: func(c *registrationCore) {
+			c.readStatus, c.readError, c.readCode = http.StatusConflict, "a baseline is already running for this server", codeReadRunning
+		}, want: reportsRunning, posts: true},
+		{name: "409 of a copy DBTrail found", set: func(c *registrationCore) {
+			c.readStatus, c.readError, c.readCode = http.StatusConflict, "this server already has a snapshot", codeSnapshotExists
+		}, want: reportsReady, posts: true},
+		{name: "409 of another job", set: func(c *registrationCore) {
+			c.readStatus, c.readError, c.readCode = http.StatusConflict, "an update of the copy runs for this server", codeReadBusy
+		}, want: reportsBusy, note: "an update of the copy runs", posts: true},
+		{name: "409 of a read that failed before", set: func(c *registrationCore) {
+			c.readStatus, c.readError, c.readCode = http.StatusConflict, "the earlier full read of this server failed", "registration_read_failed"
+		}, want: reportsRefused, note: "the earlier full read of this server failed", posts: true},
+		{name: "an older DBTrail's words with the code", set: func(c *registrationCore) {
+			c.readStatus, c.readError, c.readCode = http.StatusForbidden, "forbidden: the registration token only calls GET /api/servers", codeTokenRoute
+		}, want: reportsOldDBTrail, posts: true},
 		{name: "409 of a shared folder", set: func(c *registrationCore) {
 			c.readStatus, c.readError = http.StatusConflict, "the snapshot folder is one the server other writes too"
 		}, want: reportsRefused, note: "the snapshot folder is one the server other writes too", posts: true},
@@ -192,7 +207,7 @@ func TestPrepareReportsReadAnswers(t *testing.T) {
 			t.Errorf("%s: %d %s", tc.name, code, body)
 		}
 		// The command only when DBTrail was asked and did not start it.
-		if asked := tc.posts && tc.want != reportsRunning; (res.ReadCommand == "dbtrail snapshot run db.ns") != asked || (res.ReadCommand == "") == asked {
+		if asked := tc.posts && tc.want != reportsRunning && tc.want != reportsReady && tc.want != reportsBusy; (res.ReadCommand == "dbtrail snapshot run db.ns") != asked || (res.ReadCommand == "") == asked {
 			t.Errorf("%s: command %q", tc.name, res.ReadCommand)
 		}
 		if reads, _ := c.sent(); len(reads) != 0 {
@@ -317,6 +332,33 @@ func TestPrepareReportsForwardAnswers(t *testing.T) {
 		if code != http.StatusOK || res.Forward != tc.want || !strings.Contains(res.ForwardNote, tc.note) || (tc.note == "") != (res.ForwardNote == "") || res.Read != reportsReady {
 			t.Errorf("%s: %d %s", tc.name, code, body)
 		}
+	}
+}
+
+// A yes DBTrail saved while its port still does not forward is not said as
+// done, and the list keeps the refusal.
+func TestPrepareReportsForwardingStaysOff(t *testing.T) {
+	h, c := turnOnHarness(t, "provider-cloudnative-pg")
+	c.servers = []map[string]any{pgSaved("dbtrail_db")}
+	c.firstRun = firstRunDone
+	c.routeOff = true
+	code, res, body := h.prepareReports(t, instanceQuery, "tok")
+	if code != http.StatusOK || res.Forward != reportsRefused || !strings.Contains(res.ForwardNote, "not one the port can forward with") {
+		t.Errorf("%d %s", code, body)
+	}
+}
+
+// After a full read that failed DBTrail refuses the token another, so the
+// tab does not offer one.
+func TestPrepareReportsNotOfferedAfterAFailedRead(t *testing.T) {
+	if v := reportsNeeds(familyMySQL, "db", dbtrailServer{}, copyView{State: copyFailed}); v.Read {
+		t.Error("a full read is offered after one that failed")
+	}
+	if v := reportsNeeds(familyMySQL, "db", dbtrailServer{}, copyView{State: copyNone}); !v.Read {
+		t.Error("no full read is offered for a server with no copy")
+	}
+	if v := reportsNeeds(familyMySQL, "db", dbtrailServer{}, copyView{State: copyNone, ReadsOff: true}); v.Read {
+		t.Error("a full read is offered while DBTrail refuses them")
 	}
 }
 

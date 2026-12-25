@@ -174,8 +174,12 @@ type registrationCore struct {
 	// readStatus and readError, when set, answer every start of a full read;
 	// routeStatus and routeError every PUT of the route. readRunning: the
 	// read DBTrail refuses with 409 is one that runs.
-	readStatus  int
-	readError   string
+	readStatus int
+	readError  string
+	// readCode, routeOff: the "code" beside readError, and a saved yes
+	// DBTrail's port still does not forward with.
+	readCode    string
+	routeOff    bool
 	readRunning bool
 	routeStatus int
 	routeError  string
@@ -265,6 +269,12 @@ func (c *registrationCore) handler() http.Handler {
 		defer c.mu.Unlock()
 		if c.readStatus != 0 {
 			c.readRunning = c.readRunning || c.readRace
+			if c.readCode != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(c.readStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": c.readError, "code": c.readCode})
+				return
+			}
 			fail(w, c.readStatus, c.readError)
 			return
 		}
@@ -294,8 +304,12 @@ func (c *registrationCore) handler() http.Handler {
 		}
 		for _, s := range c.servers {
 			if s["id"] == id {
-				delete(s, "pg_port_refused")
-				out := map[string]any{"id": id, "name": s["name"], "flavor": s["flavor"], "has_source": true}
+				out := map[string]any{"id": id, "name": s["name"], "flavor": s["flavor"], "has_source": true, "forwarding": "capture_account"}
+				if c.routeOff {
+					out["forwarding"], out["forwarding_note"] = "off", "the source address is not one the port can forward with as the capture account"
+				} else {
+					delete(s, "pg_port_refused")
+				}
 				if c.routeWarning != "" {
 					out["capture_account_warning"] = c.routeWarning
 				}

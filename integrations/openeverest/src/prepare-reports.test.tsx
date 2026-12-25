@@ -124,6 +124,14 @@ describe('reportsResultText', () => {
       ['A full read of this database was running already, so none was started. The Reports row shows how it goes.'],
       true,
     ],
+    [
+      'another job runs',
+      { server: 'db.ns', read: 'busy', read_note: 'an update of the copy runs for this server' },
+      [
+        "Another job of this database's server runs in DBTrail, so no full read was started. an update of the copy runs for this server. Press Prepare reports again when it ends.",
+      ],
+      false,
+    ],
     ['a copy exists', { server: 'db.ns', read: 'ready' }, ['DBTrail already has a copy of this database, so no full read was started.'], true],
     [
       'full reads off',

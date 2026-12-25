@@ -238,7 +238,7 @@ Three places do it:
   account OpenEverest publishes, so the result says DBTrail's own login comes
   next.
 - A **Prepare reports** button under the Reports row, on a database DBTrail
-  records that has no copy, or whose last full read failed, or, on PostgreSQL,
+  records that has no copy, or, on PostgreSQL,
   whose port waits for the forwarding while DBTrail uses its own login. It
   also covers a database turned on with an earlier release of the plugin. The
   tab shows what the click does and runs it on a confirmation, since the full
@@ -252,7 +252,15 @@ Three places do it:
 
 Neither step fails the click it is part of: each says how it went, with
 DBTrail's own reason when it refuses (a server with no snapshot folder of its
-own, a source outside the cluster) and the command to run instead. A DBTrail
+own, a source outside the cluster) and the command to run instead.
+
+DBTrail lets the plugin start only the **first** full read of a server. When
+DBTrail finds a copy, the result says so and nothing starts. While another
+job of the server runs (an update of the copy, a send to S3, a restore), the
+result says to press again when it ends. After a full read that failed the
+tab does not offer the button for a read: the row shows why it failed and the
+command, `dbtrail snapshot run <server>`, which a person runs in the DBTrail
+pod once the cause is fixed. A DBTrail
 that does not let the registration token call these two routes is older than
 this plugin, and the tab says to upgrade it.
 

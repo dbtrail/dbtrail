@@ -244,10 +244,12 @@ func TestOpenEverestPluginReportsRoutes(t *testing.T) {
 	}
 	rec := regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", regTestToken, string(body))
 	var saved struct {
-		ID string `json:"id"`
+		ID         string `json:"id"`
+		Forwarding string `json:"forwarding"`
 	}
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &saved) != nil || saved.ID != e.ID {
-		t.Errorf("route = %d %s, want 200 with the server's id", rec.Code, rec.Body)
+	// The plugin reads "off" as a yes that changed nothing.
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &saved) != nil || saved.ID != e.ID || saved.Forwarding != "capture_account" {
+		t.Errorf("route = %d %s, want 200 with the server's id and forwarding capture_account", rec.Code, rec.Body)
 	}
 	if why := refused(); why != "" {
 		t.Errorf("after the yes the list still says the port refuses the server: %s", why)
@@ -260,16 +262,23 @@ func TestOpenEverestPluginReportsRoutes(t *testing.T) {
 		t.Errorf("read = %d %s, want 202 with a baseline object", rec.Code, rec.Body)
 	}
 	bctrl.err = ErrBaselineRunning
-	if rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "{}"); rec.Code != http.StatusConflict {
-		t.Errorf("a read that runs = %d %s, want 409", rec.Code, rec.Body)
+	// The codes the plugin decides by (codeReadRunning, codeReadBusy and
+	// codeSnapshotExists in reports.go).
+	var e409 map[string]string
+	if rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "{}"); rec.Code != http.StatusConflict ||
+		json.Unmarshal(rec.Body.Bytes(), &e409) != nil || e409["code"] != "baseline_running" {
+		t.Errorf("a read that runs = %d %s, want 409 baseline_running", rec.Code, rec.Body)
+	}
+	if codeBaselineBusy != "baseline_busy" || reasonRegistrationSnapshotExists != "registration_snapshot_exists" || reasonRegistrationTokenRoute != "registration_token_route" {
+		t.Error("a code the OpenEverest plugin decides by changed its spelling")
 	}
 
 	// A route outside the token's list: the plugin tells an older DBTrail by
-	// these words in a 403 that carries no code.
+	// these words in a 403 that carries this code or, before it had one, none.
 	rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline/restore", regTestToken, "{}")
 	var e403 map[string]string
 	if rec.Code != http.StatusForbidden || json.Unmarshal(rec.Body.Bytes(), &e403) != nil ||
-		!strings.Contains(e403["error"], "the registration token only calls") || e403["code"] != "" {
+		!strings.Contains(e403["error"], "the registration token only calls") || e403["code"] != reasonRegistrationTokenRoute {
 		t.Errorf("a route outside the list = %d %s", rec.Code, rec.Body)
 	}
 }
