@@ -18,6 +18,12 @@ import (
 // DATE_FORMAT, CAST, LOWER, IFNULL and the rest) is left out: MySQL gives
 // that text the connection's collation, and comparing, sorting or grouping
 // it follows that collation.
+// The spatial calls the copy answers (spatialForCopy) are here too (#3778):
+// the predicates and the ones that give a number take geometries and return
+// a number, and ST_GeomFromText returns a geometry, whose text is read as
+// WKT and compared with nothing. ST_AsText is the one that returns text: it
+// is on the list, and asTextPrinted holds it to a column of the answer that
+// nothing sorts, groups or compares.
 var collationFreeCalls = map[string]bool{
 	"in": true, "and": true, "or": true, "not": true, "exists": true, "from": true, "join": true, "on": true,
 	"using": true, "where": true, "select": true, "over": true, "distinct": true, "by": true, "when": true,
@@ -29,9 +35,15 @@ var collationFreeCalls = map[string]bool{
 	"now": true, "curdate": true, "utc_timestamp": true, "utc_date": true,
 	"unix_timestamp": true, "datediff": true, "timestampdiff": true,
 	"length": true, "octet_length": true, "bit_length": true, "char_length": true, "character_length": true,
+	"st_contains": true, "st_within": true, "st_intersects": true,
+	"st_distance": true, "st_distance_sphere": true, "st_x": true, "st_y": true,
+	"st_geomfromtext": true, "st_astext": true,
 }
 
 var (
+	// asTextCall is a call of ST_AsText, the one spatial call of
+	// collationFreeCalls that returns text.
+	asTextCall = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_$.` + "`" + `])(st_astext)` + callOpen)
 	// collationFreeName is a word written before a parenthesis.
 	collationFreeName = regexp.MustCompile(`(?i)([a-z_][a-z0-9_$]*)` + callOpen)
 	// backtickName is a name in backticks, which may hold anything.
@@ -73,7 +85,41 @@ func CollationFree(stmt string) bool {
 	if sc.doubleQuoted || strings.ContainsAny(sc.blanked, "'?") || hexOrBitNumber.MatchString(sc.blanked) || unionWord.MatchString(sc.blanked) {
 		return false
 	}
-	return collationFreeCallsOnly(backtickName.ReplaceAllString(sc.blanked, "``"))
+	return asTextPrinted(sc.blanked) && collationFreeCallsOnly(backtickName.ReplaceAllString(sc.blanked, "``"))
+}
+
+// asTextPrinted says whether every ST_AsText of bl (blanked) is only printed
+// (#3778): a whole column of the outermost select list, in a statement with
+// no DISTINCT, GROUP BY, HAVING or window, and whose ORDER BY names neither
+// its alias, nor a place, nor any quoted name (an ORDER BY can name a column
+// with no alias by its text in backticks). MySQL gives the text of ST_AsText
+// the connection's collation, so sorting, grouping or comparing it follows
+// that collation; sending it to the client does not. The rule is the one the
+// copy's own writer keeps for another reason (spatialSelectItem: MySQL sorts
+// the text by a collation, the copy by its bytes), held here as well so that
+// this answer does not lean on that one.
+func asTextPrinted(bl string) bool {
+	calls := asTextCall.FindAllStringSubmatchIndex(bl, -1)
+	if calls == nil {
+		return true
+	}
+	if spatialAlone.MatchString(bl) {
+		return false
+	}
+	for _, m := range calls {
+		s := m[2]
+		e, ok := divCloseParen(bl, m[3])
+		if !ok || divDepth(bl, s) != 0 {
+			return false
+		}
+		if _, _, ok := spatialSelectItem(bl, s, e, true); !ok {
+			return false
+		}
+		if o := spatialOrder.FindStringIndex(bl[e:]); o != nil && strings.ContainsAny(bl[e+o[0]:], "`\"") {
+			return false
+		}
+	}
+	return true
 }
 
 // collationFreeCallsOnly says whether every call in text (blanked, names as
@@ -129,6 +175,9 @@ func CollationFreeASCII(stmt string) bool {
 	if sc.nonASCIILiteral || sc.doubleQuoted || strings.Contains(sc.blanked, "?") ||
 		hexOrBitNumber.MatchString(sc.blanked) || unionWord.MatchString(sc.blanked) ||
 		quotedHexOrBit.MatchString(sc.blanked) {
+		return false
+	}
+	if !asTextPrinted(sc.blanked) {
 		return false
 	}
 	text := backtickName.ReplaceAllString(sc.blanked, "``")
@@ -420,7 +469,8 @@ func simpleOperandsAfter(text string, pos int, between bool, forbidden map[strin
 // comparison away from the connection's collation: a number, a date, or the
 // column argument with its own collation (MIN, MAX). The keywords of that
 // list (WHERE, IN, AND, ...) are not calls of a value: `WHERE (col)` is a
-// grouped column, not an anchor by itself.
+// grouped column, not an anchor by itself. The spatial calls that return a
+// number are here (#3778); ST_GeomFromText and ST_AsText are not.
 var valueCalls = map[string]bool{
 	"count": true, "sum": true, "avg": true, "min": true, "max": true,
 	"abs": true, "round": true, "floor": true, "ceil": true, "ceiling": true, "mod": true,
@@ -429,6 +479,8 @@ var valueCalls = map[string]bool{
 	"now": true, "curdate": true, "utc_timestamp": true, "utc_date": true,
 	"unix_timestamp": true, "datediff": true, "timestampdiff": true,
 	"length": true, "octet_length": true, "bit_length": true, "char_length": true, "character_length": true,
+	"st_contains": true, "st_within": true, "st_intersects": true,
+	"st_distance": true, "st_distance_sphere": true, "st_x": true, "st_y": true,
 }
 
 // operandByte is a byte of an unquoted operand: a name, a qualified name, a

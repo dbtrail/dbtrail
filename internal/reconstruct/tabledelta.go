@@ -1466,6 +1466,9 @@ type tableDeltaPublish struct {
 	// dropped is the columns dropped inside the window, left out by a
 	// rewrite (#3749); nil when there are none.
 	dropped *droppedColumnsPlan
+	// renamed is the columns renamed inside the window, written under their
+	// new names by a rewrite (#3749); nil when there are none.
+	renamed *renamedColumnsPlan
 	// recorded is the CREATE TABLE capture recorded after a schema change in
 	// the window (#3757), stored by a rewrite; its Text is "" when the table
 	// keeps its own.
@@ -1579,6 +1582,18 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 		}
 		return rewriteWithEmptyDelta(ctx, p, in, newBase,
 			"column(s) "+p.dropped.names()+" dropped since the backup file was written", reserved != "", rep)
+	}
+
+	// Columns renamed inside the window (#3749): the same, under the new
+	// names.
+	if p.renamed != nil {
+		in.CreateTableSQL, in.Renamed = p.renamed.CreateTableSQL, p.renamed
+		reserved := ""
+		if cols, err := baseline.ParseSchemaText(in.CreateTableSQL); err == nil {
+			reserved = reservedDeltaColumn(cols)
+		}
+		return rewriteWithEmptyDelta(ctx, p, in, newBase,
+			"column(s) "+p.renamed.names()+" renamed since the backup file was written", reserved != "", rep)
 	}
 
 	// A definition recorded after a schema change (#3757): the same, for the

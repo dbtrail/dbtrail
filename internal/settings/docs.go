@@ -202,6 +202,13 @@ var docs = map[string]Doc{
 		Example: "6",
 		ReadBy:  "watch, bintrail up, bintrail-pg stream",
 	},
+	"BINTRAIL_ROTATE_EARLY_ARCHIVE": {
+		Group:   "capture",
+		Text:    "For a server with an archive destination in S3: whether the built-in rotation copies each hour there soon after the hour closes, instead of only when it drops the hour at the end of the retention. With the copies, losing the index database does not lose the hours still inside the retention: restore-index reads them. The hours stay in the index, and each one costs one more file in the bucket until it is archived. false turns the copies off.",
+		Default: "true",
+		Example: "false",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_STATUS_LOG_INTERVAL": {
 		Group:   "capture",
 		Text:    "How often a one-line status summary is written to the service's own log: in watch, how many changes were recorded and how far behind it is; in the router, how many statements it saw and who answered them. off or 0 writes none; values under a second become one second.",

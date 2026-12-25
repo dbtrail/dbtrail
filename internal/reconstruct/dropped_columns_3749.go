@@ -354,30 +354,8 @@ func checkDropSnapshots(ctx context.Context, db *sql.DB, createSQL string, drops
 		if why != "" {
 			return why
 		}
-		wantCols, err := baseline.ParseSchemaText(want)
-		if err != nil {
-			return "the CREATE TABLE after the ALTER TABLE at " + d.at + " cannot be read: " + err.Error()
-		}
-		for _, id := range d.snapshots {
-			if !id.Valid || id.Int64 <= 0 {
-				return fmt.Sprintf("capture took no schema snapshot when it read the ALTER TABLE at %s", d.at)
-			}
-			r, ok := resolvers[id.Int64]
-			if !ok {
-				r, err = metadata.NewResolver(db, int(id.Int64))
-				if err != nil {
-					return fmt.Sprintf("schema snapshot %d, taken at the ALTER TABLE at %s, could not be read: %v", id.Int64, d.at, err)
-				}
-				resolvers[id.Int64] = r
-			}
-			tm, err := r.Resolve(schema, table)
-			if err != nil {
-				return fmt.Sprintf("schema snapshot %d, taken at the ALTER TABLE at %s, does not describe the table", id.Int64, d.at)
-			}
-			if why := snapshotShowsShape(want, wantCols, tm, schema, table); why != "" {
-				return fmt.Sprintf("schema snapshot %d, taken when capture read the ALTER TABLE at %s, does not show the table as that statement left it (%s): capture was behind the source, and rows changed after the statement may be missing from the index",
-					id.Int64, d.at, why)
-			}
+		if why := snapshotsShowStatement(ctx, db, resolvers, d.at, d.snapshots, want, schema, table); why != "" {
+			return why
 		}
 	}
 	return ""

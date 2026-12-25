@@ -399,7 +399,7 @@ func listS3ParquetScoped(ctx context.Context, source string, since, until *time.
 				}
 				mu.Lock()
 				for _, obj := range page.Contents {
-					if obj.Key != nil && strings.HasSuffix(*obj.Key, ".parquet") {
+					if obj.Key != nil && strings.HasSuffix(*obj.Key, ".parquet") && !isEarlyCopyKey(*obj.Key) {
 						files = append(files, fmt.Sprintf("s3://%s/%s", bucket, *obj.Key))
 						// Track the largest object so the httpfs-direct path can
 						// warn on its peak-RAM estimate (largest_file × threads).
@@ -922,6 +922,16 @@ func buildQueryFromFiles(files []string, opts query.Options, cols map[string]boo
 	}
 
 	return q, args
+}
+
+// isEarlyCopyKey reports whether an S3 key is an early copy (#3748): a file
+// rotation writes beside the archives for an hour that is still in the
+// index (archive.EarlyDir; the layout is spelled out here because the
+// archive package is not imported by this one). A source given as the root
+// of an archive destination lists them with the archives; reading one would
+// fetch from S3 the same rows the index serves.
+func isEarlyCopyKey(key string) bool {
+	return strings.HasPrefix(key, "early/source=") || strings.Contains(key, "/early/source=")
 }
 
 // buildGlob converts a local directory path to a glob pattern that selects all

@@ -1849,6 +1849,7 @@ func ReconstructTable(
 	createSQL := bmeta.CreateTableSQL
 	var added *addedColumnsPlan
 	var dropped *droppedColumnsPlan
+	var renamed *renamedColumnsPlan
 	// recorded is the definition capture recorded that this run publishes in
 	// place of the backup's (#3757); its Text is "" when it publishes the
 	// backup's.
@@ -1879,14 +1880,31 @@ func ReconstructTable(
 		// From the table's own base, like the refusals (refuseMeta, #3681).
 		namesTM, unplaced := foldNamesAtTarget(ctx, db, cfg, refuseMeta, tm, asOf, schema, table)
 		if err := checkBaselineSchemaCurrent(createSQL, namesTM, typesTM, schema, table); err != nil {
+			shapeIn := addedColumnsInput{
+				DB: db, Schema: schema, Table: table, CreateSQL: createSQL, Names: namesTM,
+				SystemVersioned: sv != nil, Window: ddlWin,
+			}
+			// Columns renamed inside the window are renamed in the copy
+			// (#3749). Asked first: to the two plans below a renamed column
+			// is one gone and one added, which neither takes.
+			ren, rwhy := planRenamedColumns(ctx, shapeIn)
+			if ren != nil {
+				if perr := checkBaselineSchemaCurrent(ren.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
+					ren, rwhy = nil, "with the new names, the table still differs from the schema snapshot: "+perr.Error()
+				}
+			}
+			if ren == nil && rwhy != "" {
+				return nil, explainRenamedColumns(explainUnplacedColumns(err, unplaced), rwhy)
+			}
 			// Columns added inside the window are filled in, not read from
 			// the source again, when the index proves what they hold (#3520).
 			// The new CREATE TABLE must then pass the same check; if it does
 			// not, the refusal is the one above, with the reason.
-			plan, why := planAddedColumns(ctx, addedColumnsInput{
-				DB: db, Schema: schema, Table: table, CreateSQL: createSQL, Names: namesTM,
-				SystemVersioned: sv != nil, Window: ddlWin,
-			})
+			var plan *addedColumnsPlan
+			why := ""
+			if ren == nil {
+				plan, why = planAddedColumns(ctx, shapeIn)
+			}
 			if plan != nil {
 				if perr := checkBaselineSchemaCurrent(plan.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
 					plan, why = nil, "with them added, the table still differs from the schema snapshot: "+perr.Error()
@@ -1894,12 +1912,10 @@ func ReconstructTable(
 			}
 			// Columns dropped inside the window leave the copy the same way
 			// (#3749), when nothing was added as well.
-			if plan == nil && why == "" {
-				in := addedColumnsInput{
-					DB: db, Schema: schema, Table: table, CreateSQL: createSQL, Names: namesTM,
-					SystemVersioned: sv != nil, Window: ddlWin,
-				}
-				drop, dwhy := planDroppedColumns(ctx, in)
+			if ren != nil {
+				createSQL, renamed = ren.CreateTableSQL, ren
+			} else if plan == nil && why == "" {
+				drop, dwhy := planDroppedColumns(ctx, shapeIn)
 				if drop != nil {
 					if perr := checkBaselineSchemaCurrent(drop.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
 						drop, dwhy = nil, "without them, the table still differs from the schema snapshot: "+perr.Error()
@@ -1936,6 +1952,9 @@ func ReconstructTable(
 				if dropped != nil {
 					dropped.CreateTableSQL = def.Text
 				}
+				if renamed != nil {
+					renamed.CreateTableSQL = def.Text
+				}
 			case def.Same:
 				// The recorded definition is the backup's less the column
 				// lines: the server changed no other line.
@@ -1959,6 +1978,11 @@ func ReconstructTable(
 		if dropped != nil && dropped.NeedsRecorded != "" && recorded.Text == "" && noRecorded != "" {
 			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
 				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded, noRecorded)
+		}
+		// The same for a renamed column: MySQL renamed it in that line too.
+		if renamed != nil && renamed.NeedsRecorded != "" && recorded.Text == "" && noRecorded != "" {
+			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were renamed since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
+				ErrSchemaChanged, schema, table, renamed.names(), renamed.NeedsRecorded, noRecorded)
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in
@@ -1986,6 +2010,11 @@ func ReconstructTable(
 			slog.Info("columns dropped since the backup are taken out of the copy from the recorded ALTER TABLE; "+
 				"the table is written again from the copy, not read from the source",
 				"schema", schema, "table", table, "columns", dropped.names())
+		}
+		if renamed != nil {
+			slog.Info("columns renamed since the backup are renamed in the copy from the recorded ALTER TABLE; "+
+				"the table is written again from the copy, not read from the source",
+				"schema", schema, "table", table, "columns", renamed.names())
 		}
 		if added != nil {
 			slog.Info("columns added since the backup are filled in from the recorded ALTER TABLE; "+
@@ -2148,6 +2177,11 @@ func ReconstructTable(
 		// The same, for columns dropped (#3749).
 		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, and capture has not passed the full read yet",
 			ErrSchemaChanged, schema, table, dropped.names())
+	}
+	if idw.postpone && renamed != nil {
+		// The same, for columns renamed (#3749).
+		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were renamed since the backup, and capture has not passed the full read yet",
+			ErrSchemaChanged, schema, table, renamed.names())
 	}
 	if idw.postpone {
 		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, readAt, rep)
@@ -2354,6 +2388,7 @@ func ReconstructTable(
 			ddlMark:       stampMark,
 			added:         added,
 			dropped:       dropped,
+			renamed:       renamed,
 			recorded:      recorded,
 			stagedAdopted: res.staged,
 		}, rep)
@@ -2381,7 +2416,7 @@ func ReconstructTable(
 	// Nor with columns added in the window (#3520): the file carried would
 	// keep the old CREATE TABLE and lack them.
 	// Nor with a definition capture recorded (#3757), for the same reason.
-	if added == nil && dropped == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
+	if added == nil && dropped == nil && renamed == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
 		linked, cerr := carryForward(ctx, baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
@@ -2417,6 +2452,7 @@ func ReconstructTable(
 		CreateTableSQL:    createSQL,
 		Added:             added,
 		Dropped:           dropped,
+		Renamed:           renamed,
 		DefinitionFrom:    recorded.From,
 		Schema:            schema,
 		Table:             table,
@@ -2667,6 +2703,17 @@ func prepareMerge(ctx context.Context, in mergeInput) ([]string, error) {
 		}
 		missing = kept
 	}
+	if in.Renamed != nil && len(missing) > 0 {
+		// A column renamed inside the window is absent, under its old name,
+		// from the images after the rename (#3749); only those are.
+		kept := missing[:0]
+		for _, col := range missing {
+			if !in.Renamed.hasFrom(col) {
+				kept = append(kept, col)
+			}
+		}
+		missing = kept
+	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf(
 			"full-table reconstruct: %s.%s has baseline column(s) %s absent from delta-event row images "+
@@ -2689,6 +2736,17 @@ func checkPostBaselineColumns(in mergeInput, changes map[string]*query.ResultRow
 		kept := extra[:0]
 		for _, col := range extra {
 			if !in.Added.has(col) {
+				kept = append(kept, col)
+			}
+		}
+		extra = kept
+	}
+	if in.Renamed != nil && len(extra) > 0 {
+		// And present in them under its new name, which the backup file
+		// does not have (#3749).
+		kept := extra[:0]
+		for _, col := range extra {
+			if !in.Renamed.hasTo(col) {
 				kept = append(kept, col)
 			}
 		}
@@ -2764,6 +2822,11 @@ type mergeInput struct {
 	// merge leaves out (#3749). CreateTableSQL is then the NEW statement,
 	// without them; the backup file still has them.
 	Dropped *droppedColumnsPlan
+	// Renamed, when set, is the columns renamed inside the window (#3749).
+	// CreateTableSQL is then the NEW statement, with the new names; the
+	// backup file and the images from before the rename have the old ones,
+	// and each row is written with the value under the new name.
+	Renamed *renamedColumnsPlan
 	// Narrowings checks each emitted row against the narrowing ALTERs in the
 	// window (#2735); nil checks nothing.
 	Narrowings *CharsetNarrowings

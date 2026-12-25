@@ -55,7 +55,7 @@ func TestIntegrationScheduleEarly_addedColumnUpdatesNow_3750(t *testing.T) {
 	if got := r.sup.Status(e.ID).Since; got != firstRead {
 		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
 	}
-	if !strings.Contains(st.LastUpdateWhy, "adds or drops columns") {
+	if !strings.Contains(st.LastUpdateWhy, "adds, drops or renames columns") {
 		t.Fatalf("LastUpdateWhy = %q, want the look's own reason", st.LastUpdateWhy)
 	}
 
@@ -131,11 +131,72 @@ func TestIntegrationScheduleEarly_droppedColumnUpdatesNow_3749(t *testing.T) {
 	if got := r.sup.Status(e.ID).Since; got != firstRead {
 		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
 	}
-	if !strings.Contains(st.LastUpdateWhy, "adds or drops columns") {
+	if !strings.Contains(st.LastUpdateWhy, "adds, drops or renames columns") {
 		t.Fatalf("LastUpdateWhy = %q, want the look's own reason", st.LastUpdateWhy)
 	}
 	if def := footer3757(t, r, "orders"); strings.Contains(def, "`n`") {
 		t.Fatalf("the copy's definition of orders still has n:\n%s", def)
+	}
+	wantSource3749(t, r)
+
+	// The next tick, nothing new: no second update.
+	before := len(h.List(e.ID))
+	nextSecond()
+	b.tick(context.Background(), t0.Add(125*time.Second))
+	b.watchers.Wait()
+	if st := b.ScheduleState(e.ID); st.Running || len(h.List(e.ID)) != before {
+		t.Fatalf("a tick with nothing new started a job: %+v", st)
+	}
+}
+
+// The same for a renamed column (#3749): the tick a minute after the RENAME
+// COLUMN starts the update that renames the column in the copy, with no full
+// read, and the copy has the source's rows.
+func TestIntegrationScheduleEarly_renamedColumnUpdatesNow_3749(t *testing.T) {
+	r := newRereadRig(t)
+	h, err := console.OpenBaselineHistory(t.TempDir() + "/h.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.sup.history = h
+	firstRead := r.sup.Status(r.req.ServerID).Since
+	e, ok := r.reg.Get(r.req.ServerID)
+	if !ok {
+		t.Fatal("the rig's server is not in its registry")
+	}
+	e.BackupSchedule = &console.BackupSchedule{Every: "1h", At: "00:00"}
+	if err := r.reg.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	forgetMySQLShape(t)
+	b := newBackupScheduler(r.sup, r.reg, true, true)
+	b.window = nil
+	t0 := time.Now().UTC().Truncate(time.Hour)
+	b.tick(context.Background(), t0.Add(5*time.Second)) // observes the slot, and the first look records
+
+	testutil.MustExec(t, r.src, "UPDATE orders SET n = n + 100, val = 'before' WHERE id = 5")
+	testutil.MustExec(t, r.src, "ALTER TABLE orders RENAME COLUMN n TO qty")
+	testutil.MustExec(t, r.src, "UPDATE orders SET qty = qty + 7, val = 'after' WHERE id = 6")
+	r.captured(t)
+	r.savedPast(t)
+
+	jobs := len(h.List(e.ID))
+	st := scheduleSlot(t, b, e.ID, t0.Add(65*time.Second))
+	// One job, and it is the update: nothing ran after it in its place.
+	if got := len(h.List(e.ID)); got != jobs+1 || st.LastFallbackAt != "" {
+		t.Fatalf("%d job(s) ran and the fallback is %q; want the one update and no fallback", got-jobs, st.LastFallbackAt)
+	}
+	if st.LastMethod != console.BackupMethodRefresh || st.Last == nil || st.Last.State != "succeeded" || !st.Last.Published {
+		t.Fatalf("the tick after the RENAME COLUMN ended with %+v; want an update, published", st)
+	}
+	if got := r.sup.Status(e.ID).Since; got != firstRead {
+		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
+	}
+	if !strings.Contains(st.LastUpdateWhy, "adds, drops or renames columns") {
+		t.Fatalf("LastUpdateWhy = %q, want the look's own reason", st.LastUpdateWhy)
+	}
+	if def := footer3757(t, r, "orders"); strings.Contains(def, "`n`") || !strings.Contains(def, "`qty` int NOT NULL") {
+		t.Fatalf("the copy's definition of orders does not have n as qty:\n%s", def)
 	}
 	wantSource3749(t, r)
 
