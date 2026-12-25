@@ -1115,6 +1115,11 @@ jobs:
             TestIntegrationLatestPerKeyBinlogOrder2156_mariadb \
             TestIntegrationRemainingSites2156_mariadb \
             TestIntegrationCascadeBinlogOrder2156_mariadb \
+            TestEnsureResolverWidenedListMariaDB_3780 \
+            TestEnsureResolverAddedSchemaKeepsOldTablesMariaDB_3780 \
+            TestIntegrationSchemasEditRecordsMariaDB \
+            TestIntegrationSchemasEditWhileStoppedMariaDB \
+            TestIntegrationSchemasEditAfterAlterWhileStoppedMariaDB \
             TestIntegrationVerifyLiveSourceUnderWrites2150_mariadb; do
             grep -q -- "--- PASS: $name " /tmp/mariadb-it.out \
               || { echo "FATAL: $name did not run and pass in the MariaDB-source job (false-green tripwire)" >&2; exit 1; }

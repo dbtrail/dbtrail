@@ -974,6 +974,17 @@ shop` starts it once fixed. `server stop` and `server start` do just that. The
 name is also what SQL clients give DBTrail's port (`psql` as the database,
 `mysql` as the user), so a rename changes how they connect.
 
+A change of `--schemas` on a MySQL or MariaDB server being recorded restarts
+the recording from where it was, with the new list: the changes of a database
+added are recorded from then on, not the ones before. The command, and the
+web form when the change is made there, name an added database that is not
+recorded and why: there is none of that name (names are compared with their
+case), or DBTrail's user cannot see or read it. After a GRANT, `server stop`
+and then `server start` picks it up; stopping also marks a recorded capture
+loss as read. A database created later is recorded from its first table, if
+the user can read it. A PostgreSQL server keeps recording the list from before
+until it is stopped and started, and the command says so.
+
 **S3.** Two places, each optional:
 
 ```
