@@ -1374,16 +1374,19 @@ func (b *backupScheduler) startRebuildAs(e console.ServerEntry, p console.Parsed
 // carries both facts. why is the reason a full backup was chosen at all
 // (#1604), carried on the request so the run record keeps it.
 func (b *backupScheduler) startFull(e console.ServerEntry, stamp string, now time.Time, because, why string) bool {
-	return b.startFullBackup(e, stamp, now, because, why, false, false)
+	return b.startFullBackup(e, stamp, now, because, why, false, false, nil)
 }
 
 // startFullCopy is startFull for the full-copy timetable (#1564). noUpdates:
 // the schedule makes no updates at all (see scheduledStart).
 func (b *backupScheduler) startFullCopy(e console.ServerEntry, stamp string, now time.Time, why string, noUpdates bool) bool {
-	return b.startFullBackup(e, stamp, now, "", why, true, noUpdates)
+	return b.startFullBackup(e, stamp, now, "", why, true, noUpdates, nil)
 }
 
-func (b *backupScheduler) startFullBackup(e console.ServerEntry, stamp string, now time.Time, because, why string, fullCopy, noUpdates bool) bool {
+// startFullBackup starts the full read. fell is set by fallBack alone: the
+// fallback line that goes with this start, recorded together with it (see
+// recordStartWith).
+func (b *backupScheduler) startFullBackup(e console.ServerEntry, stamp string, now time.Time, because, why string, fullCopy, noUpdates bool, fell *scheduledFallback) bool {
 	// A full-copy slot's skip carries the timetable's prefix, so a collision
 	// is recorded as the weekly full backup that did not happen, not as an
 	// ordinary missed run the next hour makes up.
@@ -1402,8 +1405,8 @@ func (b *backupScheduler) startFullBackup(e console.ServerEntry, stamp string, n
 	}
 	switch err := b.sup.Trigger(req); {
 	case err == nil:
-		b.recordStart(e, scheduledStart{method: console.BackupMethodFull, at: stamp, since: b.sup.Status(e.ID).Since,
-			fallback: because != "", fullCopy: fullCopy, noUpdates: noUpdates, why: why})
+		b.recordStartWith(e, scheduledStart{method: console.BackupMethodFull, at: stamp, since: b.sup.Status(e.ID).Since,
+			fallback: because != "", fullCopy: fullCopy, noUpdates: noUpdates, why: why}, fell)
 		return true
 	case errors.Is(err, console.ErrBaselineRunning):
 		// The collision the issue names: a manual backup, restore or export
@@ -1438,8 +1441,21 @@ func (b *backupScheduler) record(e console.ServerEntry, method, stamp, since str
 }
 
 func (b *backupScheduler) recordStart(e console.ServerEntry, st scheduledStart) {
+	b.recordStartWith(e, st, nil)
+}
+
+// recordStartWith is recordStart for the full read that stands in for a
+// failed update: fell is that fallback's line, written under the same lock
+// as the start. Written after it, a reader of ScheduleState between the two
+// saw the full read, finished even when it fails fast, with no fallback
+// line: the page for a moment, and a test for good, since it keeps the
+// state it read (#3819).
+func (b *backupScheduler) recordStartWith(e console.ServerEntry, st scheduledStart, fell *scheduledFallback) {
 	b.mu.Lock()
 	b.started[e.ID] = st
+	if fell != nil {
+		b.fallback[e.ID] = *fell
+	}
 	if st.fullCopy {
 		// The timetable's full backup started: its missed-slot line ends,
 		// and whatever a busy server left owed is paid.
@@ -1813,13 +1829,11 @@ func (b *backupScheduler) fallBack(e console.ServerEntry, failed console.Baselin
 		return
 	}
 	stamp := now.Format(time.RFC3339)
-	if b.startFull(e, stamp, now, because, because) {
+	fell := scheduledFallback{at: stamp, reason: reason,
+		tables: failed.Tables, refused: failed.Refused,
+		refusedTables: failed.RefusedTables, refusedOmitted: failed.RefusedTablesOmitted}
+	if b.startFullBackup(e, stamp, now, because, because, false, false, &fell) {
 		b.noteEmergency(e.ID, now)
-		b.mu.Lock()
-		b.fallback[e.ID] = scheduledFallback{at: stamp, reason: reason,
-			tables: failed.Tables, refused: failed.Refused,
-			refusedTables: failed.RefusedTables, refusedOmitted: failed.RefusedTablesOmitted}
-		b.mu.Unlock()
 		// Watched like any other scheduled job, so its outcome reaches the
 		// loop's view without a page load.
 		b.watch(e, stamp, console.BackupMethodFull)
