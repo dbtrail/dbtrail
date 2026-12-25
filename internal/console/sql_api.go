@@ -2014,7 +2014,8 @@ func sqlStarRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs) string {
 //   - an UNSIGNED whole-number column is in arithmetic
 //     (sqlUnsignedRefusalFor, #2848);
 //   - a binary column's value is turned into text, or a BIT column is
-//     compared with something else (sqlBinaryTextRefusalFor, #3741, #3802);
+//     compared with something else, or returned through a call
+//     (sqlBinaryTextRefusalFor, #3741, #3802, #3816);
 //   - a column's name stands right before a string, which the copy reads
 //     as a constant of a type called that (sqlWordsRefusalFor, #2131).
 //
@@ -2066,7 +2067,9 @@ func sqlStrictRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, stateme
 // which the copy averages as days (#3388). And a binary column turned into
 // text (#3741): the copy's answer is not another rounding or another order,
 // it is other bytes, with nothing in it that says so. And a BIT column
-// compared with something else (#3802), which picks other rows.
+// compared with something else (#3802), which picks other rows, or returned
+// through a call or a sorted DISTINCT (#3816), where the source may return
+// its number.
 func sqlStrictHeavyRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, statement string, types sqlsandbox.ColumnTypes) string {
 	if table, twin := narrowed.SelectedCaseTwin(); table != "" {
 		return fmt.Sprintf("the copy does not answer this statement: %s and %s differ only by letter case, "+
@@ -2335,7 +2338,11 @@ func sqlFloatRefusalFor(narrowed views.Input, refs sqlsandbox.Refs, types sqlsan
 // printable. And HEX of a BIT, which MySQL prints as a number. And a BIT
 // column compared with anything but itself (#3802): MySQL compares it as a
 // number, and a string beside it as one too, so b'0' = 'a' holds there, and
-// the copy compares the bytes it holds. Read from the parse, so it needs no
+// the copy compares the bytes it holds. And a BIT column returned through a
+// MIN, a MAX, a window function, COALESCE, IFNULL, IF, a CASE or a subquery,
+// or by a SELECT DISTINCT with an ORDER BY (#3816): the source returns its
+// number there in some plans and its bytes in others, which the parse does
+// not tell apart, and the copy always the bytes. Read from the parse, so it needs no
 // reading of the statement's text. A table whose column types are not known
 // never gets here (sqlNamesRefusalFor refuses it first).
 func sqlBinaryTextRefusalFor(narrowed views.Input, refs sqlsandbox.Refs) string {
@@ -2360,6 +2367,11 @@ func sqlBinaryTextRefusalFor(narrowed views.Input, refs sqlsandbox.Refs) string 
 	if name, ok := refs.ComparesBit(bit, sqlSingleBitColumns(narrowed)); ok {
 		return refuse + "the BIT column " + name + " is compared with something that is not that same column, or shares a column of a " +
 			"UNION with it: MySQL reads the BIT as a number there, and a string beside it as one too, and the copy compares the bytes it holds"
+	}
+	if name, ok := refs.ReturnsBit(bit); ok {
+		return refuse + "the value of the BIT column " + name + " is returned through MIN, MAX, a window function, COALESCE, IFNULL, IF, a CASE " +
+			"or a subquery, or by a SELECT DISTINCT with an ORDER BY: MySQL and MariaDB return its number there in some plans (2049) " +
+			"and the copy the bytes it holds"
 	}
 	return ""
 }
