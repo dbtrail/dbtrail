@@ -54,7 +54,7 @@ const g = (schemas, managed, connect, pw = "Ab3-xyzXYZ789_qq") => grantBlocks("d
 console.log(JSON.stringify({
   none: g(""), undef: g(undefined), blanks: g(" , ,"), connectNone: g("", false, true),
   one: g("shop"), many: g(" shop , billing ,,shop"), lines: g("shop\nbilling"),
-  backtick: g("we`+"`"+`ird"), wildcard: g("shop_eu"), system: g("information_schema, shop, PERFORMANCE_SCHEMA"),
+  backtick: g("we`+"`"+`ird"), wildcard: g("shop_eu"), wildcards: g("shop_eu, a%b, c\\d, plain"), system: g("information_schema, shop, PERFORMANCE_SCHEMA"),
   onlySystem: g("information_schema"), managed: g("shop", true, true), managedNone: g("", true, true),
   noPassword: g("shop", false, false, ""), noPasswordNone: g("", false, false, ""),
 }));`, &got)
@@ -92,7 +92,7 @@ console.log(JSON.stringify({
 		}
 		// Schemas typed: one live line per schema.
 		for k, schemas := range map[string][]string{"one": {"shop"}, "many": {"shop", "billing"}, "lines": {"shop", "billing"},
-			"backtick": {"we``ird"}, "wildcard": {"shop_eu"}, "system": {"shop"}, "managed": {"shop"}} {
+			"backtick": {"we``ird"}, "wildcard": {`shop\_eu`}, "wildcards": {`shop\_eu`, `a\%b`, `c\\d`, "plain"}, "system": {"shop"}, "managed": {"shop"}} {
 			blk := b(k)
 			if !activeLine(blk, repl) {
 				t.Errorf("%s/%s: the replication grant is not an active line:\n%s", k, flavor, blk)
@@ -108,8 +108,16 @@ console.log(JSON.stringify({
 					t.Errorf("%s/%s: %q appears %d time(s) as an active line, want once:\n%s", k, flavor, sel(s), n, blk)
 				}
 			}
-			if n := strings.Count(blk, "SHOW VIEW ON `"); n != len(schemas) {
-				t.Errorf("%s/%s: %d scoped lines, want %d:\n%s", k, flavor, n, len(schemas), blk)
+			// Counted on the live lines: the MySQL block also carries a
+			// commented line for a name with a wildcard (#3754).
+			live := 0
+			for _, l := range strings.Split(blk, "\n") {
+				if strings.HasPrefix(l, "GRANT SELECT, SHOW VIEW ON `") {
+					live++
+				}
+			}
+			if live != len(schemas) {
+				t.Errorf("%s/%s: %d scoped lines, want %d:\n%s", k, flavor, live, len(schemas), blk)
 			}
 			// The snapshot line is untouched by the scoping.
 			if !strings.Contains(blk, "PROCESS ON *.* TO 'dbtrail'@'%';") && !activeLine(blk, "GRANT LOCK TABLES ON *.* TO 'dbtrail'@'%';") {
@@ -125,11 +133,43 @@ console.log(JSON.stringify({
 		if strings.Contains(b("system"), "information_schema") || strings.Contains(strings.ToLower(b("system")), "`performance_schema`") {
 			t.Errorf("system/%s: grants on a schema MySQL does not let anyone grant on:\n%s", flavor, b("system"))
 		}
-		// _ and % match other names in a schema-level grant: said, once.
-		if !strings.Contains(b("wildcard"), "-- In a GRANT, _ and % in a schema name match any character") {
-			t.Errorf("wildcard/%s: nothing says shop_eu also matches other names:\n%s", flavor, b("wildcard"))
+		// #3754: _ and % are wildcards in a schema-level grant, so the live
+		// line escapes them (and a backslash) and covers only the schema
+		// typed. The line as typed is never live.
+		const note = `-- In a GRANT, _ and % in a schema name stand for any character. Written \_ and \%, a line covers only the schema it names.`
+		const partial = "-- Only where SELECT @@partial_revokes; answers 1 (MySQL 8.0.16 or later)"
+		for _, k := range []string{"wildcard", "wildcards"} {
+			if strings.Count(b(k), note) != 1 {
+				t.Errorf("%s/%s: the block does not say, once, why the name has a backslash:\n%s", k, flavor, b(k))
+			}
+			if activeLine(b(k), sel("shop_eu")) {
+				t.Errorf("%s/%s: the unescaped line, which also covers shopXeu, is live:\n%s", k, flavor, b(k))
+			}
+			// A MySQL with partial_revokes on reads the name as written,
+			// so its block offers the unescaped line, commented, once per
+			// name that was escaped. MariaDB has no such setting.
+			plain := []string{"shop_eu"}
+			if k == "wildcards" {
+				plain = []string{"shop_eu", "a%b", `c\d`}
+			}
+			for _, n := range plain {
+				want := 0
+				if flavor == "mysql" {
+					want = 1
+				}
+				if got := strings.Count(b(k), "-- "+sel(n)); got != want {
+					t.Errorf("%s/%s: the commented line for %s shows %d time(s), want %d:\n%s", k, flavor, n, got, want, b(k))
+				}
+			}
+			if strings.Contains(b(k), partial) != (flavor == "mysql") {
+				t.Errorf("%s/%s: the partial_revokes line shows on MariaDB, or not on MySQL:\n%s", k, flavor, b(k))
+			}
 		}
-		if strings.Contains(b("one"), "match any character") {
+		if strings.Contains(b("wildcards"), "-- "+sel("plain")) {
+			t.Errorf("wildcards/%s: a name with no wildcard got a second line:\n%s", flavor, b("wildcards"))
+		}
+		t.Logf("%s, names with wildcards:\n%s", flavor, b("wildcards"))
+		if strings.Contains(b("one"), "stand for any character") || strings.Contains(b("one"), "partial_revokes") {
 			t.Errorf("one/%s: the wildcard note shows for a name with no wildcard:\n%s", flavor, b("one"))
 		}
 		// Amazon RDS: the health check reads one table of the mysql schema,

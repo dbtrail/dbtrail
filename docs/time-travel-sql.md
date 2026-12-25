@@ -1120,7 +1120,8 @@ The decision, in order, for every statement:
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
    functions the copy is not sent as its own. So is a binary column turned
    into text (`CONCAT(b, 'x')`, `CAST(b AS CHAR)`, #3741; the list below has
-   the calls). So is an `AVG`, anywhere in
+   the calls). So is a `BIT` column compared with anything but itself
+   (`bt = 'a'`, `bt = b`, #3802). So is an `AVG`, anywhere in
    the statement, of what the copy does not average as MySQL does (#3388):
    text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
    one with 5 or 14, and anything but a whole number in an expression whose
@@ -2303,6 +2304,16 @@ What this is and is not:
   (MySQL uses the bytes, and the copy writes `\x00` for each one that is not
   printable), and `HEX` of a `BIT` column (`801` on MySQL, `0801` on the
   copy); `HEX`, `MD5`, `SHA1` and `TO_BASE64` of the others go to the copy,
+  a `BIT` column compared with anything but that same column, whatever the
+  plan (#3802): `=`, `<>`, `<`, `IN`, `BETWEEN`, `CASE bt WHEN`, `NULLIF`, a
+  join's `ON` or `USING`, a comparison with a subquery's rows, and a `UNION`,
+  `INTERSECT` or `EXCEPT` that puts it in one column with something else,
+  also under a name a subquery or `WITH` gives it (MySQL compares the `BIT`
+  as a number, and a string beside it as one too, so `bt = 'a'` is true for
+  `b'0'`; the copy compares the bytes it holds). The column with itself
+  (`x.bt = y.bt` in a self join, `bt IN (SELECT bt ...)`) goes to the copy;
+  two different `BIT` columns do not, nor one whose name another column of
+  the statement's tables has,
   `ROUND` of a `FLOAT`, a `DOUBLE` or text (a half rounds to even on
   MySQL and away from zero on the copy: `ROUND(2.5e0)` is `2` on MySQL and
   `3` on the copy, `ROUND(0.125e0, 2)` is `0.12` and `0.13`; over a whole
@@ -4585,6 +4596,9 @@ comparison (`1` and `true`) and a `DATETIME` or a `TIMESTAMP` (with its
 zone, `+00`, on the copy). A binary column turned into text (`CONCAT(b, 'x')`,
 `CAST(b AS CHAR)`) has `\x00` on the copy for each byte that is not
 printable, where MySQL has the byte (#3741).
+A `BIT` column compared with a string or with another column is compared by
+its bytes on the copy, where MySQL compares it as a number: `bt = 'a'` is
+true for `b'0'` on MySQL and false on the copy (#3802).
 `IFNULL` and `IF` over a number and a string (`IFNULL(n, 'none')`) fail on
 the copy, where MySQL answers with text. Answered with the copy's own meaning, because it is also how
 DuckDB SQL is written or because it is a difference listed above: a string
