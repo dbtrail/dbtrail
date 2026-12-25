@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -480,14 +481,44 @@ func TestReuse_closeLeavesNoProcess(t *testing.T) {
 func TestReuse_residentIsReportedWhereKnown(t *testing.T) {
 	got := residentBytes()
 	if _, err := os.Stat("/proc/self/statm"); err == nil {
-		if got < 1<<20 || got > retireResidentFloor {
-			t.Fatalf("resident = %d on a host with /proc, want this process's own memory, under what replaces a worker", got)
+		// Checked against the kernel's other account of the same process, not
+		// against a fixed size: how much the test binary holds depends on the
+		// tests that ran before this one and on the race detector (#3755).
+		// What residentBytes counts is part of the resident set, so it is
+		// never more than VmRSS, and it is most of the anonymous memory. The
+		// margins cover what the process allocates between the two reads.
+		rss, anon := statusKB(t, "VmRSS"), statusKB(t, "RssAnon")
+		const margin = 16 << 20
+		if got < 1<<20 || got > rss+margin || got < anon/2 {
+			t.Fatalf("resident = %d on a host with /proc, want this process's own memory: /proc/self/status says VmRSS %d, RssAnon %d", got, rss, anon)
 		}
 		return
 	}
 	if got != 0 {
 		t.Fatalf("resident = %d on a host without /proc, want 0 (unknown)", got)
 	}
+}
+
+// statusKB reads one "Name:  123 kB" line of /proc/self/status, in bytes.
+func statusKB(t *testing.T, name string) int64 {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatalf("read /proc/self/status: %v", err)
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		rest, ok := strings.CutPrefix(line, name+":")
+		if !ok {
+			continue
+		}
+		kb, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(rest), " kB"), 10, 64)
+		if err != nil {
+			t.Fatalf("/proc/self/status %s: %q: %v", name, line, err)
+		}
+		return kb << 10
+	}
+	t.Fatalf("/proc/self/status has no %s line", name)
+	return 0
 }
 
 // A worker that dies with a statement in it fails that statement, which is
