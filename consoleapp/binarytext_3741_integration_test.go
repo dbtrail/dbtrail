@@ -137,8 +137,10 @@ func binaryToText(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mariad
 			_, want, wantErr := spatialAnswer(src, stmt, args...)
 			sides, got, err := spatialAnswer(routed, stmt, args...)
 			if wantErr != nil {
-				// This source does not have it, or refuses the bytes.
-				if side != "" && !mariadb {
+				// This source does not have it, or refuses the bytes. A
+				// function it does not have (1305: MD5 and SHA1 on MySQL
+				// 9.7) is no statement to compare.
+				if side != "" && !mariadb && mysqlCode(wantErr) != 1305 {
 					t.Errorf("%s on the source: %v; the test needs it to run", stmt, wantErr)
 				}
 				if mysqlCode(err) != mysqlCode(wantErr) {
