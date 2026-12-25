@@ -46,8 +46,11 @@ const myloaderWait = 25 * time.Second
 //     and scratch.newt's foreign key points at scratch, not at the live parent;
 //   - no -B, no -o: the live tables are there, so the CREATE TABLE stops at
 //     "already exists" and nothing is loaded into them;
-//   - -s live -o: the live tables are replaced by the moment, with no row of
-//     theirs left over.
+//   - -s live -o --max-threads-for-schema-creation 1: the live tables are
+//     replaced by the moment, with no row of theirs left over. One thread for
+//     the drops because with myloader's four, MySQL can stop the DROP TABLE of
+//     customers and of newt (joined by a foreign key) with error 1213, and
+//     myloader 1.0.3 can then wait without end (#3765).
 //
 // Then a folder with a table that has no definition (no CREATE TABLE was
 // recorded for it): reconstruct writes its metadata as _METADATA, not
@@ -277,9 +280,14 @@ func TestMyloaderLoadsReconstructOutput_3545(t *testing.T) {
 
 	t.Run("-o replaces the live tables with the moment", func(t *testing.T) {
 		resetLive()
-		_, hung := loader(mixed, "-s", live, "-o")
+		// The command the docs give. Without the last option the two drops
+		// run at once and deadlock in 5 to 17 runs of every 100 (#3765).
+		out, hung := loader(mixed, "-s", live, "-o", "--max-threads-for-schema-creation", "1")
 		if hung {
 			t.Errorf("myloader -o did not finish within %s", myloaderWait)
+		}
+		if strings.Contains(out, "Deadlock found") {
+			t.Errorf("myloader -o with one thread for the drops met a deadlock:\n%s", out)
 		}
 		if got := rowsOf(live, "customers"); !slices.Equal(got, pastCustomers) {
 			t.Errorf("live customers after -o = %v, want %v", got, pastCustomers)
