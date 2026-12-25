@@ -204,8 +204,7 @@ func keepSizeResult(setting string) doctor.CheckResult {
 			Status: doctor.StatusWarn,
 			Detail: "-1 (unlimited retention)",
 			Remediation: "Unlimited WAL retention: if this stream stalls, its replication slot can pin WAL until the source disk fills — an outage. " +
-				"Set a bound (e.g. max_slot_wal_keep_size = '10GB') so PostgreSQL invalidates the slot instead; bintrail-pg then fails loud and you re-baseline. " +
-				"This is the single GA-gating operational risk (#532).",
+				"Set a bound (e.g. max_slot_wal_keep_size = '10GB') so PostgreSQL invalidates the slot instead; capture then stops with an error that says so, and you take a new baseline.",
 		}
 	}
 	return doctor.CheckResult{Name: name, Status: doctor.StatusPass, Detail: setting}
