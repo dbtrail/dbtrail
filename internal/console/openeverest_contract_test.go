@@ -185,6 +185,21 @@ func TestOpenEverestPluginRoutes(t *testing.T) {
 			t.Errorf("step = %+v, want %s", c.step, c.state)
 		}
 	}
+	// snapshot_exists (#3801), which the plugin reads while a read runs or
+	// after one failed, in place of the copy-job history: true or false when
+	// DBTrail read its folders, left out when it could not.
+	over, _ := backupStep(firstRunInput{Backup: &BaselineStatus{State: "running"}, SnapshotExists: true})
+	lost, _ := backupStep(firstRunInput{Backup: &BaselineStatus{State: "failed"}})
+	blind, _ := backupStep(firstRunInput{Backup: &BaselineStatus{State: "failed"}, SnapshotCheckError: "s3: AccessDenied"})
+	for _, c := range []struct {
+		step  FirstRunStep
+		state string
+		want  any
+	}{{waiting, "waiting", false}, {done, "done", true}, {over, "running", true}, {lost, "failed", false}, {blind, "failed", nil}, {unread, "waiting", nil}, {off, "waiting", nil}} {
+		if got := jsonKeys(t, c.step); got["state"] != c.state || got["snapshot_exists"] != c.want {
+			t.Errorf("step = %v, want state %s and snapshot_exists %v", got, c.state, c.want)
+		}
+	}
 	const couldNot = "Could not check for an existing snapshot: s3: AccessDenied"
 	if unread.Detail != couldNot {
 		t.Errorf("unreadable folder detail = %q", unread.Detail)

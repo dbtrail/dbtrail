@@ -58,11 +58,15 @@ type copyView struct {
 	// Command takes the full read in the DBTrail pod, for "none" and
 	// "failed".
 	Command string `json:"command,omitempty"`
-	// Earlier: while a read runs or after one failed, DBTrail's copy-job
-	// history names an earlier run that left a copy, so reports keep reading
-	// that one. EarlierUnknown: the history could not be read, so whether
-	// there is one is not known.
+	// Earlier: while a read runs or after one failed, an earlier copy is
+	// there, so reports keep reading that one. EarlierChecked: DBTrail read
+	// its snapshot folders and said so itself (snapshot_exists on the
+	// first-run list's snapshot step), so Earlier is a fact, true or false.
+	// Without it Earlier comes from DBTrail's copy-job history, which only
+	// says a run once left a copy. EarlierUnknown: neither could be read, so
+	// whether there is one is not known.
 	Earlier        bool `json:"earlier,omitempty"`
+	EarlierChecked bool `json:"earlier_checked,omitempty"`
 	EarlierUnknown bool `json:"earlier_unknown,omitempty"`
 	// ReadsOff: DBTrail refuses full reads from its web interface (they are
 	// turned off where it starts), so the command would be refused too.
@@ -74,7 +78,7 @@ type copyView struct {
 
 // showPortLine says whether the tab shows the connection line beside this
 // state of the copy: once a copy exists; while a read runs or after one
-// failed when an earlier run left a copy; and when the state is unknown, as
+// failed when an earlier copy is there; and when the state is unknown, as
 // before the plugin read it, so an older DBTrail loses nothing.
 func showPortLine(c copyView) bool {
 	switch c.State {
@@ -116,8 +120,11 @@ var copyReadStarts = func() {}
 // it has the progress line, and it is what this DBTrail process did. It lives
 // in DBTrail's memory, so after a restart it says idle whatever the folders
 // hold: then the first-run list, which reads them, says whether a copy
-// exists. While a read runs or after one failed, the copy-job history says
-// whether an earlier run left a copy. A read that fails gives unknown, never
+// exists. While a read runs or after one failed, that list's snapshot step
+// also says whether the folders hold an earlier copy (snapshot_exists); when
+// it does not say (a DBTrail that does not send the field, folders it could
+// not read, a read of the list that failed), the copy-job history says
+// whether an earlier run left one. A read that fails gives unknown, never
 // an error of the tab; what was set aside is logged once per change.
 func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 	copyReadStarts()
@@ -139,8 +146,12 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 			notes = append(notes, route(id, "baseline")+fmt.Sprintf(": state %q, which the plugin does not know", b.State))
 		}
 	}
+	var f firstRunReport
+	haveFirstRun := false
 	if !settled {
-		f, ferr := s.dbtrail.firstRun(ctx, id)
+		var ferr error
+		f, ferr = s.dbtrail.firstRun(ctx, id)
+		haveFirstRun = ferr == nil
 		if ferr != nil {
 			notes = append(notes, route(id, "first-run")+": "+logText(ferr))
 			v = copyView{State: copyUnknown, Reason: unknownReason(berr, ferr)}
@@ -153,18 +164,40 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 		}
 	}
 	if v.State == copyReading || v.State == copyFailed {
-		earlier, err := s.dbtrail.earlierCopy(ctx, id)
-		if err != nil {
-			notes = append(notes, route(id, "copy-jobs")+": "+logText(err))
-			v.EarlierUnknown = true
+		if !haveFirstRun {
+			var ferr error
+			if f, ferr = s.dbtrail.firstRun(ctx, id); ferr != nil {
+				notes = append(notes, route(id, "first-run")+": "+logText(ferr))
+			}
 		}
-		v.Earlier = earlier
+		if exists := snapshotExists(f); exists != nil {
+			v.Earlier, v.EarlierChecked = *exists, true
+		} else {
+			earlier, err := s.dbtrail.earlierCopy(ctx, id)
+			if err != nil {
+				notes = append(notes, route(id, "copy-jobs")+": "+logText(err))
+				v.EarlierUnknown = true
+			}
+			v.Earlier = earlier
+		}
 	}
 	if (v.State == copyNone && !v.ReadsOff) || v.State == copyFailed {
 		v.Command = serverCommand("snapshot run", name)
 	}
 	s.copyLog.note(id, strings.Join(append([]string{"state " + v.State}, notes...), "; "))
 	return v
+}
+
+// snapshotExists is what the first-run list's snapshot step says about
+// DBTrail's snapshot folders, in any state of the step: whether they hold a
+// copy, or nil when it does not say.
+func snapshotExists(f firstRunReport) *bool {
+	for _, st := range f.Steps {
+		if st.Name == firstRunSnapshotStep {
+			return st.SnapshotExists
+		}
+	}
+	return nil
 }
 
 // copyFromBaseline is the state the baseline answer settles, and false when
