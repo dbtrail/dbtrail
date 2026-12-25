@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -26,6 +27,10 @@ import (
 // account's; a password alone replaces the stored account's. On a MySQL or
 // MariaDB the login is tried first, and one that fails saves nothing.
 func (s *Server) handleRouteUserPut(w http.ResponseWriter, r *http.Request) {
+	if authKindFrom(r.Context()) == authKindRegistration {
+		s.registrationCaptureAnswer(w, r)
+		return
+	}
 	var body struct {
 		User     *string `json:"user"`
 		Password *string `json:"password"`
@@ -194,34 +199,92 @@ func (s *Server) routeLoginNeeded(cur ServerEntry, dsn string) bool {
 // saveCaptureAnswer saves the answer about forwarding with the capture
 // account (#3054) through the registry's only writer of it.
 func (s *Server) saveCaptureAnswer(w http.ResponseWriter, r *http.Request, on bool) {
-	id := r.PathValue("id")
+	saved, warning, ok := s.storeCaptureAnswer(w, r, r.PathValue("id"), on)
+	if !ok {
+		return
+	}
+	dto := s.entryDTO(saved)
+	dto.CaptureAccountWarning = warning
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// storeCaptureAnswer is saveCaptureAnswer up to its answer: it saves the
+// answer for server id and returns the entry saved and, for a yes, the
+// warning about the capture role. False: the refusal is written.
+func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id string, on bool) (ServerEntry, string, bool) {
 	if id == bootServerID {
 		writeJSONError(w, http.StatusConflict, "the command-line server cannot be edited; it mirrors --index-dsn")
-		return
+		return ServerEntry{}, "", false
 	}
 	old, ok := s.cm.reg.Get(id)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
-		return
+		return ServerEntry{}, "", false
 	}
 	saved, err := s.cm.reg.SetForwardWithCaptureAccount(id, on)
 	switch {
 	case errors.Is(err, errNoSourceToForward), errors.Is(err, errSourceUnreadable):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return ServerEntry{}, "", false
 	case errors.Is(err, ErrUnknownServer):
 		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
-		return
+		return ServerEntry{}, "", false
 	case err != nil:
 		writeJSONError(w, registryErrStatus(err), err.Error())
-		return
+		return ServerEntry{}, "", false
 	}
 	if forwardChanged(old, saved) {
 		s.dropRoutedConns(id, "the account the port forwards with changed", forwardDSNOf(old), old.SourceSSL())
 	}
-	dto := s.entryDTO(saved)
+	warning := ""
 	if on {
-		dto.CaptureAccountWarning = s.captureRoleWarning(r.Context(), saved)
+		warning = s.captureRoleWarning(r.Context(), saved)
 	}
-	writeJSON(w, http.StatusOK, dto)
+	return saved, warning, true
+}
+
+// registrationCaptureAnswer is PUT /api/servers/{id}/route from the
+// registration token: {"capture_account": true} only, for a server whose
+// source is inside the cluster, answered with the short view of the server
+// GET /api/servers gives the token. Checked in this order, each before
+// anything is saved: the body (400), the command-line server (409), the
+// server (404), its source (403).
+func (s *Server) registrationCaptureAnswer(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	if err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	id := r.PathValue("id")
+	if registrationRouteBodyRefusal(body) {
+		registrationRefused(w, http.StatusBadRequest, registrationRouteBodyMessage, reasonRegistrationFields, "", id)
+		return
+	}
+	if id != bootServerID {
+		e, ok := s.cm.reg.Get(id)
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
+			return
+		}
+		if !registrationMayUseSource(w, r, e) {
+			return
+		}
+	}
+	saved, warning, ok := s.storeCaptureAnswer(w, r, id, true)
+	if !ok {
+		return
+	}
+	slog.Info("console: forwarding with the capture account allowed with the registration token", "actor", registrationTokenActor, "server", saved.Name, "id", saved.ID)
+	writeJSON(w, http.StatusOK, registrationCaptureAnswerDTO{
+		scopedServerDTO:       scopedServerView(s.entryDTO(saved)),
+		CaptureAccountWarning: warning,
+	})
+}
+
+// registrationCaptureAnswerDTO is the answer to registrationCaptureAnswer:
+// the short view, and the warning about the capture role a person's yes
+// gets too.
+type registrationCaptureAnswerDTO struct {
+	scopedServerDTO
+	CaptureAccountWarning string `json:"capture_account_warning,omitempty"`
 }

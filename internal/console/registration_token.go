@@ -31,7 +31,9 @@ import (
 //     path with both readings of the path (routeListAllowed). Everything
 //     else is refused before the route is looked up. PUT and PATCH
 //     /api/servers/{id} are kept off by this list ONLY: they need
-//     servers:write, which the policy holds;
+//     servers:write, which the policy holds. So are POST
+//     /api/servers/{id}/baseline/restore, /sql-export and /verify, and DELETE
+//     /api/servers/{id}/route: they need baseline:create or servers:write;
 //   - with a fixed policy (registrationPermissions) that authzMiddleware
 //     enforces as a second check;
 //   - its own auth kind (authKindRegistration), audited as
@@ -41,10 +43,12 @@ import (
 // handlers apply (registrationCreateRefusal, registrationSourceRefusal):
 // POST /api/servers takes only the fields of registrationFields (a source, its
 // name and its databases: no index, forwarding account, S3 store, folder or
-// TLS file of this machine), and the source it registers or starts must be a
-// Kubernetes service name inside the cluster (inClusterServiceHost), read
-// from the address the capture itself parses. Both are checked before
-// anything connects.
+// TLS file of this machine), and the source it registers, starts, reads into
+// the copy or forwards to must be a Kubernetes service name inside the
+// cluster (inClusterServiceHost), read from the address the capture itself
+// parses. Both are checked before anything connects. PUT
+// /api/servers/{id}/route takes from it one body only,
+// {"capture_account": true} (registrationRouteBodyRefusal).
 //
 // Like the monitoring and history tokens it is NOT a credential for the bind
 // policy and does not close first-run setup.
@@ -54,6 +58,7 @@ import (
 var registrationPermissions = []ext.Permission{
 	ext.PermServersRead,
 	ext.PermServersWrite,
+	ext.PermBaselineCreate,
 }
 
 // registrationTokenActor is the audit identity of a request let in by the
@@ -70,16 +75,22 @@ const registrationTokenActor = "registration-token"
 //     same checks a person's start runs.
 //   - POST /api/servers/{id}/source-login: change the user and password a server
 //     is captured with, after the same checks (source_login.go).
+//   - POST /api/servers/{id}/baseline: start the first full read of the
+//     database into the copy, with the checks a person's request runs.
+//   - PUT /api/servers/{id}/route: with the body {"capture_account": true}
+//     only, let the ports forward with the capture account.
 var registrationAllowedRoutes = []tokenRoute{
 	{http.MethodGet, "/api/servers"},
 	{http.MethodPost, "/api/servers"},
 	{http.MethodPost, "/api/servers/{}/monitor/start"},
 	{http.MethodPost, "/api/servers/{}/source-login"},
+	{http.MethodPost, "/api/servers/{}/baseline"},
+	{http.MethodPut, "/api/servers/{}/route"},
 }
 
 // registrationRouteMessage is the 403 for a route outside
 // registrationAllowedRoutes.
-const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start and POST /api/servers/{id}/source-login"
+const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start, POST /api/servers/{id}/source-login, POST /api/servers/{id}/baseline and PUT /api/servers/{id}/route"
 
 // Refusals to start (registration equal to a credential that grants more or
 // other access) and the one value that turns the token off instead.
@@ -194,6 +205,32 @@ func registrationCreateRefusal(body []byte) string {
 	return "the registration token does not set " + strings.Join(quoted, ", ") +
 		": it adds a source by its fields (" + strings.Join(registrationFields, ", ") +
 		"), and the index is made on this DBTrail's own index server"
+}
+
+// registrationRouteBodyMessage is the 400 for a PUT /api/servers/{id}/route
+// body the registration token may not send.
+const registrationRouteBodyMessage = `the registration token sends PUT /api/servers/{id}/route with the body {"capture_account": true} and nothing else: it lets the ports forward with the account DBTrail captures with, and does not set, change or remove a forwarding user`
+
+// registrationRouteBodyRefusal reports whether a PUT /api/servers/{id}/route
+// body from the registration token is anything but {"capture_account": true}.
+// The keys are read exactly, as registrationCreateRefusal reads them:
+// encoding/json would take "Capture_Account" for capture_account. A key given
+// twice counts once, its last value, as the decoder of the full-access path
+// reads it. null and "true" are not true.
+func registrationRouteBodyRefusal(body []byte) bool {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 1 {
+		return true
+	}
+	raw, ok := keys["capture_account"]
+	if !ok {
+		return true
+	}
+	var on *bool
+	if err := json.Unmarshal(raw, &on); err != nil || on == nil || !*on {
+		return true
+	}
+	return false
 }
 
 // errNotInCluster is inClusterServiceHost's refusal. It never repeats the

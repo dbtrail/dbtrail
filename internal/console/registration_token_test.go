@@ -240,7 +240,19 @@ func TestRegistrationRouteAllowed(t *testing.T) {
 		{"GET", "/api/servers/abc", false},
 		{"POST", "/api/servers/check", false},
 		{"POST", "/api/servers/test", false},
-		{"POST", "/api/servers/abc/baseline", false},
+		{"POST", "/api/servers/abc/baseline", true},
+		{"POST", "/api/servers/abc/baseline/", true},
+		{"GET", "/api/servers/abc/baseline", false},
+		{"POST", "/api/servers/abc/baseline/restore", false},
+		{"GET", "/api/servers/abc/baseline/estimate", false},
+		{"POST", "/api/servers/abc/sql-export", false},
+		{"POST", "/api/servers/abc/verify", false},
+		{"POST", "/api/servers//baseline", false},
+		{"POST", "/api/servers/a%2Fb/baseline", false},
+		{"PUT", "/api/servers/abc/route", true},
+		{"POST", "/api/servers/abc/route", false},
+		{"DELETE", "/api/servers/abc/route", false},
+		{"PUT", "/api/servers/../route", false},
 		{"GET", "/api/capabilities", false},
 		{"POST", "/api/sql", false},
 		// Doubled slash: an empty id is no id.
@@ -695,13 +707,13 @@ func TestRegistrationTokenOffWarnsOnUnmatchedBearer(t *testing.T) {
 	}
 }
 
-func TestRegistrationPermissionsAreTheTwo(t *testing.T) {
+func TestRegistrationPermissionsAreTheThree(t *testing.T) {
 	got := make([]string, 0, len(registrationPermissions))
 	for _, p := range registrationPermissions {
 		got = append(got, string(p))
 	}
 	slices.Sort(got)
-	if want := []string{"servers:read", "servers:write"}; !slices.Equal(got, want) {
+	if want := []string{"baseline:create", "servers:read", "servers:write"}; !slices.Equal(got, want) {
 		t.Errorf("registrationPermissions = %v, want %v", got, want)
 	}
 }
