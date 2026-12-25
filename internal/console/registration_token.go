@@ -31,9 +31,8 @@ import (
 //     path with both readings of the path (routeListAllowed). Everything
 //     else is refused before the route is looked up. PUT and PATCH
 //     /api/servers/{id} are kept off by this list ONLY: they need
-//     servers:write, which the policy holds. So are POST
-//     /api/servers/{id}/baseline/restore, /sql-export and /verify, and DELETE
-//     /api/servers/{id}/route: they need baseline:create or servers:write;
+//     servers:write, which the policy holds. So is DELETE
+//     /api/servers/{id}/route, which needs servers:write too;
 //   - with a fixed policy (registrationPermissions) that authzMiddleware
 //     enforces as a second check;
 //   - its own auth kind (authKindRegistration), audited as
@@ -43,12 +42,12 @@ import (
 // handlers apply (registrationCreateRefusal, registrationSourceRefusal):
 // POST /api/servers takes only the fields of registrationFields (a source, its
 // name and its databases: no index, forwarding account, S3 store, folder or
-// TLS file of this machine), and the source it registers, starts, reads into
-// the copy or forwards to must be a Kubernetes service name inside the
-// cluster (inClusterServiceHost), read from the address the capture itself
-// parses. Both are checked before anything connects. PUT
-// /api/servers/{id}/route takes from it one body only,
-// {"capture_account": true} (registrationRouteBodyRefusal).
+// TLS file of this machine), and the source it registers, starts or forwards
+// to must be a Kubernetes service name inside the cluster
+// (inClusterServiceHost), read from the address the capture itself parses.
+// Both are checked before anything connects. PUT /api/servers/{id}/route
+// takes from it one body only, {"capture_account": true}
+// (registrationRouteBodyRefusal).
 //
 // Like the monitoring and history tokens it is NOT a credential for the bind
 // policy and does not close first-run setup.
@@ -58,7 +57,6 @@ import (
 var registrationPermissions = []ext.Permission{
 	ext.PermServersRead,
 	ext.PermServersWrite,
-	ext.PermBaselineCreate,
 }
 
 // registrationTokenActor is the audit identity of a request let in by the
@@ -75,8 +73,6 @@ const registrationTokenActor = "registration-token"
 //     same checks a person's start runs.
 //   - POST /api/servers/{id}/source-login: change the user and password a server
 //     is captured with, after the same checks (source_login.go).
-//   - POST /api/servers/{id}/baseline: start the first full read of the
-//     database into the copy, with the checks a person's request runs.
 //   - PUT /api/servers/{id}/route: with the body {"capture_account": true}
 //     only, let the ports forward with the capture account.
 var registrationAllowedRoutes = []tokenRoute{
@@ -84,13 +80,12 @@ var registrationAllowedRoutes = []tokenRoute{
 	{http.MethodPost, "/api/servers"},
 	{http.MethodPost, "/api/servers/{}/monitor/start"},
 	{http.MethodPost, "/api/servers/{}/source-login"},
-	{http.MethodPost, "/api/servers/{}/baseline"},
 	{http.MethodPut, "/api/servers/{}/route"},
 }
 
 // registrationRouteMessage is the 403 for a route outside
 // registrationAllowedRoutes.
-const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start, POST /api/servers/{id}/source-login, POST /api/servers/{id}/baseline and PUT /api/servers/{id}/route"
+const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start, POST /api/servers/{id}/source-login and PUT /api/servers/{id}/route"
 
 // Refusals to start (registration equal to a credential that grants more or
 // other access) and the one value that turns the token off instead.
@@ -176,11 +171,7 @@ const (
 // registrationRefused answers a refusal of the registration token and logs
 // it with its reason code and the server's name and id when known.
 func registrationRefused(w http.ResponseWriter, r *http.Request, status int, msg, reason, name, id string) {
-	level := slog.LevelWarn
-	if registrationExpectedRefusal(reason) {
-		level = slog.LevelInfo
-	}
-	slog.Log(r.Context(), level, "console: registration token refused", "actor", registrationTokenActor,
+	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
 		"reason", reason, "server", name, "id", id, "status", status, "remote", r.RemoteAddr)
 	writeJSONErrorCode(w, status, msg, reason)
 }
@@ -306,36 +297,28 @@ func registrationSourceRefusal(flavor, dsn string) error {
 	if dsn == "" {
 		return errors.New(registrationNoSourceMessage)
 	}
-	host, _, err := registrationSourceAddr(flavor, dsn)
-	if err != nil {
-		return err
-	}
-	return inClusterServiceHost(host)
-}
-
-// registrationSourceAddr is the host and port capture reads dsn at, as
-// registrationSourceRefusal reads them; dsn is not empty.
-func registrationSourceAddr(flavor, dsn string) (host, port string, err error) {
+	var host, port string
 	if flavor == FlavorPostgres {
+		var err error
 		if host, port, err = pgSourceHost(dsn); err != nil {
-			return "", "", err
+			return err
 		}
 	} else {
 		cfg, err := mysql.ParseDSN(dsn)
 		if err != nil {
-			return "", "", errors.New("the source address could not be read")
+			return errors.New("the source address could not be read")
 		}
 		if cfg.Net != "tcp" {
-			return "", "", errNotInCluster
+			return errNotInCluster
 		}
 		if host, port, err = net.SplitHostPort(cfg.Addr); err != nil {
-			return "", "", errNotInCluster
+			return errNotInCluster
 		}
 	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return "", "", errors.New("the source port must be a number from 1 to 65535")
+		return errors.New("the source port must be a number from 1 to 65535")
 	}
-	return host, port, nil
+	return inClusterServiceHost(host)
 }
 
 // pgHostKeys are the URL parameters that make pgconn.ParseConfig connect

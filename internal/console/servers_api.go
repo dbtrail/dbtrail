@@ -467,14 +467,6 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 			registrationRefused(w, r, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, entry.Name, "")
 			return
 		}
-		// One server per database: a second one would get its own first full
-		// read. Checked here, before the source is asked, and again under the
-		// registry's lock when the server is added.
-		if err := registrationDuplicateSource(s.cm.reg.List(), s.bootSourceEntry(), entry); err != nil {
-			code, _ := registrationDuplicateCode(err)
-			registrationRefused(w, r, http.StatusConflict, err.Error(), code, entry.Name, "")
-			return
-		}
 	}
 	// No databases named: the ones its user can read, as the Connect check
 	// saves them. A source that cannot be asked, or whose user reads none,
@@ -488,17 +480,8 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, detail+". "+fix)
 		return
 	}
-	var allow func([]ServerEntry) error
-	if registration {
-		boot := s.bootSourceEntry()
-		allow = func(servers []ServerEntry) error { return registrationDuplicateSource(servers, boot, entry) }
-	}
 	added, _, err := s.persistNewEntry(entry, deriveIndex,
-		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req), allow)
-	if code, ok := registrationDuplicateCode(err); ok {
-		registrationRefused(w, r, http.StatusConflict, err.Error(), code, entry.Name, "")
-		return
-	}
+		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req))
 	if err != nil {
 		writeNewServerError(w, newEntryErrStatus(err), err)
 		return
@@ -639,10 +622,7 @@ func localCopyOf(req serverRequest) newLocalCopy {
 // none: a caller that rolls the entry back afterwards removes it with
 // removeCreatedDir. Every failure inside removes it here, so a refused create
 // leaves no empty folder behind, and a retry does not add another.
-//
-// allow, when set, runs on the stored servers under the registry's lock
-// before the append (Registry.AddAutoNamedIf).
-func (s *Server) persistNewEntry(entry ServerEntry, deriveIndex bool, nameBase string, local newLocalCopy, allow func([]ServerEntry) error) (added ServerEntry, created string, err error) {
+func (s *Server) persistNewEntry(entry ServerEntry, deriveIndex bool, nameBase string, local newLocalCopy) (added ServerEntry, created string, err error) {
 	defer func() {
 		if err != nil {
 			removeCreatedDir(created)
@@ -673,7 +653,7 @@ func (s *Server) persistNewEntry(entry ServerEntry, deriveIndex bool, nameBase s
 		}
 	}
 	entry.DefaultScheduleOnFirst = defaultScheduleBounded(entry)
-	added, err = s.cm.reg.AddAutoNamedIf(entry, nameBase, allow)
+	added, err = s.cm.reg.AddAutoNamed(entry, nameBase)
 	if err != nil {
 		return ServerEntry{}, created, err
 	}
