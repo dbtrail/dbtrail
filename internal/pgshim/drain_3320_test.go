@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -246,7 +248,18 @@ func TestDrain_aShutdownDuringLoginClosesBeforeTheClientIsLetIn(t *testing.T) {
 		<-release
 		return p.login(ctx, user, database, password, kick)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// A Unix socket in a directory of the test's own (#3834): a TCP port on
+	// 127.0.0.1 is anyone's to dial, and the test counts connections. One
+	// from elsewhere on the machine (go test runs the packages side by side,
+	// and a port a test just closed is given out again) that was open when
+	// the port shut down was counted too (closed_before_login=2 in CI). The
+	// directory's name is short: a socket's path has about 100 bytes.
+	dir, err := os.MkdirTemp("", "pg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", filepath.Join(dir, ".s.PGSQL.5432"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,13 +270,15 @@ func TestDrain_aShutdownDuringLoginClosesBeforeTheClientIsLetIn(t *testing.T) {
 		defer close(done)
 		_ = Serve(ctx, ln, Config{Login: login, Logger: slog.New(slog.NewTextHandler(logs, nil))})
 	}()
+	// sslmode=disable: with pgx's default (prefer) over TCP the client first
+	// opens a connection that asks for TLS and drops it on the port's "no"; a
+	// shutdown that lands before the port sees that one go counted it too.
+	cfg, err := pgx.ParseConfig(fmt.Sprintf("host=%s port=5432 user=app password=%s dbname=orders sslmode=disable", dir, portPassword))
+	if err != nil {
+		t.Fatal(err)
+	}
 	dialed := make(chan error, 1)
 	go func() {
-		// sslmode=disable: with pgx's default (prefer) the client first opens
-		// a connection that asks for TLS and drops it on the port's "no"; a
-		// shutdown that lands before the port sees that one go counted it too
-		// (closed_before_login=2 in CI).
-		cfg, _ := pgx.ParseConfig(fmt.Sprintf("postgres://app:%s@%s/orders?sslmode=disable", portPassword, ln.Addr()))
 		cc, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer ccancel()
 		c, err := pgx.ConnectConfig(cc, cfg)

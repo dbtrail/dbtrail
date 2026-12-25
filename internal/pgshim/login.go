@@ -337,12 +337,29 @@ func handleLoginConn(ctx context.Context, c net.Conn, cfg Config, pt *portTLS, c
 	defer stop()
 	stopClose := context.AfterFunc(connCtx, func() { _ = c.Close() })
 	defer stopClose()
-	preLogin := context.AfterFunc(ctx, func() {
+	// The shutdown's count is made on a goroutine of its own, so a connection
+	// that finds the shutdown has begun waits for it (#3834): one that left
+	// first let the port log its line without this connection in it.
+	counted := make(chan struct{})
+	stopPreLogin := context.AfterFunc(ctx, func() {
 		if drained != nil {
 			drained.beforeLogin.Add(1)
 		}
+		close(counted)
 		stop()
 	})
+	// preLogin says whether the connection got past its login before the
+	// port's shutdown began. Called on this goroutine only.
+	var asked, loggedIn bool
+	preLogin := func() bool {
+		if !asked {
+			asked = true
+			if loggedIn = stopPreLogin(); !loggedIn {
+				<-counted
+			}
+		}
+		return loggedIn
+	}
 	defer preLogin()
 
 	// A client has this long to log in. A socket that connects and says
