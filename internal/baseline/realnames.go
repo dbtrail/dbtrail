@@ -69,7 +69,7 @@ func storableName(name string) error {
 // the file's first CREATE; a file whose first CREATE is something else, or
 // that has none, is an error.
 func createdName(path, kind string) (string, error) {
-	f, err := openDumpFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -266,7 +266,7 @@ func realDumpNames(inputDir string, tables []TableFiles, views []SkippedView) ([
 		// release used). One it made up is read back from the CREATE
 		// DATABASE it wrote beside the dump, when it wrote one.
 		var d dbName
-		createFile := dumpFilePath(filepath.Join(inputDir, fileDB+"-schema-create.sql"))
+		createFile := filepath.Join(inputDir, fileDB+"-schema-create.sql")
 		if !generatedName.MatchString(fileDB) {
 			d.name = fileDB
 		} else if name, err := createdName(createFile, "DATABASE"); err == nil {
@@ -396,7 +396,7 @@ func realDumpNames(inputDir string, tables []TableFiles, views []SkippedView) ([
 // createdViewName reads the view's name from the CREATE ... VIEW statement
 // of a mydumper <db>.<view>-schema-view.sql file.
 func createdViewName(path string) (string, error) {
-	f, err := openDumpFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}

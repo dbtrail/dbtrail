@@ -856,15 +856,6 @@ Set to 1 or true to have the MySQL or MariaDB source compress what a snapshot re
 - Environment variable: `BINTRAIL_CONSOLE_BASELINE_COMPRESS`
 - Read by: watch.
 
-### `console-baseline-dump-compress`
-
-Set to 0 or false to have a full read of a MySQL or MariaDB server write its dump uncompressed into the working folder. On by default: mydumper compresses each dump file with zstd as it writes it, so the working folder needs much less room than the tables it reads, and the snapshot is the same. The compression runs on the DBTrail host, not on the source. It needs mydumper 1.0.3 or newer and the zstd program on the PATH; without either the dump is written uncompressed and the log says why. Any other value is logged and leaves it on. No effect on PostgreSQL.
-
-- Default: on.
-- Example: `console-baseline-dump-compress = 0`
-- Environment variable: `BINTRAIL_CONSOLE_BASELINE_DUMP_COMPRESS`
-- Read by: watch.
-
 ### `console-archive-staging`
 
 A local folder where old index partitions are written as Parquet files before they are uploaded to a server's archive S3 bucket and then deleted locally.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -271,7 +272,7 @@ func emptyQuotedAs(s string, backslashEscapes bool) (out string, closed bool) {
 // ParseSchema reads a mydumper <db>.<table>-schema.sql file and returns the
 // ordered list of columns with their Parquet type mappings.
 func ParseSchema(path string) ([]Column, error) {
-	f, err := openDumpFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open schema file %s: %w", path, err)
 	}

@@ -3,6 +3,7 @@ package baseline
 import (
 	"bufio"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -12,7 +13,7 @@ import (
 //
 // TSV escaping: \t → tab, \n → newline, \\ → backslash, \N → NULL.
 func ReadTabFile(path string, numCols int, fn func(values []string, nulls []bool) error) error {
-	f, err := openDumpFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open tab file %s: %w", path, err)
 	}

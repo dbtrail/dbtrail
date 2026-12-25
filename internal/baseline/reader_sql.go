@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -32,7 +33,7 @@ import (
 //
 // Values are returned as raw strings; NULL is returned as "" with nulls[i]=true.
 func ReadSQLFile(path string, fn func(values []string, nulls []bool) error) error {
-	f, err := openDumpFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open sql file %s: %w", path, err)
 	}

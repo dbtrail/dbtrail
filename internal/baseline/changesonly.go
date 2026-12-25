@@ -132,7 +132,7 @@ func ReadChangesOnlyTables(dir string) (map[string]bool, error) {
 // ChangesOnlySchemaPrefix. A file that cannot be read says nothing here: the
 // conversion reads it next and fails on it by itself.
 func schemaFileSaysChangesOnly(path string) bool {
-	f, err := openDumpFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}

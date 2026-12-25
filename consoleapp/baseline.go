@@ -2124,15 +2124,6 @@ func runMydumper(ctx context.Context, sourceDSN string, ssl config.SSL, schemas 
 		// list at commas, so stageReread refuses a name that holds one.
 		args = consoleMydumperArgs(host, port, user, []string{"--tables-list", strings.Join(tables, ",")}, dumpDir, lockMode, plan.sendLockFlags, tlsArgs)
 	}
-	// The dump stays compressed in the working folder when this build and
-	// this host can do it (#3821); otherwise it is the plain one, which
-	// needs about the room of the data.
-	if compress, why := planDumpCompression(plan); compress {
-		args = withDumpCompression(args)
-	} else {
-		slog.Info("console snapshot: the dump of this full read is written uncompressed into the working folder, where it needs about the room of the tables it reads",
-			"host", host, "why", why)
-	}
 	// plan.path, not the bare name: the dump must run the very binary whose
 	// version was just read.
 	if err := runBeforeMydumper(ctx); err != nil {

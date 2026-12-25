@@ -233,7 +233,7 @@ Prevention is rotation: without a scheduled `rotate`, `binlog_events` grows **un
 
 ## Disk for a full read: the dump is on disk before it is Parquet
 
-A full read (the web interface's **Read database now**, or a scheduled full read) first writes the whole database as a dump into the **working folder**, and only then converts it to Parquet. That folder has to have the room. The dump is kept compressed there when it can be ([below](#the-dump-is-kept-compressed)); the rule and the check that follow are still those of the uncompressed dump, so they ask for more room than a compressed dump takes.
+A full read (the web interface's **Read database now**, or a scheduled full read) first writes the whole database as an uncompressed dump into the **working folder**, and only then converts it to Parquet. That folder has to have the room.
 
 **The rule.** Free space at the working folder ≥ the size of the dumped tables (data + indexes), and about 1.8× that when the Parquet goes to the same disk and the data is mostly binary or random. This is disk on the DBTrail host, not on the database server. It is transient, but it has to fit, and a full disk also hurts anything else on that disk, the index included if it lives there.
 
@@ -245,27 +245,6 @@ A full read (the web interface's **Read database now**, or a scheduled full read
 - Less free than the data plus the indexes: the read runs, with a loud warning that the dump may not fit.
 - Below 1.8× the data plus the indexes, with the Parquet on the same disk (the server's Local folder on the same filesystem as the working folder): the read runs, with a warning that the dump plus its Parquet may not fit.
 - The sizes cannot be read, or the free space cannot be measured: the read runs, and says the check did not run. A guess never refuses a backup.
-
-### The dump is kept compressed
-
-A full read started by DBTrail asks mydumper for a zstd-compressed dump (`--compress zstd`): mydumper passes each file through the `zstd` program as it writes it, and DBTrail reads the files as they are when it writes the Parquet, so the uncompressed dump is never on disk. The compression runs on the DBTrail host, not on your database server. The snapshot is the same.
-
-It needs mydumper 1.0.3 or newer and the `zstd` program on the PATH of the DBTrail process; the DBTrail images bring both, and so does `install-server.sh` on Debian and Ubuntu (on other systems install the `zstd` package). Without either, the dump is written uncompressed as before and the log says why ("the dump of this full read is written uncompressed"). `BINTRAIL_CONSOLE_BASELINE_DUMP_COMPRESS=0` (`console-baseline-dump-compress = 0` in the [option file](option-file.md)) turns it off. The bundled `docker-compose.yml` does not pass that variable through yet: add it to the `environment:` of the console service to use it there.
-
-How much room it saves depends on the data. One measurement, synthetic (MySQL 8.4 and DBTrail on one 4-vCPU machine, mydumper 1.0.3-1, each read run once):
-
-| Table | Data + indexes | Uncompressed dump | zstd dump |
-|---|---|---|---|
-| Repetitive text (names, e-mail addresses, a status, a sentence) | 829 MB | 645 MB | 35 MB |
-| Numbers and dates | 1,017 MB | 905 MB | 277 MB |
-| Random binary | 560 MB | 598 MB | 523 MB |
-| All three | 2,406 MB | 2,149 MB | 836 MB |
-
-The Parquet was 874 MB either way, and the same dump converted uncompressed and after `zstd` had compressed its files gave the same three Parquet files, byte for byte. The dump took 16.1 s compressed against 13.5 s, and writing the Parquet 40.5 s against 38.5 s. Real text compresses less than this test's, and data that is already compressed or random gains nothing: for that data the working folder still needs the room of the tables. Sizes above a few GB have not been measured ([#3820](https://github.com/dbtrail/dbtrail/issues/3820)).
-
-Two things change with a compressed dump. While mydumper runs, the progress line says how much is written and at what pace, with no total and no time left for that part: the estimate is of the uncompressed dump and says nothing about the compressed one. And the check before the read still compares the free space with the uncompressed estimate, so it can warn about a read that fits.
-
-`bintrail baseline` converts a compressed dump you made yourself, zstd or gzip, the same way.
 
 **Compressed tables.** A table with `ROW_FORMAT=COMPRESSED`, or one in MyRocks, reports its compressed size, and a full read writes it uncompressed. For those the sizes above are not a bound. The check counts them, names the two largest, and when the free space covers the reported sizes its note opens with "Disk check cannot tell whether this read fits" instead of saying there is room. InnoDB page compression (`COMPRESSION=`, MariaDB's `PAGE_COMPRESSED`) is not treated this way: whether its reported size is the compressed one has not been measured (#2256).
 
@@ -285,10 +264,10 @@ A disk can also fill later, while the dump is being converted to Parquet. A full
 
 **What is not checked.** A dump you run yourself with `bintrail dump`. A PostgreSQL snapshot writes Parquet directly, with no dump in between, and has its own check: the next section.
 
-**Why both are on disk at once.** A full read (the web interface's **Read database now**, or a scheduled full read) runs mydumper, which writes the **whole dump** into the working folder (uncompressed in the measurement below; see [above](#the-dump-is-kept-compressed) for the compressed one). Only after the dump finishes is it converted to Parquet, and the dump is deleted when the run ends. So for a short while both are on disk at once:
+**Why both are on disk at once.** A full read (the web interface's **Read database now**, or a scheduled full read) runs mydumper, which writes the **whole dump, uncompressed**, into the working folder. Only after the dump finishes is it converted to Parquet, and the dump is deleted when the run ends. So for a short while both are on disk at once:
 
 ```
-peak = the dump  +  the Parquet being written
+peak = the uncompressed dump  +  the Parquet being written
 ```
 
 A full read started by DBTrail (the web interface's **Read database now**, or a schedule) lowers that peak: as soon as a table's Parquet file is written, that table's part of the dump is deleted, so what is on disk is the whole dump at the start and less of it as the conversion goes, plus the Parquet written so far. The dump on its own still has to fit. How much the peak drops depends on the data: tables are converted as many at once as the host has CPUs and a table's dump goes only when that table is done, so a database that is mostly one table, or one with fewer tables than CPUs, gains little. When the snapshot folder is on another disk the working folder only ever held the dump, and that does not change. The numbers below were measured **before** this, with the whole dump kept to the end, and the check still uses them: it warns earlier than it now needs to. `bintrail baseline`, which converts a dump you made, never deletes any of it.

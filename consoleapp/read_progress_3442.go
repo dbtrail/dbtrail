@@ -243,12 +243,6 @@ func (t *readTracker) publish() {
 			return
 		}
 		p.bytesDone = n
-		if dumpFolderCompressed(dir) {
-			// #3821: what is in the folder is compressed and the estimate
-			// is not, so the two say nothing about each other: no total
-			// and no time left for this part.
-			p.bytes, p.compressed = 0, true
-		}
 	case console.ReadStepWrite:
 		n, err := dumpFolderBytes(dir)
 		if err != nil {
@@ -294,22 +288,6 @@ func dumpFolderBytes(dir string) (int64, error) {
 	return n, nil
 }
 
-// dumpFolderCompressed reports whether mydumper is writing this dump
-// compressed (#3821): any file there ends in .zst. Its schema files come
-// first, so this is known from the dump's first seconds.
-func dumpFolderCompressed(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".zst") {
-			return true
-		}
-	}
-	return false
-}
-
 // progressSample is one measurement of a step, everything progressLine
 // says. tables and bytes are the estimate, 0 when not known. In "write",
 // bytesDone is how much of the dump is written into the copy and bytesLeft
@@ -322,7 +300,6 @@ type progressSample struct {
 	bytesDone  int64
 	bytesLeft  int64
 	elapsed    time.Duration
-	compressed bool // "dump": the folder holds a compressed dump (#3821)
 }
 
 // progressLine says a measurement in words. Each part is said only when it
@@ -332,9 +309,6 @@ func progressLine(p progressSample) string {
 	switch p.step {
 	case console.ReadStepDump:
 		line := "reading the tables: " + sizeOfAbout(p.bytesDone, p.bytes) + " read"
-		if p.compressed {
-			line = "reading the tables: " + humanSize(p.bytesDone) + " written, compressed"
-		}
 		if pace, ok := paceOf(p.bytesDone, p.elapsed); ok {
 			line += " (about " + humanSize(int64(pace)) + "/min)"
 			if p.bytes > 0 && p.bytesDone < p.bytes {
