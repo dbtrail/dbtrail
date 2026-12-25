@@ -74,6 +74,27 @@ Each statement on the copy runs in a worker process of its own, with some number
 - **On the PostgreSQL router, `auto`** gives 2 threads on 8 vCPUs and 4 on 16 with the default 4 workers, and 4 on 8 vCPUs with `PG_ROUTER_WORKERS=2`. The worker kept for short statements is not counted: it is almost never busy, and counting it left vCPUs idle (with 2 workers on 8 vCPUs and two reports running all the time, 3 threads each left the machine about 30 % idle and the median report took 4.7 s instead of 3.8 s at 4). In the measurement above, vCPUs ÷ reports at once, rounded up, did as well as or better than every other number of threads tried, on all seven machines. Counting physical cores instead lost 10 to 11 % on the 8 vCPU Intel instances and 18 % on c7i.4xlarge. More threads for a statement also let it use more of its memory, so on a large machine a large join can spill or fail where it fit with 2. To keep 2 whatever the machine, set `PG_ROUTER_THREADS=2`.
 - **The workers run 10 nice steps below the process that starts them** (the router, or capture in `watch`). While cores are idle nothing changes. When reports fill every core, the short statements a router passes to your database, and capture, get a core first. On a test machine with 8 cores full of reports, the median short statement went from 1.3 ms to 0.6 ms, and the reports kept their pace. `SQL_WORKER_NICE` in `.env` (`BINTRAIL_SQL_WORKER_NICE` with the packages) sets the step, 0 to 19, and `off` runs the workers at the router's priority. Changing it needs the current `docker-compose.yml` (version 14). Linux only. More in [Docker](docker.md#the-postgresql-router-the-service-that-answers-the-postgresql-port).
 
+#### Statements a second against clients at once
+
+Two runs measured how many statements a second the copy answers as clients are added, with every statement answered by the copy (the `<server>@copy` entry on the MySQL port; `PG_ROUTER_COST_THRESHOLD=1` on the PostgreSQL port). Factory settings otherwise, fast mode, an idle source, `shop` with 20 million orders. Each client holds one connection and sends its next statement as soon as the last one returns. A short statement reads one row by key or one customer's orders; a report is an aggregate over the 20 million rows.
+
+| Machine, port | Statements running at once | Short statements, ceiling | Reports, ceiling | Ceiling reached at |
+|---|---|---|---|---|
+| 8 vCPU, 16 GiB (`c7g.2xlarge`), MySQL port | 2, with 4 threads each, up to 2 more while memory is free | 31 a second | 3.5 a second | 2 to 4 clients |
+| 64 cores, 128 GiB (`c7g.metal`), MySQL port | 24, with 2 threads each, more while memory is free | 207 a second | 24.8 a second | 32 clients |
+| 64 cores, 128 GiB (`c7g.metal`), PostgreSQL port | 4, with 16 threads each, plus 1 for short statements | 97 a second | 25.7 a second | 8 clients |
+
+- **Past the ceiling the MySQL port queues.** Throughput stays flat up to 256 clients and no statement fails. The time a client waits is about clients ÷ ceiling: with 256 clients on the 64-core machine, 1.2 s for a short statement and 10 s for a report; on 8 vCPU, 8 s and 74 s.
+- **The limit on the MySQL port is CPU.** Eight times the cores gave 6.7 times the short statements and 7.1 times the reports.
+- **One client alone is slower on the larger machine** (a report took 0.87 s there and 0.56 s on 8 vCPU), because each statement gets 2 threads there and 4 on 8 vCPU. `ROUTER_CONCURRENCY` trades one for the other.
+- **The PostgreSQL port answers one report faster** (0.18 s, on 16 threads) and stops growing sooner. Its ceiling for short statements came with the machine at 37 % CPU: the limit is `PG_ROUTER_WORKERS`, not the cores.
+- **Every statement on the copy pays a fixed cost.** One row by key took 28 ms through the MySQL port and 45 ms through the PostgreSQL port; a `COUNT(*)` of a small table 15 and 33 ms. Sent straight to MySQL and to PostgreSQL, the same statements took 0.2 to 0.3 ms and 4 to 10 ms. Lookups by key belong on your database, which is where [Engine Routing](time-travel-sql.md#engine-routing-mysql-answers-the-copy-takes-the-heavy-reads) and the PostgreSQL port's cost threshold send them.
+- **A report is faster on the copy.** On the same 64-core machine type as the copy, with the same data, MySQL 8.4 took 38 s for one of these reports and answered at most 0.34 a second. PostgreSQL 16 took 15 s and reached 2.8 a second with 64 clients.
+
+With 256 clients sending reports, the PostgreSQL port fell below its ceiling, to about 4 reports a second. It also dropped connections and sent part of the load to the source (#3804). Up to 64 clients it answered everything from the copy with no errors.
+
+Measured on 0.175.0 (8 vCPU) and on main one commit later (64 cores), one run of each. Your statements and tables give other numbers; the shape is what carries over.
+
 ## What one event costs
 
 Every row change becomes one row in `binlog_events`. Its size has two parts:
