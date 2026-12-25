@@ -1212,7 +1212,9 @@ func (s *Server) updateServer(w http.ResponseWriter, r *http.Request, patch bool
 	} else {
 		s.cm.rebuildDerived(entry) // keep the db, recompute baseline/no-archive gates
 	}
-	writeJSON(w, http.StatusOK, s.entryDTO(entry))
+	// A change of the schemas reaches capture only when it restarts (#3780).
+	edit := s.applySchemasEdit(context.WithoutCancel(r.Context()), old, entry)
+	writeJSON(w, http.StatusOK, serverEditResponse{serverDTO: s.entryDTO(entry), SchemasEdit: edit})
 }
 
 // formOnto is the connection form's save applied to cur, the entry as it is

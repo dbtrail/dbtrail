@@ -69,14 +69,14 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 				"  [mysqld]\n" +
 				"  binlog_row_image = FULL\n\n" +
 				"Without FULL, UPDATE/DELETE binlog events omit unchanged columns, " +
-				"so bintrail cannot reconstruct full before/after images for recovery.",
+				"so DBTrail cannot reconstruct full before/after images for recovery.",
 			wantMariaDB: "Set on the source MariaDB:\n\n" +
 				"  SET GLOBAL binlog_row_image = 'FULL';\n\n" +
 				"MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n" +
 				"  [mysqld]\n" +
 				"  binlog_row_image = FULL\n\n" +
 				"Without FULL, UPDATE/DELETE binlog events omit unchanged columns, " +
-				"so bintrail cannot reconstruct full before/after images for recovery.",
+				"so DBTrail cannot reconstruct full before/after images for recovery.",
 		},
 		{
 			name: "binlog_expire_logs_seconds", fn: checkBinlogRetention,
@@ -84,9 +84,9 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 				noRDS(m)
 				row("3600").apply(m.ExpectQuery("SELECT @@binlog_expire_logs_seconds"), "@@binlog_expire_logs_seconds")
 			},
-			wantMySQL: "Set retention to at least 2 days (172800s) so bintrail can fill gaps after a restart:\n\n" +
+			wantMySQL: "Set retention to at least 2 days (172800s) so DBTrail can fill gaps after a restart:\n\n" +
 				"  SET PERSIST binlog_expire_logs_seconds = 172800;",
-			wantMariaDB: "Set retention to at least 2 days (172800s) so bintrail can fill gaps after a restart:\n\n" +
+			wantMariaDB: "Set retention to at least 2 days (172800s) so DBTrail can fill gaps after a restart:\n\n" +
 				"  SET GLOBAL binlog_expire_logs_seconds = 172800;\n\n" +
 				"MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n" +
 				"  [mysqld]\n" +
@@ -101,9 +101,9 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 					apply(m.ExpectQuery("SELECT @@binlog_expire_logs_seconds"), "@@binlog_expire_logs_seconds")
 				row("1").apply(m.ExpectQuery("SELECT @@expire_logs_days"), "@@expire_logs_days")
 			},
-			wantMySQL: "Set retention to at least 2 days so bintrail can fill gaps after a restart:\n\n" +
+			wantMySQL: "Set retention to at least 2 days so DBTrail can fill gaps after a restart:\n\n" +
 				"  SET PERSIST expire_logs_days = 2;",
-			wantMariaDB: "Set retention to at least 2 days so bintrail can fill gaps after a restart:\n\n" +
+			wantMariaDB: "Set retention to at least 2 days so DBTrail can fill gaps after a restart:\n\n" +
 				"  SET GLOBAL expire_logs_days = 2;\n\n" +
 				"MariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n" +
 				"  [mysqld]\n" +
@@ -118,7 +118,7 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 				"commit — a throughput/durability tradeoff you may already be making deliberately):\n\n" +
 				"  SET PERSIST sync_binlog = 1;\n\n" +
 				"If you keep sync_binlog at a weaker setting for throughput reasons, be aware that a source crash can " +
-				"silently lose committed data bintrail never had a chance to capture.",
+				"silently lose committed data DBTrail never had a chance to capture.",
 			wantMariaDB: "Set sync_binlog=1 on the source for crash-safe binary logging (fsyncs the binlog on every " +
 				"commit — a throughput/durability tradeoff you may already be making deliberately):\n\n" +
 				"  SET GLOBAL sync_binlog = 1;\n\n" +
@@ -126,7 +126,7 @@ func TestSetPersistFixes_MariaDB_3764(t *testing.T) {
 				"  [mysqld]\n" +
 				"  sync_binlog = 1\n\n" +
 				"If you keep sync_binlog at a weaker setting for throughput reasons, be aware that a source crash can " +
-				"silently lose committed data bintrail never had a chance to capture.",
+				"silently lose committed data DBTrail never had a chance to capture.",
 		},
 		{
 			// MariaDB's default is NO_LOG.

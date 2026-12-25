@@ -92,6 +92,7 @@ func TestCollectRefs(t *testing.T) {
 		got.Columns = nil                                                                                         // TestCollectRefs_names has them
 		got.Text = TextUse{}                                                                                      // TestCollectRefs_textUse has it
 		got.Selected = nil                                                                                        // TestCollectSelected has them
+		got.Binary = BinaryUse{}                                                                                  // TestBinaryUse_reads and TestComparesBit have it
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s:\n got %+v\nwant %+v", c.sql, got, c.want)
 		}

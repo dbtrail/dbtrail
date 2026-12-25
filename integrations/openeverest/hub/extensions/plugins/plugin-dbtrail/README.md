@@ -1,9 +1,14 @@
 # DBTrail
 
-An OpenEverest generic plugin that adds a **DBTrail** tab to the page of a
-database instance. The tab shows whether [DBTrail](https://dbtrail.com)
-records that database, the state of that capture, and which database
-settings capture needs.
+DBTrail is an open source replica built for reports: heavy PostgreSQL and MySQL queries come back in seconds, without touching production.
+
+This OpenEverest generic plugin adds a **DBTrail** tab to the page of a
+database instance. For reports, the tab shows whether DBTrail's copy of the
+database is ready, and once it is, the command that connects to DBTrail's
+port for them. In this version the first full read of the database into the
+copy is still a command you run in the DBTrail pod; the tab shows it. The
+tab also shows whether [DBTrail](https://dbtrail.com) records the database,
+the state of that capture, and which database settings capture needs.
 
 With its default values it only reads. Three more things are off until you
 give the plugin the DBTrail token each one needs:
@@ -42,8 +47,9 @@ published with.
 - The tab reads an instance and its connection details with the user's own
   OpenEverest session, so a user sees settings only for instances whose
   connection details they may read (`read-connection`).
-- It reads DBTrail with DBTrail's read-only monitoring token, on two GET
-  requests: the server list and one server's capture state.
+- It reads DBTrail with DBTrail's read-only monitoring token, on GET
+  requests only: the server list, and for the one server that records the
+  database its capture state and the state of its copy.
 - History is shown to a user who may read the instance's connection details.
   There is one history token for the whole plugin, and it reads the change
   history, row values included, of every database DBTrail records. The plugin

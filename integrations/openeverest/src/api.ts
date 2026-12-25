@@ -75,13 +75,105 @@ export interface StatusResponse {
     source_user?: string;
     ambiguous?: boolean;
     candidates?: string[];
+    // The state of the copy reports read, for the one server that records
+    // this database. port_line comes only once the copy is ready (or when
+    // its state is not known, as before the plugin read it).
+    copy?: CopyState;
     port_line?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
   };
 }
 
+// CopyState is the copy reports read: none (DBTrail records the database and
+// holds no copy), reading, ready, failed or unknown (DBTrail did not say).
+// Another state is a newer plugin's, and reads as unknown.
+export interface CopyState {
+  state: string;
+  // DBTrail's progress line while it reads.
+  line?: string;
+  // Why the read failed, or why the state is not known: the plugin's words,
+  // never DBTrail's error, which can name a table.
+  reason?: string;
+  // The command that takes the full read in the DBTrail pod.
+  command?: string;
+  // While a read runs or after one failed: an earlier run left a copy, which
+  // reports keep reading (earlier), or whether one did is not known
+  // (earlier_unknown).
+  earlier?: boolean;
+  earlier_unknown?: boolean;
+  // DBTrail refuses full reads: they are turned off where it starts.
+  reads_off?: boolean;
+  // How many tables the last read left out of the copy.
+  left_out?: number;
+}
+
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
+
+// copyChip is the label of the Reports row.
+export const copyChip = (c: CopyState): { label: string; color: 'success' | 'info' | 'warning' | 'error' | 'default' } => {
+  switch (c.state) {
+    case 'ready':
+      return { label: 'Ready', color: 'success' };
+    case 'reading':
+      return { label: 'Reading the database', color: 'info' };
+    case 'none':
+      return { label: 'Not prepared', color: 'warning' };
+    case 'failed':
+      return { label: 'Failed', color: 'error' };
+  }
+  return { label: 'Not known', color: 'default' };
+};
+
+// copyText is what the Reports row says, one paragraph per entry.
+// portRefused: DBTrail's PostgreSQL port does not serve this server, so the
+// row neither promises a connection line nor says that reports read a copy:
+// the notice below it says they cannot yet.
+export const copyText = (c: CopyState, portRefused = false): string[] => {
+  const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
+  const reason = c.reason ? ` ${c.reason}` : '';
+  // The history proves a run once left a copy, not that it is still there.
+  const earlier = portRefused
+    ? 'An earlier run left a copy.'
+    : "An earlier run left a copy. Reports read it while it is in DBTrail's snapshot folder.";
+  // No history record of an earlier copy: one made from the command line
+  // leaves none, so this is said whenever the history names none.
+  const ifWorked = portRefused ? [] : ['If reports worked before this read, they still read the earlier copy.'];
+  switch (c.state) {
+    case 'ready':
+      return [
+        portRefused ? "DBTrail's copy of this database is ready." : "Reports are ready: they read DBTrail's copy of this database.",
+        ...(c.reason ? [c.reason] : []),
+      ];
+    case 'reading': {
+      const out = c.earlier
+        ? [`DBTrail is reading the database again. ${earlier}`]
+        : [
+            'DBTrail is reading the whole database into the copy that reports read.' +
+              (portRefused ? '' : ' The command that connects to it shows here when the read ends.'),
+          ];
+      if (c.line) out.push(`Progress: ${c.line}`);
+      return c.earlier ? out : [...out, ...ifWorked];
+    }
+    case 'none':
+      return [
+        'Reports need a first full read of this database into DBTrail\'s copy. ' +
+          'It reads every table DBTrail records once, and loads the database while it runs.',
+        c.reads_off
+          ? 'Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.'
+          : `In this version the tab does not start it. Run ${run}.`,
+      ];
+    case 'failed':
+      if (c.earlier) {
+        return [
+          `DBTrail's last full read failed. ${earlier}${reason}`,
+          `If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run ${run}.`,
+        ];
+      }
+      return [`DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`, ...ifWorked];
+  }
+  return [`The plugin could not tell whether reports are ready.${reason}`];
+};
 
 // clusterOf is the OpenEverest cluster an instance lives in, read the way the
 // host passes the Instance to a tab: clusterName, else spec.clusterName,
@@ -678,11 +770,14 @@ export const turnOnSent = (status: StatusResponse, chosen: string[]): string[] =
 
 // recordedDatabasesText says which databases DBTrail records on a MySQL or
 // MariaDB server, that one created later is not, or that the saved list
-// holds a name the plugin cannot read. null on PostgreSQL.
+// holds a name the plugin cannot read. null on PostgreSQL. Only a capture
+// that runs records: in any other state the sentence says what the list is
+// for once it does, not that something is recorded now (#3782).
 export const recordedDatabasesText = (family: string, server: ServerState): string | null => {
   if (family === 'postgres') return null;
+  const records = server.state === 'running' ? 'DBTrail records' : 'Once its capture runs, DBTrail records';
   if (server.records_every) {
-    return 'DBTrail records every database of this server, those created later too.';
+    return `${records} every database of this server, those created later too.`;
   }
   if (server.schemas_unread) {
     return (
@@ -692,7 +787,7 @@ export const recordedDatabasesText = (family: string, server: ServerState): stri
   }
   if (!server.schemas?.length) return null;
   return (
-    `DBTrail records ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
+    `${records} ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
     'A database created later is not recorded. Adding a database to this list is not done from this tab yet.'
   );
 };
@@ -1054,13 +1149,41 @@ export const ownLoginPlanErrorText = (why: string): string => `The plan was not 
 
 type Severity = 'success' | 'info' | 'warning' | 'error';
 
+// TextBlock is one piece of a text of the plugin or of DBTrail: running
+// text, or code to copy.
+export interface TextBlock {
+  kind: 'text' | 'code';
+  text: string;
+}
+
+// textBlocks splits a text into running text and code (#3774). Code is a
+// paragraph, between blank lines, whose every line starts with two spaces:
+// how the plugin backend writes a command to run (commandLine) and how
+// DBTrail's checks write the statements of a fix. The two spaces are taken
+// off. A text with no such paragraph is one block.
+export const textBlocks = (text: string): TextBlock[] => {
+  const out: TextBlock[] = [];
+  for (const part of text.split(/\n{2,}/)) {
+    if (!part.trim()) continue;
+    const lines = part.split('\n');
+    const code = lines.every((l) => l.startsWith('  '));
+    const piece = code ? lines.map((l) => l.slice(2)).join('\n') : part.trim();
+    const last = out[out.length - 1];
+    if (!code && last?.kind === 'text') last.text += '\n\n' + piece;
+    else out.push({ kind: code ? 'code' : 'text', text: piece });
+  }
+  return out;
+};
+
 // ownLoginSeverity says how a click the plugin answered ended, from DBTrail's
-// own fields: success only when DBTrail uses the new login, its capture runs,
-// and nothing was reported next to it.
+// own fields: success when DBTrail uses the new login, its capture runs and
+// no check failed. A warning of DBTrail's checks does not make it less of a
+// success (#3773): the click did what it was asked, and the warnings are
+// listed under it. Some providers always carry one.
 export const ownLoginSeverity = (r: OwnLoginResult): Severity => {
   if (r.login === 'old') return 'error';
   if (r.login !== 'new') return 'warning';
-  if (r.error_code || !r.capturing || r.forwarding_off || r.checks?.length || r.warnings?.length) return 'warning';
+  if (r.error_code || !r.capturing || r.forwarding_off || r.checks?.length) return 'warning';
   return 'success';
 };
 

@@ -49,6 +49,9 @@ type Refs struct {
 	// Text is how the statement uses the values it compares (collectTextUse,
 	// #2533).
 	Text TextUse `json:"text"`
+	// Binary is where the statement turns a value into text, which over a
+	// binary column the copy does its own way (#3741).
+	Binary BinaryUse `json:"binary"`
 	// Selected is the statement's select list read item by item, for the
 	// fractional seconds MySQL declares a date and time result with
 	// (collectSelected, #2849); nil when it is not read that way.
@@ -79,6 +82,7 @@ func collectRefs(stmt any) Refs {
 	walkRefs(stmt, nil, &r)
 	collectNames(stmt, &r)
 	collectTextUse(stmt, &r)
+	collectBinaryUse(stmt, &r)
 	r.Selected = collectSelected(stmt)
 	return r
 }

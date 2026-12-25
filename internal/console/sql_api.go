@@ -2013,6 +2013,8 @@ func sqlStarRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs) string {
 //   - a FLOAT column is read at all (sqlFloatRefusalFor, #2827);
 //   - an UNSIGNED whole-number column is in arithmetic
 //     (sqlUnsignedRefusalFor, #2848);
+//   - a binary column's value is turned into text, or a BIT column is
+//     compared with something else (sqlBinaryTextRefusalFor, #3741, #3802);
 //   - a column's name stands right before a string, which the copy reads
 //     as a constant of a type called that (sqlWordsRefusalFor, #2131).
 //
@@ -2049,6 +2051,9 @@ func sqlStrictRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, stateme
 	if msg := sqlBinaryILikeRefusalFor(narrowed, statement, types); msg != "" {
 		return msg
 	}
+	if msg := sqlBinaryTextRefusalFor(narrowed, refs); msg != "" {
+		return msg
+	}
 	return sqlWordsRefusalFor(narrowed, types)
 }
 
@@ -2058,7 +2063,10 @@ func sqlStrictRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, stateme
 // star returns, what a name it writes means on the copy, and a name the
 // copy would read as a type. Each is another question on the copy, not
 // another computation of the same one. And an AVG of arithmetic on dates,
-// which the copy averages as days (#3388).
+// which the copy averages as days (#3388). And a binary column turned into
+// text (#3741): the copy's answer is not another rounding or another order,
+// it is other bytes, with nothing in it that says so. And a BIT column
+// compared with something else (#3802), which picks other rows.
 func sqlStrictHeavyRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, statement string, types sqlsandbox.ColumnTypes) string {
 	if table, twin := narrowed.SelectedCaseTwin(); table != "" {
 		return fmt.Sprintf("the copy does not answer this statement: %s and %s differ only by letter case, "+
@@ -2071,6 +2079,9 @@ func sqlStrictHeavyRefusalFor(in, narrowed views.Input, refs sqlsandbox.Refs, st
 		return msg
 	}
 	if msg := sqlAvgDateRefusalFor(narrowed, types); msg != "" {
+		return msg
+	}
+	if msg := sqlBinaryTextRefusalFor(narrowed, refs); msg != "" {
 		return msg
 	}
 	return sqlWordsRefusalFor(narrowed, types)
@@ -2314,6 +2325,62 @@ func sqlFloatRefusalFor(narrowed views.Input, refs sqlsandbox.Refs, types sqlsan
 		return ""
 	}
 	return fmt.Sprintf("the copy does not answer this statement: it reads a FLOAT column of %s (%s)", strings.Join(tables, ", "), why)
+}
+
+// sqlBinaryTextRefusalFor says why the copy must not answer a statement
+// because it turns the value of a binary column into text, or "" when it can
+// (#3741): CONCAT(b, 'x'), CAST(b AS CHAR) and the others of
+// sqlsandbox.BinaryUse, over a BLOB, BINARY, VARBINARY, BIT or spatial column.
+// MySQL uses the bytes; the copy writes \x00 for each one that is not
+// printable. And HEX of a BIT, which MySQL prints as a number. And a BIT
+// column compared with anything but itself (#3802): MySQL compares it as a
+// number, and a string beside it as one too, so b'0' = 'a' holds there, and
+// the copy compares the bytes it holds. Read from the parse, so it needs no
+// reading of the statement's text. A table whose column types are not known
+// never gets here (sqlNamesRefusalFor refuses it first).
+func sqlBinaryTextRefusalFor(narrowed views.Input, refs sqlsandbox.Refs) string {
+	const refuse = "the copy does not answer this statement: "
+	var binary, bit []string
+	for _, t := range narrowed.SelectedBaselines() {
+		binary = append(binary, t.Binary...)
+		bit = append(bit, t.Bit...)
+	}
+	stars := refs.Star || refs.StarNamedJoin || len(refs.StarTables) > 0
+	if name, ok := refs.Binary.Reads(binary, false, stars); ok {
+		what := "bytes (the binary column " + name + ")"
+		if name == "" {
+			what = "bytes (the result of UNHEX, FROM_BASE64 or a cast to BINARY)"
+		}
+		return refuse + "CONCAT, CONCAT_WS, LEAST, GREATEST or a CAST takes " + what +
+			", which MySQL uses as they are and the copy writes as text, \\x00 for a byte that is not printable"
+	}
+	if name, ok := refs.Binary.Reads(bit, true, stars); ok {
+		return refuse + "HEX takes the BIT column " + name + ", which MySQL prints as a number and the copy as the bytes it holds"
+	}
+	if name, ok := refs.ComparesBit(bit, sqlSingleBitColumns(narrowed)); ok {
+		return refuse + "the BIT column " + name + " is compared with something that is not that same column, or shares a column of a " +
+			"UNION with it: MySQL reads the BIT as a number there, and a string beside it as one too, and the copy compares the bytes it holds"
+	}
+	return ""
+}
+
+// sqlSingleBitColumns are the BIT columns of the tables a statement reads
+// that are one column: no other column of those tables has the name, in any
+// case. None when a table's column names are not known.
+func sqlSingleBitColumns(narrowed views.Input) []string {
+	named := map[string]int{}
+	var bit []string
+	for _, t := range narrowed.SelectedBaselines() {
+		if len(t.Columns) == 0 {
+			// Its names are not known: any of them may be a BIT column's.
+			return nil
+		}
+		for _, c := range t.Columns {
+			named[strings.ToLower(c)]++
+		}
+		bit = append(bit, t.Bit...)
+	}
+	return slices.DeleteFunc(bit, func(c string) bool { return named[strings.ToLower(c)] != 1 })
 }
 
 // sqlUnsignedRefusalFor says why the copy must not answer a statement because

@@ -828,8 +828,8 @@ func TestNewResolver_dedupesIdenticalDuplicateRows(t *testing.T) {
 		rows.AddRow("mydb", "wp_options", "autoload", 4, "", "varchar", "varchar(20)", false, false, "utf8mb4", "YES")
 	}
 	mock.ExpectQuery("SELECT schema_name, table_name").WithArgs(12).WillReturnRows(rows)
-	mock.ExpectQuery(`SELECT MIN\(snapshot_time\)`).WithArgs(12).
-		WillReturnRows(sqlmock.NewRows([]string{"MIN(snapshot_time)"}).AddRow(time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC)))
+	mock.ExpectQuery(`SELECT MIN\(snapshot_time\), MAX\(snapshot_time\)`).WithArgs(12).
+		WillReturnRows(sqlmock.NewRows([]string{"MIN(snapshot_time)", "MAX(snapshot_time)"}).AddRow(time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC), time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC)))
 
 	r, err := NewResolver(db, 12)
 	if err != nil {
@@ -859,8 +859,8 @@ func TestNewResolver_conflictingDuplicateRowsFailLoud(t *testing.T) {
 		AddRow("mydb", "orders", "name", 2, "", "varchar", "varchar(50)", false, false, "utf8mb4", "YES").
 		AddRow("mydb", "orders", "renamed", 2, "", "varchar", "varchar(50)", false, false, "utf8mb4", "YES")
 	mock.ExpectQuery("SELECT schema_name, table_name").WithArgs(13).WillReturnRows(rows)
-	mock.ExpectQuery(`SELECT MIN\(snapshot_time\)`).WithArgs(13).
-		WillReturnRows(sqlmock.NewRows([]string{"MIN(snapshot_time)"}).AddRow(time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC)))
+	mock.ExpectQuery(`SELECT MIN\(snapshot_time\), MAX\(snapshot_time\)`).WithArgs(13).
+		WillReturnRows(sqlmock.NewRows([]string{"MIN(snapshot_time)", "MAX(snapshot_time)"}).AddRow(time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC), time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC)))
 
 	_, err = NewResolver(db, 13)
 	if err == nil {
@@ -887,8 +887,8 @@ func TestNewResolver_sameNameDifferentTypeDuplicateFailsLoud(t *testing.T) {
 		AddRow("mydb", "orders", "qty", 2, "", "int", "int", false, false, "", "YES").
 		AddRow("mydb", "orders", "qty", 2, "", "int", "int unsigned", false, false, "", "YES")
 	mock.ExpectQuery("SELECT schema_name, table_name").WithArgs(14).WillReturnRows(rows)
-	mock.ExpectQuery(`SELECT MIN\(snapshot_time\)`).WithArgs(14).
-		WillReturnRows(sqlmock.NewRows([]string{"MIN(snapshot_time)"}).AddRow(time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC)))
+	mock.ExpectQuery(`SELECT MIN\(snapshot_time\), MAX\(snapshot_time\)`).WithArgs(14).
+		WillReturnRows(sqlmock.NewRows([]string{"MIN(snapshot_time)", "MAX(snapshot_time)"}).AddRow(time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC), time.Date(2026, 7, 4, 15, 2, 39, 0, time.UTC)))
 
 	_, err = NewResolver(db, 14)
 	if err == nil {

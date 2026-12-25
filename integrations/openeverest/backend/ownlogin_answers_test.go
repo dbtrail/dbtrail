@@ -386,7 +386,7 @@ func TestOwnLoginStaleRepair(t *testing.T) {
 	if p := buildOwnPlan(in); p.Action != ownAlready || !strings.Contains(p.Reason, "There is nothing to do.") || !strings.Contains(p.Reason, "dbtrail server edit --user=postgres -p "+p.Server) {
 		t.Errorf("already: %+v", p)
 	}
-	if got := ownStaleRepair("shop", "dbtrail_db", "root@%", "account", false); !strings.Contains(got, "dbtrail server edit --user=root -p shop ") {
+	if got := ownStaleRepair("shop", "dbtrail_db", "root@%", "account", false); !strings.Contains(got, "\n\n  dbtrail server edit --user=root -p shop\n") {
 		t.Errorf("MySQL admin: %s", got)
 	}
 }
@@ -462,12 +462,13 @@ func TestOwnLoginRepairCommandQuoting(t *testing.T) {
 	}
 	cmd := func(text string) string {
 		t.Helper()
-		i := strings.Index(text, "dbtrail server edit ")
-		j := strings.Index(text, " (it asks")
-		if i < 0 || j < i {
+		// The command is a line of its own, two spaces in (commandLine).
+		_, rest, ok := strings.Cut(text, "\n\n  dbtrail server edit ")
+		if !ok {
 			t.Fatalf("no command in %s", text)
 		}
-		return text[i:j]
+		line, _, _ := strings.Cut(rest, "\n")
+		return "dbtrail server edit " + line
 	}
 	want := []string{"server", "edit", "--user=" + admin, "-p", "--", server}
 	in := pgPlanInput()

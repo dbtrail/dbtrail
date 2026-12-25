@@ -202,3 +202,18 @@ func TestCommitTimestampResult(t *testing.T) {
 		t.Fatalf("details: %q / %q", on.Detail, off.Detail)
 	}
 }
+
+// The fix of an unlimited max_slot_wal_keep_size is read by users, in doctor's
+// output and in the tabs that show DBTrail's checks: it names no issue and
+// no internal label, and the product by its name (#3783).
+func TestKeepSizeResult_textIsForUsers_3783(t *testing.T) {
+	r := keepSizeResult("-1")
+	if r.Status != doctor.StatusWarn || !strings.Contains(r.Remediation, "max_slot_wal_keep_size = '10GB'") {
+		t.Fatalf("unlimited retention: %+v", r)
+	}
+	for _, bad := range []string{"#", "GA-gating", "bintrail"} {
+		if strings.Contains(r.Detail+r.Remediation, bad) {
+			t.Errorf("the text holds %q: %s %s", bad, r.Detail, r.Remediation)
+		}
+	}
+}

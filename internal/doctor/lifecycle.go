@@ -16,7 +16,7 @@ import (
 )
 
 // The snapshot expiry check reads whether the bucket rule that expires old
-// snapshots is actually there (#1680). bintrail never deletes a snapshot
+// snapshots is actually there (#1680). DBTrail never deletes a snapshot
 // from S3 and never sets a rule on a bucket (#1622): the console generates
 // the rule and the operator applies it. Until this check, a bucket where
 // the rule was applied and one where it was copied and forgotten looked the
@@ -320,7 +320,7 @@ func snapshotExpiryCheck(v SnapshotExpiry, every time.Duration) CheckResult {
 				Status: StatusSkip,
 				Detail: fmt.Sprintf("the store of bucket %q does not answer the request for its lifecycle rules, so it is unknown whether old snapshots expire: %s", v.Bucket, v.Error),
 				Remediation: "Some S3-compatible stores have no lifecycle rules. Check in the store's own tools\n" +
-					"whether it removes old objects; bintrail never does.",
+					"whether it removes old objects; DBTrail never does.",
 			}
 		}
 		return CheckResult{
@@ -339,7 +339,7 @@ func snapshotExpiryCheck(v SnapshotExpiry, every time.Duration) CheckResult {
 	}
 
 	if v.State == ExpiryNone {
-		detail := fmt.Sprintf("no rule in bucket %q expires the snapshots %s: bintrail never removes one, so the bucket grows without limit", v.Bucket, where)
+		detail := fmt.Sprintf("no rule in bucket %q expires the snapshots %s: DBTrail never removes one, so the bucket grows without limit", v.Bucket, where)
 		if every > 0 {
 			if n := int64(30 * 24 * time.Hour / every); n > 0 {
 				detail += fmt.Sprintf(", by about %d snapshots every 30 days", n)
@@ -353,7 +353,7 @@ func snapshotExpiryCheck(v SnapshotExpiry, every time.Duration) CheckResult {
 			Name:   SnapshotExpiryCheckName,
 			Status: StatusWarn,
 			Detail: detail,
-			Remediation: "bintrail never deletes from S3 and never sets a bucket rule: the rule is yours to apply.\n" +
+			Remediation: "DBTrail never deletes from S3 and never sets a bucket rule: the rule is yours to apply.\n" +
 				"The Snapshots settings page of the web console writes it for this prefix, with the\n" +
 				"commands to apply it. Merge it into the rules the bucket already has:\n" +
 				"  aws s3api get-bucket-lifecycle-configuration --bucket " + v.Bucket + "\n" +
@@ -376,7 +376,7 @@ func snapshotExpiryCheck(v SnapshotExpiry, every time.Duration) CheckResult {
 			status = StatusWarn
 			parts = append(parts, fmt.Sprintf("with a snapshot every %s the newest one expires before the next exists: there are moments with no snapshot in S3 at all", fmtEvery(every)))
 			fix = fmt.Sprintf("Raise the rule's age to at least %s, or take snapshots more often.\n", plural(minutes/1440+1, "day", "days")) +
-				"bintrail never changes a bucket rule: edit it in the bucket."
+				"DBTrail never changes a bucket rule: edit it in the bucket."
 		}
 	}
 	if v.ExpiresOn != "" {
@@ -385,7 +385,7 @@ func snapshotExpiryCheck(v SnapshotExpiry, every time.Duration) CheckResult {
 			parts = append(parts, fmt.Sprintf("%s has been expiring every snapshot %s since %s, whatever its age: a snapshot is removed soon after it arrives", ruleName(v.DateRuleID), where, v.ExpiresOn))
 			if fix == "" {
 				fix = "A rule with a fixed date keeps expiring after that date. Replace it with a rule by age.\n" +
-					"bintrail never changes a bucket rule: edit it in the bucket."
+					"DBTrail never changes a bucket rule: edit it in the bucket."
 			}
 		} else {
 			parts = append(parts, fmt.Sprintf("%s expires every snapshot %s on %s, whatever its age", ruleName(v.DateRuleID), where, v.ExpiresOn))

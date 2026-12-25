@@ -1118,7 +1118,10 @@ The decision, in order, for every statement:
    [ones the copy answers](#map-functions-on-the-mysql-port)), `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
-   functions the copy is not sent as its own. So is an `AVG`, anywhere in
+   functions the copy is not sent as its own. So is a binary column turned
+   into text (`CONCAT(b, 'x')`, `CAST(b AS CHAR)`, #3741; the list below has
+   the calls). So is a `BIT` column compared with anything but itself
+   (`bt = 'a'`, `bt = b`, #3802). So is an `AVG`, anywhere in
    the statement, of what the copy does not average as MySQL does (#3388):
    text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
    one with 5 or 14, and anything but a whole number in an expression whose
@@ -1377,7 +1380,7 @@ The decision, in order, for every statement:
    | `sql_big_selects` | `1` | `0` (MySQL refuses large reads; with `max_join_size` at its default it is 1) |
    | `character_set_results` | `utf8mb4`; `NULL` or `binary` (no conversion: each column comes in its own character set and says so, as from the copy); `utf8mb3` (also spelled `utf8`), since #2917, except an answer with a character utf8mb3 does not have (below) | `latin1` and the rest: MySQL converts, the copy answers in utf8mb4. The `mysql` client asks for `latin1` where no UTF-8 locale is set (a container, `kubectl run`, cron): start it with `--default-character-set=utf8mb4` (#3609) |
    | `character_set_connection` | `utf8mb4`; `utf8mb3` (also spelled `utf8`), since #2917, except a statement with a character utf8mb3 does not have (below) | `latin1` and the rest: MySQL converts a literal to it, and one outside it becomes `?` there and stays itself on the copy |
-   | the connection's collation (`SET NAMES ... COLLATE`, `collation_connection`), which decides comparisons between two literals (a column carries its own) | one that compares like `utf8mb4_0900_ai_ci`: no case, no accents, `ß` equal to `ss`, a full-width letter equal to the plain one. The copy itself folds case only: accents, `ß` and full-width letters stay a documented difference under every one of these (see "The copy itself compares text"). Measured: `utf8mb4_0900_ai_ci`, `utf8mb4_unicode_ci`, `utf8mb4_unicode_520_ci`, MariaDB's `utf8mb4_uca1400_ai_ci` and the `_nopad_` variants of those. Under the ones that pad (`unicode_ci`, `unicode_520_ci`, `uca1400_ai_ci`, MariaDB's default) one difference stays: `'a' = 'a '` is true on MySQL and false on the copy, as for a column under a PAD SPACE collation | `utf8mb4_general_ci` and `utf8mb4_general_nopad_ci` (`ß` equals `s`, a full-width letter is another letter), `_bin`, `_cs`, `_as_cs`: since #2836, only for a statement with a string literal (or a double-quoted string, a hex or bit number, a placeholder) or a call other than `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, the number and date functions (`ROUND`, `YEAR`, `DATE` since #3609, `NOW()`, `DATEDIFF` and a few more), the length functions (`LENGTH`, `OCTET_LENGTH`, `BIT_LENGTH`, `CHAR_LENGTH`, `CHARACTER_LENGTH`, since #2918) and the keywords that open a list. A statement with neither has no text that takes the connection's collation (a column carries its own, and wins against a literal), and the copy answers it under any collation. Under the measured `_general_ci` behavior (`utf8mb4_general_ci`, go-sql-driver's and PyMySQL's default, and `utf8mb3_general_ci`) there is one more exception since #3718: the copy also answers a statement whose string literals are all ASCII when no ordering is decided between two of the connection's own texts. Equality and `LIKE` between ASCII literals were measured to agree with `utf8mb4_0900_ai_ci` on MySQL 8.0 and 8.4, and a comparison against a column uses the column's collation, so an ordinary report (`WHERE status = 'paid'`, `IN`, `LIKE`, `d >= '2026-01-01'`, `d BETWEEN ... AND ...`) is answered by the copy under the drivers' default collation. What stays on MySQL: an ordering between two literals (`'a' < 'B'`), a literal against a subquery or a parenthesized expression, a `BETWEEN` whose subject is not a column, a number or one of the value calls, a `MIN`/`MAX` whose argument is not a column or a number (`MAX('1045')` is a literal in disguise), a `CASE` holding a literal in a `THEN`/`ELSE` branch — its result is the connection's text changing by row — and an alias or a derived column of a literal used in such an ordering. (`REGEXP` and `RLIKE` stay on MySQL under every session, by their own veto, so the rule says nothing new about them.) The trailing-space difference above applies the same way |
+   | the connection's collation (`SET NAMES ... COLLATE`, `collation_connection`), which decides comparisons between two literals (a column carries its own) | one that compares like `utf8mb4_0900_ai_ci`: no case, no accents, `ß` equal to `ss`, a full-width letter equal to the plain one. The copy itself folds case only: accents, `ß` and full-width letters stay a documented difference under every one of these (see "The copy itself compares text"). Measured: `utf8mb4_0900_ai_ci`, `utf8mb4_unicode_ci`, `utf8mb4_unicode_520_ci`, MariaDB's `utf8mb4_uca1400_ai_ci` and the `_nopad_` variants of those. Under the ones that pad (`unicode_ci`, `unicode_520_ci`, `uca1400_ai_ci`, MariaDB's default) one difference stays: `'a' = 'a '` is true on MySQL and false on the copy, as for a column under a PAD SPACE collation | `utf8mb4_general_ci` and `utf8mb4_general_nopad_ci` (`ß` equals `s`, a full-width letter is another letter), `_bin`, `_cs`, `_as_cs`: since #2836, only for a statement with a string literal (or a double-quoted string, a hex or bit number, a placeholder) or a call other than `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, the number and date functions (`ROUND`, `YEAR`, `DATE` since #3609, `NOW()`, `DATEDIFF` and a few more), the length functions (`LENGTH`, `OCTET_LENGTH`, `BIT_LENGTH`, `CHAR_LENGTH`, `CHARACTER_LENGTH`, since #2918), the map functions the copy answers (`ST_Contains`, `ST_Within`, `ST_Intersects`, `ST_Distance`, `ST_Distance_Sphere`, `ST_X`, `ST_Y` and `ST_GeomFromText`, since #3778; `ST_AsText` too, when its text is only a column of the answer that nothing sorts, groups or compares) and the keywords that open a list. A statement with neither has no text that takes the connection's collation (a column carries its own, and wins against a literal), and the copy answers it under any collation. Under the measured `_general_ci` behavior (`utf8mb4_general_ci`, go-sql-driver's and PyMySQL's default, and `utf8mb3_general_ci`) there is one more exception since #3718: the copy also answers a statement whose string literals are all ASCII when no ordering is decided between two of the connection's own texts. Equality and `LIKE` between ASCII literals were measured to agree with `utf8mb4_0900_ai_ci` on MySQL 8.0 and 8.4, and a comparison against a column uses the column's collation, so an ordinary report (`WHERE status = 'paid'`, `IN`, `LIKE`, `d >= '2026-01-01'`, `d BETWEEN ... AND ...`) is answered by the copy under the drivers' default collation. What stays on MySQL: an ordering between two literals (`'a' < 'B'`), a literal against a subquery or a parenthesized expression, a `BETWEEN` whose subject is not a column, a number or one of the value calls, a `MIN`/`MAX` whose argument is not a column or a number (`MAX('1045')` is a literal in disguise), a `CASE` holding a literal in a `THEN`/`ELSE` branch — its result is the connection's text changing by row — and an alias or a derived column of a literal used in such an ordering. (`REGEXP` and `RLIKE` stay on MySQL under every session, by their own veto, so the rule says nothing new about them.) The trailing-space difference above applies the same way |
 
    These are session settings whose value MySQL reads when it answers a
    `SELECT` the vetoes of step 3 let through. `group_concat_max_len` and
@@ -2274,7 +2277,11 @@ What this is and is not:
   column keeps the copy's name. That
   port translates only backtick-quoted names and `STRAIGHT_JOIN`, as above.
 - **Where the copy answers differently without an error.** The veto list
-  keeps the known cases on MySQL (`GROUP_CONCAT`, the clock forms the copy
+  keeps the known cases on MySQL (a column position written with a plus
+  sign in `ORDER BY` or `GROUP BY`: `+3`, `(+3)`, `+(3)` and `++3` are the
+  third column on MySQL and a constant on the copy, which would sort by
+  nothing (`3` and `(3)` are the third column on both, and `3+0` a constant
+  on both, so those go to the copy); `GROUP_CONCAT`, the clock forms the copy
   does not have,
   `LIKE`/`REGEXP` (`LIKE` can go to the copy with a server's switch, see
   "LIKE without case" above), `COLLATE`, `DIV`, `||`, `^`, double-quoted string
@@ -2289,7 +2296,24 @@ What this is and is not:
   `HAVING` or `ORDER BY`, stays on MySQL), `INSTR`/`LOCATE`,
   `CONCAT`, `LEAST` and `GREATEST` (one NULL argument makes them NULL on
   MySQL, and the copy skips it: `CONCAT('a', NULL)` is `'a'` there;
-  `CONCAT_WS` skips it on both and goes to the copy),
+  `CONCAT_WS` skips it on both and goes to the copy), a binary column turned
+  into text, whatever the plan (#3741): `CONCAT`, `CONCAT_WS`, `LEAST`,
+  `GREATEST` or a `CAST` to anything but `BINARY` over a `BLOB`, `BINARY`,
+  `VARBINARY`, `BIT` or spatial column, or over the bytes `UNHEX` and
+  `FROM_BASE64` return, also under a name a subquery or `WITH` gives it
+  (MySQL uses the bytes, and the copy writes `\x00` for each one that is not
+  printable), and `HEX` of a `BIT` column (`801` on MySQL, `0801` on the
+  copy); `HEX`, `MD5`, `SHA1` and `TO_BASE64` of the others go to the copy,
+  a `BIT` column compared with anything but that same column, whatever the
+  plan (#3802): `=`, `<>`, `<`, `IN`, `BETWEEN`, `CASE bt WHEN`, `NULLIF`, a
+  join's `ON` or `USING`, a comparison with a subquery's rows, and a `UNION`,
+  `INTERSECT` or `EXCEPT` that puts it in one column with something else,
+  also under a name a subquery or `WITH` gives it (MySQL compares the `BIT`
+  as a number, and a string beside it as one too, so `bt = 'a'` is true for
+  `b'0'`; the copy compares the bytes it holds). The column with itself
+  (`x.bt = y.bt` in a self join, `bt IN (SELECT bt ...)`) goes to the copy;
+  two different `BIT` columns do not, nor one whose name another column of
+  the statement's tables has,
   `ROUND` of a `FLOAT`, a `DOUBLE` or text (a half rounds to even on
   MySQL and away from zero on the copy: `ROUND(2.5e0)` is `2` on MySQL and
   `3` on the copy, `ROUND(0.125e0, 2)` is `0.12` and `0.13`; over a whole
@@ -4569,7 +4593,12 @@ a whole number and a `DECIMAL` (the same values, written `7` on MySQL and
 `7.00` on the copy); and a value turned into text, in `CONCAT_WS` too: a
 `DOUBLE` (`0` and `1e20` on MySQL, `0.0` and `1e+20` on the copy), a
 comparison (`1` and `true`) and a `DATETIME` or a `TIMESTAMP` (with its
-zone, `+00`, on the copy).
+zone, `+00`, on the copy). A binary column turned into text (`CONCAT(b, 'x')`,
+`CAST(b AS CHAR)`) has `\x00` on the copy for each byte that is not
+printable, where MySQL has the byte (#3741).
+A `BIT` column compared with a string or with another column is compared by
+its bytes on the copy, where MySQL compares it as a number: `bt = 'a'` is
+true for `b'0'` on MySQL and false on the copy (#3802).
 `IFNULL` and `IF` over a number and a string (`IFNULL(n, 'none')`) fail on
 the copy, where MySQL answers with text. Answered with the copy's own meaning, because it is also how
 DuckDB SQL is written or because it is a difference listed above: a string
@@ -5341,6 +5370,8 @@ SELECT id, email, name FROM _flashback.users AS OF TIMESTAMP '2026-05-02 10:00:0
 ```
 
 The column list accepts bare identifiers only; backticks, schema-qualified columns (`users.id`), and aliases (`id AS user_id`) are not yet parsed and surface as `ER_PARSE_ERROR`. Columns the row image is missing (e.g. dropped post-event) come back as `NULL` — matching MySQL's behaviour after an `ALTER TABLE DROP COLUMN`.
+
+On the MySQL port, a `BLOB`, `BINARY`, `VARBINARY`, `BIT`, spatial or `VECTOR` column of a `_flashback` or `_snapshot` answer arrives as a `LONGBLOB` in the binary character set, and each value is the bytes MySQL sends for it, so a connector returns `bytes` (or `byte[]`) in every row (#3740). A `BINARY(n)` comes at its full `n` bytes and a `BIT(m)` as its bytes, not as a number. The type is the one the column had at the `AS OF` moment. A `BIT` column whose width the schema snapshot did not record is still sent as text. `_diff` sends each row as JSON text, with these values in base64 and a `BIT` as a number.
 
 For a **full-table** `SELECT *` (no column list), DBTrail unions the columns present across the reconstructed rows, so a column that existed at the queried time but was **dropped afterward** still appears — with its historical values — rather than being silently hidden by the current (narrower) schema. (The one exception is the uncapped streaming `_snapshot` path described below: it fixes the column set from the table's *current* schema before the first row is sent, so a since-dropped column is not surfaced there — the shim logs a warning naming the omitted column, and adding a `LIMIT` forces the buffered path that surfaces it.)
 

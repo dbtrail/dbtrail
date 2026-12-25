@@ -21,6 +21,9 @@ import {
 import {
   ambiguousText,
   Check,
+  copyChip,
+  CopyState,
+  copyText,
   getStatus,
   noProviderText,
   notRecordedText,
@@ -191,6 +194,25 @@ export const PortLine = ({ line }: { line: string }) => {
   );
 };
 
+// ReportsRow says whether the copy reports read is ready. portRefused:
+// DBTrail's PostgreSQL port does not serve this server.
+export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; portRefused?: boolean }) => {
+  const chip = copyChip(copy);
+  return (
+    <Box sx={{ mt: 1 }} data-testid="reports-row">
+      <Stack direction="row" spacing={1} alignItems="center">
+        <Typography variant="body1">Reports</Typography>
+        <Chip size="small" color={chip.color} label={chip.label} />
+      </Stack>
+      {copyText(copy, portRefused).map((p) => (
+        <Typography key={p} variant="body2" sx={{ mt: 0.5 }} data-testid="reports-text">
+          {p}
+        </Typography>
+      ))}
+    </Box>
+  );
+};
+
 export const DBTrailCard = ({ status, action }: { status: StatusResponse; action?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
@@ -259,6 +281,7 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
             {d.server.last_error}
           </Alert>
         ) : null}
+        {d.copy ? <ReportsRow copy={d.copy} portRefused={!!d.port_refused} /> : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>

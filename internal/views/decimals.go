@@ -91,6 +91,7 @@ func (in *Input) ApplyFooters(footers map[string]baseline.TableFooter) {
 		in.Baselines[i].Float = f.Float
 		in.Baselines[i].FixedPrint = f.FixedPrint
 		in.Baselines[i].Unsigned = f.Unsigned
+		in.Baselines[i].Binary, in.Baselines[i].Bit = f.Binary, f.Bit
 		in.Baselines[i].SchemaKnown = true
 	}
 }

@@ -24,7 +24,7 @@ import (
 const (
 	latestSnapshotRE = `SELECT COALESCE\(MAX\(snapshot_id\), 0\) FROM schema_snapshots`
 	snapshotRowsRE   = `SELECT schema_name, table_name, column_name, ordinal_position`
-	snapshotTimeRE   = `SELECT MIN\(snapshot_time\) FROM schema_snapshots WHERE snapshot_id = \?`
+	snapshotTimeRE   = `SELECT MIN\(snapshot_time\), MAX\(snapshot_time\) FROM schema_snapshots WHERE snapshot_id = \?`
 	exclusionsRE     = `FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE\(\) AND TABLE_NAME = 'snapshot_exclusions'`
 )
 
@@ -41,7 +41,7 @@ func expectSnapshotLoad(mock sqlmock.Sqlmock, id int, tables ...string) {
 		rows.AddRow(schema, table, "status", 2, "", "varchar", "varchar(32)", false, false, "utf8mb4", "YES")
 	}
 	mock.ExpectQuery(snapshotRowsRE).WithArgs(id).WillReturnRows(rows)
-	mock.ExpectQuery(snapshotTimeRE).WithArgs(id).WillReturnRows(sqlmock.NewRows([]string{"t"}).AddRow(time.Date(2026, 10, 2, 11, 50, 25, 0, time.UTC)))
+	mock.ExpectQuery(snapshotTimeRE).WithArgs(id).WillReturnRows(sqlmock.NewRows([]string{"first", "last"}).AddRow(time.Date(2026, 10, 2, 11, 50, 25, 0, time.UTC), time.Date(2026, 10, 2, 11, 50, 25, 0, time.UTC)))
 	mock.ExpectQuery(exclusionsRE).WillReturnRows(sqlmock.NewRows([]string{"e"}).AddRow(false))
 }
 

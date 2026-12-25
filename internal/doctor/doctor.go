@@ -514,7 +514,7 @@ func checkBinlogFormat(ctx context.Context, db *sql.DB, mariadb bool) CheckResul
 
 // rowImageWhy closes both binlog_row_image fixes.
 const rowImageWhy = "Without FULL, UPDATE/DELETE binlog events omit unchanged columns, " +
-	"so bintrail cannot reconstruct full before/after images for recovery."
+	"so DBTrail cannot reconstruct full before/after images for recovery."
 
 func checkBinlogRowImage(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	err := metadata.ValidateBinlogRowImageContext(ctx, db)
@@ -575,7 +575,7 @@ func checkBinlogRowValueOptions(ctx context.Context, db *sql.DB) CheckResult {
 		return CheckResult{
 			Name:   name,
 			Status: StatusWarn,
-			Detail: fmt.Sprintf("binlog_row_value_options=%q — partial JSON updates are logged as diffs bintrail cannot apply, so those JSON updates are skipped at capture (silent for JSON columns)", val),
+			Detail: fmt.Sprintf("binlog_row_value_options=%q — partial JSON updates are logged as diffs DBTrail cannot apply, so those JSON updates are skipped at capture (silent for JSON columns)", val),
 			Remediation: "Disable partial-JSON binlog logging on the source so JSON updates are captured in full:\n\n" +
 				"  SET PERSIST binlog_row_value_options = '';\n\n" +
 				"This makes JSON UPDATEs log the whole column value (larger binlog) instead of an unappliable partial diff.",
@@ -639,7 +639,7 @@ func checkBinlogRetention(ctx context.Context, db *sql.DB, mariadb bool) CheckRe
 					Name:        "Binlog retention >= 2 days",
 					Status:      StatusWarn,
 					Detail:      fmt.Sprintf("expire_logs_days=%d (legacy variable)", d),
-					Remediation: "Set retention to at least 2 days so bintrail can fill gaps after a restart:\n\n" + fix,
+					Remediation: "Set retention to at least 2 days so DBTrail can fill gaps after a restart:\n\n" + fix,
 				}
 			}
 			return CheckResult{Name: "Binlog retention >= 2 days", Status: StatusPass, Detail: days + " days"}
@@ -676,7 +676,7 @@ func checkBinlogRetention(ctx context.Context, db *sql.DB, mariadb bool) CheckRe
 			Name:   "Binlog retention >= 2 days",
 			Status: StatusWarn,
 			Detail: fmt.Sprintf("binlog_expire_logs_seconds=%d (%dh)", seconds, seconds/3600),
-			Remediation: fmt.Sprintf("Set retention to at least 2 days (%ds) so bintrail can fill gaps after a restart:\n\n",
+			Remediation: fmt.Sprintf("Set retention to at least 2 days (%ds) so DBTrail can fill gaps after a restart:\n\n",
 				binlogRetentionMinSeconds) + fix,
 		}
 	}
@@ -696,7 +696,7 @@ func rdsProbeErrorCheck(ctx context.Context, db *sql.DB, probeErr error) CheckRe
 		Status: StatusWarn,
 		Detail: "could not read mysql.rds_configuration ('binlog retention hours'): " + probeErr.Error() +
 			" — if this is RDS/Aurora, the engine variable below can overstate the real retention",
-		Remediation: "On RDS/Aurora, grant the check user read access so bintrail can verify the managed retention:\n\n" +
+		Remediation: "On RDS/Aurora, grant the check user read access so DBTrail can verify the managed retention:\n\n" +
 			"  GRANT SELECT ON mysql.rds_configuration TO " + currentAccount(ctx, db) + ";",
 	}
 }
@@ -814,7 +814,7 @@ func rdsBinlogRetentionHours(ctx context.Context, db *sql.DB) (raw sql.NullStrin
 func rdsBinlogRetentionVerdict(name string, raw sql.NullString) CheckResult {
 	const minHours = binlogRetentionMinSeconds / 3600 // 48
 	setRemediation := fmt.Sprintf(
-		"Set RDS/Aurora binlog retention to at least 2 days so bintrail can fill gaps after a restart:\n\n"+
+		"Set RDS/Aurora binlog retention to at least 2 days so DBTrail can fill gaps after a restart:\n\n"+
 			"  CALL mysql.rds_set_configuration('binlog retention hours', %d);", minHours)
 
 	if !raw.Valid {
@@ -909,7 +909,7 @@ func checkServerIDCollision(ctx context.Context, db *sql.DB, sourceDSN, indexDSN
 // source-side loss no amount of gap-detection on the index side can recover,
 // because the data never reached the binlog at all. This is advisory only
 // (never FAIL): it is the source operator's durability tradeoff, and the
-// cheapest thing bintrail can do is make sure they know about it.
+// cheapest thing DBTrail can do is make sure they know about it.
 func checkSyncBinlog(ctx context.Context, db *sql.DB, mariadb bool) CheckResult {
 	const name = "Source sync_binlog=1 (crash-safety)"
 	var val string
@@ -930,12 +930,12 @@ func checkSyncBinlog(ctx context.Context, db *sql.DB, mariadb bool) CheckResult 
 	return CheckResult{
 		Name:   name,
 		Status: StatusWarn,
-		Detail: fmt.Sprintf("sync_binlog=%s — an OS crash can drop the binlog's tail of already-committed transactions before bintrail ever streams them; this loss happens upstream of bintrail and cannot be detected until a later `bintrail verify` reports a MISMATCH", val),
+		Detail: fmt.Sprintf("sync_binlog=%s — an OS crash can drop the binlog's tail of already-committed transactions before DBTrail ever streams them; this loss happens upstream of DBTrail and cannot be detected until a later `bintrail verify` reports a MISMATCH", val),
 		Remediation: "Set sync_binlog=1 on the source for crash-safe binary logging (fsyncs the binlog on every " +
 			"commit — a throughput/durability tradeoff you may already be making deliberately):\n\n" +
 			fix + "\n\n" +
 			"If you keep sync_binlog at a weaker setting for throughput reasons, be aware that a source crash can " +
-			"silently lose committed data bintrail never had a chance to capture.",
+			"silently lose committed data DBTrail never had a chance to capture.",
 	}
 }
 
@@ -1156,7 +1156,7 @@ func checkReplicationGrants(ctx context.Context, db *sql.DB) CheckResult {
 		Remediation: fmt.Sprintf("Run on the source as a user that can grant privileges (root, or the master user on RDS and Aurora):\n\n"+
 			"  GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO %s;\n"+
 			"  FLUSH PRIVILEGES;\n\n"+
-			"REPLICATION SLAVE lets bintrail stream binlog events.\n"+
+			"REPLICATION SLAVE lets DBTrail stream binlog events.\n"+
 			"REPLICATION CLIENT lets it run SHOW BINARY LOGS / SHOW MASTER STATUS for gap detection.\n"+
 			"MariaDB 10.5+ accepts the same GRANT and shows REPLICATION CLIENT as BINLOG MONITOR.", user),
 	}
@@ -1362,7 +1362,7 @@ func checkPrimaryKeys(db *sql.DB, schemas []string, snapshot snapshotState) Chec
 		// the tables were captured but could not be addressed by row, which is
 		// wrong in the reassuring direction: the operator reads it as degraded
 		// recovery over data they still hold, and they hold none.
-		Remediation: "These tables are NOT captured. bintrail identifies a row by its primary key,\n" +
+		Remediation: "These tables are NOT captured. DBTrail identifies a row by its primary key,\n" +
 			"and a table without one is left out rather than captured without identity:\n" +
 			"the schema snapshot records it as left out and its row events are skipped.\n\n" +
 			"So this is not degraded recovery for those tables. There is no history for\n" +
@@ -1457,7 +1457,7 @@ func checkInnoDB(db *sql.DB, schemas []string, snapshot snapshotState) CheckResu
 		Kind:       KindNotInnoDB,
 		Subjects:   tables,
 		Statements: statements,
-		Remediation: "These tables are NOT captured: bintrail reads row changes from InnoDB tables\n" +
+		Remediation: "These tables are NOT captured: DBTrail reads row changes from InnoDB tables\n" +
 			"only. Convert each one (it rewrites the table, so pick a quiet moment):\n\n" +
 			"  ALTER TABLE <schema>.<table> ENGINE=InnoDB;\n\n" +
 			"Once a table is on InnoDB, a running capture reads the ALTER TABLE, takes a\n" +
@@ -1524,7 +1524,7 @@ func checkExtensionTypes(db *sql.DB, schemas []string, snapshot snapshotState) C
 	}
 }
 
-// checkSchemaVisibility queries information_schema to ensure bintrail can see
+// checkSchemaVisibility queries information_schema to ensure DBTrail can see
 // at least one table in the target schemas. A pass here means the snapshot
 // step will succeed.
 func checkSchemaVisibility(ctx context.Context, db *sql.DB, schemas []string) CheckResult {
@@ -1561,7 +1561,7 @@ func checkSchemaVisibility(ctx context.Context, db *sql.DB, schemas []string) Ch
 			filter = strings.Join(schemas, ", ")
 		}
 		// Zero tables has two very different causes: the schema genuinely
-		// has no tables yet (fix: create one) vs. bintrail cannot see it at
+		// has no tables yet (fix: create one) vs. DBTrail cannot see it at
 		// all (fix: grants / schema-name typo). Telling the operator to
 		// GRANT when the schema is simply empty sends them down the wrong
 		// path (#402).
@@ -1571,7 +1571,7 @@ func checkSchemaVisibility(ctx context.Context, db *sql.DB, schemas []string) Ch
 				Name:   "Schema visibility",
 				Status: StatusFail,
 				Detail: "schema visible but contains no tables yet: " + filter,
-				Remediation: "Bintrail snapshots table schemas when monitoring starts and cannot monitor\n" +
+				Remediation: "DBTrail snapshots table schemas when monitoring starts and cannot monitor\n" +
 					"an empty schema. Create at least one table first:\n\n" +
 					"  CREATE TABLE <schema>.<table> (id INT PRIMARY KEY, ...);\n\n" +
 					"Then start monitoring again.",
@@ -1597,11 +1597,61 @@ func checkSchemaVisibility(ctx context.Context, db *sql.DB, schemas []string) Ch
 			Remediation: schemaGrantsRemediation(ctx, db, schemas),
 		}
 	}
-	return CheckResult{
+	out := CheckResult{
 		Name:   "Schema visibility",
 		Status: StatusPass,
 		Detail: fmt.Sprintf("%d tables across %d schemas", tableCount, schemaCount),
 	}
+	if len(schemas) == 0 {
+		return out
+	}
+	// Some of the list is there. The rest is named: nothing of it is recorded,
+	// and every other surface shows the list as saved (#3780).
+	unseen, err := schemasNotSeen(ctx, db, schemas)
+	switch {
+	case err != nil:
+		out.Status = StatusWarn
+		out.Detail += "; whether every schema of the list is visible could not be checked: " + err.Error()
+		out.Remediation = queryErrorRemediation("information_schema.SCHEMATA")
+	case len(unseen) > 0:
+		out.Status = StatusWarn
+		out.Detail += "; not visible, so not recorded: " + strings.Join(unseen, ", ")
+		out.Remediation = "These schemas are on the list and the source shows none of that name to this\n" +
+			"user. Names are compared with their case. A schema that is not there yet is\n" +
+			"recorded from its first table on. For one that exists:\n\n" +
+			schemaGrantsRemediation(ctx, db, unseen) +
+			"\n\nThen stop and start the recording of this server."
+	}
+	return out
+}
+
+// schemasNotSeen are the names of schemas the source lists no schema of for
+// this user, compared byte for byte, as capture compares them.
+func schemasNotSeen(ctx context.Context, db *sql.DB, schemas []string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		seen[n] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range schemas {
+		if !seen[n] {
+			seen[n] = true // a name given twice is said once
+			out = append(out, n)
+		}
+	}
+	return out, nil
 }
 
 // countVisibleSchemas reports how many of the requested schemas exist and are
@@ -1733,7 +1783,7 @@ func checkIndexWriteAccessOn(ctx context.Context, db *sql.DB, dbName string) Che
 				Detail: fmt.Sprintf("database %q does not exist and user cannot CREATE DATABASE: %v", dbName, createErr),
 				Remediation: fmt.Sprintf("Either create the database manually as a privileged user:\n\n"+
 					"  CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n\n"+
-					"Or grant CREATE on it to the bintrail user:\n\n"+
+					"Or grant CREATE on it to DBTrail's user:\n\n"+
 					"  GRANT ALL PRIVILEGES ON `%s`.* TO <bintrail-user>;", dbName, dbName),
 			}
 		}
@@ -1779,7 +1829,7 @@ func checkIndexWriteAccessOn(ctx context.Context, db *sql.DB, dbName string) Che
 			Name:   IndexWriteAccessCheckName,
 			Status: StatusFail,
 			Detail: "user has CREATE but not DROP TABLE: " + err.Error(),
-			Remediation: fmt.Sprintf("Grant DROP — bintrail rotates partitions and needs it at runtime:\n\n"+
+			Remediation: fmt.Sprintf("Grant DROP — DBTrail rotates partitions and needs it at runtime:\n\n"+
 				"  GRANT ALL PRIVILEGES ON `%s`.* TO <bintrail-user>;\n"+
 				"  FLUSH PRIVILEGES;\n\n"+
 				"Also clean up the probe table left behind:\n\n"+
@@ -1808,7 +1858,7 @@ func checkIndexWriteAccessOn(ctx context.Context, db *sql.DB, dbName string) Che
 // the index dies with the source it exists to protect. Pure DSN parsing, no
 // live query needed — advisory only (never FAIL, and a garbage DSN degrades
 // to SKIP rather than panicking): a single-host demo or dev box is a
-// legitimate, deliberate choice bintrail can only flag, not block.
+// legitimate, deliberate choice DBTrail can only flag, not block.
 func checkSourceIndexColocation(sourceDSN, indexDSN string) CheckResult {
 	const name = "Index co-located with source"
 	srcCfg, err := mysql.ParseDSN(sourceDSN)

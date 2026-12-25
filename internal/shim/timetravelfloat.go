@@ -222,7 +222,8 @@ func floatValue(v any, single bool) (float64, bool) {
 // timeTravelFloats prints the FLOAT and DOUBLE cells of one `_snapshot` or
 // `_flashback` answer on the MySQL port as MySQL prints them (#2851), by
 // the table's declaration at AS OF, and its DATE, DATETIME, TIMESTAMP and
-// TIME cells with the fractional digits the column declares (#3594). nil
+// TIME cells with the fractional digits the column declares (#3594), and
+// the cells of its binary columns as their bytes (#3740). nil
 // prints nothing: every cell then goes the way it went before.
 type timeTravelFloats struct {
 	cols map[string]floatPrint
@@ -231,7 +232,10 @@ type timeTravelFloats struct {
 	lower map[string]floatPrint
 	// times and timesLower are the date and time columns, the same way.
 	times, timesLower map[string]timePrint
-	binary            bool
+	// bins are the binary columns, by lowercased name.
+	bins map[string]binaryPrint
+	// binary is an answer to a prepared statement.
+	binary bool
 	// undeclared are the FLOAT and DOUBLE columns the snapshot recorded no
 	// declaration for, in table order.
 	undeclared []string
@@ -248,7 +252,7 @@ type timeTravelFloats struct {
 // are read per epoch (#475), or the table's newest one when the snapshot
 // history cannot be read. A column whose type changed since prints as it was
 // declared at AS OF, which is what MySQL printed then. nil when the table is
-// in no snapshot or has no such column (nor a date or time one).
+// in no snapshot or has no such column (nor a date, time or binary one).
 func (h *Handler) timeTravelFloats(q TimeTravelQuery) *timeTravelFloats {
 	tm := h.tableMetaAt(q.Schema, q.Table, q.AsOf)
 	if tm == nil {
@@ -265,6 +269,13 @@ func (h *Handler) timeTravelFloats(q TimeTravelQuery) *timeTravelFloats {
 			f.timesLower[strings.ToLower(c.Name)] = tp
 			continue
 		}
+		if bp, ok := binaryPrintOf(c); ok {
+			if f.bins == nil {
+				f.bins = make(map[string]binaryPrint)
+			}
+			f.bins[strings.ToLower(c.Name)] = bp
+			continue
+		}
 		fp, ok := floatPrintOf(c)
 		if !ok {
 			continue
@@ -279,7 +290,7 @@ func (h *Handler) timeTravelFloats(q TimeTravelQuery) *timeTravelFloats {
 			f.undeclared = append(f.undeclared, c.Name)
 		}
 	}
-	if f.cols == nil && f.times == nil {
+	if f.cols == nil && f.times == nil && f.bins == nil {
 		return nil
 	}
 	return f
@@ -337,8 +348,9 @@ func (h *Handler) tableMetaAt(schema, table string, t time.Time) *metadata.Table
 
 // cell is v printed as MySQL prints it, and true, when col is a FLOAT or
 // DOUBLE column and v a finite number, or a date or time column
-// (timePrint.cell); false leaves v to the caller. NULL and a FLOAT or DOUBLE
-// cell already printed ([]byte) are the caller's too.
+// (timePrint.cell) or a binary one (binaryPrint.cell); false leaves v to the
+// caller. NULL and a FLOAT or DOUBLE cell already printed ([]byte) are the
+// caller's too.
 func (f *timeTravelFloats) cell(col string, v any) (any, bool) {
 	if f == nil || v == nil {
 		return nil, false
@@ -348,6 +360,12 @@ func (f *timeTravelFloats) cell(col string, v any) (any, bool) {
 	}
 	if tp, ok := f.timesLower[strings.ToLower(col)]; ok {
 		return timeCell(tp, v)
+	}
+	if bp, ok := f.bins[strings.ToLower(col)]; ok {
+		if b, ok := bp.cell(v); ok {
+			return b, true
+		}
+		return nil, false
 	}
 	fp, ok := f.cols[col]
 	if !ok {

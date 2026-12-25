@@ -230,7 +230,7 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 		return done(ownRefused, "DBTrail's list does not say which account it connects to this database with, so the plugin cannot tell whether it would change the account in use. Upgrade DBTrail.")
 	}
 	if in.srv.SourceUser == p.Account {
-		return done(ownAlready, fmt.Sprintf("DBTrail already connects to this database as %s, the %s this button creates. There is nothing to do.", p.Account, word)+ownStaleRepair(p.Server, p.Account, f.admin, word, pg))
+		return done(ownAlready, fmt.Sprintf("DBTrail already connects to this database as %s, the %s this button creates. There is nothing to do.", p.Account, word)+strings.TrimRight(ownStaleRepair(p.Server, p.Account, f.admin, word, pg), "\n"))
 	}
 	switch {
 	case in.srv.ID == "default":
@@ -276,8 +276,8 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 			reason := "DBTrail records every database of this server (it has no list of databases), those created later too. " +
 				"An account of its own reads only the databases it is granted, so name them first in DBTrail, then press again"
 			if len(f.databases) > 0 {
-				reason += ". The databases there now: " + strings.Join(f.databases, ", ") + ". In the DBTrail pod: " +
-					serverEdit(in.srv.Name, "--schemas="+shellWord(strings.Join(f.databases, ",")))
+				return done(ownRefused, reason+". The databases there now: "+strings.Join(f.databases, ", ")+". In the DBTrail pod:"+
+					strings.TrimRight(commandLine(serverEdit(in.srv.Name, "--schemas="+shellWord(strings.Join(f.databases, ",")))), "\n"))
 			}
 			return done(ownRefused, reason+".")
 		}
@@ -296,8 +296,8 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 	if manual != "" {
 		p.Statements = ownStatements(p, ownManual, "<choose a password>", "")
 		p.NextStep = "Run this as an administrator, with a password of your own where it says <choose a password> (in quotes; as written the line is refused on purpose). " +
-			"Then, in the DBTrail pod, run " + serverEdit(in.srv.Name, "--user="+shellWord(p.Account), "-p") +
-			" and type that password: DBTrail stops recording while it checks the new login, and starts again."
+			"Then, in the DBTrail pod, run this and type that password:" + commandLine(serverEdit(in.srv.Name, "--user="+shellWord(p.Account), "-p")) +
+			"DBTrail stops recording while it checks the new login, and starts again."
 		return done(ownManual, manual+" Run the SQL below yourself.")
 	}
 
@@ -729,10 +729,10 @@ func (s *server) ownLogin(ctx context.Context, token string, ref instanceRef, us
 		// primary while DBTrail logs in somewhere else, maybe a pooler that
 		// refuses it.
 		return fail(http.StatusConflict, "the DBTrail server %s records this database from %s, the address OpenEverest publishes, and not from its primary, %s, "+
-			"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with %s in the DBTrail pod, then press the button again. "+
+			"where the plugin creates the role and checks it, so the plugin changed nothing. Point the server at the primary with this in the DBTrail pod, then press the button again:%s"+
 			"If DBTrail's PostgreSQL port forwards this server's queries with the account DBTrail captures with, the edit turns that off, because the answer was given for the old address: "+
 			"give it again when you edit the server in DBTrail's web interface",
-			saved.Name, saved.SourceHost, db.Host, serverEdit(saved.Name, "--host="+shellWord(db.Host)))
+			saved.Name, saved.SourceHost, db.Host, commandLine(serverEdit(saved.Name, "--host="+shellWord(db.Host))))
 	}
 	publication := saved.SourcePublication
 	if publication == "" {
@@ -1157,9 +1157,15 @@ func ownStaleRepair(server, account, admin, word string, pg bool) string {
 		}
 	}
 	return fmt.Sprintf(" If the tab shows %s and DBTrail does not record, the password DBTrail saved for the %s is an older one than the database has, from an earlier click. "+
-		"To repair it, point DBTrail back at the account OpenEverest publishes: %s (it asks for that account's password), then press the button again.",
-		account, word, serverEdit(server, "--user="+shellWord(admin), "-p"))
+		"To repair it, point DBTrail back at the account OpenEverest publishes with this in the DBTrail pod (it asks for that account's password), then press the button again:%s",
+		account, word, commandLine(serverEdit(server, "--user="+shellWord(admin), "-p")))
 }
+
+// commandLine sets a command on a line of its own inside a text: two spaces
+// in, between blank lines. The tab draws such a line as code to copy, not as
+// running text that wraps in the middle of the command (#3774). The text
+// after it starts a paragraph of its own.
+func commandLine(cmd string) string { return "\n\n  " + cmd + "\n\n" }
 
 // serverEdit is a "dbtrail server edit" line to copy into a shell. The flags
 // go before the server's name: serverCommand puts a "--" ahead of a name that

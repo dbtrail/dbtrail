@@ -53,7 +53,7 @@ SHARD_COUNT=5
 # internal/console then grew to 806-878 s of the 900 a package gets (main's
 # runs of 2026-12-05, all three versions), so it runs in two parts since
 # then (SPLIT_PARTS): its TestIntegration tests (412-458 s) in shard 1, the
-# rest of it (378-418 s) in shard 4. internal/readrouter, internal/oracle and
+# rest of it (378-418 s) in shard 4 (in shard 3 since #3793, see SPLIT_PARTS). internal/readrouter, internal/oracle and
 # internal/pgshim (142-204 s) moved from shard 4 to shard 1 to make room.
 # Seconds of tests per shard in the first run with this placement (run
 # 47582278809, 8.0 / 8.4 / 9.7):
@@ -100,13 +100,32 @@ shard_list() {
 # 2026-12-23), and the ST_Distance_Sphere test (#3713, 44 s) took it past them.
 # The spatial tests, about 210 s of it, run in shard 1 since then. They need
 # nothing but the MySQL every shard has: they download DuckDB's extension.
+# The binary-to-text test (#3741, 171 s on 8.0 over a rest of 784-795 s) runs
+# with them for the same reason: that part took 259 s before it.
+#
+# Two parts were back near the 900 s on 2026-12-25 (main's runs 51741322902
+# and 51747066074, all three versions): the rest took 787-824 s and the
+# Flashback part 796-823 s. The day before, on a runner about a tenth slower
+# all through, the rest ran out of its 900 s with no test failing (#3793). A
+# fifth part, in shard 4, takes about 225 s from the rest (the PlainPort
+# tests, 138 s in three tests, and the Update tests, 86 s) and about 260 s
+# from the Flashback part (the SQLCompare tests whose name goes on with T to
+# Z). That leaves about 590 s in the rest, 535 s in the Flashback part and
+# 485 s in the new one. None of the moved tests needs the GTID source or
+# mydumper. The time of a part is the sum of its top-level tests in the log
+# (`--- PASS: TestName (12.34s)`): they run one after another.
 #
 # Flashback stays in shard 2: two of its tests need the GTID source, which
 # ci.yml starts only in shard 2 (with internal/streamrun). The rest of
 # consoleapp stays in shard 5, where ci.yml installs mydumper.
 #
 # internal/console: see the note above shard_list. Its two parts need no
-# server of their own, so they can move freely.
+# server of their own, so they can move freely. Its rest (389-494 s) moved
+# from shard 4 to shard 3 with #3793, to make room for consoleapp's fifth
+# part beside internal/reconstruct, which took 434 to 799 s that day. Shard 3
+# was the shortest (787-890 s of tests). Seconds of tests per shard expected
+# with this placement, from those two runs:
+#   1: 1119-1447   2: 910-1010   3: 1180-1380   4: 920-1285   5: 880-945
 #
 # Patterns of one package that do not overlap, used both ways, cannot leave a
 # test out or run it twice as long as none has a "/" (with one, -test.run and
@@ -120,13 +139,14 @@ shard_list() {
 #     a run of its own package (check-split).
 SPLIT_PARTS=(
   'consoleapp:3:^TestIntegrationSQLCompare[A-D]'
-  'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-Z]))'
-  'consoleapp:1:^TestIntegration(Spatial|DistanceSphere)'
+  'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-S]))'
+  'consoleapp:1:^TestIntegration(Spatial|DistanceSphere|BinaryToText)'
+  'consoleapp:4:^TestIntegration(PlainPort|Update|SQLCompare[T-Z])'
   'internal/console:1:^TestIntegration'
 )
 SPLIT_REST=(
   'consoleapp:5'
-  'internal/console:4'
+  'internal/console:3'
 )
 
 # What check-split reads in the logs. Every line names the package after the
