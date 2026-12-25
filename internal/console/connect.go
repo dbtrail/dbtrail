@@ -226,7 +226,7 @@ func (s *Server) handleServersCheck(w http.ResponseWriter, r *http.Request) {
 	// Two first servers added at once both read true; the port's own lock
 	// makes one password of it.
 	first := s.cm.reg.Len() == 0 && !s.cm.bootSelectable()
-	added, created, err := s.persistNewEntry(entry, deriveIndex, base, localCopyOf(req), nil)
+	added, created, err := s.persistNewEntry(entry, deriveIndex, base, localCopyOf(req))
 	if err != nil {
 		writeNewServerError(w, newEntryErrStatus(err), err)
 		return

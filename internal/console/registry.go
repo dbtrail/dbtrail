@@ -817,21 +817,8 @@ func (r *Registry) Add(e ServerEntry) (ServerEntry, error) {
 // that is exactly the emptiness rule checkName applies one line later; the
 // handlers trim before they get here.
 func (r *Registry) AddAutoNamed(e ServerEntry, base string) (ServerEntry, error) {
-	return r.AddAutoNamedIf(e, base, nil)
-}
-
-// AddAutoNamedIf is AddAutoNamed that first runs allow on the servers as
-// stored, under the same lock as the append, and adds nothing when it
-// refuses: two adds at once cannot both pass a check against the list.
-// allow must not keep or change the slice. nil allows.
-func (r *Registry) AddAutoNamedIf(e ServerEntry, base string, allow func([]ServerEntry) error) (ServerEntry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if allow != nil {
-		if err := allow(r.file.Servers); err != nil {
-			return ServerEntry{}, err
-		}
-	}
 	if e.Name == "" && base != "" {
 		e.Name = r.uniqueNameLocked(base)
 	}
