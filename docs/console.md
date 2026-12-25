@@ -2984,11 +2984,11 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   in `capture_account_warning`; the warning itself, which names the
   account, is shown to a person who saves the setting. The access token
   and a session keep every body this route takes.
-- Codes. Every refusal of `PUT /api/servers/{id}/route` carries a `code`
+- Codes. Every refusal of `PUT` and `DELETE /api/servers/{id}/route` carries a `code`
   beside the sentence, for any caller: `boot_server` (`409`),
   `unknown_server` (`404`), `no_source` and `source_unreadable` (`400`),
-  `registry_read_only` (`409`), `save_failed` (`500`), `invalid_body` and
-  `body_unreadable` (`400`), `body_too_large` (`413`), and on the
+  `registry_read_only` (`409`), `save_failed` (`500`), `invalid_body` (`400`),
+  `body_unreadable` (`400`, with this token only), `body_too_large` (`413`), and on the
   forwarding user's path `forwarding_login_failed` (`400`, the login was
   tried and refused), `invalid_forwarding_user` (`400`) and
   `server_changed` (`409`, the server was edited while the login was
