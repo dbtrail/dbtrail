@@ -37,6 +37,7 @@ import {
   rowKey,
   sameRowText,
   undoNoteText,
+  textBlocks,
 } from './api';
 
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
@@ -89,6 +90,33 @@ export const CopyBox = ({ text, label }: { text: string; label: string }) => {
         </Typography>
       ) : null}
     </Box>
+  );
+};
+
+const saidPre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
+
+// Said draws a text of the plugin or of DBTrail. A command or a statement
+// inside it (textBlocks) gets a box of its own with a Copy button, as the SQL
+// of a plan has, so it is not wrapped in the middle of a sentence (#3774). A
+// text with none is drawn as it always was. bare: inside an Alert, which
+// sets the type itself.
+export const Said = ({ text, color, bare }: { text: string; color?: string; bare?: boolean }) => {
+  const prose = (t: string, key?: number) =>
+    bare ? (
+      <Box key={key} sx={saidPre}>
+        {t}
+      </Box>
+    ) : (
+      <Typography key={key} variant="body2" color={color} sx={saidPre}>
+        {t}
+      </Typography>
+    );
+  const blocks = textBlocks(text);
+  if (!blocks.some((b) => b.kind === 'code')) return bare ? <>{text}</> : prose(text);
+  return (
+    <Stack spacing={1}>
+      {blocks.map((b, i) => (b.kind === 'code' ? <CopyBox key={i} text={b.text} label="Command to run" /> : prose(b.text, i)))}
+    </Stack>
   );
 };
 

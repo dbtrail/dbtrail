@@ -1208,7 +1208,7 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 		h, c := saved(name)
 		c.startDelay = 600 * time.Millisecond
 		_, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
-		if msg := errorOf(t, body); !strings.Contains(msg, "run dbtrail server start "+want+" in the DBTrail pod") {
+		if msg := errorOf(t, body); !strings.Contains(msg, "run this in the DBTrail pod:\n\n  dbtrail server start "+want) {
 			t.Errorf("%q: %s", name, msg)
 		}
 	}
