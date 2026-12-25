@@ -9,8 +9,9 @@ package consoleapp
 // BIT as a number in a comparison, and a string beside it as one too ('a' is
 // 0, so b'0' = 'a' holds); the copy holds the BIT as bytes and compares
 // bytes. Each statement of the first list gave other rows on the copy
-// before, measured on MySQL 8.4.13, but the UNION ALL, which is kept from
-// the copy for what its UNION gives.
+// before, measured on MySQL 8.4.13, but the last: beside a BLOB in a UNION
+// MySQL returns the BIT's bytes, as the copy does, and the statement is kept
+// from the copy because the rule does not tell what is beside the BIT.
 //
 // ask is binaryToText's, and mariadb says the source is a MariaDB.
 func bitCompared(ask func(e, side string), mariadb bool) {
@@ -35,8 +36,8 @@ func bitCompared(ask func(e, side string), mariadb bool) {
 		"SELECT side, id, bt = y FROM (SELECT side, id, bt, b AS y FROM bins) q",
 		"WITH q(side, id, x) AS (SELECT side, id, bt FROM bins) SELECT side, id, x = 'a' FROM q",
 		"SELECT side, id, bt = 'a' FROM (SELECT side, id, bt FROM bins UNION ALL SELECT side, id, bt FROM bins) q",
-		// In one column of a set operation: MySQL writes the BIT there as
-		// the digits of its number.
+		// In one column of a set operation: beside a string MySQL writes
+		// the BIT as the digits of its number.
 		"SELECT side, bt FROM bins UNION SELECT side, 'a' FROM bins",
 		"SELECT side, bt FROM bins UNION ALL SELECT side, b FROM bins",
 	} {
