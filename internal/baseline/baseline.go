@@ -347,7 +347,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 						// The index beside it (#2496): a run killed between
 						// the conversion and the build left the file without
 						// one, and nothing else would ever build it.
-						if rawSchema, serr := os.ReadFile(tf.SchemaFile); serr == nil {
+						if rawSchema, serr := readDumpFile(tf.SchemaFile); serr == nil {
 							keyidx.EnsureBeside(ctx, tf.Database, tf.Table, outPath, keyidx.PrimaryKeyColumns(string(rawSchema)), duckdbutil.DefaultTuningFor(ctx))
 						}
 						mu.Lock()
@@ -399,7 +399,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 			// an older baseline or a schema-file read error just leaves the
 			// key absent and full-table reconstruct will abort with a clear
 			// "re-run bintrail baseline" message.
-			rawSchema, schemaErr := os.ReadFile(tf.SchemaFile)
+			rawSchema, schemaErr := readDumpFile(tf.SchemaFile)
 			if schemaErr != nil {
 				slog.Warn("could not read schema file for CREATE TABLE embed",
 					"db", tf.Database, "table", tf.Table,
@@ -528,7 +528,7 @@ func processTable(ctx context.Context, tf TableFiles, outPath string, cfg Writer
 	// latin1 text columns are decoded to UTF-8 on the way into the Parquet
 	// file (#2634) when a data file holds them as stored bytes, which is
 	// decided per file (fileHoldsStoredLatin1).
-	createSQL, err := os.ReadFile(tf.SchemaFile)
+	createSQL, err := readDumpFile(tf.SchemaFile)
 	if err != nil {
 		return 0, fmt.Errorf("read schema for its character sets: %w", err)
 	}

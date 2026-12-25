@@ -4,6 +4,7 @@ package consoleapp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -73,67 +74,90 @@ func TestIntegrationReadProgressMySQL_3442(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	seen := recordProgress(t)
-	s := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.LockModeFTWRL)
-	s.jobs["s1"] = &console.BaselineStatus{State: "running"}
-	req := console.BaselineRequest{ServerID: "s1", ServerName: "shop-db", SourceDSN: testutil.BaseDSN() + "/", Schemas: []string{name}, LocalDir: t.TempDir()}
-	tr := s.startReadProgress(req)
-	out, err := s.execute(req)
-	tr.stop()
-	if err != nil {
-		t.Fatalf("first copy: %v", err)
-	}
-	if out.stats.TablesProcessed != 5 {
-		t.Fatalf("tables written %d, want 5", out.stats.TablesProcessed)
-	}
-	by := logSteps(t, seen())
-	if len(by[console.ReadStepDump]) == 0 || len(by[console.ReadStepWrite]) == 0 {
-		t.Fatalf("steps seen: dump %d, write %d: want both", len(by[console.ReadStepDump]), len(by[console.ReadStepWrite]))
-	}
-	if first, last := by[console.ReadStepDump][0], by[console.ReadStepWrite][len(by[console.ReadStepWrite])-1]; first.Line == "" || last.Line == "" {
-		t.Fatal("a line with no words")
-	}
-	// The dump step comes before the write step, never after it.
-	lastDump, firstWrite := -1, -1
-	for i, p := range seen() {
-		switch p.Step {
-		case console.ReadStepDump:
-			lastDump = i
-		case console.ReadStepWrite:
-			if firstWrite < 0 {
-				firstWrite = i
+	oldCompress := upConsoleBaselineDumpCompress
+	t.Cleanup(func() { upConsoleBaselineDumpCompress = oldCompress })
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%v", compress), func(t *testing.T) {
+			if _, err := exec.LookPath("zstd"); compress && err != nil {
+				if os.Getenv(requireMydumperEnv) == "1" {
+					t.Fatalf("%s=1 and zstd is not on PATH: the compressed dump (#3821) would go untested", requireMydumperEnv)
+				}
+				t.Skip("zstd is not on PATH")
 			}
-		}
-	}
-	if lastDump > firstWrite {
-		t.Errorf("a dump measurement after the copy started being written")
-	}
-	grew, counted := false, false
-	for _, p := range seen() {
-		if p.Tables != 5 || p.TablesDone > p.Tables {
-			t.Fatalf("tables %d done %d, want 5 from the estimate and never more done: %+v", p.Tables, p.TablesDone, p)
-		}
-		switch p.Step {
-		case console.ReadStepDump:
-			if p.TablesDone != 0 || p.Bytes <= 0 {
-				t.Fatalf("dump step: %+v", p)
+			upConsoleBaselineDumpCompress = compress
+			seen := recordProgress(t)
+			s := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.LockModeFTWRL)
+			s.jobs["s1"] = &console.BaselineStatus{State: "running"}
+			req := console.BaselineRequest{ServerID: "s1", ServerName: "shop-db", SourceDSN: testutil.BaseDSN() + "/", Schemas: []string{name}, LocalDir: t.TempDir()}
+			tr := s.startReadProgress(req)
+			out, err := s.execute(req)
+			tr.stop()
+			if err != nil {
+				t.Fatalf("first copy: %v", err)
 			}
-			grew = grew || p.BytesDone > 0
-		case console.ReadStepWrite:
-			counted = counted || p.TablesDone >= 1
-			if !strings.HasPrefix(p.Line, "the tables are read; writing the copy: ") {
-				t.Fatalf("write step line: %q", p.Line)
+			if out.stats.TablesProcessed != 5 {
+				t.Fatalf("tables written %d, want 5", out.stats.TablesProcessed)
 			}
-		}
-	}
-	if !grew {
-		t.Error("no dump measurement saw a byte written")
-	}
-	if !counted {
-		t.Error("no write measurement counted a table written")
-	}
-	if p := s.Status("s1").Progress; p != nil {
-		t.Errorf("progress left after stop: %+v", p)
+			by := logSteps(t, seen())
+			if len(by[console.ReadStepDump]) == 0 || len(by[console.ReadStepWrite]) == 0 {
+				t.Fatalf("steps seen: dump %d, write %d: want both", len(by[console.ReadStepDump]), len(by[console.ReadStepWrite]))
+			}
+			if first, last := by[console.ReadStepDump][0], by[console.ReadStepWrite][len(by[console.ReadStepWrite])-1]; first.Line == "" || last.Line == "" {
+				t.Fatal("a line with no words")
+			}
+			// The dump step comes before the write step, never after it.
+			lastDump, firstWrite := -1, -1
+			for i, p := range seen() {
+				switch p.Step {
+				case console.ReadStepDump:
+					lastDump = i
+				case console.ReadStepWrite:
+					if firstWrite < 0 {
+						firstWrite = i
+					}
+				}
+			}
+			if lastDump > firstWrite {
+				t.Errorf("a dump measurement after the copy started being written")
+			}
+			grew, counted, sawCompressed := false, false, false
+			for _, p := range seen() {
+				if p.Tables != 5 || p.TablesDone > p.Tables {
+					t.Fatalf("tables %d done %d, want 5 from the estimate and never more done: %+v", p.Tables, p.TablesDone, p)
+				}
+				switch p.Step {
+				case console.ReadStepDump:
+					if p.TablesDone != 0 {
+						t.Fatalf("dump step: %+v", p)
+					}
+					// #3821: a compressed dump is not measured against the
+					// estimate of the plain one. Until mydumper's first file is
+					// there, the folder does not say which it is.
+					if isCompressed := strings.Contains(p.Line, "compressed"); isCompressed != (p.Bytes == 0) || (isCompressed && !compress) {
+						t.Fatalf("dump step (compress=%v): %+v", compress, p)
+					}
+					sawCompressed = sawCompressed || p.Bytes == 0
+					grew = grew || p.BytesDone > 0
+				case console.ReadStepWrite:
+					counted = counted || p.TablesDone >= 1
+					if !strings.HasPrefix(p.Line, "the tables are read; writing the copy: ") {
+						t.Fatalf("write step line: %q", p.Line)
+					}
+				}
+			}
+			if !grew {
+				t.Error("no dump measurement saw a byte written")
+			}
+			if sawCompressed != compress {
+				t.Errorf("compress=%v and a dump measurement of a compressed dump was seen: %v", compress, sawCompressed)
+			}
+			if !counted {
+				t.Error("no write measurement counted a table written")
+			}
+			if p := s.Status("s1").Progress; p != nil {
+				t.Errorf("progress left after stop: %+v", p)
+			}
+		})
 	}
 }
 

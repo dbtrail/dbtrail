@@ -1473,6 +1473,7 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	}
 	resolveBaselineLockModeEnv()
 	upConsoleBaselineCompress = baselineCompressFromEnv()
+	upConsoleBaselineDumpCompress = baselineDumpCompressFromEnv()
 	// Verify trigger is env-only (no flag), same shape as baseline trigger.
 	if v := os.Getenv("BINTRAIL_CONSOLE_VERIFY_TRIGGER"); v == "1" || v == "true" {
 		upConsoleVerifyTrigger = true

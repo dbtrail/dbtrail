@@ -102,6 +102,7 @@ func DiscoverDumpNames(inputDir string) ([]TableFiles, []SkippedView, []LeftOutT
 	// filed under data below (as the mydumper 0.10 data file of a table named
 	// `<view>-schema-view`); its content picks one of the two after the scan.
 	viewFiles := make(map[tableKey]string)
+	seenPlain := make(map[string]string) // file name without .zst/.gz → name on disk
 
 	for _, e := range entries {
 		if e.IsDir() {
@@ -110,16 +111,17 @@ func DiscoverDumpNames(inputDir string) ([]TableFiles, []SkippedView, []LeftOutT
 		name := e.Name()
 		path := filepath.Join(inputDir, name)
 
-		// Compressed mydumper output (--compress GZIP/ZSTD) writes
-		// <db>.<table>.<chunk>.sql.gz / .sql.zst (and matching -schema.sql.gz).
-		// The baseline readers parse plain SQL/TSV only, so such a file would
-		// fall through the classifier below and be silently skipped — the whole
-		// dump then surfaces as an unhelpful "no tables found". Fail loud with
-		// actionable guidance instead.
-		if isCompressedDump(name) {
-			return nil, nil, nil, fmt.Errorf("compressed mydumper dump detected (%s): compressed dumps are not supported — "+
-				"re-run mydumper without --compress, or decompress the dump first (e.g. gunzip *.gz / unzstd *.zst)", name)
+		// A file mydumper compressed (--compress) is read as it is (#3821):
+		// it is classified by its name without the .zst or .gz, and opened
+		// through openDumpFile. The same file in both forms would give its
+		// rows twice, so that is refused.
+		if plain, compressed := plainDumpName(name); compressed {
+			name = plain
 		}
+		if other, dup := seenPlain[name]; dup {
+			return nil, nil, nil, fmt.Errorf("the dump holds %s twice, as %s and as %s: remove one of the two", name, other, e.Name())
+		}
+		seenPlain[name] = e.Name()
 
 		// Schema file: <db>.<table>-schema.sql
 		if strings.HasSuffix(name, "-schema.sql") {
@@ -271,7 +273,7 @@ func DiscoverDumpNames(inputDir string) ([]TableFiles, []SkippedView, []LeftOutT
 // Only the start of each line is looked at. A data file's INSERT line can be
 // megabytes long, far past what a bufio.Scanner accepts.
 func holdsCreateView(path string) (bool, error) {
-	f, err := os.Open(path)
+	f, err := openDumpFile(path)
 	if err != nil {
 		return false, err
 	}
@@ -336,7 +338,7 @@ func holdsCreateView(path string) (bool, error) {
 // All of it has to match. Anything else, a file that cannot be read included,
 // is answered "not a placeholder", which keeps the object a table.
 func isViewPlaceholder(path string) bool {
-	f, err := os.Open(path)
+	f, err := openDumpFile(path)
 	if err != nil {
 		return false
 	}
@@ -383,7 +385,7 @@ func splitDBTable(s string) (db, table string, ok bool) {
 // Returns false (assume table) on errors — a harmless 0-row Parquet is
 // better than silently dropping a real table.
 func isView(schemaPath string) bool {
-	f, err := os.Open(schemaPath)
+	f, err := openDumpFile(schemaPath)
 	if err != nil {
 		return false // can't read → assume table (safe: 0-row Parquet is harmless)
 	}
@@ -404,20 +406,6 @@ func isView(schemaPath string) bool {
 	}
 	// No CREATE statement found or I/O error — assume table rather than
 	// silently skipping, which is the exact failure mode of issue #226.
-	return false
-}
-
-// isCompressedDump reports whether name is a mydumper data or schema file
-// written with --compress: GZIP → ".gz", ZSTD → ".zst". Matching the full
-// ".sql.gz"/".dat.zst" shape (not a bare ".gz") avoids false-positives on
-// unrelated files that happen to sit in the dump directory.
-func isCompressedDump(name string) bool {
-	lower := strings.ToLower(name)
-	for _, suf := range []string{".sql.gz", ".sql.zst", ".dat.gz", ".dat.zst"} {
-		if strings.HasSuffix(lower, suf) {
-			return true
-		}
-	}
 	return false
 }
 

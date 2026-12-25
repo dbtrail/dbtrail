@@ -3,7 +3,6 @@ package baseline
 import (
 	"bufio"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
@@ -22,7 +21,7 @@ import (
 // a dot (`u` vsql_uuid.uuid DEFAULT NULL). Read like parseSchemaFrom reads
 // the column list: lines before the first key or the closing parenthesis.
 func extensionColumnsInSchema(path string) ([]metadata.ExtensionColumn, error) {
-	f, err := os.Open(path)
+	f, err := openDumpFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open schema file %s: %w", path, err)
 	}

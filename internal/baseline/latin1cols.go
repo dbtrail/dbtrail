@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -60,7 +59,7 @@ var setNamesRe = regexp.MustCompile(`(?i)\bSET\s+NAMES\s+'?([a-z0-9_]+)'?`)
 //
 // The header is a claim, not proof: see fileHoldsStoredLatin1.
 func headerSaysBinary(path string) bool {
-	f, err := os.Open(path)
+	f, err := openDumpFile(path)
 	if err != nil {
 		return true // the read that follows fails on it loudly
 	}
