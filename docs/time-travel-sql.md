@@ -2276,7 +2276,11 @@ What this is and is not:
   column keeps the copy's name. That
   port translates only backtick-quoted names and `STRAIGHT_JOIN`, as above.
 - **Where the copy answers differently without an error.** The veto list
-  keeps the known cases on MySQL (`GROUP_CONCAT`, the clock forms the copy
+  keeps the known cases on MySQL (a column position written with a plus
+  sign in `ORDER BY` or `GROUP BY`: `+3`, `(+3)`, `+(3)` and `++3` are the
+  third column on MySQL and a constant on the copy, which would sort by
+  nothing (`3` and `(3)` are the third column on both, and `3+0` a constant
+  on both, so those go to the copy); `GROUP_CONCAT`, the clock forms the copy
   does not have,
   `LIKE`/`REGEXP` (`LIKE` can go to the copy with a server's switch, see
   "LIKE without case" above), `COLLATE`, `DIV`, `||`, `^`, double-quoted string
@@ -5352,6 +5356,8 @@ SELECT id, email, name FROM _flashback.users AS OF TIMESTAMP '2026-05-02 10:00:0
 ```
 
 The column list accepts bare identifiers only; backticks, schema-qualified columns (`users.id`), and aliases (`id AS user_id`) are not yet parsed and surface as `ER_PARSE_ERROR`. Columns the row image is missing (e.g. dropped post-event) come back as `NULL` — matching MySQL's behaviour after an `ALTER TABLE DROP COLUMN`.
+
+On the MySQL port, a `BLOB`, `BINARY`, `VARBINARY`, `BIT`, spatial or `VECTOR` column of a `_flashback` or `_snapshot` answer arrives as a `LONGBLOB` in the binary character set, and each value is the bytes MySQL sends for it, so a connector returns `bytes` (or `byte[]`) in every row (#3740). A `BINARY(n)` comes at its full `n` bytes and a `BIT(m)` as its bytes, not as a number. The type is the one the column had at the `AS OF` moment. A `BIT` column whose width the schema snapshot did not record is still sent as text. `_diff` sends each row as JSON text, with these values in base64 and a `BIT` as a number.
 
 For a **full-table** `SELECT *` (no column list), DBTrail unions the columns present across the reconstructed rows, so a column that existed at the queried time but was **dropped afterward** still appears — with its historical values — rather than being silently hidden by the current (narrower) schema. (The one exception is the uncapped streaming `_snapshot` path described below: it fixes the column set from the table's *current* schema before the first row is sent, so a since-dropped column is not surfaced there — the shim logs a warning naming the omitted column, and adding a `LIMIT` forces the buffered path that surfaces it.)
 

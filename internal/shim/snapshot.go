@@ -626,6 +626,7 @@ func nonEmptyNotes(notes ...string) []string {
 func (h *Handler) streamSnapshotFullTable(ctx context.Context, q TimeTravelQuery, input reconstruct.SnapshotFullTableInput, cols []string, notes []string, floats *timeTravelFloats) (*mysql.Result, error) {
 	sw := newStreamWriter(h.out(), cols)
 	sw.status = h.SessionStatus()
+	floats.declareBinary(sw.fields)
 	cells := make([]any, len(cols)) // reused per row; writeRow encodes synchronously
 
 	// SELECT * degrades LOUDLY, not silently, for the #600 dropped-column case.
@@ -907,9 +908,11 @@ func (h *Handler) runSnapshotPointInTime(q TimeTravelQuery) (*mysql.Result, erro
 	// is emitted verbatim; SELECT * uses the DDL column order.
 	if q.Columns != nil {
 		res, err := imageToResultVerbatim(state, q.Columns)
+		res, err = h.declareTimeTravel(q, res, err)
 		return h.finishWithNotes(q, notes, res, err)
 	}
 	res, err := imageToResult(state, h.columnOrderFor(q.Schema, q.Table))
+	res, err = h.declareTimeTravel(q, res, err)
 	return h.finishWithNotes(q, notes, res, err)
 }
 
