@@ -295,6 +295,9 @@ func TestVeto_deepNestingIsLinear(t *testing.T) {
 		},
 		"digits":    func(d int) string { return "SELECT " + strings.Repeat("1.5e5, ", 2*d) + "1" },
 		"intervals": func(d int) string { return "SELECT " + strings.Repeat("d + interval '1' day, ", d) + "1 FROM t" },
+		"positions": func(d int) string {
+			return "SELECT a FROM t ORDER BY " + strings.Repeat("(", d) + strings.Repeat("+", d) + strings.Repeat("3, ", d) + "a" + strings.Repeat(")", d)
+		},
 	}
 	for name, build := range shapes {
 		why, small := shapeVetoWork(scan(build(2000)).blankedCopy)

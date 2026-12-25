@@ -1118,7 +1118,9 @@ The decision, in order, for every statement:
    [ones the copy answers](#map-functions-on-the-mysql-port)), `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
-   functions the copy is not sent as its own. So is an `AVG`, anywhere in
+   functions the copy is not sent as its own. So is a binary column turned
+   into text (`CONCAT(b, 'x')`, `CAST(b AS CHAR)`, #3741; the list below has
+   the calls). So is an `AVG`, anywhere in
    the statement, of what the copy does not average as MySQL does (#3388):
    text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
    one with 5 or 14, and anything but a whole number in an expression whose
@@ -2274,7 +2276,11 @@ What this is and is not:
   column keeps the copy's name. That
   port translates only backtick-quoted names and `STRAIGHT_JOIN`, as above.
 - **Where the copy answers differently without an error.** The veto list
-  keeps the known cases on MySQL (`GROUP_CONCAT`, the clock forms the copy
+  keeps the known cases on MySQL (a column position written with a plus
+  sign in `ORDER BY` or `GROUP BY`: `+3`, `(+3)`, `+(3)` and `++3` are the
+  third column on MySQL and a constant on the copy, which would sort by
+  nothing (`3` and `(3)` are the third column on both, and `3+0` a constant
+  on both, so those go to the copy); `GROUP_CONCAT`, the clock forms the copy
   does not have,
   `LIKE`/`REGEXP` (`LIKE` can go to the copy with a server's switch, see
   "LIKE without case" above), `COLLATE`, `DIV`, `||`, `^`, double-quoted string
@@ -2289,7 +2295,14 @@ What this is and is not:
   `HAVING` or `ORDER BY`, stays on MySQL), `INSTR`/`LOCATE`,
   `CONCAT`, `LEAST` and `GREATEST` (one NULL argument makes them NULL on
   MySQL, and the copy skips it: `CONCAT('a', NULL)` is `'a'` there;
-  `CONCAT_WS` skips it on both and goes to the copy),
+  `CONCAT_WS` skips it on both and goes to the copy), a binary column turned
+  into text, whatever the plan (#3741): `CONCAT`, `CONCAT_WS`, `LEAST`,
+  `GREATEST` or a `CAST` to anything but `BINARY` over a `BLOB`, `BINARY`,
+  `VARBINARY`, `BIT` or spatial column, or over the bytes `UNHEX` and
+  `FROM_BASE64` return, also under a name a subquery or `WITH` gives it
+  (MySQL uses the bytes, and the copy writes `\x00` for each one that is not
+  printable), and `HEX` of a `BIT` column (`801` on MySQL, `0801` on the
+  copy); `HEX`, `MD5`, `SHA1` and `TO_BASE64` of the others go to the copy,
   `ROUND` of a `FLOAT`, a `DOUBLE` or text (a half rounds to even on
   MySQL and away from zero on the copy: `ROUND(2.5e0)` is `2` on MySQL and
   `3` on the copy, `ROUND(0.125e0, 2)` is `0.12` and `0.13`; over a whole
@@ -4569,7 +4582,9 @@ a whole number and a `DECIMAL` (the same values, written `7` on MySQL and
 `7.00` on the copy); and a value turned into text, in `CONCAT_WS` too: a
 `DOUBLE` (`0` and `1e20` on MySQL, `0.0` and `1e+20` on the copy), a
 comparison (`1` and `true`) and a `DATETIME` or a `TIMESTAMP` (with its
-zone, `+00`, on the copy).
+zone, `+00`, on the copy). A binary column turned into text (`CONCAT(b, 'x')`,
+`CAST(b AS CHAR)`) has `\x00` on the copy for each byte that is not
+printable, where MySQL has the byte (#3741).
 `IFNULL` and `IF` over a number and a string (`IFNULL(n, 'none')`) fail on
 the copy, where MySQL answers with text. Answered with the copy's own meaning, because it is also how
 DuckDB SQL is written or because it is a difference listed above: a string
@@ -5341,6 +5356,8 @@ SELECT id, email, name FROM _flashback.users AS OF TIMESTAMP '2026-05-02 10:00:0
 ```
 
 The column list accepts bare identifiers only; backticks, schema-qualified columns (`users.id`), and aliases (`id AS user_id`) are not yet parsed and surface as `ER_PARSE_ERROR`. Columns the row image is missing (e.g. dropped post-event) come back as `NULL` — matching MySQL's behaviour after an `ALTER TABLE DROP COLUMN`.
+
+On the MySQL port, a `BLOB`, `BINARY`, `VARBINARY`, `BIT`, spatial or `VECTOR` column of a `_flashback` or `_snapshot` answer arrives as a `LONGBLOB` in the binary character set, and each value is the bytes MySQL sends for it, so a connector returns `bytes` (or `byte[]`) in every row (#3740). A `BINARY(n)` comes at its full `n` bytes and a `BIT(m)` as its bytes, not as a number. The type is the one the column had at the `AS OF` moment. A `BIT` column whose width the schema snapshot did not record is still sent as text. `_diff` sends each row as JSON text, with these values in base64 and a `BIT` as a number.
 
 For a **full-table** `SELECT *` (no column list), DBTrail unions the columns present across the reconstructed rows, so a column that existed at the queried time but was **dropped afterward** still appears — with its historical values — rather than being silently hidden by the current (narrower) schema. (The one exception is the uncapped streaming `_snapshot` path described below: it fixes the column set from the table's *current* schema before the first row is sent, so a since-dropped column is not surfaced there — the shim logs a warning naming the omitted column, and adding a `LIMIT` forces the buffered path that surfaces it.)
 

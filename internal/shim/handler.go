@@ -1093,9 +1093,11 @@ func (h *Handler) runPointInTime(q TimeTravelQuery) (*mysql.Result, error) {
 	// (imagesToResultVerbatim vs imagesToResult).
 	if q.Columns != nil {
 		res, err := imageToResultVerbatim(image, q.Columns)
+		res, err = h.declareTimeTravel(q, res, err)
 		return h.finishWithNotes(q, notes, res, err)
 	}
 	res, err := imageToResult(image, h.columnOrderFor(q.Schema, q.Table))
+	res, err = h.declareTimeTravel(q, res, err)
 	return h.finishWithNotes(q, notes, res, err)
 }
 
@@ -1147,9 +1149,11 @@ func imageToResultVerbatim(image map[string]any, cols []string) (*mysql.Result, 
 // current (last-snapshotted) schema, not the shape at AS OF.
 func (h *Handler) fullTableResult(q TimeTravelQuery, images []map[string]any) (*mysql.Result, error) {
 	if q.Columns != nil {
-		return imagesToResultVerbatim(images, q.Columns)
+		res, err := imagesToResultVerbatim(images, q.Columns)
+		return h.declareTimeTravel(q, res, err)
 	}
-	return imagesToResult(images, h.columnOrderFor(q.Schema, q.Table))
+	res, err := imagesToResult(images, h.columnOrderFor(q.Schema, q.Table))
+	return h.declareTimeTravel(q, res, err)
 }
 
 // runShowTablesFromVirtual answers `SHOW [FULL] TABLES FROM

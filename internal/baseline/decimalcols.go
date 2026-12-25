@@ -106,6 +106,10 @@ type TableFooter struct {
 	// Read routing keeps a statement that does arithmetic on one on the
 	// source.
 	Unsigned []string
+	// Binary are the table's columns the file holds as bytes (BinaryColumns,
+	// #3741), and Bit the BIT ones among them. Read routing keeps a statement
+	// that turns one into text on the source.
+	Binary, Bit []string
 	// PG is set for a snapshot file of a PostgreSQL source and nothing else
 	// above is, but Columns: the file carries no CREATE TABLE, it records
 	// the table's shape (MetaKeyPGRelation), and PG says how each column's
@@ -170,6 +174,24 @@ func FloatColumns(cols []Column) []string {
 		}
 	}
 	return out
+}
+
+// BinaryColumns picks the columns the file holds as bytes out of a parsed
+// schema (#3741): BINARY, VARBINARY, the BLOBs, BIT, VECTOR and the spatial
+// types (IsBinaryType). bit are the BIT ones among them. The copy turns such a
+// value into text by writing each byte that is not printable as an escape,
+// where MySQL uses the bytes.
+func BinaryColumns(cols []Column) (binary, bit []string) {
+	for _, c := range cols {
+		if !IsBinaryType(c.MySQLType) {
+			continue
+		}
+		binary = append(binary, c.Name)
+		if c.MySQLType == "bit" {
+			bit = append(bit, c.Name)
+		}
+	}
+	return binary, bit
 }
 
 // UnsignedWholeColumns picks the UNSIGNED whole-number columns out of a
@@ -682,6 +704,7 @@ func collectDecimalRows(rows *sql.Rows, st *footerScan) {
 		f.Float = FloatColumns(cols)
 		f.FixedPrint = FixedPrintColumns(cols)
 		f.Unsigned = UnsignedWholeColumns(cols)
+		f.Binary, f.Bit = BinaryColumns(cols)
 		st.footers[file] = f
 	}
 	if err := rows.Err(); err != nil {

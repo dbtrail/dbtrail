@@ -20,9 +20,19 @@ DDL tracking solves three problems:
 
 ## Stream Mode: Auto-Snapshot
 
-In stream mode (`bintrail stream`), a DDL means the source schema just changed. Since we're connected to the live server, `information_schema` already reflects the new schema — the perfect moment to take a snapshot.
+In stream mode (`bintrail stream`), a DDL means the source schema just changed. Since we're connected to the live server, `information_schema` has the new schema as soon as the statement commits.
 
 When a DDL is detected, DBTrail automatically takes a new snapshot from the live server, swaps the parser over to the fresh schema, and records the DDL in the `schema_changes` table with the new `snapshot_id`. No manual intervention is needed.
+
+### The statement commits first
+
+MySQL sends a statement to its replicas once it is in the binary log, and commits it in its data dictionary after that. In between, `information_schema` still answers with the schema from before the statement. The gap is very short on an idle server, longer on a busy one, and with semi-synchronous replication it lasts until a replica answers (`rpl_semi_sync_source_timeout`, 10 seconds by default, if none does).
+
+So before it takes the snapshot, DBTrail runs `SHOW CREATE TABLE` on the table the statement names (for a `RENAME TABLE`, on its new name). The server answers it only once the statement has committed ([#3732](https://github.com/dbtrail/dbtrail/issues/3732)).
+
+- If another DDL statement on the same table is running by then and holds its lock, capture waits for that one too. No change is lost, and capture falls behind until it ends. The log says `capture is waiting for a DDL statement to finish on the source` every 10 seconds.
+- `DROP TABLE` is not waited for: no rows follow for a table that is gone.
+- If the server refuses `SHOW CREATE TABLE` (a missing privilege), the log says so and the snapshot is taken without the wait.
 
 ### Error handling
 
