@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -560,7 +561,27 @@ type ownCore struct {
 	// switchTo, when set, is the user the server is saved with after a
 	// change that went well (what DBTrail lists next).
 	switchTo bool
+	// routes are the bodies of every PUT /api/servers/{id}/route, each as
+	// it came; routeStatus and routeRaw answer them when set, routeDelay
+	// holds each.
+	routes      []string
+	routeStatus int
+	routeRaw    string
+	routeDelay  time.Duration
 }
+
+// routeCalls is how many times the plugin called the route.
+func (oc *ownCore) routeCalls() int {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
+	return len(oc.routes)
+}
+
+// goodRoute is DBTrail's 200 to the route with the registration token: the
+// short view of the server and what its port does now
+// (registrationCaptureAnswerDTO in internal/console/route_user_api.go).
+const goodRoute = `{"id":"srv1","name":"db.ns","flavor":"postgres","has_source":true,"source_host":"db-primary.ns.svc","source_port":"5432",` +
+	`"source_database":"shop","monitor_state":"running","forwarding":"capture_account"}`
 
 func ownHarness(t *testing.T, provider string) (*harness, *ownCore, *fakeAdmin) {
 	t.Helper()
@@ -625,6 +646,30 @@ func ownHarness(t *testing.T, provider string) (*harness, *ownCore, *fakeAdmin) 
 				c.servers[0]["source_user"] = body["user"]
 				c.mu.Unlock()
 			}
+		}
+		_, _ = w.Write([]byte(raw))
+	})
+	mux.HandleFunc("PUT /api/servers/{id}/route", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer reg-tok-9999" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		oc.mu.Lock()
+		oc.routes = append(oc.routes, r.PathValue("id")+" "+string(b))
+		status, raw, delay := oc.routeStatus, oc.routeRaw, oc.routeDelay
+		oc.mu.Unlock()
+		time.Sleep(delay)
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(raw))
+			return
+		}
+		if raw == "" {
+			raw = goodRoute
+			c.mu.Lock()
+			c.servers[0]["forward_with_capture_account"] = true
+			c.mu.Unlock()
 		}
 		_, _ = w.Write([]byte(raw))
 	})

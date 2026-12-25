@@ -82,6 +82,10 @@ export interface StatusResponse {
     port_line?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
+    // PostgreSQL, while DBTrail captures with its own login: what DBTrail's port
+    // does with the statements the copy cannot answer (capture_account,
+    // forwarding_user, off or not_asked). Read from DBTrail's list only.
+    capture_forwarding?: string;
   };
 }
 
@@ -917,6 +921,9 @@ export interface OwnLoginResult {
   checks?: FailedCheck[];
   warnings?: FailedCheck[];
   forwarding_off?: boolean;
+  // PostgreSQL, once DBTrail uses the new login: how asking DBTrail to let
+  // its port forward with it ended. Its own outcome, apart from the login's.
+  forwarding?: ForwardResult;
 }
 
 // OwnLoginError is a request that did not end in a plan or a result. status
@@ -1053,7 +1060,12 @@ export const applyOwnLogin = async (pluginFetch: PluginFetch, ref: InstanceRef, 
   if (response.ok) {
     const result = body as Partial<OwnLoginResult> | null;
     if (result && typeof result.login === 'string' && typeof result.message === 'string' && result.message) {
-      return { ...result, checks: listed(result.checks), warnings: listed(result.warnings) } as OwnLoginResult;
+      return {
+        ...result,
+        checks: listed(result.checks),
+        warnings: listed(result.warnings),
+        forwarding: forwardResultOf(result.forwarding),
+      } as OwnLoginResult;
     }
     throw new OwnLoginError(ownLoginLostText, response.status, true);
   }
@@ -1197,3 +1209,133 @@ export const ownLoginFailureSeverity = (e: OwnLoginError): Severity => (e.uncert
 // a plan it could not read is a warning.
 export const ownLoginPlanErrorSeverity = (e: OwnLoginError): Severity =>
   e.own && e.status !== undefined && [403, 404, 422, 503].includes(e.status) ? 'info' : 'warning';
+
+// Forwarding with DBTrail's own login: DBTrail's PostgreSQL port answers
+// reports from the copy, and may send the statements the copy cannot answer
+// to the database, logged in as the account DBTrail captures with, once
+// DBTrail is told it may. The plugin tells it only while DBTrail captures
+// with its own login (POST /api/forward), and only when a person presses the
+// button or right after the own-login click: never while the tab reads the
+// status, since every such call makes DBTrail log in to the database.
+
+// ForwardResult is how a press ended, in the plugin's words. state is
+// capture_account, forwarding_user or off (DBTrail's answer), or the
+// plugin's not_asked, refused, old_dbtrail or unknown.
+export interface ForwardResult {
+  state: string;
+  message: string;
+  // DBTrail's fixed sentence about the capture account, when it has one.
+  warning?: string;
+}
+
+// forwardResultOf keeps a forwarding result only when it is one.
+export const forwardResultOf = (v: unknown): ForwardResult | undefined => {
+  const r = v as Partial<ForwardResult> | null | undefined;
+  if (!r || typeof r.state !== 'string' || typeof r.message !== 'string' || !r.message) return undefined;
+  return { state: r.state, message: r.message, warning: typeof r.warning === 'string' && r.warning ? r.warning : undefined };
+};
+
+// forwardSeverity says how a press ended, from its state only.
+export const forwardSeverity = (r: ForwardResult): Severity => {
+  switch (r.state) {
+    case 'capture_account':
+      return r.warning ? 'warning' : 'success';
+    case 'forwarding_user':
+    case 'not_asked':
+    case 'old_dbtrail':
+      return 'info';
+    case 'refused':
+      return 'error';
+  }
+  return 'warning';
+};
+
+// forwardWarningText is DBTrail's warning about the capture account.
+export const forwardWarningText = (warning: string): string => `DBTrail warns: ${warning}${/[.!?]$/.test(warning) ? '' : '.'}`;
+
+// forwardingLineText is what the section says of the port, from the status:
+// nothing when DBTrail does not capture with its own login, or the state is
+// one this tab does not know.
+export const forwardingLineText = (state: string | undefined, account: string): string => {
+  switch (state) {
+    case 'capture_account':
+      return `DBTrail's port may forward to this database, logged in as ${account}, the statements the copy cannot answer.`;
+    case 'forwarding_user':
+      return `DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with ${account}.`;
+    case 'off':
+      return `DBTrail's port does not forward this server's statements with ${account}: the server's settings in DBTrail's web interface say why.`;
+    case 'not_asked':
+      return (
+        "DBTrail's port does not forward to this database the statements the copy cannot answer. " +
+        `The button lets it, logged in as ${account}: such a statement can do only what ${account} may do on the database.`
+      );
+  }
+  return '';
+};
+
+// forwardOffered: the status says DBTrail captures this PostgreSQL database
+// with its own login, and names it.
+export const forwardOffered = (status: StatusResponse | undefined): boolean => {
+  const account = (status?.dbtrail.source_user ?? '').trim();
+  return status?.family === 'postgres' && !!account && !!forwardingLineText(status.dbtrail.capture_forwarding, account);
+};
+
+export const forwardButtonLabel = (account: string): string => `Let DBTrail's port forward with ${account}`;
+
+export const forwardRunningText = 'Asking DBTrail.';
+
+export const forwardNoTokenText = 'The plugin has no registration token, so it cannot ask DBTrail for this.';
+
+export const forwardNotAllowedText = 'You may not update this database in OpenEverest, so you cannot ask DBTrail for this.';
+
+export const forwardLostText =
+  "The answer did not arrive, so whether DBTrail's port forwards now is not known. This section says it once the tab reads DBTrail again.";
+
+export const forwardDeniedText = (status: number): string =>
+  `The request was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
+
+// The plugin answers within 20 seconds.
+export const FORWARD_TIMEOUT_MS = 30_000;
+
+const forwardPath = (ref: InstanceRef): string =>
+  `/api/forward?${new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance })}`;
+
+// ForwardError is a press that did not end in a result. lost: how it ended
+// is not known.
+export class ForwardError extends Error {
+  status?: number;
+  lost: boolean;
+  constructor(message: string, status?: number, lost = false) {
+    super(message);
+    this.status = status;
+    this.lost = lost;
+  }
+}
+
+// postForward asks the plugin once. An answer that does not arrive is not
+// asked for again.
+export const postForward = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<ForwardResult> => {
+  let answer: { response: Response; body: unknown };
+  try {
+    answer = await within(FORWARD_TIMEOUT_MS, async (signal) => {
+      const response = await pluginFetch(forwardPath(ref), { method: 'POST', signal });
+      return { response, body: await response.json().catch(() => null) };
+    });
+  } catch (cause) {
+    console.error('Forwarding with DBTrail\'s own login: the press got no answer.', cause);
+    throw new ForwardError(forwardLostText, undefined, true);
+  }
+  const { response, body } = answer;
+  if (response.ok) {
+    const result = forwardResultOf(body);
+    if (result) return result;
+    throw new ForwardError(forwardLostText, response.status, true);
+  }
+  const own = pluginError(body);
+  if (own) throw new ForwardError(forwardNotAskedText(own), response.status);
+  if (response.status === 401 || response.status === 403) throw new ForwardError(forwardDeniedText(response.status), response.status);
+  throw new ForwardError(`${forwardLostText} (HTTP ${response.status})`, response.status, true);
+};
+
+// forwardNotAskedText is the plugin's refusal of a press, with its reason.
+export const forwardNotAskedText = (why: string): string => `DBTrail was not asked: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;

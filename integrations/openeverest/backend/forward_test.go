@@ -1,0 +1,444 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// forwardFixture is src/testdata/forwarding-answers.json, which
+// forward.test.tsx reads too.
+type forwardFixture struct {
+	Account string `json:"account"`
+	Answers map[string]struct {
+		Status  int    `json:"status"`
+		Body    string `json:"body"`
+		Hang    bool   `json:"hang"`
+		State   string `json:"state"`
+		Message string `json:"message"`
+		Warning string `json:"warning"`
+	} `json:"answers"`
+	Status map[string]struct {
+		Server            map[string]any `json:"server"`
+		CaptureForwarding string         `json:"capture_forwarding"`
+	} `json:"status"`
+}
+
+func readForwardFixture(t *testing.T) forwardFixture {
+	t.Helper()
+	raw, err := os.ReadFile("../src/testdata/forwarding-answers.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f forwardFixture
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Answers) == 0 || len(f.Status) == 0 {
+		t.Fatal("the fixture has no cases")
+	}
+	return f
+}
+
+// forwardHarness is the plugin on PostgreSQL, where DBTrail captures with
+// the login the own-login button creates.
+func forwardHarness(t *testing.T) (*harness, *ownCore) {
+	t.Helper()
+	h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	oc.registrationCore.mu.Lock()
+	oc.registrationCore.servers[0]["source_user"] = "dbtrail_db"
+	oc.registrationCore.mu.Unlock()
+	return h, oc
+}
+
+func (h *harness) forward(t *testing.T) (int, forwardResult, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/forward?"+instanceQuery, nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	newMux(h.srv).ServeHTTP(rec, req)
+	var res forwardResult
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode: %v: %s", err, rec.Body)
+		}
+	}
+	return rec.Code, res, rec.Body.String()
+}
+
+// shortForward makes the route's timeout short, for the cases that hang.
+func shortForward(t *testing.T) {
+	t.Helper()
+	old := forwardTimeout
+	forwardTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { forwardTimeout = old })
+}
+
+// Every answer of DBTrail's has the plugin's words, which the fixture holds
+// for the tab's test: read by code and forwarding, never by DBTrail's
+// sentence. The body sent is exactly {"capture_account":true}, once.
+func TestForwardAnswers(t *testing.T) {
+	f := readForwardFixture(t)
+	shortForward(t)
+	for name, c := range f.Answers {
+		h, oc := forwardHarness(t)
+		oc.routeStatus, oc.routeRaw = c.Status, c.Body
+		if c.Status == 0 && c.Body != "" {
+			oc.routeStatus = http.StatusOK
+		}
+		if c.Hang {
+			oc.routeDelay = time.Second
+		}
+		code, res, body := h.forward(t)
+		if code != http.StatusOK {
+			t.Errorf("%s: %d %s", name, code, body)
+			continue
+		}
+		msg := strings.ReplaceAll(res.Message, h.srv.registration.base, "<dbtrail.url>")
+		if res.State != c.State || msg != c.Message || res.Warning != c.Warning {
+			t.Errorf("%s:\n got %q %q %q\nwant %q %q %q", name, res.State, msg, res.Warning, c.State, c.Message, c.Warning)
+		}
+		if got := oc.routeCalls(); got != 1 {
+			t.Errorf("%s: the route was called %d times", name, got)
+		} else if oc.routes[0] != `srv1 {"capture_account":true}` {
+			t.Errorf("%s: sent %q", name, oc.routes[0])
+		}
+		for _, w := range []string{"MySQL", "MariaDB", "reg-tok", "mon-tok"} {
+			if strings.Contains(body, w) {
+				t.Errorf("%s: %q in %s", name, w, body)
+			}
+		}
+	}
+}
+
+// DBTrail's 401 to the token: the plugin's words, which name the Secret.
+func TestForwardTokenRefused(t *testing.T) {
+	h, oc := forwardHarness(t)
+	h.srv.registration.token = "wrong"
+	code, res, body := h.forward(t)
+	if code != http.StatusOK || res.State != forwardRefused || !strings.HasPrefix(res.Message, "The plugin could not ask DBTrail: DBTrail's web interface refused the plugin's registration token (HTTP 401).") {
+		t.Errorf("%d %s", code, body)
+	}
+	if strings.Contains(body, "wrong") || oc.routeCalls() != 1 {
+		t.Errorf("token in the answer, or %d calls: %s", oc.routeCalls(), body)
+	}
+}
+
+// The status says what the port does from DBTrail's list, and reading it,
+// however often, never calls the route (#3831).
+func TestForwardStatus(t *testing.T) {
+	f := readForwardFixture(t)
+	for name, c := range f.Status {
+		h, oc := forwardHarness(t)
+		oc.registrationCore.mu.Lock()
+		for k, v := range c.Server {
+			oc.registrationCore.servers[0][k] = v
+		}
+		oc.registrationCore.mu.Unlock()
+		for range 3 {
+			code, st, body := h.status(t, instanceQuery, "tok")
+			if code != http.StatusOK || st.DBTrail.CaptureForwarding != c.CaptureForwarding {
+				t.Errorf("%s: %d capture_forwarding %q, want %q: %s", name, code, st.DBTrail.CaptureForwarding, c.CaptureForwarding, body)
+				break
+			}
+		}
+		if got := oc.routeCalls(); got != 0 {
+			t.Errorf("%s: reading the status called the route %d times", name, got)
+		}
+	}
+}
+
+// The account OpenEverest publishes, even named like the own login, is never
+// forwarded with.
+func TestForwardNotWithThePublishedAccount(t *testing.T) {
+	h, oc := forwardHarness(t)
+	h.ev.conn["username"] = "dbtrail_db"
+	if _, st, body := h.status(t, instanceQuery, "tok"); st.DBTrail.CaptureForwarding != "" {
+		t.Errorf("status: %s", body)
+	}
+	code, _, body := h.forward(t)
+	if code != http.StatusConflict || !strings.Contains(body, "not with its own login dbtrail_db") || oc.routeCalls() != 0 {
+		t.Errorf("%d %s, %d calls", code, body, oc.routeCalls())
+	}
+}
+
+// Without DBTrail's own login in use, the button refuses and calls nothing.
+func TestForwardRefusedBefore(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(*harness, *ownCore)
+		status int
+		says   string
+	}{
+		{"the published account", func(_ *harness, oc *ownCore) { oc.registrationCore.servers[0]["source_user"] = "postgres" },
+			409, "DBTrail connects to this database as postgres, not with its own login dbtrail_db, so the plugin does not let its port forward with that account. Create DBTrail's own login first, in this section"},
+		{"no account listed", func(_ *harness, oc *ownCore) { delete(oc.registrationCore.servers[0], "source_user") },
+			409, "DBTrail's list does not say which account it connects to this database with"},
+		{"not recorded", func(_ *harness, oc *ownCore) { oc.registrationCore.servers = nil },
+			409, "DBTrail does not record this database yet: press Turn on DBTrail first"},
+		{"no registration token", func(h *harness, _ *ownCore) { h.srv.registration = nil },
+			503, "the plugin has no DBTrail registration token"},
+		{"may not update", func(h *harness, _ *ownCore) {
+			h.ev.perms = `{"enabled":true,"permissions":[["alice","instances","read","*/*/*"],["alice","instances","read-connection","*/*/*"]]}`
+		}, 403, "you may not update this database in OpenEverest (action update on instances), so you cannot let DBTrail's port forward with DBTrail's own login"},
+		{"two servers", func(_ *harness, oc *ownCore) {
+			s := map[string]any{}
+			for k, v := range oc.registrationCore.servers[0] {
+				s[k] = v
+			}
+			s["id"], s["name"] = "srv2", "db.ns.2"
+			oc.registrationCore.servers = append(oc.registrationCore.servers, s)
+		}, 409, "more than one DBTrail server may record this database"},
+	} {
+		h, oc := forwardHarness(t)
+		c.change(h, oc)
+		code, _, body := h.forward(t)
+		if code != c.status || !strings.Contains(body, c.says) {
+			t.Errorf("%s: %d %s", c.name, code, body)
+		}
+		if oc.routeCalls() != 0 {
+			t.Errorf("%s: the route was called", c.name)
+		}
+		if strings.Contains(body, "MySQL") {
+			t.Errorf("%s: %s", c.name, body)
+		}
+	}
+}
+
+// Told already: the answer comes from DBTrail's list, nothing is asked.
+func TestForwardToldAlready(t *testing.T) {
+	for _, c := range []struct {
+		server map[string]any
+		state  string
+		says   string
+	}{
+		{map[string]any{"forward_with_capture_account": true}, forwardCapture, "DBTrail was told already that its port may forward to this database, logged in as dbtrail_db"},
+		{map[string]any{"has_route": true}, forwardUser, "with the forwarding user saved for it in DBTrail, not with dbtrail_db"},
+		{map[string]any{"forward_with_capture_account": true, "capture_account_refused": "x"}, forwardOff, "DBTrail's port does not forward this server's statements with dbtrail_db"},
+	} {
+		h, oc := forwardHarness(t)
+		for k, v := range c.server {
+			oc.registrationCore.servers[0][k] = v
+		}
+		code, res, body := h.forward(t)
+		if code != http.StatusOK || res.State != c.state || !strings.Contains(res.Message, c.says) || !strings.Contains(res.Message, "Nothing was asked") {
+			t.Errorf("%s: %d %s", c.state, code, body)
+		}
+		if oc.routeCalls() != 0 {
+			t.Errorf("%s: the route was called", c.state)
+		}
+	}
+}
+
+// MySQL and MariaDB: no button, no state, no call.
+func TestForwardMySQL(t *testing.T) {
+	for _, provider := range []string{"percona-xtradb-cluster", "mariadb"} {
+		h, oc, _ := ownHarness(t, provider)
+		oc.registrationCore.servers[0]["source_user"] = "dbtrail_db"
+		if _, st, body := h.status(t, instanceQuery, "tok"); st.DBTrail.CaptureForwarding != "" {
+			t.Errorf("%s: status %s", provider, body)
+		}
+		code, _, body := h.forward(t)
+		if code != http.StatusUnprocessableEntity || !strings.Contains(body, "on PostgreSQL databases only") || oc.routeCalls() != 0 {
+			t.Errorf("%s: %d %s", provider, code, body)
+		}
+	}
+}
+
+// Two presses at once: one call, the other is refused while it runs.
+func TestForwardConcurrent(t *testing.T) {
+	h, oc := forwardHarness(t)
+	oc.routeDelay = 300 * time.Millisecond
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	bodies := make([]string, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i == 1 {
+				time.Sleep(100 * time.Millisecond)
+			}
+			codes[i], _, bodies[i] = h.forward(t)
+		}()
+	}
+	wg.Wait()
+	slices.Sort(codes)
+	if !slices.Equal(codes, []int{http.StatusOK, http.StatusConflict}) || oc.routeCalls() != 1 {
+		t.Errorf("codes %v, %d calls: %v", codes, oc.routeCalls(), bodies)
+	}
+	if !strings.Contains(strings.Join(bodies, " "), "the plugin is asking DBTrail to let its port forward") {
+		t.Errorf("the refusal: %v", bodies)
+	}
+	// And a change of login waits for it too, as it does for the reverse.
+	oc.routeDelay = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.forward(t)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if refusal, _ := h.srv.turnOns.take(instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}, clickOwnLogin); !strings.Contains(refusal, "asking DBTrail") {
+		t.Errorf("own login during a press: %q", refusal)
+	}
+	<-done
+}
+
+// The own-login click on PostgreSQL asks once, right after DBTrail uses the
+// new role, and reports it apart from the login.
+func TestOwnLoginForwards(t *testing.T) {
+	h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	fixedPassword(t, testPassword)
+	_, p, _ := h.ownPlan(t)
+	code, res, body := h.ownApply(t, planBody(p))
+	if code != http.StatusOK || res.Login != "new" || res.Forwarding == nil || res.Forwarding.State != forwardCapture {
+		t.Fatalf("%d %s", code, body)
+	}
+	if res.Message != "DBTrail now connects as dbtrail_db. Its capture runs and has reached the database." {
+		t.Errorf("the login's message: %q", res.Message)
+	}
+	if got := oc.routeCalls(); got != 1 || oc.routes[0] != `srv1 {"capture_account":true}` {
+		t.Errorf("route calls %v", oc.routes)
+	}
+	// The status then says so, from the list, with no more calls.
+	for range 2 {
+		if _, st, body := h.status(t, instanceQuery, "tok"); st.DBTrail.CaptureForwarding != forwardCapture {
+			t.Errorf("status: %s", body)
+		}
+	}
+	if code, _, body := h.forward(t); code != http.StatusOK || !strings.Contains(body, "Nothing was asked again") {
+		t.Errorf("pressed after: %d %s", code, body)
+	}
+	if oc.routeCalls() != 1 {
+		t.Errorf("%d calls", oc.routeCalls())
+	}
+}
+
+// DBTrail said it stopped forwarding for the old login: once it answers about
+// the new one, that sentence goes, and the forwarding result says what is.
+func TestOwnLoginForwardsAfterForwardingOff(t *testing.T) {
+	for _, c := range []struct {
+		routeStatus  int
+		routeRaw     string
+		state        string
+		keepsOffNote bool
+	}{
+		{0, "", forwardCapture, false},
+		{200, `{"forwarding":"off","forwarding_note":"the source address is not one the port can forward with as the capture account"}`, forwardOff, false},
+		{409, `{"error":"x","code":"registry_read_only"}`, forwardRefused, true},
+	} {
+		h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+		fixedPassword(t, testPassword)
+		oc.raw = `{"login":"new","capturing":true,"monitor":{"state":"running"},"forwarding_off":true}`
+		oc.routeStatus, oc.routeRaw = c.routeStatus, c.routeRaw
+		_, p, _ := h.ownPlan(t)
+		code, res, body := h.ownApply(t, planBody(p))
+		if code != http.StatusOK || res.Login != "new" || res.Forwarding == nil || res.Forwarding.State != c.state {
+			t.Errorf("%s: %d %s", c.state, code, body)
+			continue
+		}
+		has := strings.Contains(res.Message, "stopped forwarding this server's queries")
+		if has != c.keepsOffNote || res.ForwardingOff != c.keepsOffNote {
+			t.Errorf("%s: forwarding_off %t, message %q", c.state, res.ForwardingOff, res.Message)
+		}
+	}
+}
+
+// A failure to ask leaves the login's success a success.
+func TestOwnLoginForwardFailureIsApart(t *testing.T) {
+	shortForward(t)
+	for _, c := range []struct {
+		status int
+		raw    string
+		delay  time.Duration
+		state  string
+	}{
+		{403, `{"error":"forbidden"}`, 0, forwardOld},
+		{500, `{"error":"x","code":"save_failed"}`, 0, forwardRefused},
+		{0, "", time.Second, forwardUnknown},
+	} {
+		h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+		fixedPassword(t, testPassword)
+		oc.routeStatus, oc.routeRaw, oc.routeDelay = c.status, c.raw, c.delay
+		_, p, _ := h.ownPlan(t)
+		code, res, body := h.ownApply(t, planBody(p))
+		if code != http.StatusOK || res.Login != "new" || !res.Capturing || res.Forwarding == nil || res.Forwarding.State != c.state ||
+			res.Message != "DBTrail now connects as dbtrail_db. Its capture runs and has reached the database." {
+			t.Errorf("%s: %d %s", c.state, code, body)
+		}
+		if oc.routeCalls() != 1 {
+			t.Errorf("%s: %d calls", c.state, oc.routeCalls())
+		}
+	}
+}
+
+// Not asked: on MySQL, when DBTrail kept the old login, and when the click
+// has no time left.
+func TestOwnLoginDoesNotForward(t *testing.T) {
+	h, oc, _ := ownHarness(t, "percona-xtradb-cluster")
+	_, p, _ := h.ownPlan(t)
+	if code, res, body := h.ownApply(t, planBody(p)); code != http.StatusOK || res.Forwarding != nil || strings.Contains(body, "forwarding\"") {
+		t.Errorf("MySQL: %d %s", code, body)
+	}
+	if oc.routeCalls() != 0 {
+		t.Errorf("MySQL: the route was called")
+	}
+
+	for _, login := range []string{"old", "other"} {
+		h, oc, _ = ownHarness(t, "provider-cloudnative-pg")
+		oc.raw = fmt.Sprintf(`{"login":%q,"capturing":true,"monitor":{"state":"running"},"error_code":"checks_failed"}`, login)
+		_, p, _ = h.ownPlan(t)
+		if code, res, body := h.ownApply(t, planBody(p)); code != http.StatusOK || res.Forwarding != nil {
+			t.Errorf("%s: %d %s", login, code, body)
+		}
+		if oc.routeCalls() != 0 {
+			t.Errorf("%s: the route was called", login)
+		}
+	}
+
+	h, oc, _ = ownHarness(t, "provider-cloudnative-pg")
+	old := ownLoginDeadline
+	t.Cleanup(func() { ownLoginDeadline, ownLoginCoreBudget = old, 62*time.Second })
+	// DBTrail answers in 1.5 s and the click has 2 s: no time for the route.
+	ownLoginDeadline, ownLoginCoreBudget = 2*time.Second, 0
+	forwardTimeout = time.Second
+	t.Cleanup(func() { forwardTimeout = 15 * time.Second })
+	oc.delay = 1500 * time.Millisecond
+	_, p, _ = h.ownPlan(t)
+	code, res, body := h.ownApply(t, planBody(p))
+	if code != http.StatusOK || res.Login != "new" || res.Forwarding == nil || res.Forwarding.State != forwardNotAsked ||
+		res.Forwarding.Message != "The plugin did not ask DBTrail to let its port forward with dbtrail_db: this click had no time left for it. Use the button for it in this section." {
+		t.Errorf("no time: %d %s", code, body)
+	}
+	if oc.routeCalls() != 0 {
+		t.Errorf("no time: the route was called")
+	}
+}
+
+// Every text of this path names no other database.
+func TestForwardTextsSayNoMySQL(t *testing.T) {
+	var texts []string
+	for _, w := range []string{forwardCapture, forwardUser, forwardOff} {
+		texts = append(texts, forwardWords(forwardAnswer{Forwarding: w}, "dbtrail_db").Message, forwardStateText(w, "dbtrail_db"))
+	}
+	for _, code := range []string{"", "registration_fields", "invalid_body", "body_too_large", "body_unreadable", "registration_token_route",
+		"registration_source_refused", "no_source", "source_unreadable", "unknown_server", "boot_server", "registry_read_only", "save_failed", "new"} {
+		for _, status := range []int{400, 403, 404, 409, 500} {
+			for _, js := range []bool{true, false} {
+				texts = append(texts, forwardRefusal(&statusError{status: 502, upstream: status, code: code, jsonBody: js, message: "x"}, "dbtrail_db", "http://dbtrail").Message)
+			}
+		}
+	}
+	for _, s := range texts {
+		if strings.Contains(s, "MySQL") || strings.Contains(s, "MariaDB") || s == "" {
+			t.Errorf("a text: %q", s)
+		}
+	}
+}

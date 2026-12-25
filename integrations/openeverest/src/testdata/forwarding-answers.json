@@ -1,0 +1,160 @@
+{
+  "_comment": "Forwarding with DBTrail's own login. answers: what DBTrail answers to PUT /api/servers/{id}/route (status 0 is 200; hang: no answer in time) and what the plugin's POST /api/forward then answers, state, message and warning (TestForwardAnswers, backend/forward_test.go), which the tab shows as it came (forward.test.tsx). status: a PostgreSQL server as DBTrail lists it to the monitoring token, the capture_forwarding the plugin's status answer carries for it (TestForwardStatus), and the line the tab writes for it (forward.test.tsx). <dbtrail.url> stands for the plugin's dbtrail.url. Both tests read this file, so the backend and the tab cannot drift apart.",
+  "account": "dbtrail_db",
+  "answers": {
+    "capture account": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"flavor\":\"postgres\",\"has_source\":true,\"source_host\":\"db-primary.ns.svc\",\"source_port\":\"5432\",\"source_database\":\"shop\",\"monitor_state\":\"running\",\"forwarding\":\"capture_account\"}",
+      "state": "capture_account",
+      "message": "DBTrail's port may now forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. Such a statement can do only what dbtrail_db may do on the database."
+    },
+    "capture account with a warning": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"capture_account\",\"capture_account_warning\":\"DBTrail could not confirm that the account it captures with is limited to what the copy needs; a person with full access sees why when saving this setting in the web interface\"}",
+      "state": "capture_account",
+      "message": "DBTrail's port may now forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. Such a statement can do only what dbtrail_db may do on the database.",
+      "warning": "DBTrail could not confirm that the account it captures with is limited to what the copy needs; a person with full access sees why when saving this setting in the web interface"
+    },
+    "forwarding user": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"forwarding_user\",\"forwarding_note\":\"the port forwards with this server's own forwarding user, not the capture account\"}",
+      "state": "forwarding_user",
+      "message": "DBTrail saved the answer, and its port forwards this server's statements with the forwarding user saved for it in DBTrail, not with dbtrail_db, while that user is set."
+    },
+    "off, the source address": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"off\",\"forwarding_note\":\"the source address is not one the port can forward with as the capture account\"}",
+      "state": "off",
+      "message": "DBTrail saved the answer, but its port does not forward this server's statements with dbtrail_db: the source address is not one the port can forward with as the capture account."
+    },
+    "off, the forwarding account unreadable": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"off\",\"forwarding_note\":\"the forwarding account saved on this server cannot be read\"}",
+      "state": "off",
+      "message": "DBTrail saved the answer, but its port does not forward this server's statements with dbtrail_db: the forwarding account saved on this server cannot be read."
+    },
+    "off, no note": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"forwarding\":\"off\"}",
+      "state": "off",
+      "message": "DBTrail saved the answer, but its port does not forward this server's statements with dbtrail_db: its answer does not say why."
+    },
+    "a forwarding word of a newer DBTrail": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"forwarding\":\"somewhere_new\"}",
+      "state": "unknown",
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again."
+    },
+    "200 that is not JSON": {
+      "status": 0,
+      "body": "<html>ok</html>",
+      "state": "unknown",
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again."
+    },
+    "no answer in time": {
+      "hang": true,
+      "state": "unknown",
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again."
+    },
+    "registration_fields": {
+      "status": 400,
+      "body": "{\"error\":\"the registration token sends only {\\\"capture_account\\\": true} here\",\"code\":\"registration_fields\"}",
+      "state": "refused",
+      "message": "DBTrail refused the request the plugin sent, so nothing changed: this plugin and this DBTrail do not match. Upgrade the one that is older."
+    },
+    "body_too_large": {
+      "status": 413,
+      "body": "{\"error\":\"request body too large (limit 4096 bytes)\",\"code\":\"body_too_large\"}",
+      "state": "refused",
+      "message": "DBTrail refused the request the plugin sent, so nothing changed: this plugin and this DBTrail do not match. Upgrade the one that is older."
+    },
+    "registration_source_refused": {
+      "status": 403,
+      "body": "{\"error\":\"the registration token works only with a database reached by its Kubernetes service name inside the cluster\",\"code\":\"registration_source_refused\"}",
+      "state": "refused",
+      "message": "DBTrail takes this answer from the plugin only for a server whose address is a service name of the cluster, and this server's is not, so nothing changed. A person can give the answer when editing the server in DBTrail's web interface."
+    },
+    "no_source": {
+      "status": 400,
+      "body": "{\"error\":\"this server has no source to forward to\",\"code\":\"no_source\"}",
+      "state": "refused",
+      "message": "DBTrail has no source saved for this server, so there is nothing to forward to, and nothing changed."
+    },
+    "unknown_server": {
+      "status": 404,
+      "body": "{\"error\":\"unknown server\",\"code\":\"unknown_server\"}",
+      "state": "refused",
+      "message": "DBTrail no longer has this server, so nothing changed."
+    },
+    "boot_server": {
+      "status": 409,
+      "body": "{\"error\":\"the command-line server cannot be edited; it mirrors --index-dsn\",\"code\":\"boot_server\"}",
+      "state": "refused",
+      "message": "This is the server given on DBTrail's command line, which DBTrail does not change from here, so nothing changed."
+    },
+    "registry_read_only": {
+      "status": 409,
+      "body": "{\"error\":\"the server registry is read-only\",\"code\":\"registry_read_only\"}",
+      "state": "refused",
+      "message": "DBTrail's list of servers is read-only, so the answer was not saved."
+    },
+    "save_failed": {
+      "status": 500,
+      "body": "{\"error\":\"the answer could not be saved; the reason is in the DBTrail service's log\",\"code\":\"save_failed\"}",
+      "state": "refused",
+      "message": "DBTrail could not save the answer, so nothing changed. DBTrail's log says why."
+    },
+    "registration_token_route": {
+      "status": 403,
+      "body": "{\"error\":\"forbidden: the registration token only calls its routes\",\"code\":\"registration_token_route\"}",
+      "state": "old_dbtrail",
+      "message": "This DBTrail cannot do this: it does not let the plugin allow its port to forward with DBTrail's own login, so nothing changed. Upgrade DBTrail to a release after 0.175.0."
+    },
+    "an older DBTrail, 403 with no code": {
+      "status": 403,
+      "body": "{\"error\":\"forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start and POST /api/servers/{id}/source-login\"}",
+      "state": "old_dbtrail",
+      "message": "This DBTrail cannot do this: it does not let the plugin allow its port to forward with DBTrail's own login, so nothing changed. Upgrade DBTrail to a release after 0.175.0."
+    },
+    "404": {
+      "status": 404,
+      "body": "404 page not found\n",
+      "state": "old_dbtrail",
+      "message": "This DBTrail cannot do this: it does not let the plugin allow its port to forward with DBTrail's own login, so nothing changed. Upgrade DBTrail to a release after 0.175.0."
+    },
+    "403 from something else": {
+      "status": 403,
+      "body": "<html>denied</html>",
+      "state": "refused",
+      "message": "Something between the plugin and DBTrail answered HTTP 403, without DBTrail's own words: a proxy, a service mesh, or a dbtrail.url that does not point at DBTrail's web interface (it is <dbtrail.url>)."
+    },
+    "a code of a newer DBTrail": {
+      "status": 409,
+      "body": "{\"error\":\"a reason in words\",\"code\":\"brand_new\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: a reason in words. Nothing changed."
+    },
+    "500 with an unknown code": {
+      "status": 500,
+      "body": "{\"error\":\"something broke\",\"code\":\"brand_new\"}",
+      "state": "unknown",
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail answered HTTP 500, which does not say whether it saved the answer. This section says it once the tab reads DBTrail again."
+    },
+    "500 that is not JSON": {
+      "status": 502,
+      "body": "<html>bad gateway</html>",
+      "state": "unknown",
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again."
+    }
+  },
+  "status": {
+    "not told yet": {"server": {}, "capture_forwarding": "not_asked", "line": "DBTrail's port does not forward to this database the statements the copy cannot answer. The button lets it, logged in as dbtrail_db: such a statement can do only what dbtrail_db may do on the database."},
+    "told": {"server": {"forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer."},
+    "told, the source address refused": {"server": {"forward_with_capture_account": true, "capture_account_refused": "the port forwards with the capture account only over a plain postgres:// URL"}, "capture_forwarding": "off", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the server's settings in DBTrail's web interface say why."},
+    "a forwarding user": {"server": {"has_route": true, "route_user": "reports"}, "capture_forwarding": "forwarding_user", "line": "DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with dbtrail_db."},
+    "a forwarding user that cannot be read": {"server": {"has_route": true, "route_unreadable": true}, "capture_forwarding": "off", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the server's settings in DBTrail's web interface say why."},
+    "a forwarding user that is the capture account, told": {"server": {"has_route": true, "route_user": "dbtrail_db", "route_is_capture": true, "forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer."},
+    "captured with the published account": {"server": {"source_user": "postgres", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
+    "no account in the list": {"server": {"source_user": ""}, "capture_forwarding": "", "line": ""}
+  }
+}

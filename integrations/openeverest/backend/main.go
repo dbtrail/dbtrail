@@ -80,6 +80,7 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("POST /api/turn-on", s.handleTurnOn)
 	mux.HandleFunc("GET /api/own-login", s.handleOwnLoginPlan)
 	mux.HandleFunc("POST /api/own-login", s.handleOwnLoginApply)
+	mux.HandleFunc("POST /api/forward", s.handleForward)
 	return mux
 }
 

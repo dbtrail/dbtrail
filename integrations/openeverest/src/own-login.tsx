@@ -1,7 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, Card, CardContent, Stack, Typography } from '@mui/material';
 import {
   applyOwnLogin,
+  forwardButtonLabel,
+  ForwardError,
+  forwardingLineText,
+  forwardNoTokenText,
+  forwardNotAllowedText,
+  forwardOffered,
+  ForwardResult,
+  forwardRunningText,
+  forwardSeverity,
+  forwardWarningText,
+  postForward,
+  StatusResponse,
   getOwnLoginPlan,
   InstanceRef,
   ownLoginCanRun,
@@ -223,13 +235,19 @@ export const OwnLoginResultView = ({ result }: { result: OwnLoginResult }) => {
           <CheckList checks={warnings} />
         </>
       ) : null}
+      {result.forwarding ? (
+        <>
+          <Typography variant="body2">DBTrail's port, asked right after:</Typography>
+          <ForwardResultView result={result.forwarding} />
+        </>
+      ) : null}
     </Stack>
   );
 };
 
 // account is the line about the account DBTrail connects with, from the
 // status ('' when the status does not say).
-export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: string }) => {
+export const OwnLogin = ({ login, account, forwarding }: { login: OwnLoginHandle; account: string; forwarding?: ReactNode }) => {
   const { plan, planError, reading, open, reread, running, result, failure, at } = login;
   const outcome = useRef<HTMLDivElement>(null);
   const planBox = useRef<HTMLDivElement>(null);
@@ -261,6 +279,7 @@ export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: s
         </Typography>
         <Stack spacing={1} alignItems="stretch">
           {account ? <Typography variant="body1">{account}</Typography> : null}
+          {forwarding}
           <Typography variant="body2" color="text.secondary">
             {ownLoginIntroText}
           </Typography>
@@ -336,5 +355,97 @@ export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: s
         </Stack>
       </CardContent>
     </Card>
+  );
+};
+
+interface ForwardState {
+  running: boolean;
+  // How the last press ended: the plugin's result, or why there is none.
+  result?: ForwardResult;
+  failure?: Said;
+}
+
+export interface ForwardHandle extends ForwardState {
+  ask: () => void;
+}
+
+// useForward holds the press of the forwarding button. It asks the plugin
+// only when ask is called, once per press: never on a timer or a reading of
+// the status, since every call makes DBTrail log in to the database.
+export const useForward = (pluginFetch: PluginFetch, ref: InstanceRef, onDone: () => void): ForwardHandle => {
+  const [state, setState] = useState<ForwardState>({ running: false });
+  // One press at a time, also for two clicks before the button is disabled.
+  const busy = useRef(false);
+  const { k8sCluster, namespace, instance } = ref;
+  const ask = () => {
+    if (busy.current) return;
+    busy.current = true;
+    setState((s) => ({ ...s, running: true }));
+    void (async () => {
+      try {
+        const result = await postForward(pluginFetch, { k8sCluster, namespace, instance });
+        setState({ running: false, result });
+      } catch (e) {
+        const err = e instanceof ForwardError ? e : new ForwardError(String(e), undefined, true);
+        setState({ running: false, failure: { text: err.message, severity: err.lost ? 'warning' : 'error' } });
+      } finally {
+        busy.current = false;
+        onDone();
+      }
+    })();
+  };
+  return { ...state, ask };
+};
+
+// ForwardResultView is how asking DBTrail ended, in the plugin's words.
+export const ForwardResultView = ({ result }: { result: ForwardResult }) => (
+  <Alert severity={forwardSeverity(result)} sx={pre} data-testid="forward-result">
+    <Said text={result.message} bare />
+    {result.warning ? (
+      <Typography variant="body2" sx={{ mt: 0.5 }}>
+        {forwardWarningText(result.warning)}
+      </Typography>
+    ) : null}
+  </Alert>
+);
+
+// Forwarding is the part of the section about DBTrail's port, shown while
+// DBTrail captures a PostgreSQL database with its own login. The button
+// shows only when DBTrail was not told yet, and the user may ask.
+export const Forwarding = ({ status, stale, forward }: { status: StatusResponse | undefined; stale: boolean; forward: ForwardHandle }) => {
+  const offered = !stale && forwardOffered(status);
+  if (!offered && !forward.result && !forward.failure && !forward.running) return null;
+  const account = (status?.dbtrail.source_user ?? '').trim();
+  const state = offered ? status?.dbtrail.capture_forwarding : undefined;
+  const why = !status?.turn_on?.configured ? forwardNoTokenText : status.turn_on.not_allowed ? forwardNotAllowedText : '';
+  return (
+    <Stack spacing={1} alignItems="stretch" role="group" aria-label="Forwarding through DBTrail's port">
+      {state ? (
+        <Typography variant="body2" data-testid="forward-line">
+          {forwardingLineText(state, account)}
+        </Typography>
+      ) : null}
+      {state === 'not_asked' && why ? (
+        <Typography variant="body2" color="text.secondary">
+          {why}
+        </Typography>
+      ) : null}
+      {state === 'not_asked' && !why ? (
+        <Box>
+          <Button variant="outlined" size="small" disabled={forward.running} onClick={forward.ask}>
+            {forwardButtonLabel(account)}
+          </Button>
+        </Box>
+      ) : null}
+      <Typography variant="body2" role="status" aria-live="polite">
+        {forward.running ? forwardRunningText : ''}
+      </Typography>
+      {forward.result ? <ForwardResultView result={forward.result} /> : null}
+      {forward.failure ? (
+        <Alert severity={forward.failure.severity} sx={pre}>
+          <Said text={forward.failure.text} bare />
+        </Alert>
+      ) : null}
+    </Stack>
   );
 };

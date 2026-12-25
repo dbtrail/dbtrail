@@ -39,7 +39,7 @@ import {
   unsupportedText,
 } from './api';
 import { HistoryView } from './history-view';
-import { OwnLogin, useOwnLogin } from './own-login';
+import { Forwarding, OwnLogin, useForward, useOwnLogin } from './own-login';
 import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
@@ -341,6 +341,10 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
     () => void query.refetch()
   );
 
+  // Held here too: its result stays through the History view. It asks only
+  // when pressed.
+  const forward = useForward(pluginFetch, { k8sCluster, namespace, instance: instanceName }, () => void query.refetch());
+
   if (query.isPending) {
     return (
       <Box sx={{ p: 2 }}>
@@ -381,7 +385,11 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
             status={status}
             action={<TurnOn status={status} click={click} reading={query.isFetching} />}
           />
-          <OwnLogin login={ownLogin} account={ownLoginAccountText(query.data, query.isError)} />
+          <OwnLogin
+            login={ownLogin}
+            account={ownLoginAccountText(query.data, query.isError)}
+            forwarding={<Forwarding status={query.data} stale={query.isError} forward={forward} />}
+          />
         </Stack>
       ) : (
         <HistoryView

@@ -1,0 +1,317 @@
+package main
+
+// Forwarding with DBTrail's own login. DBTrail's PostgreSQL port answers
+// reports from the copy, and may send the statements the copy cannot answer
+// to the database, logged in as the account DBTrail captures with, once
+// DBTrail is told it may: PUT /api/servers/{id}/route with the registration
+// token and the body {"capture_account": true}, nothing else
+// (registrationCaptureAnswer in internal/console/route_user_api.go).
+//
+// The plugin tells DBTrail so on PostgreSQL only, and only while DBTrail
+// captures with the login the own-login button creates (ownLoginInUse),
+// never with the account OpenEverest publishes, which can do everything.
+//
+// It asks once per press: right after the own-login button gave DBTrail
+// that login (applyOwnLogin), and when the user presses the button for it in
+// the tab (POST /api/forward). Never from the status, which the tab reads
+// every 30 seconds: each call makes DBTrail log in to the database to check
+// the account (#3831). The status reads what DBTrail saved from its list of
+// servers, which logs in to nothing.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// The states of forwarding with the capture account. The first three are
+// DBTrail's own words (registrationForwarding in internal/console); the
+// others are the plugin's.
+const (
+	forwardCapture  = "capture_account"
+	forwardUser     = "forwarding_user"
+	forwardOff      = "off"
+	forwardNotAsked = "not_asked"
+	forwardRefused  = "refused"
+	forwardOld      = "old_dbtrail"
+	forwardUnknown  = "unknown"
+)
+
+// forwardTimeout bounds one call of the route, and forwardDeadline one press
+// of the button, which reads DBTrail's list first. Vars for tests.
+var (
+	forwardTimeout  = 15 * time.Second
+	forwardDeadline = 20 * time.Second
+)
+
+// forwardDoing is what the button's refusals say the user does.
+const forwardDoing = "let DBTrail's port forward with DBTrail's own login"
+
+// forwardResult is what the tab shows about forwarding after a press: the
+// state and the plugin's sentence about it. Warning is DBTrail's fixed
+// sentence about the capture account, "" for none.
+type forwardResult struct {
+	State   string `json:"state"`
+	Message string `json:"message"`
+	Warning string `json:"warning,omitempty"`
+}
+
+// forwardAnswer is DBTrail's 200 to the route (registrationCaptureAnswerDTO).
+type forwardAnswer struct {
+	Forwarding            string `json:"forwarding"`
+	ForwardingNote        string `json:"forwarding_note"`
+	CaptureAccountWarning string `json:"capture_account_warning"`
+}
+
+// forwardCapture tells DBTrail its ports may forward server id's statements
+// as the account it captures with.
+func (c *registrationClient) forwardCapture(ctx context.Context, id string) (forwardAnswer, error) {
+	var out forwardAnswer
+	if id == "" {
+		return out, badGateway("DBTrail listed this database's server without an id, so the plugin cannot ask it")
+	}
+	path := "/api/servers/" + url.PathEscape(id) + "/route"
+	body := struct {
+		CaptureAccount bool `json:"capture_account"`
+	}{true}
+	if err := c.send(ctx, http.MethodPut, path, body, "", http.StatusOK, &out); err != nil {
+		return out, err
+	}
+	if !slices.Contains([]string{forwardCapture, forwardUser, forwardOff}, out.Forwarding) {
+		return out, c.unreadable("PUT " + path)
+	}
+	return out, nil
+}
+
+// ownLoginInUse says whether DBTrail captures srv with the login the
+// own-login button creates for the instance: the account it connects with is
+// the one named after the instance (ownAccountName), as the button's plan
+// "already" decides, and is not the account OpenEverest publishes.
+func ownLoginInUse(srv dbtrailServer, own, published string) bool {
+	user := strings.TrimSpace(srv.SourceUser)
+	return user != "" && user == own && user != strings.TrimSpace(published)
+}
+
+// captureForwarding is what DBTrail's port does with srv's statements, from
+// DBTrail's list (the same rules as pgForwardTargetOf in internal/console),
+// while DBTrail captures with its own login; "" when it does not.
+func captureForwarding(srv dbtrailServer, own, published string) string {
+	if !ownLoginInUse(srv, own, published) {
+		return ""
+	}
+	switch {
+	case srv.RouteUnreadable:
+		return forwardOff
+	case srv.HasRoute && !srv.RouteIsCapture:
+		return forwardUser
+	case srv.ForwardWithCaptureAccount && srv.CaptureAccountRefused != "":
+		return forwardOff
+	case srv.ForwardWithCaptureAccount:
+		return forwardCapture
+	}
+	return forwardNotAsked
+}
+
+// askForwarding calls the route once and says how it ended. It never asks
+// again: the route makes DBTrail log in to the database.
+func (s *server) askForwarding(ctx context.Context, id, account string) forwardResult {
+	ans, err := s.registration.forwardCapture(ctx, id)
+	if err != nil {
+		log.Printf("dbtrail PUT /api/servers/%s/route: %v", id, err)
+		return forwardRefusal(err, account, s.registration.base)
+	}
+	return forwardWords(ans, account)
+}
+
+// forwardWords says what DBTrail's 200 means, from its forwarding word.
+func forwardWords(ans forwardAnswer, account string) forwardResult {
+	r := forwardResult{State: ans.Forwarding}
+	switch ans.Forwarding {
+	case forwardCapture:
+		r.Message = fmt.Sprintf("DBTrail's port may now forward to this database, logged in as %s, the statements the copy cannot answer. "+
+			"Such a statement can do only what %s may do on the database.", account, account)
+		if w := strings.TrimSpace(ans.CaptureAccountWarning); w != "" {
+			r.Warning = cutText(w, turnOnMaxMessage)
+		}
+	case forwardUser:
+		r.Message = fmt.Sprintf("DBTrail saved the answer, and its port forwards this server's statements with the forwarding user saved for it in DBTrail, not with %s, while that user is set.", account)
+	default:
+		note := strings.TrimSuffix(strings.TrimSpace(cutText(ans.ForwardingNote, turnOnMaxMessage)), ".")
+		if note == "" {
+			note = "its answer does not say why"
+		}
+		r.Message = fmt.Sprintf("DBTrail saved the answer, but its port does not forward this server's statements with %s: %s.", account, note)
+	}
+	return r
+}
+
+// The texts of an answer that is not a 200.
+const (
+	forwardMismatchText = "DBTrail refused the request the plugin sent, so nothing changed: this plugin and this DBTrail do not match. Upgrade the one that is older."
+	forwardOldText      = "This DBTrail cannot do this: it does not let the plugin allow its port to forward with DBTrail's own login, so nothing changed. Upgrade DBTrail to a release after 0.175.0."
+)
+
+// forwardRefusal words an answer of DBTrail's that is not a 200, by its code
+// and status, never by its sentence.
+func forwardRefusal(err error, account, base string) forwardResult {
+	refused := func(text string) forwardResult { return forwardResult{State: forwardRefused, Message: text} }
+	if errors.Is(err, errMaybeDone) {
+		return forwardResult{State: forwardUnknown, Message: fmt.Sprintf("The plugin asked DBTrail to let its port forward with %s, and DBTrail's answer did not arrive or cannot be read, "+
+			"so whether it does is not known. This section says it once the tab reads DBTrail again.", account)}
+	}
+	var se *statusError
+	if !errors.As(err, &se) {
+		return refused("The plugin could not ask DBTrail: " + strings.TrimSuffix(err.Error(), ".") + ".")
+	}
+	if se.upstream == 0 {
+		// The plugin's own words about the call: nothing reached DBTrail, or
+		// DBTrail refused the token itself.
+		return refused("The plugin could not ask DBTrail: " + strings.TrimSuffix(se.message, ".") + ".")
+	}
+	switch se.code {
+	case "registration_fields", "invalid_body", "body_too_large", "body_unreadable":
+		return refused(forwardMismatchText)
+	case "registration_token_route":
+		return forwardResult{State: forwardOld, Message: forwardOldText}
+	case "registration_source_refused":
+		return refused("DBTrail takes this answer from the plugin only for a server whose address is a service name of the cluster, and this server's is not, so nothing changed. " +
+			"A person can give the answer when editing the server in DBTrail's web interface.")
+	case "no_source":
+		return refused("DBTrail has no source saved for this server, so there is nothing to forward to, and nothing changed.")
+	case "source_unreadable":
+		return refused("DBTrail cannot read the source saved for this server, so nothing changed. Check the server in DBTrail's web interface.")
+	case "unknown_server":
+		return refused("DBTrail no longer has this server, so nothing changed.")
+	case "boot_server":
+		return refused("This is the server given on DBTrail's command line, which DBTrail does not change from here, so nothing changed.")
+	case "registry_read_only":
+		return refused("DBTrail's list of servers is read-only, so the answer was not saved.")
+	case "save_failed":
+		return refused("DBTrail could not save the answer, so nothing changed. DBTrail's log says why.")
+	case "":
+		switch {
+		case se.upstream == http.StatusForbidden && se.jsonBody, se.upstream == http.StatusNotFound:
+			// A DBTrail without the route: its token refuses every route
+			// outside its list with a 403 of its own, with no code.
+			return forwardResult{State: forwardOld, Message: forwardOldText}
+		case se.upstream == http.StatusForbidden:
+			return refused(fmt.Sprintf("Something between the plugin and DBTrail answered HTTP 403, without DBTrail's own words: a proxy, a service mesh, "+
+				"or a dbtrail.url that does not point at DBTrail's web interface (it is %s).", base))
+		}
+	}
+	if se.upstream >= 500 {
+		// Not one of the route's refusals: DBTrail may have saved the answer.
+		return forwardResult{State: forwardUnknown, Message: fmt.Sprintf("The plugin asked DBTrail to let its port forward with %s, and DBTrail answered HTTP %d, "+
+			"which does not say whether it saved the answer. This section says it once the tab reads DBTrail again.", account, se.upstream)}
+	}
+	return refused(strings.TrimSuffix(se.message, ".") + ". Nothing changed.")
+}
+
+// forwardAfterLogin is askForwarding at the end of a click of the own-login
+// button, when there is time left in it for one call; else it does not ask.
+func (s *server) forwardAfterLogin(ctx context.Context, id, account string) forwardResult {
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) < forwardTimeout+2*time.Second {
+		return forwardResult{State: forwardNotAsked, Message: "The plugin did not ask DBTrail to let its port forward with " + account +
+			": this click had no time left for it. Use the button for it in this section."}
+	}
+	c, cancel := context.WithTimeout(ctx, forwardTimeout)
+	defer cancel()
+	return s.askForwarding(c, id, account)
+}
+
+// POST /api/forward?k8sCluster=&namespace=&instance=
+//
+// Tells DBTrail its port may forward the instance's statements with
+// DBTrail's own login, when DBTrail captures with it and has not been told.
+func (s *server) handleForward(w http.ResponseWriter, r *http.Request) {
+	// Not the request's context: a closed tab must not cut the call off.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), forwardDeadline)
+	defer cancel()
+	token, err := userToken(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	ref, err := parseInstanceRef(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	user := "a user OpenEverest did not confirm"
+	res, err := s.forward(ctx, token, ref, &user)
+	where := fmt.Sprintf("forward: %s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, user)
+	if err != nil {
+		log.Printf("%s: %v", where, err)
+		writeError(w, err)
+		return
+	}
+	log.Printf("%s: %s", where, res.State)
+	writeJSON(w, http.StatusOK, res)
+}
+
+// forward is handleForward's work. It calls the route only when DBTrail's
+// list says DBTrail captures with its own login and was not told yet.
+func (s *server) forward(ctx context.Context, token string, ref instanceRef, user *string) (forwardResult, error) {
+	var none forwardResult
+	fail := func(status int, format string, a ...any) (forwardResult, error) {
+		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
+	}
+	t, err := s.clickTarget(ctx, token, ref, user, forwardDoing)
+	if err != nil {
+		return none, err
+	}
+	if t.family != familyPostgres {
+		return fail(http.StatusUnprocessableEntity, "the plugin lets DBTrail's port forward with DBTrail's own login on PostgreSQL databases only")
+	}
+	if strings.TrimSpace(t.conn.Host) == "" {
+		return fail(http.StatusUnprocessableEntity, "OpenEverest publishes no address for this database")
+	}
+	if refusal, held := s.turnOns.take(ref, clickForward); refusal != "" {
+		return none, &statusError{status: http.StatusConflict, message: refusal, unknown: held}
+	}
+	defer s.turnOns.end(ref)
+	servers, err := s.dbtrail.servers(ctx)
+	if err != nil {
+		return fail(http.StatusBadGateway, "%s", err.Error())
+	}
+	saved, err := s.findSavedIn(servers, ref, t.provider, t.family, t.in, t.conn)
+	if err != nil {
+		return none, err
+	}
+	if saved == nil {
+		return fail(http.StatusConflict, "DBTrail does not record this database yet: press Turn on DBTrail first")
+	}
+	account := ownAccountName(ref.name, familyPostgres)
+	state := captureForwarding(*saved, account, t.conn.Username)
+	switch state {
+	case "":
+		current := strings.TrimSpace(saved.SourceUser)
+		if current == "" {
+			return fail(http.StatusConflict, "DBTrail's list does not say which account it connects to this database with, so the plugin does not let its port forward with it. Upgrade DBTrail")
+		}
+		return fail(http.StatusConflict, "DBTrail connects to this database as %s, not with its own login %s, so the plugin does not let its port forward with that account. "+
+			"Create DBTrail's own login first, in this section", current, account)
+	case forwardNotAsked:
+		return s.askForwarding(ctx, saved.ID, account), nil
+	}
+	// Told already: asking again would only make DBTrail log in once more.
+	return forwardResult{State: state, Message: forwardStateText(state, account)}, nil
+}
+
+// forwardStateText is forwardWords for a state read from DBTrail's list,
+// with nothing asked.
+func forwardStateText(state, account string) string {
+	switch state {
+	case forwardCapture:
+		return fmt.Sprintf("DBTrail was told already that its port may forward to this database, logged in as %s, the statements the copy cannot answer. Nothing was asked again.", account)
+	case forwardUser:
+		return fmt.Sprintf("DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with %s, while that user is set. Nothing was asked.", account)
+	}
+	return fmt.Sprintf("DBTrail's port does not forward this server's statements with %s: the server's settings in DBTrail's web interface say why. Nothing was asked.", account)
+}

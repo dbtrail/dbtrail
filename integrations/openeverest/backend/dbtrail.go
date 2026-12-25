@@ -48,6 +48,15 @@ type dbtrailServer struct {
 	// RouteIsCapture says that account is the capture account itself.
 	RouteUser      string `json:"route_user,omitempty"`
 	RouteIsCapture bool   `json:"route_is_capture,omitempty"`
+	// What DBTrail's port does with the server's statements (forward.go):
+	// HasRoute, a separate forwarding account is saved, RouteUnreadable, it
+	// cannot be read; ForwardWithCaptureAccount, DBTrail was told it may
+	// forward as the capture account, and the answer holds for the login
+	// saved now; CaptureAccountRefused, why it still cannot.
+	HasRoute                  bool   `json:"has_route,omitempty"`
+	RouteUnreadable           bool   `json:"route_unreadable,omitempty"`
+	ForwardWithCaptureAccount bool   `json:"forward_with_capture_account,omitempty"`
+	CaptureAccountRefused     string `json:"capture_account_refused,omitempty"`
 	// SourcePublication is the publication a PostgreSQL server reads.
 	SourcePublication string `json:"source_publication,omitempty"`
 }

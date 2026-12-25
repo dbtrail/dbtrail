@@ -548,6 +548,10 @@ type ownLoginResult struct {
 	// server's queries as the capture account (it was a yes about the old
 	// one).
 	ForwardingOff bool `json:"forwarding_off,omitempty"`
+	// Forwarding is, on PostgreSQL once DBTrail uses the new role, how
+	// asking DBTrail to let its port forward with it ended (forward.go).
+	// Its own outcome: a failure there leaves the login's as it is.
+	Forwarding *forwardResult `json:"forwarding,omitempty"`
 }
 
 // GET /api/own-login?k8sCluster=&namespace=&instance=
@@ -612,8 +616,12 @@ func (s *server) handleOwnLoginApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	log.Printf("%s: account %q for server %q, created %t, DBTrail's login %s, capturing %t, error code %q",
-		where, res.Account, res.Server, res.Created, res.Login, res.Capturing, res.ErrorCode)
+	forwarding := "not asked"
+	if res.Forwarding != nil {
+		forwarding = res.Forwarding.State
+	}
+	log.Printf("%s: account %q for server %q, created %t, DBTrail's login %s, capturing %t, error code %q, forwarding %s",
+		where, res.Account, res.Server, res.Created, res.Login, res.Capturing, res.ErrorCode, forwarding)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -903,8 +911,20 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 		return plan, none, err
 	}
 	clean := func(v string) string { return cutText(hide(v), turnOnMaxCheck) }
+	var forwarding *forwardResult
+	if plan.family == familyPostgres && ans.Login == sourceLoginNew {
+		// DBTrail captures with the role now: its port may forward with it.
+		// Asked once, as part of this click, and reported apart from it.
+		f := s.forwardAfterLogin(ctx, saved.ID, plan.Account)
+		forwarding = &f
+		if slices.Contains([]string{forwardCapture, forwardUser, forwardOff}, f.State) {
+			// DBTrail's answer about forwarding replaces the one it gave
+			// with the change of login, that it stopped forwarding.
+			ans.ForwardingOff = false
+		}
+	}
 	res := ownLoginResult{Account: plan.Account, Server: saved.Name, Created: created, Login: ans.Login,
-		Capturing: ans.Capturing, State: ans.Monitor.State, ErrorCode: ans.ErrorCode, ForwardingOff: ans.ForwardingOff}
+		Capturing: ans.Capturing, State: ans.Monitor.State, ErrorCode: ans.ErrorCode, ForwardingOff: ans.ForwardingOff, Forwarding: forwarding}
 	res.Checks, res.Warnings = ans.Doctor.split(clean)
 	res.Message = ownLoginMessage(plan, ans, word, stays, clean)
 	return plan, res, nil
