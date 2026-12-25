@@ -220,6 +220,8 @@ type DumpMetadata struct {
 	SnapshotTimestamp time.Time
 	// CreateTableAsOf is MetaKeyCreateTableAsOf; zero when absent.
 	CreateTableAsOf time.Time
+	// DefinitionFrom is MetaKeyDefinitionFrom, "file:pos"; "" when absent.
+	DefinitionFrom string
 	// MydumperFormat is MetaKeyMydumperFormat, written only by the mydumper
 	// dump path. Carried here as the one positive signal that dates a
 	// pre-#1545 MySQL dump.
@@ -733,6 +735,8 @@ func applyS3FooterKV(m *DumpMetadata, path, key, val string) (corrupt bool) {
 		// TABLE by the directory instead, newer than it was, which could skip
 		// the column-type comparison it exists for.
 		m.CreateTableAsOf = parseFooterTime(path, MetaKeyCreateTableAsOf, val)
+	case MetaKeyDefinitionFrom:
+		m.DefinitionFrom = val
 	case MetaKeyLastDumpAt:
 		m.LastDumpAt = parseFooterTime(path, MetaKeyLastDumpAt, val)
 	case MetaKeyFoldGeneration:

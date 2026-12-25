@@ -317,19 +317,32 @@ type windowAdd struct {
 	snapshots []sql.NullInt64
 }
 
-// placeWindowAdds returns the recorded ALTER TABLEs that add columns inside
-// the window, in binlog order, or why the window cannot be read that way.
-// Every row the window may hold (DDLWindow.place) must be such a statement,
+// placedAlter is one recorded ALTER TABLE proven inside the window by its
+// binlog position.
+type placedAlter struct {
+	at            string
+	pos           query.BinlogPos
+	query, schema string
+	// snapshots: see windowAdd.
+	snapshots []sql.NullInt64
+}
+
+// placeWindowAlters returns the recorded ALTER TABLEs inside the window, in
+// binlog order, or why the window cannot be read that way. Every row the
+// window may hold (DDLWindow.place) must be an ALTER TABLE that reads says is
+// of the one kind the caller applies (it returns the table the text names),
 // proven inside by position; rows outside it are left alone. A row recorded
 // twice (same position, same text: a capture that replayed it) counts once.
-func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]windowAdd, string) {
+// does is the kind, for the refusal: "add columns".
+func placeWindowAlters(rows []windowDDL, w DDLWindow, schema, table string,
+	reads func(queryStr, defaultSchema string) (event.DDLTable, bool), does string) ([]placedAlter, string) {
 	type key struct {
 		file  string
 		pos   uint64
 		query string
 	}
 	seenRow := map[key]int{}
-	var adds []windowAdd
+	var out []placedAlter
 	for _, d := range rows {
 		if w.place(d.destructiveDDL) == ddlOutside {
 			continue
@@ -337,7 +350,7 @@ func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]win
 		k := key{d.File, d.Pos, d.Query}
 		if i, ok := seenRow[k]; ok {
 			if i >= 0 {
-				adds[i].snapshots = append(adds[i].snapshots, d.SnapshotID)
+				out[i].snapshots = append(out[i].snapshots, d.SnapshotID)
 			}
 			continue
 		}
@@ -352,9 +365,9 @@ func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]win
 		if len(d.Query) >= maybeCutDDLBytes {
 			return nil, fmt.Sprintf("the text of the ALTER TABLE recorded at %s may be cut short", d.at())
 		}
-		tbl, defs, ok := ddltext.AddedColumnDefs(d.Query, d.Schema)
+		tbl, ok := reads(d.Query, d.Schema)
 		if !ok {
-			return nil, fmt.Sprintf("the ALTER TABLE recorded at %s does more than add columns, or cannot be read", d.at())
+			return nil, fmt.Sprintf("the ALTER TABLE recorded at %s does more than %s, or cannot be read", d.at(), does)
 		}
 		if tbl.Schema != schema || tbl.Table != table {
 			return nil, fmt.Sprintf("the ALTER TABLE recorded at %s names %q.%q in its text", d.at(), tbl.Schema, tbl.Table)
@@ -371,12 +384,31 @@ func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]win
 			return nil, fmt.Sprintf("capture has not passed the ALTER TABLE recorded at %s: this update stops at %s:%d",
 				d.at(), w.Cut.File, w.Cut.Pos)
 		}
-		seenRow[k] = len(adds)
-		adds = append(adds, windowAdd{at: d.at(), pos: pos, defs: defs, snapshots: []sql.NullInt64{d.SnapshotID}})
+		seenRow[k] = len(out)
+		out = append(out, placedAlter{at: d.at(), pos: pos, query: d.Query, schema: d.Schema, snapshots: []sql.NullInt64{d.SnapshotID}})
 	}
-	sort.SliceStable(adds, func(i, j int) bool {
-		return adds[i].pos.AtOrBefore(adds[j].pos) && adds[i].pos != adds[j].pos
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].pos.AtOrBefore(out[j].pos) && out[i].pos != out[j].pos
 	})
+	return out, ""
+}
+
+// placeWindowAdds returns the recorded ALTER TABLEs that add columns inside
+// the window, in binlog order, or why the window cannot be read that way
+// (placeWindowAlters).
+func placeWindowAdds(rows []windowDDL, w DDLWindow, schema, table string) ([]windowAdd, string) {
+	placed, why := placeWindowAlters(rows, w, schema, table, func(q, defaultSchema string) (event.DDLTable, bool) {
+		tbl, _, ok := ddltext.AddedColumnDefs(q, defaultSchema)
+		return tbl, ok
+	}, "add columns")
+	if why != "" {
+		return nil, why
+	}
+	var adds []windowAdd
+	for _, p := range placed {
+		_, defs, _ := ddltext.AddedColumnDefs(p.query, p.schema)
+		adds = append(adds, windowAdd{at: p.at, pos: p.pos, defs: defs, snapshots: p.snapshots})
+	}
 	seenCol := map[string]bool{}
 	for _, a := range adds {
 		for _, def := range a.defs {

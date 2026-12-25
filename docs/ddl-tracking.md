@@ -119,7 +119,7 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 - a `DEFAULT` that is an expression or a function (`CURRENT_TIMESTAMP`, `(id + 1)`, `UUID()`), or a `DEFAULT` on a type not in the table above (a date, a decimal, an `ENUM`), or an empty string `DEFAULT`;
 - a generated column, `AUTO_INCREMENT`, `SERIAL`, a column that is part of the primary key, `TIMESTAMP`, `ZEROFILL`, `INVISIBLE`, or a column with its own `CHARACTER SET` or `COLLATE`;
-- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP`, `MODIFY`, `CHANGE`, `RENAME` and `ADD INDEX`, or the same column added twice;
+- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP` (a window that only drops columns is [handled on its own](#updating-a-copy-past-a-dropped-column)), `MODIFY`, `CHANGE`, `RENAME` and `ADD INDEX`, or the same column added twice;
 - a statement that cannot be read (the same rules as in [the section above](#restoring-to-before-a-column-was-added)), or with no binlog position, or a backup with none;
 - a statement capture has not passed yet: the update reaches it only once a row change, on any table, was captured after it. On a source with no writes after the `ALTER TABLE`, the table refuses until one comes;
 - a type, nullability or column order in the statement that differs from the newest schema snapshot;
@@ -153,6 +153,52 @@ Everything else refuses as before, and the refusal adds why:
 - capture lost changes inside the window, or the source did not answer what the older rows hold.
 
 **The update comes right away.** A scheduled PostgreSQL server does not wait for its next slot: once a minute the schedule looks for a table shape capture recorded since its last look, and when capture has indexed past it, it starts an update then. Only an update, never a full read, and only when no other snapshot job is running for the server. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot, too. Until that update is published the PostgreSQL port sends statements on the table to the source (`copy_shape_differs`); with it, that lasts about as long as the update takes. The first change of each table after capture restarts also records a shape, which starts one such update more.
+
+---
+
+## Updating a Copy Past a Dropped Column
+
+On a MySQL source, an update of the copy whose window holds an `ALTER TABLE ... DROP COLUMN` no longer refuses the table either ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)). The table is written again from the previous copy without the column, and the source is not read. There is no value to work out: the rows keep what they had in every other column, a row changed before the statement loses the dropped column's value with the rest, and a row changed after it never had one.
+
+The published `CREATE TABLE` has no line for the column. When an index named it, MySQL changed the index too (the column leaves every index that had it, and an index left with no column is dropped), so the copy then stores the definition capture recorded after the statement ([see below](#the-copys-definition-after-a-schema-change)); without one, the table refuses as before. With table deltas on, the run writes a new base file and the next update starts a new chain from it.
+
+The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
+
+- a dropped column of the primary key or of a unique key (in a table with no primary key, a unique key is what tells its rows apart);
+- any other DDL on the table inside the window, a statement that drops a column and does something else, or a window that also adds a column;
+- `DROP COLUMN IF EXISTS`, and a statement that cannot be read, by the same rules as for an added column;
+- a statement with no row change indexed after it, on any table: an update ends at the newest indexed row change, so on a source with no writes between the `ALTER TABLE` and the update the statement is past the update's end, and the table is read again from the source as before;
+- a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;
+- a MariaDB source, and a system-versioned table.
+
+This update comes at the server's next scheduled slot, not right away as for an added column. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
+
+---
+
+## The Copy's Definition After a Schema Change
+
+A copy's table carries the `CREATE TABLE` of the source, which a restore, a drill and an export write out. An update of the copy kept the one of the last full read unless a column changed, so after an `ALTER TABLE` that changes no column (an index, a default, a foreign key) a table restored from the copy came back with the definition it had at that read ([#3757](https://github.com/dbtrail/dbtrail/issues/3757)).
+
+On MySQL and MariaDB, capture now reads `SHOW CREATE TABLE` after each `ALTER TABLE` it records, and after a `RENAME TABLE` for each table it gives a recorded name to (the swap gh-ost and pt-online-schema-change end with), and stores it with the statement in `schema_changes`, with the binlog position right after the read. The next update of the copy stores the definition recorded with an `ALTER TABLE` and writes the table again from the previous copy, rows unchanged; with table deltas on, that run writes a new base file and the next update starts a new chain from it. A run that stores one says `the table's definition changed since the backup file was written` in its log. Writing the table again needs room for a second copy of it, and a download when the copy is in object storage; an update that cannot do it fails for that table, names the definition in the error, and tries again at the next update.
+
+A `RENAME TABLE` is different: an update whose window holds one is still refused for that table, because its rows changed with no row events, and the read of the table from the source that follows brings its definition with its rows. That covers a table rebuilt by gh-ost or pt-online-schema-change.
+
+The definition is read when capture reaches the statement, which can be well after it ran when capture is behind, so it can hold later changes too. An update uses it only when it cannot be wrong about the rows:
+
+- it is the one recorded with the table's newest schema change before the update's cut;
+- no other schema change of the table is recorded after that statement and before the read: the next update uses the one read after it;
+- capture has saved its position past the read, so every schema change up to there is on record;
+- its column lines say what the update publishes: the same columns in the same order, each with the same type, `NULL`-ness, and character set and collation where the line names one. The table's default character set at the end of the statement is not compared.
+
+Otherwise the table keeps the definition it has, and the log says why (`the definition capture recorded after a schema change is not used`; once at info level, by the update whose window holds the statement, and at debug level after that when the reason will not go away by itself). A definition left out because capture had not passed its read yet is stored by a later update: each table's file records which schema change its definition is current to (`bintrail.definition_from` in its footer), apart from how far its rows are. What still does not reach the copy before its next full read:
+
+- a change that makes a column's line name another character set or collation: the columns then differ from the ones the update publishes;
+- a change of the table's partitions alone (`ADD PARTITION`, `DROP PARTITION`, `REORGANIZE`): it is not worth writing the whole table again after each one, so the stored partition list is the one of the last definition stored for the table, or of its last full read;
+- a statement that started more than an hour before the table's last full read and finished after it (a long `ALTER TABLE`), or one applied in that hour on a source that is a replica running hours behind: by its time it reads as older than the full read;
+- a standalone `CREATE INDEX` or `DROP INDEX`, which capture does not record as a change of the table. When a later recorded change brings a definition, it holds them;
+- a definition read with capture behind can hold an index that was created or dropped after the update's cut: such a change touches no row, and the next update stores the definition read after it;
+- a full-table `reconstruct` to a point in time, which writes the definition the snapshot it starts from has;
+- a MariaDB system-versioned table, which keeps the definition it has.
 
 ---
 

@@ -35,7 +35,7 @@ import {
   turnOn,
   unsupportedText,
 } from './api';
-import { CopyBox, HistoryView } from './history-view';
+import { HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
 import { TurnOn } from './turn-on';
 
@@ -248,9 +248,6 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
           <Typography variant="body2" sx={{ mt: 1 }}>
             {recordedDatabasesText(status.family, d.server)}
           </Typography>
-        ) : null}
-        {status.family !== 'postgres' && d.server.schemas_command ? (
-          <CopyBox text={d.server.schemas_command} label="Command that adds a database to the list DBTrail records" />
         ) : null}
         {d.error ? (
           <Alert severity="warning" sx={{ mt: 1 }}>

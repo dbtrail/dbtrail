@@ -282,6 +282,11 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 				}
 			}
 		}
+		if in.Dropped != nil {
+			// And with the columns it leaves out (#3749): the statement
+			// the file was written under.
+			fileCols = in.Dropped.FileColumns
+		}
 		if err := checkSchemaMatchesBaseline(fileCols, colNames, in.Schema, in.Table); err != nil {
 			return err
 		}
@@ -420,6 +425,9 @@ func snapshotFileMetadata(in mergeInput) map[string]string {
 	}
 	if line := captureGapLines(in); line != "" {
 		md[baseline.MetaKeyCaptureGap] = line
+	}
+	if from := definitionFromFor(in); from != "" {
+		md[baseline.MetaKeyDefinitionFrom] = from
 	}
 	// #1380: a fold reads no source, so how these rows were locked is what
 	// the file it folded from says, word for word. No record stays no record:

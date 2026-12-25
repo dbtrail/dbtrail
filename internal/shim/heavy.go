@@ -41,6 +41,9 @@ type heavyState struct {
 	// (readrouter.CopyOptions.MySQLSpatial, #3711). It is never on: its answer
 	// is to be MySQL's to the byte.
 	spatial bool
+	// distance4326: with spatial, its ST_Distance takes points in SRID 4326 too
+	// (readrouter.CopyOptions.MySQLDistance4326, #3713).
+	distance4326 bool
 }
 
 // why is what the answer may differ for: the veto, or the copy's refusal.

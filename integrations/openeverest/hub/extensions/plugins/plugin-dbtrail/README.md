@@ -11,7 +11,7 @@ give the plugin the DBTrail token each one needs:
 | In the tab | What it does | Token |
 | --- | --- | --- |
 | **History** | Lists the database's recent changes, with the row before and after, and writes the SQL that undoes the ones you select. It never runs that SQL. | history |
-| **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. | registration |
+| **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. You choose which of the instance's databases it records (one on PostgreSQL). | registration |
 | **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. | registration |
 
 Creating DBTrail's own login is the one thing that changes something in the
@@ -77,7 +77,7 @@ tables.
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.174.0 \
+  --version 0.175.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
@@ -91,7 +91,7 @@ For DBTrail installed with its `dbtrail` chart. The tab checks `log_bin`,
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.174.0 \
+  --version 0.175.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
@@ -103,12 +103,13 @@ The plugin connects to the database over TLS, and by default
 OpenEverest publishes for the instance. On OpenEverest 2.0.0-alpha.1 with
 `provider-percona-xtradb-cluster` 0.5.1, that CA does not verify the XtraDB
 Cluster server's certificate, so the plugin does not connect and the tab says
-it cannot confirm the database's identity. If the databases include Percona
-XtraDB Cluster instances, run this after the install:
+it cannot confirm the database's identity and does not offer Turn on DBTrail.
+If the databases include Percona XtraDB Cluster instances, run this after the
+install:
 
 ```bash
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.174.0 \
+  --version 0.175.0 \
   --namespace everest-system \
   --reuse-values \
   --set databaseTLS=encrypt
@@ -133,7 +134,7 @@ History:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.174.0 \
+  --version 0.175.0 \
   --namespace everest-system --reuse-values \
   --set dbtrail.historyTokenSecret.name=dbtrail-history
 ```
@@ -144,7 +145,7 @@ Turn on DBTrail and DBTrail's own login, which share the registration token:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.174.0 \
+  --version 0.175.0 \
   --namespace everest-system --reuse-values \
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```
