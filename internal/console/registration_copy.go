@@ -50,6 +50,7 @@ var (
 	registrationSnapshotExistsMessage  = "this server already has a snapshot, so the registration token does not start another full read: a new full read is started by a person" + onPage(PageSnapshots) + " or by the server's schedule"
 	registrationSnapshotUnknownMessage = "DBTrail could not read this server's snapshot locations to tell whether it already has a snapshot, so the registration token does not start a full read: a person can start one" + onPage(PageSnapshots)
 	registrationReadFailedMessage      = "the earlier full read of this server failed, so the registration token does not start another: a person sees why and starts the next one" + onPage(PageSnapshots)
+	registrationReadUnfinishedMessage  = "an earlier full read of this server did not record how it ended (it runs in another DBTrail process, or its process died and what it left is still on disk), so the registration token does not start another: a person checks and starts the next one" + onPage(PageSnapshots)
 )
 
 const registrationBodyUnreadableMessage = "the request body could not be read"
@@ -100,7 +101,11 @@ func baselineBusyCode(err error) string {
 // failed is not started again either, so a person reads why and starts the
 // next one: this process's last read failed, or the newest full read in the
 // run history on disk ended with an error, which covers a read whose process
-// died (the start-up cleanup records it as interrupted). With no run history
+// died (the start-up cleanup records it as interrupted). A full read in the
+// run journal that has not recorded how it ended (another process's, or a dead
+// one the cleanup could not settle) refuses the same way, with its own
+// message; this process's own running read is left to Trigger's busy answer.
+// With no run history
 // (it could not be opened) the answer is unknown, so refused. status 0: let
 // through.
 func (s *Server) registrationSnapshotRefusal(ctx context.Context, e ServerEntry) (status int, msg, reason string) {
@@ -118,6 +123,8 @@ func (s *Server) registrationSnapshotRefusal(ctx context.Context, e ServerEntry)
 		return http.StatusServiceUnavailable, registrationSnapshotUnknownMessage, reasonRegistrationSnapshotUnknown
 	case st.State == "failed" || s.baselineHistory.LastFullReadFailed(e.ID):
 		return http.StatusConflict, registrationReadFailedMessage, reasonRegistrationReadFailed
+	case st.State != "running" && s.baselineHistory.UnfinishedFullRead(e.ID):
+		return http.StatusConflict, registrationReadUnfinishedMessage, reasonRegistrationReadFailed
 	case in.SnapshotCheckError != "":
 		return http.StatusServiceUnavailable, registrationSnapshotUnknownMessage, reasonRegistrationSnapshotUnknown
 	}
@@ -205,8 +212,9 @@ func normalizeSourceHost(host string) string {
 // source, and for PostgreSQL its database too: a full read of a PostgreSQL
 // source reads one database, so a second database on one server is another
 // first read, while a MySQL or MariaDB full read locks the whole server. The
-// database is the URL's path, or the user when it is empty, as pgconn reads
-// it; a dbname or database parameter makes the key unreadable. False when e
+// database is the URL's path less its leading slash, or the user when it is
+// empty, as pgconn reads it; a dbname or database parameter, or a path with
+// more than one leading slash, makes the key unreadable. False when e
 // has no source or it cannot be read.
 func registrationSourceKey(e ServerEntry) (string, bool) {
 	if e.SourceDSN == "" {
@@ -226,7 +234,13 @@ func registrationSourceKey(e ServerEntry) (string, bool) {
 		if q := u.Query(); q.Has("dbname") || q.Has("database") {
 			return "", false
 		}
-		db := strings.TrimPrefix(u.Path, "/")
+		// pgconn trims every leading slash; a path with more than one (a
+		// source_database sent as "/app") would read as "app" there and as
+		// something else here, so it is not compared.
+		if strings.HasPrefix(u.Path, "//") {
+			return "", false
+		}
+		db := strings.TrimLeft(u.Path, "/")
 		if db == "" && u.User != nil {
 			db = u.User.Username()
 		}

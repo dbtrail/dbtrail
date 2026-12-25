@@ -2952,7 +2952,8 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `<service>.<namespace>.svc` is the same host as
   `<service>.<namespace>.svc.cluster.local`. For PostgreSQL the database
   name counts too (the path of the address, or the user when there is
-  none), since a full read reads one database; for MySQL and MariaDB it
+  none); a database name that starts with `/` is not compared, so it is
+  refused, since a full read reads one database; for MySQL and MariaDB it
   does not, since the full read locks the whole server. The token compares
   the address it was given: two service names or two ports that reach one
   server are not detected, and a person who adds such a server by hand can
@@ -3000,7 +3001,10 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   reads why on the Snapshots page and starts the next one. The run history
   on disk is read for this too, so it holds across a restart, and a read
   whose process died (out of memory, killed) counts as failed: DBTrail
-  records it as interrupted when it starts again. Without a run history (it
+  records it as interrupted when it starts again. A full read that did not record how
+  it ended (one running in another DBTrail process, or one whose process
+  died and left files DBTrail could not clean up) is refused the same way,
+  with its own message. Without a run history (it
   could not be opened) the answer is `503` with
   `registration_snapshot_unknown`. Once the server is found, its host is checked before the
   server's other settings: `403` for a host that is not such a service
