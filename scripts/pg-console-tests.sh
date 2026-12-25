@@ -15,7 +15,8 @@
 #          passed or failed in the log
 #   scripts/pg-console-tests.sh check-mysql-log <log>
 #       -> over the MySQL shards' log: no consoleapp test skipped there for
-#          want of a PostgreSQL under a name the pattern does not select
+#          want of a PostgreSQL under a name the pattern does not select, and
+#          no test of another split package did outside OTHER_TESTS
 #   scripts/pg-console-tests.sh --self-test
 #       -> `check` and `check-mysql-log` against made-up listings and logs
 #
@@ -52,6 +53,22 @@ TESTS='PG|Postgres'
 # an entry is a test no job runs. An entry whose test no longer exists fails
 # the check.
 ALLOWED_SKIPS=()
+
+# Tests of OTHER packages that need a MySQL index and a PostgreSQL at once,
+# each as "<package> <TestName>". They skip in the MySQL shards like
+# consoleapp's, and no PostgreSQL job runs their package: the two of
+# internal/reconstruct ran in no job at all until this list (#3843). `run` runs each
+# by its exact name after consoleapp's, and fails unless each passed or
+# failed. check-mysql-log reads the split packages of the MySQL shards other
+# than consoleapp against this list, both ways: a test that skipped there for
+# want of a PostgreSQL and is not named here fails it, and so does an entry
+# whose test did not skip there (renamed, deleted, or no longer in need of
+# one). By name and not by the rule above: in internal/reconstruct the rule
+# would select over 150 tests that need no PostgreSQL, minutes of them.
+OTHER_TESTS=(
+  'internal/reconstruct TestDrill_PostgresEndToEnd'
+  'internal/reconstruct TestReconstructTables_PGPairStepTimesAndOneKeyPass'
+)
 
 # What testutil.SkipIfNoPostgres logs when it skips (internal/testutil/
 # postgres.go). check-mysql-log finds the tests that need a PostgreSQL by it.
@@ -135,23 +152,59 @@ check() {
   echo "pg-console-tests: each of the $total $PKG tests whose name matches '$TESTS' ran: $passed passed, $failed failed, $skipped skipped as allowed"
 }
 
+# other_packages: each package OTHER_TESTS names, once.
+other_packages() {
+  local entry
+  for entry in ${OTHER_TESTS[@]+"${OTHER_TESTS[@]}"}; do
+    printf '%s\n' "${entry%% *}"
+  done | sort -u
+}
+
+# other_names <package>: the tests of that package OTHER_TESTS names.
+other_names() {
+  local entry
+  for entry in ${OTHER_TESTS[@]+"${OTHER_TESTS[@]}"}; do
+    if [ "${entry%% *}" = "$1" ]; then
+      printf '%s\n' "${entry#* }"
+    fi
+  done
+}
+
+# Refuses an OTHER_TESTS that is not a list of "<package> <TestName>".
+other_config_guard() {
+  local entry
+  for entry in ${OTHER_TESTS[@]+"${OTHER_TESTS[@]}"}; do
+    case "$entry" in
+      *" "*" "* | " "* | *" ") die "OTHER_TESTS entry '$entry' is not '<package> <TestName>'" ;;
+      ?*" Test"?*) ;;
+      *) die "OTHER_TESTS entry '$entry' is not '<package> <TestName>'" ;;
+    esac
+    [ "${entry%% *}" != "$PKG" ] \
+      || die "OTHER_TESTS entry '$entry' names $PKG, whose tests the pattern '$TESTS' selects"
+  done
+}
+
 check_mysql_log() {
-  local log="$1" skipped name bad=0 total=0
+  local log="$1" all skipped others name entry bad=0 total=0 other_total=0
   [ -f "$log" ] || die "check-mysql-log: no log at $log"
-  # Top-level tests of consoleapp (between the split marks) that skipped
+  other_config_guard
+  # "<package> <name>" for the top-level tests of each split package
+  # (between its split marks; the begin line names the package) that skipped
   # right after logging that they have no PostgreSQL.
-  skipped="$(awk -v begin="$SPLIT_BEGIN" -v end="$SPLIT_END" -v why="$NO_PG_REASON" '
-    index($0, begin) == 1 { inside = 1; nopg = 0; next }
+  all="$(awk -v begin="$SPLIT_BEGIN " -v end="$SPLIT_END" -v why="$NO_PG_REASON" '
+    index($0, begin) == 1 { split(substr($0, length(begin) + 1), f, " "); pkg = f[1]; inside = 1; nopg = 0; next }
     index($0, end) == 1 { inside = 0; next }
     !inside { next }
     /=== RUN   [^ \/]+$/ { nopg = 0 }
     index($0, why) { nopg = 1 }
     match($0, /--- (PASS|FAIL|SKIP): [^ \/]+ \(/) {
       s = substr($0, RSTART + 4, RLENGTH - 6)
-      if (nopg && substr(s, 1, 4) == "SKIP") print substr(s, 7)
+      if (nopg && substr(s, 1, 4) == "SKIP") print pkg, substr(s, 7)
       nopg = 0
     }
   ' "$log" | sort -u)"
+  skipped="$(awk -v pkg="$PKG" '$1 == pkg { print $2 }' <<<"$all")"
+  others="$(awk -v pkg="$PKG" 'NF && $1 != pkg' <<<"$all")"
   # None at all means this check reads nothing: the reason's text changed,
   # or the split marks did.
   [ -n "$skipped" ] \
@@ -163,12 +216,83 @@ check_mysql_log() {
       bad=1
     fi
   done <<<"$skipped"
-  [ "$bad" = 0 ] || die "check-mysql-log: a $PKG test that needs a PostgreSQL runs in no job"
+  # The other split packages: no job runs them with a PostgreSQL, so each
+  # test of theirs that needs one is named in OTHER_TESTS or runs nowhere.
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    other_total=$((other_total + 1))
+    if ! printf '%s\n' ${OTHER_TESTS[@]+"${OTHER_TESTS[@]}"} | grep -qxF -- "$entry"; then
+      echo "pg-console-tests: $entry skipped here for want of a PostgreSQL, and OTHER_TESTS does not name it: no job runs it. Add '$entry' to OTHER_TESTS in scripts/pg-console-tests.sh" >&2
+      bad=1
+    fi
+  done <<<"$others"
+  for entry in ${OTHER_TESTS[@]+"${OTHER_TESTS[@]}"}; do
+    if ! grep -qxF -- "$entry" <<<"$others"; then
+      echo "pg-console-tests: OTHER_TESTS names '$entry', which did not skip here for want of a PostgreSQL: renamed, deleted, no longer in need of one, or its package is not split in scripts/mysql-integration-shard.sh. Update the entry" >&2
+      bad=1
+    fi
+  done
+  [ "$bad" = 0 ] || die "check-mysql-log: a test that needs a PostgreSQL runs in no job, or OTHER_TESTS is out of date"
   echo "pg-console-tests: each of the $total $PKG tests that skipped here for want of a PostgreSQL has a name the PostgreSQL job selects ('$TESTS')"
+  echo "pg-console-tests: each of the $other_total tests of other split packages that skipped here for want of a PostgreSQL is one OTHER_TESTS names, and each one it names skipped here"
+}
+
+# check_other <package> <log>: each test of that package OTHER_TESTS names
+# passed or failed in the log. One that skipped, or has no result, fails.
+check_other() {
+  local pkg="$1" log="$2" seen name verdicts bad=0 total=0
+  [ -f "$log" ] || die "check: no test log at $log"
+  seen="$(results "$log")"
+  while IFS= read -r name; do
+    total=$((total + 1))
+    verdicts="$(awk -v t="$name" '$1 == t { print $2 }' <<<"$seen" | sort -u | paste -sd' ' -)"
+    case " $verdicts " in
+      *" FAIL "* | *" PASS "*) ;;
+      *" SKIP "*)
+        echo "pg-console-tests: $pkg $name SKIPPED: a test that needs a PostgreSQL has to run here, the one job with one and a MySQL index" >&2
+        bad=1
+        ;;
+      *)
+        echo "pg-console-tests: $pkg $name did not run: OTHER_TESTS names it and the log has no result for it" >&2
+        bad=1
+        ;;
+    esac
+  done <<<"$(other_names "$pkg")"
+  [ "$bad" = 0 ] || die "check: not every $pkg test OTHER_TESTS names ran"
+  echo "pg-console-tests: each of the $total $pkg tests OTHER_TESTS names ran"
+}
+
+# run_other <log>: runs the tests OTHER_TESTS names, package by package, and
+# appends their output to <log>.
+run_other() {
+  local log="$1" bindir pkg bin pattern rc status=0
+  other_config_guard
+  bindir="$(mktemp -d)"
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    [ -d "$pkg" ] || die "run: no ./$pkg here (OTHER_TESTS); run from the repository root"
+    bin="$bindir/other.test"
+    go test -tags=integration -race -c -o "$bin" "./$pkg/" \
+      || die "building the test binary of $pkg failed"
+    pattern="^($(other_names "$pkg" | paste -sd'|' -))\$"
+    echo "pg-console-tests: running $(other_names "$pkg" | wc -l | tr -d ' ') tests of $pkg (-test.run '$pattern')"
+    set +e
+    (cd "$PWD/$pkg" && "$bin" -test.paniconexit0 -test.timeout=10m0s -test.count=1 -test.v=true -test.run="$pattern" </dev/null) 2>&1 | tee "$bindir/out"
+    rc=${PIPESTATUS[0]}
+    set -e
+    cat "$bindir/out" >>"$log"
+    if [ "$rc" = 0 ]; then printf '\nok  \t%s\n' "$pkg"; else
+      printf '\nFAIL\t%s\t[exit %s]\n' "$pkg" "$rc"
+      status=1
+    fi
+    (check_other "$pkg" "$bindir/out") || status=1
+  done <<<"$(other_packages)"
+  rm -rf "$bindir"
+  return "$status"
 }
 
 run_tests() {
-  local log="$1" bindir dir rc guard=0
+  local log="$1" bindir dir rc guard=0 other=0
   [ -d "$PKG" ] || die "run: no ./$PKG here; run from the repository root"
   bindir="$(mktemp -d)"
   dir="$PWD/$PKG"
@@ -187,7 +311,8 @@ run_tests() {
   if [ "$rc" = 0 ]; then printf '\nok  \t%s\n' "$PKG"; else printf '\nFAIL\t%s\t[exit %s]\n' "$PKG" "$rc"; fi
   (check "$bindir/listing" "$log") || guard=1
   rm -rf "$bindir"
-  [ "$rc" = 0 ] && [ "$guard" = 0 ]
+  (run_other "$log") || other=1
+  [ "$rc" = 0 ] && [ "$guard" = 0 ] && [ "$other" = 0 ]
 }
 
 # expect <pass|fail> <what> <text the output must hold, or ""> <command...>
@@ -279,7 +404,7 @@ EOF
     target_integration_test.go:120: skipping: BINTRAIL_TEST_PG_DSN not set (no live PostgreSQL with logical replication)
 --- SKIP: TestLoad_emptyTable (0.00s)
 ok  	github.com/dbtrail/dbtrail/internal/pgdrill	0.1s
-mysql-integration-shard: split begin -test.skip=x
+mysql-integration-shard: split begin consoleapp -test.skip=x
 === RUN   TestIntegrationPGRouter
     pgrouter_test.go:76: skipping: BINTRAIL_TEST_PG_DSN not set (no live PostgreSQL with logical replication)
 --- SKIP: TestIntegrationPGRouter (0.00s)
@@ -293,7 +418,16 @@ mysql-integration-shard: split begin -test.skip=x
 --- PASS: TestIntegrationFlashback (2.00s)
 
 mysql-integration-shard: split end
+mysql-integration-shard: split begin internal/reconstruct -test.run=x
+=== RUN   TestDrill_PostgresEndToEnd
+    pgdrill_test.go:25: skipping: BINTRAIL_TEST_PG_DSN not set (no live PostgreSQL with logical replication)
+--- SKIP: TestDrill_PostgresEndToEnd (0.00s)
+=== RUN   TestPGFoldInKeyOrder
+--- PASS: TestPGFoldInKeyOrder (1.00s)
+
+mysql-integration-shard: split end
 EOF
+  OTHER_TESTS=('internal/reconstruct TestDrill_PostgresEndToEnd')
   expect pass "every consoleapp test without a PostgreSQL has a name the rule selects" \
     "each of the 2 consoleapp tests" check_mysql_log "$d/mysql"
 
@@ -304,6 +438,27 @@ EOF
   grep -v 'BINTRAIL_TEST_PG_DSN not set' "$d/mysql" >"$d/mysql-no-reason"
   expect fail "a MySQL log where no consoleapp test names the missing PostgreSQL" \
     "no consoleapp test skipped saying" check_mysql_log "$d/mysql-no-reason"
+
+  expect pass "the test of another split package without a PostgreSQL is one OTHER_TESTS names" \
+    "each of the 1 tests of other split packages" check_mysql_log "$d/mysql"
+  sed 's/TestDrill_PostgresEndToEnd/TestDrill_PGEndToEnd/' "$d/mysql" >"$d/mysql-other-unnamed"
+  expect fail "a test of another split package that needs a PostgreSQL and is not in OTHER_TESTS" \
+    "internal/reconstruct TestDrill_PGEndToEnd skipped here for want of a PostgreSQL, and OTHER_TESTS does not name it" check_mysql_log "$d/mysql-other-unnamed"
+  expect fail "an OTHER_TESTS entry whose test did not skip in the MySQL shards" \
+    "OTHER_TESTS names 'internal/reconstruct TestDrill_PostgresEndToEnd', which did not skip" check_mysql_log "$d/mysql-other-unnamed"
+  OTHER_TESTS=('internal/reconstruct TestDrill_PostgresEndToEnd' 'consoleapp TestIntegrationPGRouter')
+  expect fail "an OTHER_TESTS entry for consoleapp" "names consoleapp" check_mysql_log "$d/mysql"
+  OTHER_TESTS=('internal/reconstruct')
+  expect fail "an OTHER_TESTS entry without a test" "is not '<package> <TestName>'" check_mysql_log "$d/mysql"
+  OTHER_TESTS=('internal/reconstruct TestDrill_PostgresEndToEnd')
+
+  # What `run` reads after the tests OTHER_TESTS names ran.
+  printf '%s\n' '=== RUN   TestDrill_PostgresEndToEnd' '--- PASS: TestDrill_PostgresEndToEnd (0.50s)' 'PASS' >"$d/other-ran"
+  expect pass "a test OTHER_TESTS names that ran" "each of the 1 internal/reconstruct tests" check_other internal/reconstruct "$d/other-ran"
+  sed 's/PASS: /SKIP: /' "$d/other-ran" >"$d/other-skipped"
+  expect fail "a test OTHER_TESTS names that skipped" "internal/reconstruct TestDrill_PostgresEndToEnd SKIPPED" check_other internal/reconstruct "$d/other-skipped"
+  printf 'PASS\n' >"$d/other-none"
+  expect fail "a test OTHER_TESTS names with no result" "TestDrill_PostgresEndToEnd did not run" check_other internal/reconstruct "$d/other-none"
 
   # The rule as Go and as grep must agree on the names above.
   expect pass "the pattern has no '/'" "" bash -c 'case "$1" in */*) exit 1 ;; esac' _ "$TESTS"

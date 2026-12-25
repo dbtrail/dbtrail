@@ -41,13 +41,17 @@ import (
 // read early is the opposite of what this is for. Such statements, and ones
 // that cannot be placed by binlog position, are passed over: the slot
 // handles them as before. Capture must have saved its position at or past
-// the statement, and a row change after it must be indexed: an update's cut
-// is the end of the newest indexed event (ResolveSnapshotCut), the fill
-// places the ADD by its position (schema_changes.binlog_pos, the statement's
-// end) and refuses an ADD past the cut, and it refuses a cut capture has not
-// saved its position up to (captureForFill). So a statement is passed when
-// statement <= newest indexed event <= capture's saved position; until a
-// write comes after it, the look waits.
+// the statement, and the update's cut must reach it: the fill places the
+// ADD by its position (schema_changes.binlog_pos, the statement's end) and
+// refuses an ADD past the cut, and it refuses a cut capture has not saved
+// its position up to (captureForFill). The cut is the end of the newest
+// indexed event (ResolveSnapshotCut), carried forward to the statement's end
+// when one of these statements lies past it and capture has saved its
+// position at or past the statement (#3749, the engine's
+// resolveCutPastAlter). So a statement is passed when
+// newest indexed event <= capture's saved position and
+// statement <= capture's saved position, whether or not a row change came
+// after it.
 //
 // The rule does not try to foresee every refusal of the fill (another DDL of
 // the table earlier in the window, a text cut short, an anchor in another
@@ -170,9 +174,8 @@ func readMySQLShapeLook(ctx context.Context, dsn string, after int64, first bool
 // A row is acted on when it is an ALTER TABLE that only adds columns, only
 // drops them or only renames them, in the binlog sequence of capture's saved
 // position, and
-// passed: at or before the
-// newest indexed event, itself at or before capture's saved position. Then
-// it is due. A row not passed yet holds the mark just before it, so the next
+// passed: at or before capture's saved position, with the newest indexed
+// event at or before that position too. Then it is due. A row not passed yet holds the mark just before it, so the next
 // look sees it again, whatever comes after. Every other row is passed over.
 func mysqlShapeDue(prev int64, rows []mysqlDDLRow, newest, captured query.BinlogPos) (due bool, next int64) {
 	next = prev
@@ -184,7 +187,9 @@ func mysqlShapeDue(prev int64, rows []mysqlDDLRow, newest, captured query.Binlog
 			_, _, drops := ddltext.DroppedColumns(r.query, r.schema)
 			_, _, renames := ddltext.RenamedColumns(r.query, r.schema)
 			if adds || drops || renames {
-				if !settled || !reconstruct.SameBinlogSequence(r.pos.File, newest.File) || !r.pos.AtOrBefore(newest) {
+				// With newest at or before captured, a statement at or
+				// before newest is at or before captured too.
+				if !settled || !r.pos.AtOrBefore(captured) {
 					return due, next
 				}
 				due = true

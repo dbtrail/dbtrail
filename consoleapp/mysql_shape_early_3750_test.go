@@ -40,10 +40,16 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000004", 4), true, 8, nil},
 		{"added column, capture not past it yet", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 400), false, 7, nil},
-		// The update's cut is the newest event's end: with no write after the
-		// ADD, the fill would refuse and the table be read from the source.
-		{"saved past the ADD, but no row change after it yet", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 500), false, 7, ptr(cap("binlog.000003", 450))},
+		// With no write after the ADD the update's cut is carried to the
+		// statement's end (#3749), so it is passed all the same.
+		{"saved past the ADD, no row change after it", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 500), true, 8, ptr(cap("binlog.000003", 450))},
+		{"no row change after the ADD, capture not past it yet", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 480), false, 7, ptr(cap("binlog.000003", 450))},
+		// A MODIFY is not started early: until the update the copy answers
+		// with the same names and values, and the slot's update applies it.
+		{"modify column: passed over", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders MODIFY note VARCHAR(64)")}, cap("binlog.000003", 900), false, 8, nil},
 		{"a row change after the ADD, saved position behind it", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 600), false, 7, ptr(cap("binlog.000003", 700))},
 		{"a row change after the ADD, saved up to it", 7,
@@ -53,8 +59,8 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		{"newest event in another binlog sequence", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add)}, cap("binlog.000003", 900), false, 7, ptr(cap("mysql-bin.000003", 800))},
 		// A dropped column (#3749) is acted on by the same rule.
-		{"drop column while no write came after it: waits", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 500), false, 7, ptr(cap("binlog.000003", 450))},
+		{"drop column with no write after it", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 500), true, 8, ptr(cap("binlog.000003", 450))},
 		{"drop column, capture not past it yet: waits", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 400), false, 7, nil},
 		{"two columns dropped by one statement", 7,
@@ -80,8 +86,8 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		// A renamed column (#3749) is acted on by the same rule.
 		{"rename column, capture past it", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders RENAME COLUMN note TO memo")}, cap("binlog.000003", 900), true, 8, nil},
-		{"rename column while no write came after it: waits", 7,
-			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders RENAME COLUMN note TO memo")}, cap("binlog.000003", 500), false, 7, ptr(cap("binlog.000003", 450))},
+		{"rename column with no write after it", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders RENAME COLUMN note TO memo")}, cap("binlog.000003", 500), true, 8, ptr(cap("binlog.000003", 450))},
 		{"rename column, capture not past it yet: waits", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders RENAME COLUMN note TO memo")}, cap("binlog.000003", 400), false, 7, nil},
 		{"two columns renamed by one statement", 7,

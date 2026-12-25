@@ -40,6 +40,22 @@ type BinaryUse struct {
 	// compares the bytes it holds. Only the places where a side may be a
 	// column, whole.
 	Compared []Comparison `json:"compared,omitempty"`
+	// Returned are the columns whose value a select item gives back whole
+	// through something that is not the column itself (#3816): a MIN or a
+	// MAX, a window function, COALESCE, IFNULL, IF, a CASE, a scalar
+	// subquery and the others of wholeFunctions. MySQL and MariaDB return a
+	// BIT there as its number in some plans and as its bytes in others
+	// (MariaDB's MIN(bt) is 2049 with no GROUP BY and the bytes with one;
+	// MySQL's is the bytes, and its MAX(bt) OVER () the number), and the
+	// copy always the bytes it holds. And every item of a SELECT DISTINCT
+	// with an ORDER BY, the column itself too: both servers return a BIT
+	// column as a number from the table they sort there. The items of the
+	// statement and of the queries in its FROM and its WITH, at any depth;
+	// not those of a subquery in an expression, whose value is compared or
+	// counted and not returned, but for a scalar one inside an item.
+	// ReturnedStar says such a SELECT DISTINCT has a star.
+	Returned     []ColumnRef `json:"returned,omitempty"`
+	ReturnedStar bool        `json:"returned_star,omitempty"`
 }
 
 // Comparison is one place that compares values: an operator (=, <, IN,
@@ -95,7 +111,8 @@ var wholeFunctions = map[string]bool{
 func collectBinaryUse(stmt any, r *Refs) {
 	u := &r.Binary
 	walkBinary(stmt, u)
-	if len(u.Texted) == 0 && len(u.Hexed) == 0 && len(u.Compared) == 0 {
+	walkReturned(stmt, u)
+	if len(u.Texted) == 0 && len(u.Hexed) == 0 && len(u.Compared) == 0 && len(u.Returned) == 0 {
 		// Nothing a name could stand for.
 		u.Carried, u.Renamed = nil, false
 	}
@@ -169,6 +186,54 @@ func walkBinary(node any, u *BinaryUse) {
 			walkBinary(v[k], u)
 		}
 	}
+}
+
+// walkReturned fills u.Returned and u.ReturnedStar from a statement tree.
+func walkReturned(node any, u *BinaryUse) {
+	switch v := node.(type) {
+	case []any:
+		for _, e := range v {
+			walkReturned(e, u)
+		}
+	case map[string]any:
+		if v["class"] == "SUBQUERY" {
+			// A subquery in an expression: what it returns goes into the
+			// expression. The scalar one of a select item is read with the
+			// item (bytesFrom).
+			return
+		}
+		if v["type"] == "SELECT_NODE" {
+			sorted := distinctAndOrdered(v)
+			items, _ := v["select_list"].([]any)
+			for _, it := range items {
+				m, _ := it.(map[string]any)
+				switch {
+				case m["class"] == "STAR":
+					u.ReturnedStar = u.ReturnedStar || sorted
+				case m["class"] != "COLUMN_REF" || sorted:
+					var from CarriedValue
+					bytesFrom(it, &from)
+					u.Returned = append(u.Returned, from.Columns...)
+				}
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			walkReturned(v[k], u)
+		}
+	}
+}
+
+// distinctAndOrdered says a SELECT has both a DISTINCT and an ORDER BY of
+// its own.
+func distinctAndOrdered(sel map[string]any) bool {
+	mods, _ := sel["modifiers"].([]any)
+	distinct, ordered := false, false
+	for _, e := range mods {
+		m, _ := e.(map[string]any)
+		distinct = distinct || m["type"] == "DISTINCT_MODIFIER"
+		ordered = ordered || m["type"] == "ORDER_MODIFIER"
+	}
+	return distinct && ordered
 }
 
 // text records what is turned into text.
@@ -526,4 +591,19 @@ func (r Refs) ComparesBit(bit, same []string) (name string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+// ReturnsBit says the statement returns the value of a BIT column through
+// something that is not the column itself, or from a SELECT DISTINCT with an
+// ORDER BY, and names the column (BinaryUse.Returned, #3816). bit are the
+// BIT columns of the tables it reads. By name alone, as Reads, and under a
+// name a subquery or a WITH gives the column too.
+func (r Refs) ReturnsBit(bit []string) (name string, ok bool) {
+	if len(bit) == 0 {
+		return "", false
+	}
+	if r.Binary.ReturnedStar {
+		return bit[0], true
+	}
+	return r.Binary.reads(r.Binary.Returned, bit, true, r.Star || r.StarNamedJoin || len(r.StarTables) > 0)
 }

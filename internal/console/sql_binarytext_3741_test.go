@@ -48,6 +48,13 @@ func TestSQLBinaryTextRefusalFor(t *testing.T) {
 		{"SELECT bt = bt FROM shop.bins", "bins", compared(side("bt"), side("bt")), ""},
 		{"SELECT b = id FROM shop.bins", "bins", compared(side("b"), side("id")), ""},
 		{"SELECT bt = 'a' FROM shop.words", "words", compared(side("bt"), sqlsandbox.ComparedSide{}), ""},
+		// #3816: the BIT column returned through a call, another column
+		// returned so, and a sorted DISTINCT with a star.
+		{"SELECT MAX(bt) FROM shop.bins", "bins", sqlsandbox.BinaryUse{Returned: ref("bt")}, "the value of the BIT column bt is returned"},
+		{"SELECT MAX(b) FROM shop.bins", "bins", sqlsandbox.BinaryUse{Returned: ref("b")}, ""},
+		{"SELECT MAX(bt) FROM shop.words", "words", sqlsandbox.BinaryUse{Returned: ref("bt")}, ""},
+		{"SELECT DISTINCT * FROM shop.bins ORDER BY id", "bins", sqlsandbox.BinaryUse{ReturnedStar: true}, "the value of the BIT column bt is returned"},
+		{"SELECT DISTINCT * FROM shop.words ORDER BY id", "words", sqlsandbox.BinaryUse{ReturnedStar: true}, ""},
 	} {
 		refs, types := sqlsandbox.Refs{Binary: c.use}, readrouter.ShapeOf(c.stmt)
 		for side, got := range map[string]string{

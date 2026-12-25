@@ -671,6 +671,7 @@ type columnDefinition struct {
 	hasDef   bool
 	def      defToken // the DEFAULT's token when hasDef
 	comment  string   // the COMMENT's quoted text as written
+	autoInc  bool     // AUTO_INCREMENT: an added column's is refused, a modified one's is kept (#3749)
 	first    bool
 	after    string
 }
@@ -753,6 +754,12 @@ typeWords:
 			i += 2
 		case "VISIBLE":
 			i++
+		case "AUTO_INCREMENT":
+			if d.autoInc {
+				return d, "its definition says AUTO_INCREMENT twice"
+			}
+			d.autoInc = true
+			i++
 		case "FIRST":
 			if i != len(toks)-1 {
 				return d, "FIRST is not the end of its definition"
@@ -817,6 +824,9 @@ func addedColumnFor(def ddltext.AddedColumnDef, c metadata.ColumnMeta) (addedCol
 	d, why := parseColumnDefinition(def.Definition)
 	if why != "" {
 		return out, why
+	}
+	if d.autoInc {
+		return out, "its definition says AUTO_INCREMENT"
 	}
 	out.First, out.After = d.first, d.after
 	if strings.TrimSpace(c.ColumnType) == "" {
