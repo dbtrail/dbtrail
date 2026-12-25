@@ -129,7 +129,7 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 - a `DEFAULT` that is an expression or a function (`CURRENT_TIMESTAMP`, `(id + 1)`, `UUID()`), or a `DEFAULT` on a type not in the table above (a date, a decimal, an `ENUM`), or an empty string `DEFAULT`;
 - a generated column, `AUTO_INCREMENT`, `SERIAL`, a column that is part of the primary key, `TIMESTAMP`, `ZEROFILL`, `INVISIBLE`, or a column with its own `CHARACTER SET` or `COLLATE`;
-- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP` (a window that only drops columns is [handled on its own](#updating-a-copy-past-a-dropped-column)), `MODIFY`, `CHANGE`, `RENAME` and `ADD INDEX`, or the same column added twice;
+- any other DDL on the table inside the window, including `ALTER COLUMN ... SET DEFAULT`, `DROP` (a window that only drops columns is [handled on its own](#updating-a-copy-past-a-dropped-column)), `MODIFY`, `CHANGE`, `RENAME` (a window that only renames columns is [handled on its own](#updating-a-copy-past-a-renamed-column) too) and `ADD INDEX`, or the same column added twice;
 - a statement that cannot be read (the same rules as in [the section above](#restoring-to-before-a-column-was-added)), or with no binlog position, or a backup with none;
 - a statement capture has not passed yet: the update reaches it only once a row change, on any table, was captured after it. On a source with no writes after the `ALTER TABLE`, the table refuses until one comes;
 - a type, nullability or column order in the statement that differs from the newest schema snapshot;
@@ -140,7 +140,7 @@ A `COMMENT` or `VISIBLE` is fine. Everything else refuses the table as before, a
 
 An online schema change tool (`pt-online-schema-change`, `gh-ost`) ends with a `RENAME TABLE`, which still refuses. A full-table `reconstruct` to a dump refuses as before.
 
-**The update comes right away** ([#3750](https://github.com/dbtrail/dbtrail/issues/3750)). A scheduled MySQL server does not wait for its next slot: once a minute the schedule looks at the statements capture recorded since its last look. For an `ALTER TABLE` that only adds columns, or only drops them ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)), it starts an update as soon as a row change after the statement is indexed and capture has saved its position up to it, which is what the update needs to fill the column in or take it out. Only an update, never a full read, and only when no other snapshot job is running for the server; a busy server is looked at again the next minute. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot. Any other `ALTER TABLE` does not start one, because the update would refuse the table and read it again from the source; it waits for the slot as before. On a source with no writes after the `ALTER TABLE`, nothing starts until one comes. A MariaDB server is not looked at.
+**The update comes right away** ([#3750](https://github.com/dbtrail/dbtrail/issues/3750)). A scheduled MySQL server does not wait for its next slot: once a minute the schedule looks at the statements capture recorded since its last look. For an `ALTER TABLE` that only adds columns, only drops them or only renames them with `RENAME COLUMN` ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)), it starts an update as soon as a row change after the statement is indexed and capture has saved its position up to it, which is what the update needs to fill the column in, take it out or rename it. Only an update, never a full read, and only when no other snapshot job is running for the server; a busy server is looked at again the next minute. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot. Any other `ALTER TABLE` does not start one, because the update would refuse the table and read it again from the source; it waits for the slot as before. On a source with no writes after the `ALTER TABLE`, nothing starts until one comes. A MariaDB server is not looked at.
 
 ### On a PostgreSQL source
 
@@ -175,13 +175,36 @@ The published `CREATE TABLE` has no line for the column. When an index named it,
 The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
 
 - a dropped column of the primary key or of a unique key (in a table with no primary key, a unique key is what tells its rows apart);
-- any other DDL on the table inside the window, a statement that drops a column and does something else, or a window that also adds a column;
+- any other DDL on the table inside the window, a statement that drops a column and does something else, or a window that also adds or renames a column;
 - `DROP COLUMN IF EXISTS`, and a statement that cannot be read, by the same rules as for an added column;
 - a statement with no row change indexed after it, on any table: an update ends at the newest indexed row change, so on a source with no writes between the `ALTER TABLE` and the update the statement is past the update's end, and the table is read again from the source as before;
 - a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;
 - a MariaDB source, and a system-versioned table.
 
 On a scheduled server this update comes right away, by the rule in [The update comes right away](#updating-a-copy-past-an-added-column) above: within about a minute of a row change indexed after the statement, unless another snapshot job is running for the server. The update itself never reads the source; when it fails, the table waits for its slot, as described there. When an index named the column and capture has not yet saved its position past its read of the table's definition, that update fails without publishing anything, and the slot's update takes the column out, or reads the table again if it still cannot. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
+
+---
+
+## Updating a Copy Past a Renamed Column
+
+On a MySQL source, an update of the copy whose window holds an `ALTER TABLE ... RENAME COLUMN old TO new` no longer refuses the table either ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)). The table is written again from the previous copy with the column under its new name, and the source is not read. The values are the ones the copy and the index already hold: a row no change touched keeps the value the previous copy had under the old name, a row changed before the statement has it in its row image under the old name, and a row changed after it has it there under the new one.
+
+The published `CREATE TABLE` has the column's line under the new name, with the rest of the line as it was. When an index or a constraint named the column, MySQL renamed it there too, so the copy then stores the definition capture recorded after the statement ([see below](#the-copys-definition-after-a-schema-change)); without one, the table refuses as before. With table deltas on, the run writes a new base file and the next update starts a new chain from it.
+
+The statement must do nothing but rename columns: `RENAME COLUMN old TO new`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
+
+- `CHANGE [COLUMN] old new definition`: it renames a column too, and writes its definition again, and the statement's text does not say whether that changed it;
+- a column of the primary key or of a unique key;
+- a `BLOB`, `TEXT`, `JSON`, `BINARY`, `VARBINARY`, spatial, `VECTOR`, `ENUM` or `SET` column. The index stores the values of these types in a form that is read back by the column's name, with the schema snapshot in effect at the time of each change. Capture takes the snapshot of a rename when it reads the statement, so a row change indexed around it can carry one name and be read with the snapshot that has the other, and its value would reach the copy as it is stored, not as the column's value;
+- a name used twice inside the window: a column renamed and then renamed again, two columns that swap names, a column renamed to a name another column had at the last copy;
+- any other DDL on the table inside the window, a statement that renames a column and does something else, or a window that also adds or drops a column;
+- a statement that cannot be read, by the same rules as for an added column;
+- a statement with no row change indexed after it, a statement capture has not passed yet or read while behind the source, or row changes capture dropped that may be of this table: the conditions listed above for a dropped column, for the same reasons;
+- a MariaDB source, and a system-versioned table.
+
+A row that has a value under both names, or under neither, is not one a rename leaves behind: the update refuses the table without publishing it, as in the cases above.
+
+On a scheduled server this update comes right away, by the rule in [The update comes right away](#updating-a-copy-past-an-added-column) above. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
 
 ---
 
