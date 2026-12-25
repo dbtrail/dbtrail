@@ -94,6 +94,9 @@ type RotateTarget struct {
 	ArchiveS3Region    string
 	BintrailID         string
 	ArchiveCompression string
+	// EarlyArchive: also copy each closed hour to ArchiveS3 while it is still
+	// in the index (Options.EarlyArchive, #3748). Read only with ArchiveS3.
+	EarlyArchive bool
 }
 
 // StartLoop announces and launches the built-in rotation loop: one
@@ -362,6 +365,7 @@ func loopOptions(retain time.Duration, retainRaw string, s Settings, t RotateTar
 		o.ArchiveCompression = t.ArchiveCompression
 		o.Retry = true                 // skip re-archiving/re-uploading what a prior cycle already did
 		o.PruneLocalAfterUpload = true // unattended daemon: don't grow the staging dir
+		o.EarlyArchive = t.EarlyArchive
 	}
 	return o
 }

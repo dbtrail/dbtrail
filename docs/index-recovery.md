@@ -47,6 +47,15 @@ What it does, in order:
    empty table, instant), then bulk-loads every archived partition back,
    preserving `event_id` identity, and rebuilds `archive_state` from the
    scan (it is a rebuildable cache by design).
+   An hour that has no archive and has an **early copy** (the `early/`
+   folder beside the archives, see
+   [Early copies](rotation-and-status.md#early-copies-the-hours-still-in-the-index-copied-to-s3))
+   is loaded from the copy. These are the hours that were still in the
+   lost index. They are not registered in `archive_state`: rotation
+   archives them at the end of the retention, as it would have. Point
+   `--archive-s3` (or `--archive-dir`) at the root of the archive
+   destination, the folder that holds both `early/` and the
+   `bintrail_id=...` folders.
 4. Restores `schema_snapshots` and server identity from the **index-meta
    sidecar** (`bintrail_id=<id>/index-meta.json`) that rotation writes
    alongside the archives — for archives produced before this feature, the
@@ -70,10 +79,22 @@ restore-index again.
   range — it does not stamp a `gap_lost` for the pre-restore window).
 - **`index_state`** (the per-file indexing ledger) — historical bookkeeping
   for binlog files that may no longer exist.
-- Events that were **never archived**: anything in live partitions that had
-  not been rotated to Parquet yet is gone with the index. The window
-  between the newest archive and the stream restart is a real hole — it
-  appears as missing restore coverage, not papered over.
+- Events that were **never archived and never copied early**. Without
+  early copies (a server with no archive destination, `bintrail up`,
+  `--rotate-early-archive=false`), anything in live partitions that had not
+  been rotated to Parquet yet is gone with the index. With them, what is
+  gone is:
+  - the hour that was still open, and the hours capture had not passed by
+    10 minutes yet (up to one hour plus the capture lag, plus one rotation
+    cycle, one hour by default, before the copy is written);
+  - changes that reached an already copied hour after its copy was written
+    and before the next cycle wrote it again. The report lists every hour
+    it loaded from an early copy with the time that copy was written
+    (`early_copies` in the JSON report): what the index held of that hour
+    at that time is what came back.
+
+  The window between the newest hour loaded and the stream restart is a
+  real hole — it appears as missing restore coverage, not papered over.
 - **Archives older than the current schema restore with NULLs** in the
   later columns (`connection_id`, `query_text`/`query_hash`,
   `commit_ts_us`) — same tolerance queries already apply when reading
