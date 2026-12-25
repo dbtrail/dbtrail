@@ -1118,7 +1118,9 @@ The decision, in order, for every statement:
    [ones the copy answers](#map-functions-on-the-mysql-port)), `MATCH`, `REGEXP`, `SOUNDS LIKE`,
    `GROUP_CONCAT` (the copy reads a second argument as a separator), `BINARY`,
    `COLLATE`, `CAST AS UNSIGNED`, `DIV`, `STR_TO_DATE` and the date
-   functions the copy is not sent as its own. So is an `AVG`, anywhere in
+   functions the copy is not sent as its own. So is a binary column turned
+   into text (`CONCAT(b, 'x')`, `CAST(b AS CHAR)`, #3741; the list below has
+   the calls). So is an `AVG`, anywhere in
    the statement, of what the copy does not average as MySQL does (#3388):
    text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
    one with 5 or 14, and anything but a whole number in an expression whose
@@ -2289,7 +2291,14 @@ What this is and is not:
   `HAVING` or `ORDER BY`, stays on MySQL), `INSTR`/`LOCATE`,
   `CONCAT`, `LEAST` and `GREATEST` (one NULL argument makes them NULL on
   MySQL, and the copy skips it: `CONCAT('a', NULL)` is `'a'` there;
-  `CONCAT_WS` skips it on both and goes to the copy),
+  `CONCAT_WS` skips it on both and goes to the copy), a binary column turned
+  into text, whatever the plan (#3741): `CONCAT`, `CONCAT_WS`, `LEAST`,
+  `GREATEST` or a `CAST` to anything but `BINARY` over a `BLOB`, `BINARY`,
+  `VARBINARY`, `BIT` or spatial column, or over the bytes `UNHEX` and
+  `FROM_BASE64` return, also under a name a subquery or `WITH` gives it
+  (MySQL uses the bytes, and the copy writes `\x00` for each one that is not
+  printable), and `HEX` of a `BIT` column (`801` on MySQL, `0801` on the
+  copy); `HEX`, `MD5`, `SHA1` and `TO_BASE64` of the others go to the copy,
   `ROUND` of a `FLOAT`, a `DOUBLE` or text (a half rounds to even on
   MySQL and away from zero on the copy: `ROUND(2.5e0)` is `2` on MySQL and
   `3` on the copy, `ROUND(0.125e0, 2)` is `0.12` and `0.13`; over a whole
@@ -4569,7 +4578,9 @@ a whole number and a `DECIMAL` (the same values, written `7` on MySQL and
 `7.00` on the copy); and a value turned into text, in `CONCAT_WS` too: a
 `DOUBLE` (`0` and `1e20` on MySQL, `0.0` and `1e+20` on the copy), a
 comparison (`1` and `true`) and a `DATETIME` or a `TIMESTAMP` (with its
-zone, `+00`, on the copy).
+zone, `+00`, on the copy). A binary column turned into text (`CONCAT(b, 'x')`,
+`CAST(b AS CHAR)`) has `\x00` on the copy for each byte that is not
+printable, where MySQL has the byte (#3741).
 `IFNULL` and `IF` over a number and a string (`IFNULL(n, 'none')`) fail on
 the copy, where MySQL answers with text. Answered with the copy's own meaning, because it is also how
 DuckDB SQL is written or because it is a difference listed above: a string

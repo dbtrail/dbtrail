@@ -215,6 +215,10 @@ type BaselineTable struct {
 	// Unsigned are the table's UNSIGNED whole-number columns
 	// (baseline.TableFooter.Unsigned, #2848). Set with SchemaKnown.
 	Unsigned []string
+	// Binary are the table's columns the copy holds as bytes, and Bit the BIT
+	// ones among them (baseline.TableFooter.Binary, #3741). Set with
+	// SchemaKnown.
+	Binary, Bit []string
 	// UnixTimeSafe and UnixTimeOther split the table's columns into those
 	// UNIX_TIMESTAMP(col) gives the same number of on the copy as on MySQL and
 	// the rest (baseline.TableFooter.UnixTimeSafe, #2493). Set with SchemaKnown.
