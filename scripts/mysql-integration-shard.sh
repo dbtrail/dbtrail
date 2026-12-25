@@ -22,7 +22,7 @@
 # package that has no integration tests any more (renamed, moved, tests
 # deleted) stops the run instead of quietly running nothing.
 #
-# Two packages run in more than one shard, split by test name: see
+# Three packages run in more than one shard, split by test name: see
 # SPLIT_PARTS below.
 #
 # How: every test binary of the shard is compiled first, in parallel
@@ -72,7 +72,7 @@ shard_list() {
     1) echo "internal/cli internal/cascade internal/doctor internal/metadata internal/readrouter internal/oracle internal/pgshim" ;;
     2) echo "internal/streamrun cmd/bintrail-mcp internal/icebergexport internal/shim" ;;
     3) echo "test/e2e internal/verify" ;;
-    4) echo "internal/reconstruct" ;;
+    4) echo "" ;;
     *) echo "" ;;
   esac
 }
@@ -127,6 +127,17 @@ shard_list() {
 # with this placement, from those two runs:
 #   1: 1119-1447   2: 910-1010   3: 1180-1380   4: 920-1285   5: 880-945
 #
+# internal/reconstruct ran whole in shard 4 until #3818. It took 434 to 811 s
+# of its 900 between runs of 2026-12-25 (811 s on 8.0 in run 51762716087),
+# every test about twice as slow in the slow runs as in the fast ones, so a
+# slower runner would have turned a run red with no test failing, as with
+# consoleapp in #3793. It runs in two parts since then. Seconds per part in
+# the two slowest runs measured (811 s on 8.0, 799 s on 8.4 in run
+# 51747066074): the TestPG, TestStage and TestFind tests 388 and 399 s, the
+# rest 421 and 398 s. The rest stays in shard 4; the named tests run in
+# shard 5, the shortest (880-945 s of tests before them). Neither part needs
+# more than the MySQL and the S3 store every shard has.
+#
 # Patterns of one package that do not overlap, used both ways, cannot leave a
 # test out or run it twice as long as none has a "/" (with one, -test.run and
 # -test.skip stop being opposites). Two checks do not take that on trust:
@@ -143,10 +154,12 @@ SPLIT_PARTS=(
   'consoleapp:1:^TestIntegration(Spatial|DistanceSphere|BinaryToText)'
   'consoleapp:4:^TestIntegration(PlainPort|Update|SQLCompare[T-Z])'
   'internal/console:1:^TestIntegration'
+  'internal/reconstruct:5:^Test(PG|Stage|Find)'
 )
 SPLIT_REST=(
   'consoleapp:5'
   'internal/console:3'
+  'internal/reconstruct:4'
 )
 
 # What check-split reads in the logs. Every line names the package after the
