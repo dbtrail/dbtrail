@@ -217,4 +217,6 @@ func binaryToText(t *testing.T, srcDB *sql.DB, srcName, sourceDSN string, mariad
 	} {
 		ask(e, "")
 	}
+
+	bitCompared(ask, mariadb)
 }
