@@ -65,6 +65,8 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 		// same, as an early one, and the mark goes past both.
 		{"passed add, then a passed drop: one start, mark past both", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 600, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 900), true, 9, nil},
+		{"passed add, then a pending drop: started, mark before the drop", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 950, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 900), true, 8, nil},
 		{"drop index: passed over", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP INDEX note")}, cap("binlog.000003", 900), false, 8, nil},
 		{"drop column if exists: passed over", 7,

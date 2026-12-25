@@ -56,7 +56,7 @@ func TestIntegrationScheduleEarly_addedColumnUpdatesNow_3750(t *testing.T) {
 		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
 	}
 	if !strings.Contains(st.LastUpdateWhy, "adds or drops columns") {
-		t.Fatalf("LastUpdateWhy = %q, want the added column named as the reason", st.LastUpdateWhy)
+		t.Fatalf("LastUpdateWhy = %q, want the look's own reason", st.LastUpdateWhy)
 	}
 
 	ddb, err := sql.Open("duckdb", "")
