@@ -143,7 +143,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.monitorCtrl == nil && registration {
-		registrationRefused(w, http.StatusForbidden, readOnlyConsoleRefusal, reasonRegistrationNeedsWatch, "", id)
+		registrationRefused(w, r, http.StatusForbidden, readOnlyConsoleRefusal, reasonRegistrationNeedsWatch, "", id)
 		return
 	}
 	e, ok := s.requireMonitorEntry(w, id)
@@ -153,7 +153,7 @@ func (s *Server) handleSourceLogin(w http.ResponseWriter, r *http.Request) {
 	if e.SourceDSN == "" {
 		const msg = "this server has no source configured; set the source connection first"
 		if registration {
-			registrationRefused(w, http.StatusBadRequest, msg, reasonRegistrationNoSource, e.Name, e.ID)
+			registrationRefused(w, r, http.StatusBadRequest, msg, reasonRegistrationNoSource, e.Name, e.ID)
 		} else {
 			writeJSONError(w, http.StatusBadRequest, msg)
 		}
@@ -481,7 +481,7 @@ func readSourceLogin(w http.ResponseWriter, r *http.Request, e ServerEntry, regi
 		sort.Strings(bad)
 		msg := "this request does not set " + strings.Join(bad, ", ") + ": it changes the user and password only; " + want
 		if registration {
-			registrationRefused(w, http.StatusBadRequest, msg, reasonRegistrationFields, e.Name, e.ID)
+			registrationRefused(w, r, http.StatusBadRequest, msg, reasonRegistrationFields, e.Name, e.ID)
 		} else {
 			writeJSONError(w, http.StatusBadRequest, msg)
 		}
@@ -681,7 +681,7 @@ func registrationMaySendLogin(w http.ResponseWriter, r *http.Request, e ServerEn
 		fix = "set sslmode=require, verify-ca or verify-full in its source URL"
 	}
 	recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceTLS})
-	registrationRefused(w, http.StatusForbidden,
+	registrationRefused(w, r, http.StatusForbidden,
 		"the registration token changes the login only of a server whose source connection requires TLS: "+fix, reasonRegistrationSourceTLS, e.Name, e.ID)
 	return false
 }

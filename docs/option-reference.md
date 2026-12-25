@@ -209,6 +209,15 @@ How many empty hourly partitions the built-in rotation keeps ready ahead of the 
 - Environment variable: `BINTRAIL_ROTATE_ADD_FUTURE`
 - Read by: watch, bintrail up, bintrail-pg stream.
 
+### `rotate-early-archive`
+
+For a server with an archive destination in S3: whether the built-in rotation copies each hour there soon after the hour closes, instead of only when it drops the hour at the end of the retention. With the copies, losing the index database does not lose the hours still inside the retention: restore-index reads them. The hours stay in the index, and each one costs one more file in the bucket until it is archived. false turns the copies off.
+
+- Default: true.
+- Example: `rotate-early-archive = false`
+- Environment variable: `BINTRAIL_ROTATE_EARLY_ARCHIVE`
+- Read by: watch.
+
 ### `status-log-interval`
 
 How often a one-line status summary is written to the service's own log: in watch, how many changes were recorded and how far behind it is; in the router, how many statements it saw and who answered them. off or 0 writes none; values under a second become one second.
@@ -695,7 +704,7 @@ File that holds console-history-token, for a token kept out of the environment s
 
 ### `console-registration-token`
 
-A token for a program that adds a database running in the same Kubernetes cluster, starts its capture and changes the user it is captured with, sent as a bearer token, on GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start and POST /api/servers/{id}/source-login only. Every other request gets 403. POST /api/servers takes the source fields only (name, flavor, schemas, no_archive, local_copy, source_host, source_port, source_user, source_password, source_database, source_slot, source_publication, source_server_id, ssl_mode): the history store database is made on this DBTrail's own index server. The database host must be a Kubernetes service name, &lt;service&gt;.&lt;namespace&gt;.svc or &lt;service&gt;.&lt;namespace&gt;.svc.cluster.local; an IP address, another domain or more than one host is refused with 400, and starting or changing the login of a server whose host is not one gets 403, as does changing the login of a server whose source connection does not require TLS. It reads no row data. Refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start. When it equals console-token, the managed MCP token, the token DBTrail makes for commands on this machine or console-history-token, the web interface does not start, and under watch neither does capture. When it equals console-monitoring-token, or cannot be used, the startup log has an error, the registration token stays off, everything else starts, and GET /api/capabilities says why. Secret.
+A token for a program that adds a database running in the same Kubernetes cluster, starts its capture, changes the user it is captured with and lets the ports forward with the capture account, sent as a bearer token, on GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start, POST /api/servers/{id}/source-login and PUT /api/servers/{id}/route only. Every other request gets 403. POST /api/servers takes the source fields only (name, flavor, schemas, no_archive, local_copy, source_host, source_port, source_user, source_password, source_database, source_slot, source_publication, source_server_id, ssl_mode): the history store database is made on this DBTrail's own index server. PUT /api/servers/{id}/route takes the body {"capture_account": true} only; any other body gets 400. The database host must be a Kubernetes service name, &lt;service&gt;.&lt;namespace&gt;.svc or &lt;service&gt;.&lt;namespace&gt;.svc.cluster.local; an IP address, another domain or more than one host is refused with 400, and starting, forwarding for or changing the login of a server whose host is not one gets 403, as does changing the login of a server whose source connection does not require TLS. It reads no row data. Refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It does not count as authentication for a non-local address. Read once at start. When it equals console-token, the managed MCP token, the token DBTrail makes for commands on this machine or console-history-token, the web interface does not start, and under watch neither does capture. When it equals console-monitoring-token, or cannot be used, the startup log has an error, the registration token stays off, everything else starts, and GET /api/capabilities says why. Secret.
 
 - Default: none: no registration token.
 - Example: `console-registration-token = REPLACE_WITH_A_LONG_RANDOM_TOKEN`

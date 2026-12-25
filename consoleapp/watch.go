@@ -220,6 +220,9 @@ var (
 	upRotateRetain    string
 	upRotateInterval  string
 	upRotateAddFuture int
+	// upRotateEarlyArchive: copy each closed hour to a server's archive
+	// destination while it is still in the index (#3748).
+	upRotateEarlyArchive bool
 
 	// upRotationCfg holds the parsed built-in-rotation settings from runWatch's
 	// validation, read at the phase-3 start sites (the cobra-accumulator
@@ -257,6 +260,7 @@ var watchEnvBindings = []struct {
 	{"rotate-retain", "BINTRAIL_ROTATE_RETAIN"},
 	{"rotate-interval", "BINTRAIL_ROTATE_INTERVAL"},
 	{"rotate-add-future", "BINTRAIL_ROTATE_ADD_FUTURE"},
+	{"rotate-early-archive", "BINTRAIL_ROTATE_EARLY_ARCHIVE"},
 }
 
 // bindWatchEnv loads the env file (once) and applies BINTRAIL_* environment
@@ -359,6 +363,7 @@ func init() {
 	watchCmd.Flags().StringVar(&upVerifyTables, "verify-tables", "", "Scheduled verification: comma-separated schema.table filter (default: all tables)")
 	watchCmd.Flags().StringVar(&upNotifyWebhook, "notify-webhook", "", "Webhook URL for JSON notifications on stopped capture, lost capture continuity, verify problems, unhealthy rotation, and snapshots too old to restore from; empty disables")
 	watchCmd.Flags().IntVar(&upRotateAddFuture, "rotate-add-future", 3, "Built-in rotation: keep at least N future hourly partitions ready")
+	watchCmd.Flags().BoolVar(&upRotateEarlyArchive, "rotate-early-archive", true, "Built-in rotation, for a server with an archive destination in S3: copy each hour there soon after it closes, so that losing the index does not lose the hours still inside the retention. The hours stay in the index; restore-index reads the copies. --rotate-early-archive=false turns it off.")
 	// --source-dsn is deliberately NOT required: the daemon may start
 	// source-less (zero-config install) and sources are added from the UI.
 	// --index-dsn is required, but checked in runWatch rather than with
@@ -2872,6 +2877,7 @@ func rotateTargets(bootDSN string, boot bootRole, sup *monitorSupervisor, reg *c
 				t.ArchiveDir = filepath.Join(stagingBase, j.EntryID)
 				t.BintrailID = id
 				t.ArchiveCompression = "zstd"
+				t.EarlyArchive = upRotateEarlyArchive
 			}
 		}
 		targets = append(targets, t)

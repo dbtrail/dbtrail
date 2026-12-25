@@ -94,6 +94,13 @@ func seedWindow3749(t *testing.T, f *fold3520) {
 // of its columns, and its CREATE TABLE.
 func state3749(t *testing.T, f *fold3520, at time.Duration) (rowsOut, columns []string, create string) {
 	t.Helper()
+	return stateOf3749(t, f, at)
+}
+
+// stateOf3749 is state3749 with the values of the columns named in more
+// between the id and the status: "id=more.../status".
+func stateOf3749(t *testing.T, f *fold3520, at time.Duration, more ...string) (rowsOut, columns []string, create string) {
+	t.Helper()
 	ctx := context.Background()
 	base, _, _, err := reconstruct.FindBaseline(ctx, f.root, "shop", "orders", f.h0.Add(at))
 	if err != nil {
@@ -131,7 +138,9 @@ func state3749(t *testing.T, f *fold3520, at time.Duration) (rowsOut, columns []
 			t.Fatalf("scan: %v", err)
 		}
 		var id, status any
+		byName := map[string]any{}
 		for i, c := range columns {
+			byName[c] = vals[i]
 			switch c {
 			case "id":
 				id = vals[i]
@@ -139,7 +148,15 @@ func state3749(t *testing.T, f *fold3520, at time.Duration) (rowsOut, columns []
 				status = vals[i]
 			}
 		}
-		rowsOut = append(rowsOut, fmt.Sprintf("%v=%v", id, status))
+		row := fmt.Sprintf("%v=", id)
+		for _, c := range more {
+			v, ok := byName[c]
+			if !ok {
+				v = "absent"
+			}
+			row += fmt.Sprintf("%v/", v)
+		}
+		rowsOut = append(rowsOut, row+fmt.Sprint(status))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate: %v", err)

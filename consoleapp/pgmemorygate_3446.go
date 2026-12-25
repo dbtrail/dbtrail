@@ -46,7 +46,16 @@ import (
 // A report that waits holds nothing, not even its turn among the long
 // statements: it gives it back, so those behind it wait beside it and not
 // after it, and a copy with free workers is not called busy because of it.
-// Once it has memory it takes a turn again.
+// Once it has memory it takes a turn again, in front of the statements that
+// have not had one.
+//
+// The line here is for a machine short of memory, never for a copy whose
+// turns are all taken (#3804): a report is charged memory with a turn in its
+// hand, and the first in line, when as many reports are in as there are
+// turns, leaves the line to wait for a turn and asks again with it. Before
+// that, a report that only waited for a turn behind 250 others was charged
+// all that time, the gate found a machine with 113 GiB available full, and
+// the reports behind went to their source.
 //
 // What it cannot see: memory taken after a report got in by something else
 // (an update that starts then). Another router on the machine is seen by
@@ -193,22 +202,54 @@ func (g *pgMemoryGate) enter(opts pgshim.RunOptions) (release func(), w *pgMemor
 		g.mu.Unlock()
 		return g.releaser(&g.held), nil
 	}
-	w = &pgMemoryWaiter{}
-	g.line = append(g.line, w)
+	lined := len(g.line) > 0
 	g.mu.Unlock()
-	if g.try(w) {
+	// With nobody in line it asks for room as it is, beside any other that
+	// arrives at the same moment: one put in line while another looked would
+	// wait behind it, and give its turn back, on a machine with room for
+	// both (#3804).
+	if !lined && g.try(nil) {
 		return g.releaser(&g.held), nil
 	}
+	w = &pgMemoryWaiter{}
+	g.mu.Lock()
+	g.line = append(g.line, w)
+	g.mu.Unlock()
 	return nil, w
 }
+
+// errPGMemoryNoTurn is awaitTurns for a report that left the line because no
+// turn was free, not for want of memory: nothing is held with it.
+var errPGMemoryNoTurn = errors.New("no turn is free for the first report that waits for memory")
 
 // await waits for room, without a turn. The error is a
 // *pgshim.NoMemoryError when the wait ran out and the statement can go to its
 // source, or ctx's when the client left; nothing is held with one.
 func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, w *pgMemoryWaiter) (release func(), err error) {
+	return g.awaitTurns(ctx, opts, w, 0, nil)
+}
+
+// awaitTurns is await for a report that takes one of turns turns once it has
+// memory (pgCopyLanes.place); 0 for one that takes none. When w is first in
+// line and as many reports are in as there are turns, it is not memory it
+// waits for: it leaves the line with errPGMemoryNoTurn, to wait for a turn
+// and ask again with it. So no report is charged memory while it only waits
+// for a turn behind others, and the line empties once the machine has room
+// (#3804).
+//
+// spent, when not nil, is what the report already waited in this line, added
+// to on return: the wait is bounded over all of its times in line.
+func (g *pgMemoryGate) awaitTurns(ctx context.Context, opts pgshim.RunOptions, w *pgMemoryWaiter, turns int, spent *time.Duration) (release func(), err error) {
 	from := time.Now()
+	var before time.Duration
+	if spent != nil {
+		before = *spent
+		defer func() { *spent = before + time.Since(from) }()
+	}
 	g.mu.Lock()
-	g.waited++
+	if before == 0 {
+		g.waited++
+	}
 	g.mu.Unlock()
 	// The wait counts in the client's statement_timeout and in the port's cap
 	// on a statement. One that can go to its source keeps half of its time
@@ -217,14 +258,24 @@ func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, w *pgM
 	if at, ok := sqlsandbox.ClientDeadlineOf(ctx); ok && opts.MemoryToSource {
 		wait = max(min(wait, time.Until(at)/2), 0)
 	}
-	timeUp := time.NewTimer(wait)
+	timeUp := time.NewTimer(max(wait-before, 0))
 	defer timeUp.Stop()
 	tick := time.NewTicker(g.recheck)
 	defer tick.Stop()
 	for {
 		g.mu.Lock()
 		changed := g.changed
+		noTurn := turns > 0 && g.line[0] == w && g.held >= turns
+		if noTurn {
+			g.dropLocked(w)
+		}
 		g.mu.Unlock()
+		if noTurn {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errPGMemoryNoTurn
+		}
 		// Looked at after changed was taken, so a report that ended in
 		// between is not missed.
 		if g.try(w) {
@@ -251,21 +302,21 @@ func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, w *pgM
 			if g.giveUp(w, opts.MemoryToSource) {
 				return g.releaser(&g.held), nil
 			}
-			return nil, &pgshim.NoMemoryError{Waited: time.Since(from).Round(10 * time.Millisecond)}
+			return nil, &pgshim.NoMemoryError{Waited: (before + time.Since(from)).Round(10 * time.Millisecond)}
 		}
 	}
 }
 
-// try lets w in when it is first in line and there is room.
+// try lets w in when it is first in line and there is room. A nil w is a
+// report that is not in line (enter): it gets in only while nobody is.
 func (g *pgMemoryGate) try(w *pgMemoryWaiter) bool {
 	g.mu.Lock()
-	if g.line[0] != w {
+	if !g.firstLocked(w) {
 		g.mu.Unlock()
 		return false
 	}
 	if g.held == 0 {
-		g.dropLocked(w)
-		g.takeLocked()
+		g.inLocked(w)
 		g.mu.Unlock()
 		return true
 	}
@@ -274,8 +325,9 @@ func (g *pgMemoryGate) try(w *pgMemoryWaiter) bool {
 	now, err := g.read()
 	say := false
 	g.mu.Lock()
-	// Still first: only w takes itself out of the line.
-	fits := g.held == 0 || err != nil || pgMemoryFits(now, max(g.held, min(max(running, g.held+g.others), others)), g.per, g.reserve)
+	// Still first: only w takes itself out of the line, and one not in line
+	// gets in only if nobody took a place in it meanwhile.
+	fits := g.firstLocked(w) && (g.held == 0 || err != nil || pgMemoryFits(now, max(g.held, min(max(running, g.held+g.others), others)), g.per, g.reserve))
 	if err != nil {
 		g.unread++
 		if say = time.Since(g.unreadSaid) >= time.Minute; say {
@@ -283,14 +335,30 @@ func (g *pgMemoryGate) try(w *pgMemoryWaiter) bool {
 		}
 	}
 	if fits {
-		g.dropLocked(w)
-		g.takeLocked()
+		g.inLocked(w)
 	}
 	g.mu.Unlock()
 	if say {
 		slog.Warn("PostgreSQL router: this machine's available memory could not be read, so reports on the copy do not wait for it (said once a minute)", "error", err)
 	}
 	return fits
+}
+
+// firstLocked reports whether w is the one that may get in now: the first in
+// line, or, for a nil w, anyone while the line is empty.
+func (g *pgMemoryGate) firstLocked(w *pgMemoryWaiter) bool {
+	if w == nil {
+		return len(g.line) == 0
+	}
+	return len(g.line) > 0 && g.line[0] == w
+}
+
+// inLocked lets w in, out of the line when it was in it.
+func (g *pgMemoryGate) inLocked(w *pgMemoryWaiter) {
+	if w != nil {
+		g.dropLocked(w)
+	}
+	g.takeLocked()
 }
 
 // leave takes w out of the line.
