@@ -605,30 +605,35 @@ To do it by hand instead, as DBTrail's Kubernetes docs show:
 
 DBTrail's PostgreSQL port answers reports from the copy, and it can send the
 statements the copy cannot answer to the database, logged in as the account
-DBTrail captures with. It does that only once it is told it may. A database
-added with the registration token starts with no answer, so until then the
-port refuses the server and the tab shows DBTrail's message in place of the
-connection line.
+DBTrail captures with. It serves a server only once it may send them, and it
+does that only once it is told it may. A database added with the
+registration token starts with no answer, so until then the port refuses the
+server and the tab shows DBTrail's message in place of the connection line.
 
 The plugin gives that answer only on PostgreSQL, and only while DBTrail
 captures with the login the button above created: never with the account
 OpenEverest publishes, which can do everything. A forwarded statement can do
-only what that login may do: read the tables of the publication.
+only what that login may do on the database; as the button creates it, that
+is reading the tables of the publication.
 
 - **Right after the button**, once DBTrail answers that it uses the new role,
   the plugin asks DBTrail once (`PUT /api/servers/{id}/route` with the
   registration token and the body `{"capture_account": true}`, nothing
   else). The result of the click shows it apart from the login, under
-  "DBTrail's port, asked right after". A failure there does not turn the new
+  "DBTrail's port, after this login". A failure there does not turn the new
   login into a failure. When the click has less than 17 seconds left, it does
-  not ask and says to use the button below.
+  not ask, says so under the same heading, and says to use the button below.
 - **Later**, while DBTrail captures with its own login, the section says what
   the port does, read from DBTrail's list of servers (`dbtrail.capture_forwarding`
   in `GET /api/status`: `capture_account`, `forwarding_user`, `off` or
-  `not_asked`). With `not_asked` it shows **Let DBTrail's port forward with
-  dbtrail_\<instance\>** (`POST /api/forward` on the plugin), for the users who
-  may press the button above. It needs the registration token; without it,
-  or without the permission, the section says why and shows no button.
+  `not_asked`). For `off` it gives one of two fixed reasons, chosen from the
+  list's fields (`capture_forwarding_reason`): the source address is not one
+  the port can forward with as the capture account, or the forwarding account
+  saved on the server cannot be read. With `not_asked` it shows **Let
+  DBTrail's port forward with dbtrail_\<instance\>** (`POST /api/forward` on
+  the plugin), for the users who may press the button above. Without a
+  registration token, or without the permission, the section shows the same
+  reason Turn on DBTrail shows, and no button.
 - The plugin asks only when someone presses, once per press: never while the
   tab reads the status, every 30 seconds. Each call makes DBTrail log in to
   the database to check the account. A press while DBTrail was told already
@@ -637,11 +642,19 @@ only what that login may do: read the tables of the publication.
 - What the result says comes from DBTrail's `forwarding` and `code`, never
   from its sentences: the port may now forward as the login, it forwards with
   a forwarding user of the server's own, or it does not (with DBTrail's
-  reason). A refusal says what DBTrail refused. A DBTrail without this route
-  answers that it cannot do this; an answer that did not arrive says that how
-  it ended is not known, and the section shows it once the tab reads DBTrail
-  again. DBTrail's fixed warning about the capture account, when it sends one,
-  is shown under the result.
+  reason). A refusal says what DBTrail refused. A code this plugin does not
+  know is shown in parentheses, and the result says the plugin does not know
+  that answer. A DBTrail without this route answers that it cannot do this;
+  an answer that did not arrive says that how it ended is not known, and the
+  section shows it once the tab reads DBTrail again. The result shows the time
+  of the press, and goes once the tab reads a state of the port that
+  contradicts it. Passwords inside a URL in DBTrail's sentences are taken out
+  before they reach the tab or the plugin's log.
+- **DBTrail's warning about the account** comes only in its answer to the
+  call, under the result. When that answer does not arrive, the warning does
+  not either: a person with full access sees it when saving this setting in
+  DBTrail's web interface, and the result says so. The plugin's log line for
+  each call says whether a warning came.
 - It needs a DBTrail release after 0.175.0 (0.175.0 and earlier do not let
   the registration token give this answer).
 - Between the plugin reading DBTrail's list and its call, a person could

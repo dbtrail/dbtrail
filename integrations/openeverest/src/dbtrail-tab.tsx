@@ -343,7 +343,12 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
 
   // Held here too: its result stays through the History view. It asks only
   // when pressed.
-  const forward = useForward(pluginFetch, { k8sCluster, namespace, instance: instanceName }, () => void query.refetch());
+  const forward = useForward(
+    pluginFetch,
+    { k8sCluster, namespace, instance: instanceName },
+    () => void query.refetch(),
+    query.data?.dbtrail.capture_forwarding,
+  );
 
   if (query.isPending) {
     return (

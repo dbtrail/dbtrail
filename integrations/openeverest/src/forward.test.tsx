@@ -9,6 +9,11 @@ import {
   forwardingLineText,
   forwardLostText,
   forwardNoTokenText,
+  forwardOffText,
+  forwardUnreadableText,
+  ownLoginClickTimeText,
+  ownLoginForwardHeading,
+  applyOwnLogin,
   forwardNotAllowedText,
   forwardNotAskedText,
   forwardRunningText,
@@ -121,9 +126,10 @@ describe('the line about DBTrail\'s port', () => {
     it(name, async () => {
       const server = c.server as Record<string, unknown>;
       const user = typeof server.source_user === 'string' ? server.source_user : ACCOUNT;
-      const t = await open([pg(c.capture_forwarding || undefined, { source_user: user })]);
+      const reason = 'reason' in c ? c.reason : undefined;
+      const t = await open([pg(c.capture_forwarding || undefined, { source_user: user, capture_forwarding_reason: reason })]);
       expect(t.line()).toBe(c.line || null);
-      if (c.line) expect(forwardingLineText(c.capture_forwarding, user)).toBe(c.line);
+      if (c.line) expect(forwardingLineText(c.capture_forwarding, user, reason)).toBe(c.line);
       expect(!!t.button(forwardButtonLabel(user))).toBe(c.capture_forwarding === 'not_asked');
       expect(t.text()).not.toMatch(/MySQL|MariaDB/);
       expect(t.presses()).toHaveLength(0);
@@ -131,7 +137,9 @@ describe('the line about DBTrail\'s port', () => {
   }
 
   it('is not on a MySQL database, and nothing is asked', async () => {
-    const t = await open([fx.mysqlStatusOwn as StatusResponse]);
+    // As if a plugin sent a state for it: the tab still offers nothing there.
+    const my = fx.mysqlStatusOwn as StatusResponse;
+    const t = await open([{ ...my, dbtrail: { ...my.dbtrail, capture_forwarding: 'not_asked' } }]);
     expect(t.line()).toBeNull();
     expect(t.text()).not.toContain("DBTrail's port may");
     expect([...t.el.querySelectorAll('button')].some((b) => (b.textContent ?? '').startsWith('Let DBTrail'))).toBe(false);
@@ -146,16 +154,34 @@ describe('the line about DBTrail\'s port', () => {
     expect(t.button(forwardButtonLabel(ACCOUNT))).toBeUndefined();
   });
 
-  it('says why there is no button without a registration token or the permission', async () => {
-    let t = await open([pg('not_asked', {}, { configured: false })]);
-    expect(t.text()).toContain(forwardNoTokenText);
-    expect(t.button(forwardButtonLabel(ACCOUNT))).toBeUndefined();
-    await act(async () => root?.unmount());
-    host?.remove();
-    t = await open([pg('not_asked', {}, { configured: true, not_allowed: 'you may not update this database' })]);
-    expect(t.text()).toContain(forwardNotAllowedText);
-    expect(t.button(forwardButtonLabel(ACCOUNT))).toBeUndefined();
-  });
+  // The backend's own reasons, as Turn on DBTrail shows them: one that could
+  // not check the permission reads as that.
+  for (const [name, turnOn, said] of [
+    ['no registration token', { configured: false }, 'The plugin has no registration token, so it cannot ask DBTrail for this.'],
+    [
+      'a registration token the plugin cannot use',
+      { configured: false, problem: 'the Secret dbtrail-registration has no key registration-token' },
+      'The plugin cannot ask DBTrail for this: the Secret dbtrail-registration has no key registration-token.',
+    ],
+    [
+      'no permission',
+      { configured: true, not_allowed: 'you may not update this database in OpenEverest (action update on instances)' },
+      'You cannot ask DBTrail for this: you may not update this database in OpenEverest (action update on instances).',
+    ],
+    [
+      'a permission that could not be checked',
+      { configured: true, not_allowed: 'the plugin could not check your permissions in OpenEverest (HTTP 502)' },
+      'You cannot ask DBTrail for this: the plugin could not check your permissions in OpenEverest (HTTP 502).',
+    ],
+  ] as const) {
+    it(`says why there is no button: ${name}`, async () => {
+      const t = await open([pg('not_asked', {}, turnOn as StatusResponse['turn_on'])]);
+      const got = 'problem' in turnOn ? forwardOffText(turnOn.problem) : 'not_allowed' in turnOn ? forwardNotAllowedText(turnOn.not_allowed) : forwardNoTokenText;
+      expect(got).toBe(said);
+      expect(t.text()).toContain(said);
+      expect(t.button(forwardButtonLabel(ACCOUNT))).toBeUndefined();
+    });
+  }
 
   it('never asks while the status is read again', async () => {
     const t = await open([pg('not_asked')]);
@@ -244,6 +270,57 @@ describe('a press', () => {
     await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
     await settle();
     expect(t.alert('Warning')).toContain(forwardLostText);
+    expect(forwardLostText).toBe(
+      "The answer did not arrive, so whether DBTrail's port forwards now is not known. This section says it once the tab reads DBTrail again."
+    );
+  });
+
+  it("says the press's time", async () => {
+    const pressed = new Date(2026, 11, 25, 14, 7).getTime();
+    const c = fixtures.answers['capture account'];
+    const t = await open([pg('not_asked'), pg('capture_account')], [{ status: 200, body: { state: c.state, message: c.message } }]);
+    vi.spyOn(Date, 'now').mockReturnValue(pressed);
+    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
+    await settle();
+    expect(t.el.querySelector('[data-testid="forward-time"]')?.textContent).toBe(ownLoginClickTimeText(pressed));
+    expect(t.text()).toContain(c.message);
+  });
+
+  // The result goes once a later reading of the status says something else,
+  // and stays while the status agrees with it.
+  const banner = (t: Awaited<ReturnType<typeof open>>) =>
+    t.el.querySelector('[data-testid="forward-result"], [data-testid="forward-failure"]')?.textContent ?? null;
+  for (const [name, answer, after, kept, gone] of [
+    ['DBTrail said it may forward', { status: 200, body: { state: 'capture_account', message: fixtures.answers['capture account'].message } }, 'capture_account', true, 'off'],
+    ['not known', { status: 200, body: { state: 'unknown', message: fixtures.answers['no answer in time'].message } }, 'not_asked', true, 'capture_account'],
+    ['not asked', { status: 409, body: { error: 'DBTrail does not record this database yet: press Turn on DBTrail first' } }, 'not_asked', true, ''],
+  ] as const) {
+    it(`goes when the status says otherwise: ${name}`, async () => {
+      const t = await open([pg('not_asked'), pg(after), pg(gone || undefined)], [answer]);
+      await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
+      await settle();
+      expect(banner(t) !== null).toBe(kept);
+      await t.refetch();
+      expect(banner(t)).toBeNull();
+      expect(t.el.querySelector('[data-testid="forward-time"]')).toBeNull();
+    });
+  }
+});
+
+describe('an own-login answer with forwarding', () => {
+  it('that cannot be read says so', async () => {
+    const pluginFetch = async () => json(200, { ...fx.pgApplied, forwarding: { state: 7 } });
+    const got = await applyOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, 'h');
+    expect(got.forwarding).toEqual({ state: 'unknown', message: forwardUnreadableText });
+    expect(forwardUnreadableText).toBe(
+      "The plugin's answer about DBTrail's port could not be read, so whether DBTrail's port forwards now is not known. This section says it once the tab reads DBTrail again."
+    );
+  });
+
+  it('that has none has none', async () => {
+    const pluginFetch = async () => json(200, { ...fx.pgApplied });
+    const got = await applyOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, 'h');
+    expect(got.forwarding).toBeUndefined();
   });
 });
 
@@ -256,7 +333,8 @@ describe('the own-login click', () => {
     root = createRoot(host);
     await act(async () => root?.render(<OwnLoginResultView result={result} />));
     const text = host.textContent ?? '';
-    expect(text).toBe(fx.pgApplied.message + "DBTrail's port, asked right after:" + c.message);
+    expect(ownLoginForwardHeading).toBe("DBTrail's port, after this login:");
+    expect(text).toBe(fx.pgApplied.message + ownLoginForwardHeading + c.message);
     expect(host.querySelector('.MuiAlert-standardSuccess[data-testid="forward-result"]')?.textContent).toBe(c.message);
   });
 

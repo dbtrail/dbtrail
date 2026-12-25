@@ -616,12 +616,12 @@ func (s *server) handleOwnLoginApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	forwarding := "not asked"
+	forwarding, warned := "no call", false
 	if res.Forwarding != nil {
-		forwarding = res.Forwarding.State
+		forwarding, warned = res.Forwarding.State, res.Forwarding.Warning != ""
 	}
-	log.Printf("%s: account %q for server %q, created %t, DBTrail's login %s, capturing %t, error code %q, forwarding %s",
-		where, res.Account, res.Server, res.Created, res.Login, res.Capturing, res.ErrorCode, forwarding)
+	log.Printf("%s: account %q for server %q, created %t, DBTrail's login %s, capturing %t, error code %q, forwarding %s, warning %t",
+		where, res.Account, res.Server, res.Created, res.Login, res.Capturing, res.ErrorCode, forwarding, warned)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -915,7 +915,8 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	if plan.family == familyPostgres && ans.Login == sourceLoginNew {
 		// DBTrail captures with the role now: its port may forward with it.
 		// Asked once, as part of this click, and reported apart from it.
-		f := s.forwardAfterLogin(ctx, saved.ID, plan.Account)
+		where := fmt.Sprintf("own login of %s/%s/%s", ref.k8sCluster, ref.namespace, ref.name)
+		f := s.forwardAfterLogin(ctx, forwardAsk{where: where, id: saved.ID, account: plan.Account, hide: hide})
 		forwarding = &f
 		if slices.Contains([]string{forwardCapture, forwardUser, forwardOff}, f.State) {
 			// DBTrail's answer about forwarding replaces the one it gave

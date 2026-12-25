@@ -256,11 +256,17 @@ func TestOpenEverestPluginForwardRoute(t *testing.T) {
 	if s := listed(bad.ID); s["route_unreadable"] != true {
 		t.Errorf("unreadable forwarding account listed: route_unreadable %v", s["route_unreadable"])
 	}
+	// A forwarding account that is the capture account itself.
+	same := addRouteServer(t, srv, ServerEntry{Name: "same", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
+		RouteDSN: "postgres://repl:" + monTestSourceSecret + "@pg.shop.svc:5432/app?sslmode=require"})
+	if s := listed(same.ID); s["route_is_capture"] != true {
+		t.Errorf("forwarding account = capture account listed: route_is_capture %v", s["route_is_capture"])
+	}
 	repl := addRouteServer(t, srv, ServerEntry{Name: "repl", SourceDSN: regPGInCluster + "&replication=database", Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
-	if code, m := put(repl.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "off" || m["forwarding_note"] == "" {
+	if code, m := put(repl.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "off" || forwardNoteOf(m) == "" {
 		t.Errorf("refused source URL = %d %v, want off with a note", code, m)
 	}
-	if s := listed(repl.ID); s["forward_with_capture_account"] != true || s["capture_account_refused"] == "" || s["capture_account_refused"] == nil {
+	if s := listed(repl.ID); s["forward_with_capture_account"] != true || forwardNoteOf(map[string]any{"forwarding_note": s["capture_account_refused"]}) == "" {
 		t.Errorf("refused source URL listed: %v %v", s["forward_with_capture_account"], s["capture_account_refused"])
 	}
 	// The refusals the plugin decides by, by code.
@@ -283,5 +289,27 @@ func TestOpenEverestPluginForwardRoute(t *testing.T) {
 	rec := regDo(t, srv, "PUT", "/api/servers/"+pg.ID, regTestToken, `{}`)
 	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusForbidden || code != "registration_token_route" {
 		t.Errorf("PUT /api/servers/{id} with the token = %d %s, want 403 registration_token_route", rec.Code, rec.Body)
+	}
+}
+
+// forwardNoteOf is the forwarding_note of an answer, "" when it is absent or not a
+// string: an absent key decodes to nil, which is not "".
+func forwardNoteOf(m map[string]any) string {
+	s, _ := m["forwarding_note"].(string)
+	return s
+}
+
+// DBTrail's warning about the capture role reaches the plugin as
+// capture_account_warning, in the answer to the route only.
+func TestOpenEverestPluginForwardWarning(t *testing.T) {
+	srv, _ := newRegistrationRouteServerWith(t, &warningMonitorCtrl{warning: "the role is a superuser"})
+	e := addRouteServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	rec := regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", regTestToken, `{"capture_account": true}`)
+	var m map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("= %d %s", rec.Code, rec.Body)
+	}
+	if w, _ := m["capture_account_warning"].(string); w == "" || m["forwarding"] != "capture_account" {
+		t.Errorf("capture_account_warning %v, forwarding %v", m["capture_account_warning"], m["forwarding"])
 	}
 }

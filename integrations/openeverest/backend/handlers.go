@@ -187,6 +187,9 @@ type dbtrailView struct {
 	// cannot answer (captureForwarding): capture_account, forwarding_user,
 	// off or not_asked. Left out otherwise. Read from DBTrail's list only.
 	CaptureForwarding string `json:"capture_forwarding,omitempty"`
+	// CaptureForwardingReason is why, when CaptureForwarding is off: one of
+	// the plugin's fixed sentences (captureForwardingReason), never DBTrail's.
+	CaptureForwardingReason string `json:"capture_forwarding_reason,omitempty"`
 
 	// sourceDatabase is Server's PostgreSQL database (checksConn).
 	sourceDatabase string
@@ -612,7 +615,9 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	v.SourceUser = strings.TrimSpace(only.SourceUser)
 	if family == familyPostgres {
-		v.CaptureForwarding = captureForwarding(only, ownAccountName(ref.name, familyPostgres), conn.Username)
+		own := ownAccountName(ref.name, familyPostgres)
+		v.CaptureForwarding = captureForwarding(only, own, conn.Username)
+		v.CaptureForwardingReason = captureForwardingReason(only, own, conn.Username)
 	}
 	// The copy is read beside the capture state, not after it, so the
 	// answer waits for DBTrail no longer than it did before. Each goroutine

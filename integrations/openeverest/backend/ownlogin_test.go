@@ -568,6 +568,8 @@ type ownCore struct {
 	routeStatus int
 	routeRaw    string
 	routeDelay  time.Duration
+	// routeCut cuts the connection before any answer.
+	routeCut bool
 }
 
 // routeCalls is how many times the plugin called the route.
@@ -657,9 +659,15 @@ func ownHarness(t *testing.T, provider string) (*harness, *ownCore, *fakeAdmin) 
 		b, _ := io.ReadAll(r.Body)
 		oc.mu.Lock()
 		oc.routes = append(oc.routes, r.PathValue("id")+" "+string(b))
-		status, raw, delay := oc.routeStatus, oc.routeRaw, oc.routeDelay
+		status, raw, delay, cut := oc.routeStatus, oc.routeRaw, oc.routeDelay, oc.routeCut
 		oc.mu.Unlock()
 		time.Sleep(delay)
+		if cut {
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
 		if status != 0 {
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(raw))
