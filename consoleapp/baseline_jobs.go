@@ -234,7 +234,16 @@ func (s *baselineSupervisor) reclaimJob(j console.BaselineJob) {
 				"server", j.ServerName, "kind", j.Kind, "started", j.StartedAt, "dirs", left)
 			return
 		}
-		if err := s.history.DropJob(j.RunID, nil); err != nil {
+		// A job that never recorded how it ended is recorded as interrupted
+		// here too: dropping it silently would erase a full read that may
+		// have died, and the registration token reads that record. The end is
+		// unknown, so the record ends where it started.
+		var rec *console.BaselineRunRecord
+		if !j.Recorded {
+			started, _ := time.Parse(time.RFC3339, j.StartedAt)
+			rec = interruptedRunRecord(j, "", started)
+		}
+		if err := s.history.DropJob(j.RunID, rec); err != nil {
 			slog.Warn("snapshot jobs: could not drop a finished job from the journal", "run", j.RunID, "error", err)
 		}
 		return

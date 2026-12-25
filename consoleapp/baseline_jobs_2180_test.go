@@ -179,6 +179,12 @@ func TestReclaim_deadOwnersLeftoversAreRemovedAndRecorded(t *testing.T) {
 			t.Errorf("the full read lost why it ran: %+v", r)
 		}
 	}
+	// The registration token's first-read rule reads this record: the
+	// interrupted full read is a failed one, so a token does not start
+	// another after the restart (#3803).
+	if !boot.history.LastFullReadFailed("s1") {
+		t.Error("the interrupted full read does not read as failed")
+	}
 	if c := strings.Count(logs.String(), "level=WARN"); c != 2 {
 		t.Errorf("%d warnings, want one per interrupted run:\n%s", c, logs)
 	}
@@ -397,7 +403,8 @@ func TestReclaim_recordedJobIsNotRecordedAgain(t *testing.T) {
 
 // With its lock file gone, a job cannot be proven dead (or alive): what it
 // listed stays. With nothing it listed still there, the entry is dropped and
-// nothing is recorded.
+// the run is recorded as interrupted: it never recorded how it ended, and the
+// registration token reads that record (#3803).
 func TestReclaim_missingLockFile(t *testing.T) {
 	f := newJobsFixture(t)
 	sup := f.supervisor(t)
@@ -415,14 +422,18 @@ func TestReclaim_missingLockFile(t *testing.T) {
 	if !exists(dump) || len(boot.history.Jobs()) != 1 {
 		t.Fatal("a job with no lock file was treated as dead")
 	}
+	if !boot.history.UnfinishedFullRead("s1") {
+		t.Error("the kept job does not read as an unfinished full read")
+	}
 
 	if err := os.Remove(dump); err != nil {
 		t.Fatal(err)
 	}
 	again := f.supervisor(t)
 	again.reclaimInterruptedJobs()
-	if len(again.history.Jobs()) != 0 || len(again.history.List("s1")) != 0 {
-		t.Fatalf("jobs=%v records=%v, want the empty entry dropped without a record", again.history.Jobs(), again.history.List("s1"))
+	recs := again.history.List("s1")
+	if len(again.history.Jobs()) != 0 || len(recs) != 1 || !strings.HasPrefix(recs[0].Error, "interrupted") || recs[0].FinishedAt != recs[0].StartedAt || !again.history.LastFullReadFailed("s1") {
+		t.Fatalf("jobs=%v records=%+v, want the empty entry dropped with one interrupted record", again.history.Jobs(), recs)
 	}
 }
 
@@ -799,5 +810,23 @@ func TestReclaim_sweepOnlyUnderAVerifiedRoot(t *testing.T) {
 	f.supervisor(t).reclaimInterruptedJobs()
 	if !exists(left) {
 		t.Fatal("the sweep ran under a parent that now resolves somewhere else")
+	}
+}
+
+// A full read another host journaled is kept by the reclaim and records
+// nothing, so it is the journal the registration token reads (#3803).
+func TestReclaim_anotherHostsFullReadStaysUnfinished(t *testing.T) {
+	f := newJobsFixture(t)
+	sup := f.supervisor(t)
+	j := sup.beginJob(console.BaselineRunDump, "s1", "shop", "", "", time.Now())
+	abandon(t, j)
+	rewriteJob(t, f, func(j *console.BaselineJob) { j.Host = "boot:another-host" })
+	boot := f.supervisor(t)
+	boot.reclaimInterruptedJobs()
+	if len(boot.history.Jobs()) != 1 || len(boot.history.List("s1")) != 0 {
+		t.Fatalf("jobs=%v records=%v, want the job kept and nothing recorded", boot.history.Jobs(), boot.history.List("s1"))
+	}
+	if !boot.history.UnfinishedFullRead("s1") || boot.history.UnfinishedFullRead("s2") {
+		t.Error("another host's full read does not read as unfinished for its server only")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -59,6 +60,10 @@ func newRegistrationCopyServerWith(t *testing.T, mctrl MonitorController) (*Serv
 		t.Fatal(err)
 	}
 	bctrl := &stubBaselineCtrl{status: BaselineStatus{State: "running", Since: "2026-12-25T01:02:03Z"}}
+	hist, err := OpenBaselineHistory(filepath.Join(t.TempDir(), "baseline-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv, err := New(Config{
 		Listen:            regTestHost,
 		Token:             monTestAccess,
@@ -68,6 +73,7 @@ func newRegistrationCopyServerWith(t *testing.T, mctrl MonitorController) (*Serv
 		Registry:          reg,
 		MonitorCtrl:       mctrl,
 		BaselineCtrl:      bctrl,
+		BaselineHistory:   hist,
 		AuthPath:          filepath.Join(t.TempDir(), "auth.yaml"),
 	})
 	if err != nil {
@@ -1130,5 +1136,172 @@ func TestRegistrationTokenAddRefusedOnAnUnreadableSource(t *testing.T) {
 	}
 	if rec := regDo(t, srv, "POST", "/api/servers", monTestAccess, body); rec.Code != http.StatusCreated {
 		t.Errorf("access token = %d %s, want 201", rec.Code, rec.Body)
+	}
+}
+
+// The full read that failed is read from the run history on disk too, so a
+// read whose process died (recorded as interrupted at the next start) or one
+// that failed before a restart is not started again by the token. Only full
+// reads count, a skipped slot is not a run, and a later successful read
+// (a person's) moves the answer on to the snapshot it wrote.
+func TestRegistrationTokenReadFailedOnDisk(t *testing.T) {
+	dump := func(errText, trigger string) BaselineRunRecord {
+		return BaselineRunRecord{Kind: BaselineRunDump, Error: errText, Trigger: trigger, StartedAt: "2026-12-25T01:00:00Z", FinishedAt: "2026-12-25T01:05:00Z"}
+	}
+	interrupted := "interrupted: the DBTrail process running this full read stopped before it finished (killed, out of memory, or restarted); found when DBTrail started again, and what it left on disk was removed"
+	for _, c := range []struct {
+		name     string
+		recs     []BaselineRunRecord
+		snapshot bool
+		code     int
+		reason   string
+	}{
+		{"no records", nil, false, 202, ""},
+		{"the newest full read was interrupted", []BaselineRunRecord{dump(interrupted, BaselineRunTriggerRegistration)}, false, 409, reasonRegistrationReadFailed},
+		{"the newest full read failed", []BaselineRunRecord{dump("mydumper: exit status 2", "")}, false, 409, reasonRegistrationReadFailed},
+		{"an older failure, then a success", []BaselineRunRecord{dump("mydumper: exit status 2", ""), dump("", "")}, true, 409, reasonRegistrationSnapshotExists},
+		{"a person's success after an interrupted read", []BaselineRunRecord{dump(interrupted, BaselineRunTriggerRegistration), dump("", "")}, true, 409, reasonRegistrationSnapshotExists},
+		{"an update after a failed full read", []BaselineRunRecord{dump("mydumper: exit status 2", ""), {Kind: BaselineRunRefresh, Trigger: BaselineRunTriggerScheduled}}, false, 409, reasonRegistrationReadFailed},
+		{"a skipped slot after a failed full read", []BaselineRunRecord{dump("mydumper: exit status 2", ""), {Kind: BaselineRunDump, Trigger: BaselineRunTriggerScheduled, SkipReason: "another job held the server"}}, false, 409, reasonRegistrationReadFailed},
+		{"a success with nothing left on disk", []BaselineRunRecord{dump("", "")}, false, 202, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, bctrl := newRegistrationCopyServer(t)
+			bctrl.status = BaselineStatus{State: "idle"} // a restart: this process knows nothing
+			srv.snapshotLister = func(context.Context, string) (bool, error) { return c.snapshot, nil }
+			e := addCopyServer(t, srv, ServerEntry{Name: "shop", SourceDSN: regTestSource})
+			for _, r := range c.recs {
+				r.ServerID = e.ID
+				if err := srv.baselineHistory.Append(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "")
+			msg, code := errorOf(t, rec.Body)
+			if rec.Code != c.code || code != c.reason {
+				t.Fatalf("= %d %s, want %d %q", rec.Code, rec.Body, c.code, c.reason)
+			}
+			if want := 0; c.code == 202 {
+				want = 1
+				if len(bctrl.triggered) != want {
+					t.Errorf("triggered %+v, want one read", bctrl.triggered)
+				}
+			} else if len(bctrl.triggered) != 0 || strings.Contains(msg, "mydumper") || strings.Contains(msg, "out of memory") {
+				t.Errorf("triggered %+v, message %q: want nothing started and no copy of the error", bctrl.triggered, msg)
+			}
+		})
+	}
+	// No run history (it could not be opened): unknown, refused.
+	srv, bctrl := newRegistrationCopyServer(t)
+	bctrl.status = BaselineStatus{State: "idle"}
+	srv.baselineHistory = nil
+	e := addCopyServer(t, srv, ServerEntry{Name: "shop", SourceDSN: regTestSource})
+	rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "")
+	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusServiceUnavailable || code != reasonRegistrationSnapshotUnknown || len(bctrl.triggered) != 0 {
+		t.Errorf("no history = %d %s, want 503 %q and nothing started", rec.Code, rec.Body, reasonRegistrationSnapshotUnknown)
+	}
+	if rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", monTestAccess, ""); rec.Code != http.StatusAccepted {
+		t.Errorf("access token without history = %d, want 202", rec.Code)
+	}
+}
+
+// PostgreSQL: one server per database, so a second database on the same
+// host and port is another first read; MySQL and MariaDB: one per host and
+// port, since the full read locks the whole server.
+func TestRegistrationDuplicateSourceDatabase(t *testing.T) {
+	pg := func(dsn string) ServerEntry {
+		return ServerEntry{Name: "old", ID: "o1", Flavor: FlavorPostgres, SourceDSN: dsn}
+	}
+	for _, c := range []struct {
+		name          string
+		stored, added ServerEntry
+		want          string
+	}{
+		{"PostgreSQL, two databases", pg("postgres://repl@pg.shop.svc:5432/app"), pg("postgres://repl@pg.shop.svc:5432/billing"), ""},
+		{"PostgreSQL, one database twice", pg("postgres://repl@pg.shop.svc:5432/app"), pg("postgres://other@pg.shop.svc.cluster.local/app?sslmode=require"), reasonRegistrationSourceExists},
+		{"PostgreSQL, no database is the user's", pg("postgres://app@pg.shop.svc:5432"), pg("postgres://repl@pg.shop.svc:5432/app"), reasonRegistrationSourceExists},
+		{"PostgreSQL, database case kept", pg("postgres://repl@pg.shop.svc:5432/App"), pg("postgres://repl@pg.shop.svc:5432/app"), ""},
+		{"PostgreSQL, a dbname parameter is not compared", pg("postgres://repl@pg.shop.svc:5432/app?dbname=x"), pg("postgres://repl@pg.shop.svc:5432/billing"), reasonRegistrationSourceUnknown},
+		{"PostgreSQL, a database sent with its own slash", pg("postgres://repl@pg.shop.svc:5432/app"), pg("postgres://repl@pg.shop.svc:5432//app"), reasonRegistrationSourceUnknown},
+		{"PostgreSQL, a stored path of two slashes", pg("postgres://repl@pg.shop.svc:5432//app"), pg("postgres://repl@pg.shop.svc:5432/billing"), reasonRegistrationSourceUnknown},
+		{"PostgreSQL, a path of only slashes", pg("postgres://repl@pg.shop.svc:5432/app"), pg("postgres://repl@pg.shop.svc:5432///"), reasonRegistrationSourceUnknown},
+		{"MySQL, two databases", ServerEntry{Name: "old", ID: "o1", Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.shop.svc:3306)/app"}, ServerEntry{Flavor: FlavorMySQL, SourceDSN: "repl:pw@tcp(db.shop.svc:3306)/billing"}, reasonRegistrationSourceExists},
+	} {
+		err := registrationDuplicateSource([]ServerEntry{c.stored}, ServerEntry{}, c.added)
+		code, _ := registrationDuplicateCode(err)
+		if code != c.want || (c.want == "") != (err == nil) {
+			t.Errorf("%s: %v (%q), want %q", c.name, err, code, c.want)
+		}
+	}
+}
+
+// A full read in the run journal that never recorded how it ended (another
+// process's, or a dead one the start-up cleanup left because its lock file
+// is gone or another host wrote it) holds the token back too. This
+// process's own running read is not this check's: Trigger answers it.
+func TestRegistrationTokenReadUnfinishedInJournal(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		job    BaselineJob
+		state  string
+		code   int
+		reason string
+	}{
+		{"a full read journaled by another host", BaselineJob{Kind: BaselineRunDump, Host: "boot:another-host"}, "idle", 409, reasonRegistrationReadFailed},
+		{"a full read with no lock file left", BaselineJob{Kind: BaselineRunDump}, "idle", 409, reasonRegistrationReadFailed},
+		{"a full read that recorded its end", BaselineJob{Kind: BaselineRunDump, Recorded: true}, "idle", 202, ""},
+		{"an update", BaselineJob{Kind: BaselineRunRefresh, Host: "boot:another-host"}, "idle", 202, ""},
+		{"this process's running read", BaselineJob{Kind: BaselineRunDump}, "running", 202, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, bctrl := newRegistrationCopyServer(t)
+			bctrl.status = BaselineStatus{State: c.state}
+			srv.snapshotLister = func(context.Context, string) (bool, error) { return false, nil }
+			e := addCopyServer(t, srv, ServerEntry{Name: "shop", SourceDSN: regTestSource})
+			j := c.job
+			j.RunID, j.ServerID, j.StartedAt = "run-1", e.ID, "2026-12-25T01:00:00Z"
+			if err := srv.baselineHistory.BeginJob(j); err != nil {
+				t.Fatal(err)
+			}
+			// Another server's unfinished read is not this one's.
+			if err := srv.baselineHistory.BeginJob(BaselineJob{RunID: "run-2", ServerID: "other", Kind: BaselineRunDump}); err != nil {
+				t.Fatal(err)
+			}
+			rec := regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "")
+			msg, code := errorOf(t, rec.Body)
+			if rec.Code != c.code || code != c.reason {
+				t.Fatalf("= %d %s, want %d %q", rec.Code, rec.Body, c.code, c.reason)
+			}
+			if c.code != 202 && (msg != registrationReadUnfinishedMessage || len(bctrl.triggered) != 0) {
+				t.Errorf("message %q, triggered %+v: want the unfinished-read message and nothing started", msg, bctrl.triggered)
+			}
+		})
+	}
+}
+
+// A run of updates longer than the history keeps must not push out the
+// failed full read that holds the token back.
+func TestLastFullReadFailedSurvivesTheCap(t *testing.T) {
+	h, err := OpenBaselineHistory(filepath.Join(t.TempDir(), "h.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Append(BaselineRunRecord{ServerID: "s1", Kind: BaselineRunDump, Error: "mydumper: exit status 2"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range BaselineRunHistoryCap + 5 {
+		if err := h.Append(BaselineRunRecord{ServerID: "s1", Kind: BaselineRunRefresh, Trigger: BaselineRunTriggerScheduled, StartedAt: strconv.Itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(h.List("s1")); n > BaselineRunHistoryCap {
+		t.Fatalf("%d records kept, cap %d", n, BaselineRunHistoryCap)
+	}
+	if !h.LastFullReadFailed("s1") {
+		t.Error("the failed full read was pushed out by updates")
+	}
+	reopened, err := OpenBaselineHistory(h.Path())
+	if err != nil || !reopened.LastFullReadFailed("s1") {
+		t.Errorf("after reopening: %v, failed=%v", err, err == nil && reopened.LastFullReadFailed("s1"))
 	}
 }
