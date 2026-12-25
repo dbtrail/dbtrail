@@ -1,18 +1,27 @@
 # DBTrail tab for OpenEverest 2 (prototype)
 
-A generic plugin for [OpenEverest](https://openeverest.io) 2 that adds a
-**DBTrail** tab to the page of a database OpenEverest runs. For that database
-it shows:
+DBTrail is an open source replica built for reports: heavy PostgreSQL and MySQL queries come back in seconds, without touching production.
 
+This is a generic plugin for [OpenEverest](https://openeverest.io) 2 that
+adds a **DBTrail** tab to the page of a database OpenEverest runs. For that
+database it shows:
+
+- whether reports are ready: the state of DBTrail's copy of the database
+  (not prepared, being read with DBTrail's progress line, ready, or failed),
+  and, once the copy is ready, the command that connects to DBTrail's port
+  for reports, from a pod of the cluster. In this version the first full
+  read of the database into the copy is a command you run in the DBTrail
+  pod; the tab shows it (see [Reports](#reports));
+- whether a DBTrail installed with its Helm chart records the database, and
+  the state of that capture;
 - whether its settings let DBTrail record it, and what to change when they do
   not;
-- whether a DBTrail installed with its Helm chart records it, and the state of
-  that capture;
-- the command that reaches DBTrail's port for it, from a pod of the cluster;
 - optionally, a History view: its recent changes, and the SQL that undoes the
   ones a user selects (see [History view](#history-view));
 - optionally, a **Turn on DBTrail** button that adds the database to DBTrail
-  and starts recording it (see [Turn on DBTrail](#turn-on-dbtrail)).
+  and starts recording it (see [Turn on DBTrail](#turn-on-dbtrail)), and a
+  button that creates DBTrail's own login on the database (see
+  [DBTrail's login on a database](#dbtrails-login-on-a-database)).
 
 With the default values the plugin only reads. Turn on DBTrail is what
 changes something in DBTrail, and creating DBTrail's own login (see
@@ -34,7 +43,9 @@ plugin backend -> Everest API, as the user: the Instance, and its connection det
 plugin backend -> the database: its settings (read only), and, to create
                   DBTrail's own login, that account and its grants
 plugin backend -> DBTrail's web interface, with its read-only monitoring token:
-                  GET /api/servers, GET /api/servers/{id}/monitor
+                  GET /api/servers, and for the one server that records the
+                  database GET /api/servers/{id}/monitor, /baseline, /first-run
+                  and /copy-jobs
 plugin backend -> DBTrail's web interface, with its history token (only when set):
                   GET /api/events, POST /api/recover, for one server
 plugin backend -> DBTrail's web interface, with its registration token (only when
@@ -43,8 +54,9 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
                   POST /api/servers/{id}/source-login
 ```
 
-- With the monitoring token the plugin sends those two GET requests only.
-  DBTrail lets that token read the server list and capture state, and
+- With the monitoring token the plugin sends those GET requests only.
+  DBTrail lets that token read the server list, capture state and the state
+  of the copy, and
   refuses it any other method, and the routes that return row data or query
   a source database. The plugin never logs in to DBTrail and never holds its
   admin password.
@@ -153,6 +165,42 @@ login then use TLS without verifying the server, for every instance this
 installation connects to. On MySQL a server in the middle can then take the
 passwords they send, the published account's and the new account's (see
 [Limits of the prototype](#limits-of-the-prototype)).
+
+## Reports
+
+Reports read DBTrail's copy of the database through DBTrail's port. The copy
+exists only after one full read of the database, which reads every table
+DBTrail records once and loads the database while it runs. The **Reports**
+row of the tab says where that stands, read with the monitoring token:
+
+| Row | What it means | Connection line |
+| --- | --- | --- |
+| Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
+| Reading the database | A full read is running. The row shows DBTrail's progress line. When DBTrail's history names an earlier run that left a copy, the row says so; otherwise it says that reports that worked before the read still read the earlier copy. | Shown when the history names an earlier copy |
+| Ready | A copy exists. When the last full read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. DBTrail keeps that count in memory, so it is shown only while DBTrail has not restarted since that read. | Shown |
+| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When the history names an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when the history names an earlier copy |
+| Not known | DBTrail did not say, and the row says what happened: it answered an HTTP error, refused the token, did not answer in time, or does not know the server. | Shown, as before the plugin read the copy |
+
+The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
+DBTrail process ran, and, when that says nothing ran (as after a restart of
+DBTrail, which forgets it), `GET /api/servers/{id}/first-run`, whose snapshot
+step DBTrail fills from its snapshot folders. While a read runs or after one
+failed, it also reads `GET /api/servers/{id}/copy-jobs`, DBTrail's history of
+copy jobs, which it keeps on disk, to see whether an earlier run (a full
+read, an update of the copy or a restore) left a copy. The history says only
+that a run once left one: it does not see a copy made from the command line,
+a snapshot folder that was changed, or files removed by hand. So the row
+says reports read that copy while it is in DBTrail's snapshot folder. The
+three reads share one limit of 5 seconds. The tab reads the state every 30
+seconds, also while a full read runs, since each read also checks the
+database's settings. The tab never shows DBTrail's error texts nor the names
+of the tables a read left out: they can name tables.
+
+With DBTrail's PostgreSQL port refused for the server, the row says whether
+the copy is ready and leaves out what reports read, since the notice below it
+says they cannot read through the port yet.
+
+In this version the first full read is a command. The tab does not start it.
 
 ## History view
 
@@ -349,7 +397,9 @@ nothing is read, so nothing changes. Each refusal also names the other way
 in: `dbtrail server add` in the DBTrail pod.
 
 **What it does not do.** Reports read DBTrail's copy, and the copy needs a
-first full read: `dbtrail snapshot run <server>` in the DBTrail pod. On
+first full read: `dbtrail snapshot run <server>` in the DBTrail pod. The
+**Reports** row of the tab shows that command until the copy is ready (see
+[Reports](#reports)). On
 PostgreSQL, DBTrail's port also needs to be told it may send to the database
 what the copy does not answer; until then the tab shows DBTrail's own message,
 with the command, in place of the connection line.

@@ -826,6 +826,26 @@ The exemption from the upgrade guard is about the history, not about the record:
 
 If rotation makes no progress it should have — failing, deferring partitions to a stalled archiving flow, waiting on an S3 upload that does not complete, or any mix of these — for 3 consecutive cycles, the loop escalates to an explicit Error in the logs: the index is growing unbounded and needs attention. The explicit `bintrail rotate` command is unaffected by all of the above: it keeps its unguarded, operator-asked-for-it semantics.
 
+### Early copies: the hours still in the index, copied to S3
+
+Rotation archives an hour when it drops it, at the end of the retention. Until then the hour exists in one place: the index MySQL. If that volume is lost, the last 48 hours (by default) are lost with it, and the source may have purged the same binary logs by then.
+
+So for a server with an archive destination in S3, each cycle of the built-in rotation under `bintrail-console watch` also copies every closed hour inside the retention to the same destination, soon after the hour closes. The hour stays in the index, and queries keep reading it from there. [`restore-index`](index-recovery.md) loads the copy of an hour that has no archive.
+
+It is on by default. `--rotate-early-archive=false`, `BINTRAIL_ROTATE_EARLY_ARCHIVE=false` or `rotate-early-archive = false` in `dbtrail.cnf` turns it off. `bintrail up`, `bintrail-pg stream` and the `rotate` command do not write early copies.
+
+**When an hour is copied.** Once capture is at least 10 minutes past the end of the hour: either the last change it indexed is that late, or it has since read everything its source had sent (so the last hour of a source with no writes is copied too). The clock alone decides nothing: a capture that is three hours behind copies the hours it has finished, not the ones it has yet to read. An index with no capture position (one filled by `bintrail index`) gets no early copies.
+
+**Where it goes.** `early/source=<bintrail_id>/date=YYYY-MM-DD/hour=HH/events.parquet`, under the destination's prefix, beside the `bintrail_id=...` folders. The file has the same format as an archive. The different path is on purpose: an early copy is not an archive, `archive_state` does not record it, and no query, `archive reconcile` or `upload` reads it. The index records what each copy held in its own `early_archive_state` table, which the first cycle that writes a copy creates.
+
+**A copy can fall behind its hour.** Rows reach an hour after it closes: a transaction that ran past the end of the hour commits, a capture that catches up writes old rows, a capture that restarts deletes what it indexed after its saved position and indexes it again. No waiting time covers a transaction that stays open for hours, so the copy is not delayed for it. Instead every cycle compares each copied hour with what its copy recorded, the row count and the highest event ID (the comparison [the drop makes](#a-partition-that-changes-after-it-was-archived), with the same blind spot), and writes the copy again when they differ. A copy is therefore behind by one cycle at most (one hour by default). An hour that no longer holds any row has its copy removed.
+
+**At the retention** nothing changes: the hour is archived, uploaded and dropped as it is without early copies, and its early copy is then deleted. A copy left behind (a delete that failed, or early copies turned off while hours were copied) is removed when its hour is dropped, and `restore-index` ignores the early copy of an hour that has an archive.
+
+**What it costs.** One more Parquet file per server per hour in the bucket for the length of the retention (about as much again as the archives of the last 48 hours), one upload per hour, one more for each hour that receives late rows, and one count of each partition inside the retention per cycle (about 0.25 seconds per million rows on the test machine named above). The first cycle after an upgrade has every hour inside the retention to copy: a cycle writes at most 12 copies, newest hour first, and the next ones write the rest.
+
+**What a failure does.** A copy that cannot be written or uploaded is logged as a warning and tried again by the next cycle. It does not stop the drops or the new partitions, and it does not count toward the "no progress" error below, which is about an index that grows. The `rotation complete` line of each cycle carries `early_copies_written`, `early_copies_failed` and `early_copies_waiting`.
+
 ## One Rotation at a Time
 
 Everything that rotates an index takes the same lock first, so two of them never work on one index at once: the built-in loop of `bintrail up`, `bintrail-console watch` and `bintrail-pg stream`, `bintrail rotate` (one-shot or `--daemon`), and `bintrail archive reconcile` with `--repair` or `--prune`. Without it, two rotations could archive the same partition into the same staging file, or one could drop a partition against an S3 copy the other had just replaced with a smaller one.

@@ -11,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -80,6 +82,12 @@ type server struct {
 	// openAdmin opens a session as the account OpenEverest publishes, for
 	// the own-login button (ownlogin.go); replaced in tests.
 	openAdmin func(ctx context.Context, conn *connection, encrypt bool, family string) (adminSession, error)
+
+	// copyBudget bounds the reads of a copy's state together (0 for
+	// dbtrailRequestTimeout; tests set it), and copyLog keeps what was last
+	// logged about each server's copy (copy.go).
+	copyBudget time.Duration
+	copyLog    copyLogs
 }
 
 type captureView struct {
@@ -166,7 +174,11 @@ type dbtrailView struct {
 	// them, and no state or port line is shown for any.
 	Ambiguous  bool     `json:"ambiguous,omitempty"`
 	Candidates []string `json:"candidates,omitempty"`
-	PortLine   string   `json:"port_line,omitempty"`
+	// Copy is the state of the copy reports read (copy.go), for the one
+	// server that records the instance; left out otherwise. PortLine is
+	// shown only beside the states showPortLine allows.
+	Copy     *copyView `json:"copy,omitempty"`
+	PortLine string    `json:"port_line,omitempty"`
 	// PortRefused is DBTrail's reason for not serving this server on its
 	// PostgreSQL port, in place of a line that would be refused.
 	PortRefused string `json:"port_refused,omitempty"`
@@ -594,7 +606,26 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		}
 	}
 	v.SourceUser = strings.TrimSpace(only.SourceUser)
+	// The copy is read beside the capture state, not after it, so the
+	// answer waits for DBTrail no longer than it did before. Each goroutine
+	// writes only its own variable, and both are read after Wait.
+	var cp copyView
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// A panic here would take the whole plugin down, not one answer.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("dbtrail copy of server %s: the plugin failed reading it: %v\n%s", only.ID, r, debug.Stack())
+				cp = copyView{State: copyUnknown, Reason: "The plugin failed while reading whether a copy exists; its log says why."}
+			}
+		}()
+		cp = s.readCopy(ctx, only.ID, only.Name)
+	}()
 	st, err := s.dbtrail.monitor(ctx, only.ID)
+	wg.Wait()
+	v.Copy = &cp
 	if err != nil {
 		log.Printf("dbtrail monitor %s: %v", only.ID, err)
 		v.Server.State = "unknown"
@@ -607,7 +638,9 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		v.PortRefused = only.PGPortRefused
 		return v
 	}
-	v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
+	if showPortLine(cp) {
+		v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
+	}
 	return v
 }
 

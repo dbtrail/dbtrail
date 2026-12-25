@@ -223,6 +223,17 @@
 # Read by: watch, bintrail up, bintrail-pg stream.
 #rotate-add-future = 6
 
+# For a server with an archive destination in S3: whether the built-in
+# rotation copies each hour there soon after the hour closes, instead of only
+# when it drops the hour at the end of the retention. With the copies, losing
+# the index database does not lose the hours still inside the retention:
+# restore-index reads them. The hours stay in the index, and each one costs
+# one more file in the bucket until it is archived. false turns the copies
+# off.
+# Default: true.
+# Read by: watch.
+#rotate-early-archive = false
+
 # How often a one-line status summary is written to the service's own log: in
 # watch, how many changes were recorded and how far behind it is; in the
 # router, how many statements it saw and who answered them. off or 0 writes

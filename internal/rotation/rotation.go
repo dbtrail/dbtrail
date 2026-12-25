@@ -38,6 +38,12 @@ type Result struct {
 	// the --add-future value that adds them in a later run. Both are zero
 	// when nothing was skipped.
 	AddSkipped, AddFutureTarget int
+	// The early copies of this cycle (Options.EarlyArchive, #3748): copies
+	// written, copies that failed and are tried again next cycle, and
+	// partitions that need one and wait for a later cycle. All zero when
+	// early copies are off. Not part of Deferred: that count says the index
+	// is not shrinking, and a failed copy does not grow it.
+	EarlyWritten, EarlyFailed, EarlyLeft int
 }
 
 // Options configures one rotation cycle. The fields replace the package-level
@@ -104,6 +110,16 @@ type Options struct {
 	// steps at the first such count instead of deferring the partition
 	// forever, one run after another.
 	SlowCountDeferrals int
+	// EarlyArchive copies each closed hour that is still inside the
+	// retention to ArchiveS3 soon after capture has passed it, and keeps
+	// those copies current (see early.go, #3748). The partitions stay in the
+	// index and are archived at the retention as without it. Needs
+	// ArchiveDir, ArchiveS3 and BintrailID; ignored without them. The
+	// built-in loop sets it; the explicit rotate command does not.
+	EarlyArchive bool
+	// EarlyMargin is how far capture must be past the end of an hour before
+	// the hour is copied. Zero means DefaultEarlyMargin.
+	EarlyMargin time.Duration
 }
 
 // afterLock runs right after a cycle takes its lock: a seam for tests that
@@ -662,6 +678,11 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 					if opts.Format != "json" {
 						fmt.Fprintf(os.Stdout, "dropped partition %s\n", name)
 					}
+					// The hour's archive is in S3 now, so its early copy
+					// (#3748) protects nothing.
+					if s3Client != nil {
+						removeEarlyCopyOfDropped(ctx, db, s3Client, name, opts.BintrailID)
+					}
 
 					// We only reach the drop once the S3 copy is confirmed (the
 					// pending-upload guard above), so removing the local staging
@@ -812,6 +833,27 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 		}
 	}
 
+	// ── Early copies (#3748) ──────────────────────────────────────────────────
+	// Last, after the drops and the add: the copies protect against a loss
+	// that has not happened, and neither their time nor their failure may
+	// keep the index from shrinking or from having partitions ahead.
+	var early earlyResult
+	if opts.EarlyArchive && opts.ArchiveDir != "" && opts.ArchiveS3 != "" && opts.BintrailID != "" {
+		var cutoff time.Time
+		if retainDur > 0 {
+			cutoff = time.Now().UTC().Add(-retainDur)
+		}
+		early, err = copyPartitionsEarly(ctx, db, dbName, lock, opts, partitions, cutoff)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, ErrLockLost) {
+				return Result{}, err
+			}
+			slog.Warn("rotation: the early copies of this cycle were not all written; until they are, losing the index loses the hours without one. The next cycle tries again",
+				"db", dbName, "error", err)
+			early.Failed++
+		}
+	}
+
 	// index_empty appears only when it was measured (Options.QuietEmpty): a
 	// "false" on every other line would claim a state nobody checked.
 	completeAttrs := []any{"db", dbName}
@@ -821,12 +863,20 @@ func Perform(ctx context.Context, db *sql.DB, dbName string, opts Options) (Resu
 	completeAttrs = append(completeAttrs,
 		"partitions_dropped", droppedCount,
 		"partitions_added", toAdd,
-		"partitions_deferred", deferredCount,
+		"partitions_deferred", deferredCount)
+	if opts.EarlyArchive {
+		completeAttrs = append(completeAttrs,
+			"early_copies_written", early.Written,
+			"early_copies_failed", early.Failed,
+			"early_copies_waiting", early.Left)
+	}
+	completeAttrs = append(completeAttrs,
 		"duration_ms", time.Since(start).Milliseconds())
 	slog.Info("rotation complete", completeAttrs...)
 
 	return Result{Dropped: droppedCount, Added: toAdd, Deferred: deferredCount,
-		AddSkipped: addSkipped, AddFutureTarget: addFutureTarget}, nil
+		AddSkipped: addSkipped, AddFutureTarget: addFutureTarget,
+		EarlyWritten: early.Written, EarlyFailed: early.Failed, EarlyLeft: early.Left}, nil
 }
 
 // dropLevel is the level of a "dropped partition" line: Info, the durable
