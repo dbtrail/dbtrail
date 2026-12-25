@@ -567,3 +567,24 @@ func TestForwardTextsSayNoMySQL(t *testing.T) {
 		}
 	}
 }
+
+// The own-login click logs whether DBTrail's answer about forwarding carried
+// a warning, in its own line and in the forward line.
+func TestOwnLoginForwardLogsTheWarning(t *testing.T) {
+	logged := captureLog(t)
+	h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	fixedPassword(t, testPassword)
+	oc.routeStatus, oc.routeRaw = http.StatusOK, `{"id":"srv1","forwarding":"capture_account","capture_account_warning":"a fixed sentence"}`
+	_, p, _ := h.ownPlan(t)
+	if code, res, body := h.ownApply(t, planBody(p)); code != http.StatusOK || res.Forwarding == nil || res.Forwarding.Warning != "a fixed sentence" {
+		t.Fatalf("%d %s", code, body)
+	}
+	for _, want := range []string{
+		`forward: own login of main/ns/db, DBTrail server srv1: HTTP 200, code "", state capture_account, warning true`,
+		"error code \"\", forwarding capture_account, warning true",
+	} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("log %q, want %q", logged, want)
+		}
+	}
+}
