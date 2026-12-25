@@ -34,6 +34,31 @@ type BinaryUse struct {
 	// give: a set operation puts it under the first part's, and a WITH or a
 	// derived table may list its columns' names (`q(a, b)`).
 	Renamed bool `json:"renamed,omitempty"`
+	// Compared are the places that compare values with each other, or put
+	// them in one column of a set operation (#3802). MySQL reads a BIT there
+	// as a number, and a string beside it as one too ('a' is 0); the copy
+	// compares the bytes it holds. Only the places where a side may be a
+	// column, whole.
+	Compared []Comparison `json:"compared,omitempty"`
+}
+
+// Comparison is one place that compares values: an operator (=, <, IN,
+// BETWEEN, IS DISTINCT FROM, the WHEN of a CASE with an operand), a
+// comparison with a subquery's rows, NULLIF, a join's USING column, or one
+// column of a UNION, INTERSECT or EXCEPT. Rows are compared item by item.
+type Comparison struct {
+	Sides []ComparedSide `json:"sides"`
+}
+
+// ComparedSide is one of the values a Comparison compares: the columns it
+// may be, whole (as in CarriedValue), and Column, the name of the one column
+// it is when it is nothing else: a column reference, its MIN or MAX, or a
+// subquery that returns one of those. Star says it is a star's columns, or
+// the rows of a query the walk does not read.
+type ComparedSide struct {
+	Columns []ColumnRef `json:"columns,omitempty"`
+	Column  string      `json:"column,omitempty"`
+	Star    bool        `json:"star,omitempty"`
 }
 
 // CarriedValue is one select item that returns a value whole: the name it
@@ -70,7 +95,7 @@ var wholeFunctions = map[string]bool{
 func collectBinaryUse(stmt any, r *Refs) {
 	u := &r.Binary
 	walkBinary(stmt, u)
-	if len(u.Texted) == 0 && len(u.Hexed) == 0 {
+	if len(u.Texted) == 0 && len(u.Hexed) == 0 && len(u.Compared) == 0 {
 		// Nothing a name could stand for.
 		u.Carried, u.Renamed = nil, false
 	}
@@ -85,6 +110,15 @@ func walkBinary(node any, u *BinaryUse) {
 	case map[string]any:
 		if v["type"] == "SET_OPERATION_NODE" {
 			u.Renamed = true
+		}
+		if v["type"] == "SET_OPERATION_NODE" || v["type"] == "RECURSIVE_CTE_NODE" {
+			u.compare(rowsOf(v["left"]), rowsOf(v["right"]))
+		}
+		if names, _ := v["using_columns"].([]any); v["type"] == "JOIN" {
+			for _, n := range names {
+				col := map[string]any{"class": "COLUMN_REF", "column_names": []any{n}}
+				u.compare(col, col)
+			}
 		}
 		for _, k := range []string{"aliases", "column_name_alias"} {
 			if names, _ := v[k].([]any); len(names) > 0 {
@@ -102,9 +136,27 @@ func walkBinary(node any, u *BinaryUse) {
 			if !castToBytes(v) {
 				u.text(v["child"])
 			}
+		case "COMPARISON":
+			u.compare(v["left"], v["right"])
+		case "BETWEEN":
+			u.compare(v["input"], v["lower"], v["upper"])
+		case "OPERATOR":
+			if t := v["type"]; t == "COMPARE_IN" || t == "COMPARE_NOT_IN" {
+				operands, _ := v["children"].([]any)
+				u.compare(operands...)
+			}
+		case "SUBQUERY":
+			// IN (SELECT ...), = ANY and, under a NOT, ALL.
+			if v["subquery_type"] == "ANY" {
+				q, _ := v["subquery"].(map[string]any)
+				u.compare(v["child"], rowsOf(q["node"]))
+			}
 		case "FUNCTION":
 			f, _ := v["function_name"].(string)
 			switch {
+			case f == "nullif":
+				operands, _ := v["children"].([]any)
+				u.compare(operands...)
 			case textedFunctions[f]:
 				u.text(v["children"])
 			case hexFunctions[f]:
@@ -125,6 +177,135 @@ func (u *BinaryUse) text(n any) {
 	bytesFrom(n, &from)
 	u.Texted = append(u.Texted, from.Columns...)
 	u.TextedBytes = u.TextedBytes || from.Bytes
+}
+
+// compare records that the values of nodes are compared with each other.
+// Rows of one length are compared item by item, which is also how the parts
+// of a set operation are given (rowsOf); otherwise every item of a row is a
+// side of its own, which says more is compared than is.
+func (u *BinaryUse) compare(nodes ...any) {
+	rows, width := make([][]any, len(nodes)), -1
+	for i, n := range nodes {
+		items, isRow := rowItems(n)
+		switch {
+		case !isRow:
+			width = 0
+		case width == -1:
+			width = len(items)
+		case width != len(items):
+			width = 0
+		}
+		rows[i] = items
+	}
+	if width > 0 {
+		for i := range width {
+			items := make([]any, len(rows))
+			for j, row := range rows {
+				items[j] = row[i]
+			}
+			u.compare(items...)
+		}
+		return
+	}
+	var c Comparison
+	may := false
+	for i, n := range nodes {
+		sides := []any{n}
+		if rows[i] != nil {
+			sides = rows[i]
+		}
+		for _, n := range sides {
+			if side, ok := comparedSide(n); ok {
+				c.Sides = append(c.Sides, side)
+				may = may || side.Star || len(side.Columns) > 0
+			}
+		}
+	}
+	if may && len(c.Sides) > 1 {
+		u.Compared = append(u.Compared, c)
+	}
+}
+
+// rowsOf is the rows of a query as compare takes them: a row of its select
+// items, or the query's own node when the walk cannot list them (a star
+// among them, a part of a set operation that lists another number).
+func rowsOf(n any) any {
+	node, _ := n.(map[string]any)
+	switch node["type"] {
+	case "SELECT_NODE":
+		items, _ := node["select_list"].([]any)
+		for _, it := range items {
+			if m, _ := it.(map[string]any); m["class"] == "STAR" {
+				return node
+			}
+		}
+		return map[string]any{"class": "FUNCTION", "function_name": "row", "children": items}
+	case "SET_OPERATION_NODE":
+		left, lok := rowItems(rowsOf(node["left"]))
+		right, rok := rowItems(rowsOf(node["right"]))
+		if lok && rok && len(left) == len(right) {
+			// One column of the set operation is either part's.
+			items := make([]any, len(left))
+			for i := range left {
+				items[i] = map[string]any{"class": "OPERATOR", "type": "OPERATOR_COALESCE", "children": []any{left[i], right[i]}}
+			}
+			return map[string]any{"class": "FUNCTION", "function_name": "row", "children": items}
+		}
+	}
+	return node
+}
+
+// rowItems is the items of a row constructor.
+func rowItems(n any) ([]any, bool) {
+	m, _ := n.(map[string]any)
+	if f, _ := m["function_name"].(string); m["class"] != "FUNCTION" || f != "row" {
+		return nil, false
+	}
+	items, _ := m["children"].([]any)
+	return items, len(items) > 0
+}
+
+// comparedSide reads one compared value. A NULL is none: it compares the
+// same on both sides.
+func comparedSide(n any) (ComparedSide, bool) {
+	m, _ := n.(map[string]any)
+	switch {
+	case m["class"] == "STAR" || m["class"] == nil:
+		// A star, or a query's node (rowsOf).
+		return ComparedSide{Star: true}, true
+	case m["class"] == "CONSTANT":
+		value, _ := m["value"].(map[string]any)
+		if null, _ := value["is_null"].(bool); null {
+			return ComparedSide{}, false
+		}
+	}
+	var from CarriedValue
+	bytesFrom(n, &from)
+	return ComparedSide{Columns: from.Columns, Column: oneColumn(n)}, true
+}
+
+// oneColumn is the name of the column a value is, when it is one column and
+// nothing else, and "" otherwise.
+func oneColumn(n any) string {
+	m, _ := n.(map[string]any)
+	switch m["class"] {
+	case "COLUMN_REF":
+		ref, _ := columnRefOf(m)
+		return ref.Name
+	case "FUNCTION", "WINDOW":
+		f, _ := m["function_name"].(string)
+		if args, _ := m["children"].([]any); (f == "min" || f == "max") && len(args) == 1 {
+			return oneColumn(args[0])
+		}
+	case "SUBQUERY":
+		if m["subquery_type"] == "SCALAR" {
+			q, _ := m["subquery"].(map[string]any)
+			if items, ok := rowItems(rowsOf(q["node"])); ok && len(items) == 1 {
+				return oneColumn(items[0])
+			}
+		}
+	}
+	return ""
 }
 
 // carriedBy records a select item that returns a value whole. One that is a
@@ -224,6 +405,11 @@ func (u BinaryUse) Reads(columns []string, hex, stars bool) (name string, ok boo
 	if !hex && u.TextedBytes {
 		return "", true
 	}
+	return u.reads(used, columns, hex, stars)
+}
+
+// reads is Reads over the references a use lists.
+func (u BinaryUse) reads(used []ColumnRef, columns []string, hex, stars bool) (name string, ok bool) {
 	if len(used) == 0 {
 		return "", false
 	}
@@ -281,6 +467,61 @@ func (u BinaryUse) Reads(columns []string, hex, stars bool) (name string, ok boo
 				if col, held := holds[foldName(ref.Name)]; held {
 					return col, true
 				}
+			}
+		}
+	}
+	return "", false
+}
+
+// ComparesBit says the statement compares a BIT column with something that
+// is not that same column, or puts the two in one column of a set operation,
+// and names the column (#3802). bit are the BIT columns of the tables it
+// reads, and same those among them that are one column: a name no other
+// column of those tables has. Two BIT columns are not compared alike either
+// when they are not as wide: the copy holds b'1' of a BIT(4) in one byte and
+// of a BIT(12) in two.
+//
+// A comparison is left alone when each of its sides is one column
+// (ComparedSide.Column) and all are the same one of same, under no name the
+// statement gives. By name alone, as Reads.
+func (r Refs) ComparesBit(bit, same []string) (name string, ok bool) {
+	u := r.Binary
+	if len(bit) == 0 || len(u.Compared) == 0 {
+		return "", false
+	}
+	// A name the statement gives may stand for something else, a column
+	// under a set operation's first name included: that part's item is the
+	// column itself, compared here with the other parts', or carries an
+	// alias.
+	one := map[string]bool{}
+	for _, c := range same {
+		one[foldName(c)] = true
+	}
+	given := map[string]bool{}
+	for _, a := range r.Text.Aliases {
+		given[foldName(a)] = true
+		delete(one, foldName(a))
+	}
+	stars := r.Star || r.StarNamedJoin || len(r.StarTables) > 0
+	for _, c := range u.Compared {
+		alike := true
+		for _, side := range c.Sides {
+			alike = alike && side.Column != "" && one[foldName(side.Column)] &&
+				foldName(side.Column) == foldName(c.Sides[0].Column)
+		}
+		if alike {
+			continue
+		}
+		for _, side := range c.Sides {
+			if side.Star {
+				return bit[0], true
+			}
+			// A name the statement does not give is a column's own: it is
+			// under no other (Renamed).
+			named := u
+			named.Renamed = u.Renamed && slices.ContainsFunc(side.Columns, func(c ColumnRef) bool { return given[foldName(c.Name)] })
+			if col, held := named.reads(side.Columns, bit, true, stars); held {
+				return col, true
 			}
 		}
 	}
