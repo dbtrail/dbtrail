@@ -200,9 +200,9 @@ func TestForwardListFails(t *testing.T) {
 	code, _, body := h.forward(t)
 	var e struct{ Error string }
 	_ = json.Unmarshal([]byte(body), &e)
-	want := "DBTrail's web interface answered HTTP 502"
-	if code != http.StatusBadGateway || !strings.HasPrefix(e.Error, want) || oc.routeCalls() != 0 {
-		t.Errorf("%d %q, want 502 starting %q, %d calls", code, e.Error, want, oc.routeCalls())
+	want := "DBTrail's web interface answered 502 to GET /api/servers"
+	if code != http.StatusBadGateway || e.Error != want || oc.routeCalls() != 0 {
+		t.Errorf("%d %q, want 502 %q, %d calls", code, e.Error, want, oc.routeCalls())
 	}
 }
 
@@ -210,10 +210,12 @@ func TestForwardListFails(t *testing.T) {
 func TestForwardServerWithoutID(t *testing.T) {
 	h, oc := forwardHarness(t)
 	delete(oc.registrationCore.servers[0], "id")
-	code, res, body := h.forward(t)
-	want := "The plugin could not ask DBTrail: DBTrail listed this database's server without an id, so the plugin cannot ask it."
-	if code != http.StatusOK || res.State != forwardRefused || res.Message != want || oc.routeCalls() != 0 {
-		t.Errorf("%d %s, want %q", code, body, want)
+	code, _, body := h.forward(t)
+	var e struct{ Error string }
+	_ = json.Unmarshal([]byte(body), &e)
+	want := "DBTrail listed the server that records this database without an id, so the plugin changed nothing"
+	if code != http.StatusBadGateway || e.Error != want || oc.routeCalls() != 0 {
+		t.Errorf("%d %q, want 502 %q, %d calls", code, e.Error, want, oc.routeCalls())
 	}
 }
 
