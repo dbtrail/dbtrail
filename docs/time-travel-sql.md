@@ -1121,7 +1121,8 @@ The decision, in order, for every statement:
    functions the copy is not sent as its own. So is a binary column turned
    into text (`CONCAT(b, 'x')`, `CAST(b AS CHAR)`, #3741; the list below has
    the calls). So is a `BIT` column compared with anything but itself
-   (`bt = 'a'`, `bt = b`, #3802). So is an `AVG`, anywhere in
+   (`bt = 'a'`, `bt = b`, #3802), or returned through a call
+   (`MAX(bt)`, `COALESCE(bt, bt)`, #3816). So is an `AVG`, anywhere in
    the statement, of what the copy does not average as MySQL does (#3388):
    text, a date, a `DECIMAL` of more than 14 decimals, an `AVG(DISTINCT)` of
    one with 5 or 14, and anything but a whole number in an expression whose
@@ -2313,7 +2314,18 @@ What this is and is not:
   `b'0'`; the copy compares the bytes it holds). The column with itself
   (`x.bt = y.bt` in a self join, `bt IN (SELECT bt ...)`) goes to the copy;
   two different `BIT` columns do not, nor one whose name another column of
-  the statement's tables has,
+  the statement's tables has, the value of a `BIT` column returned through
+  something that is not the column itself, whatever the plan (#3816): `MIN`,
+  `MAX`, a window function (`MAX(bt) OVER ()`, `LAG`, `FIRST_VALUE`),
+  `COALESCE`, `IFNULL`, `IF`, a `CASE`, `ANY_VALUE` or a subquery in the
+  select list, also in a query of the `FROM` or of a `WITH` and under a name
+  one gives it, and any `BIT` column a `SELECT DISTINCT` with an `ORDER BY`
+  returns (the source returns the number in some of these and the bytes in
+  others, by its plan: MariaDB's `MAX(bt)` is `2049` with no `GROUP BY` and
+  the bytes with one, MySQL's `MAX(bt) OVER ()` is `2049`; the copy always
+  returns the bytes it holds). A `MIN` or a `MAX` that is compared or
+  counted and not returned (`bt = (SELECT MAX(bt) ...)`, `HAVING`) goes to
+  the copy, and so does the column itself, sorted or grouped,
   `ROUND` of a `FLOAT`, a `DOUBLE` or text (a half rounds to even on
   MySQL and away from zero on the copy: `ROUND(2.5e0)` is `2` on MySQL and
   `3` on the copy, `ROUND(0.125e0, 2)` is `0.12` and `0.13`; over a whole
@@ -4599,6 +4611,10 @@ printable, where MySQL has the byte (#3741).
 A `BIT` column compared with a string or with another column is compared by
 its bytes on the copy, where MySQL compares it as a number: `bt = 'a'` is
 true for `b'0'` on MySQL and false on the copy (#3802).
+A `BIT` column returned through `MIN`, `MAX`, a window function, `COALESCE`,
+`IFNULL`, `IF`, a `CASE` or a subquery, or by a `SELECT DISTINCT` with an
+`ORDER BY`, is its bytes on the copy, where MySQL and MariaDB return its
+number in some plans (#3816).
 `IFNULL` and `IF` over a number and a string (`IFNULL(n, 'none')`) fail on
 the copy, where MySQL answers with text. Answered with the copy's own meaning, because it is also how
 DuckDB SQL is written or because it is a difference listed above: a string
