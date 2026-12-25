@@ -643,18 +643,27 @@ is reading the tables of the publication.
   from its sentences: the port may now forward as the login, it forwards with
   a forwarding user of the server's own, or it does not (with DBTrail's
   reason). A refusal says what DBTrail refused. A code this plugin does not
-  know is shown in parentheses, and the result says the plugin does not know
-  that answer. A DBTrail without this route answers that it cannot do this;
-  an answer that did not arrive says that how it ended is not known, and the
-  section shows it once the tab reads DBTrail again. The result shows the time
-  of the press, and goes once the tab reads a state of the port that
-  contradicts it. Passwords inside a URL in DBTrail's sentences are taken out
-  before they reach the tab or the plugin's log.
+  know is shown in parentheses after DBTrail's sentence: a refusal in
+  DBTrail's own format changed nothing, since DBTrail checks before it
+  saves, and for any other answer the result says the plugin does not know
+  it. A DBTrail without this route answers that it cannot do this; an answer
+  that did not arrive says that how it ended is not known, and once the tab
+  reads DBTrail again the result goes if DBTrail saved it, or says that
+  DBTrail did not and the button can be pressed again. The result shows the
+  time of the press, and goes once the tab reads a state of the port that
+  contradicts it (not when the tab could not read DBTrail's list). Before DBTrail's sentences reach the tab or the plugin's
+  log, and before they are cut to length, the plugin takes out the password of
+  every URL (`scheme://user:password@host` keeps `scheme://user@host`, also
+  when the password holds an `@`), the value of every `password=` (bare or
+  quoted, in a URL query or a key=value string), and the passwords it holds
+  itself. Other text, an e-mail address among it, stays as it is.
 - **DBTrail's warning about the account** comes only in its answer to the
   call, under the result. When that answer does not arrive, the warning does
   not either: a person with full access sees it when saving this setting in
-  DBTrail's web interface, and the result says so. The plugin's log line for
-  each call says whether a warning came.
+  DBTrail's web interface, and the result says so. The section's line for a
+  port that may forward says the same, since a lost answer that DBTrail saved
+  is followed by that line. The plugin's log line for each call says whether a
+  warning came.
 - It needs a DBTrail release after 0.175.0 (0.175.0 and earlier do not let
   the registration token give this answer).
 - Between the plugin reading DBTrail's list and its call, a person could

@@ -160,20 +160,69 @@
     "a code of a newer DBTrail": {
       "status": 409,
       "body": "{\"error\":\"a reason in words\",\"code\":\"brand_new\"}",
-      "state": "unknown",
-      "message": "DBTrail did not accept it: a reason in words (brand_new). The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "state": "refused",
+      "message": "DBTrail did not accept it: a reason in words (brand_new). Nothing changed."
     },
     "a code of a newer DBTrail that names a source URL": {
       "status": 409,
       "body": "{\"error\":\"postgres://u:S3creta@host/db refused\",\"code\":\"brand_new\"}",
-      "state": "unknown",
-      "message": "DBTrail did not accept it: postgres://u@host/db refused (brand_new). The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "state": "refused",
+      "message": "DBTrail did not accept it: postgres://u@host/db refused (brand_new). Nothing changed."
     },
     "a code that is not a word": {
       "status": 409,
       "body": "{\"error\":\"a reason in words\",\"code\":\"<b>x</b>\"}",
-      "state": "unknown",
-      "message": "DBTrail did not accept it: a reason in words (an unknown code). The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "state": "refused",
+      "message": "DBTrail did not accept it: a reason in words (an unknown code). Nothing changed."
+    },
+    "a code of 65 characters": {
+      "status": 400,
+      "body": "{\"error\":\"a reason in words\",\"code\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: a reason in words (an unknown code). Nothing changed."
+    },
+    "a password with an @ in a URL": {
+      "status": 409,
+      "body": "{\"error\":\"cannot reach postgres://u:p@ss@host/db\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: cannot reach postgres://u@host/db. Nothing changed."
+    },
+    "a password in a URL query": {
+      "status": 409,
+      "body": "{\"error\":\"cannot reach postgresql://host/db?user=u&password=S3creta\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: cannot reach postgresql://host/db?user=u&password=. Nothing changed."
+    },
+    "a password in a key=value string": {
+      "status": 409,
+      "body": "{\"error\":\"cannot reach host=h password=S3creta dbname=d\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: cannot reach host=h password= dbname=d. Nothing changed."
+    },
+    "a quoted password": {
+      "status": 409,
+      "body": "{\"error\":\"cannot reach host=h password='S3 creta' dbname=d\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: cannot reach host=h password= dbname=d. Nothing changed."
+    },
+    "the published password": {
+      "status": 409,
+      "body": "{\"error\":\"login as postgres with pg-secret-pw failed\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: login as postgres with [password] failed. Nothing changed."
+    },
+    "an @ that is not a credential": {
+      "status": 409,
+      "body": "{\"error\":\"write to dba@example.com or see https://example.com/a@b\"}",
+      "state": "refused",
+      "message": "DBTrail did not accept it: write to dba@example.com or see https://example.com/a@b. Nothing changed."
+    },
+    "a warning that names a source URL": {
+      "status": 0,
+      "body": "{\"id\":\"srv1\",\"forwarding\":\"capture_account\",\"capture_account_warning\":\"check postgres://u:S3creta@host/db\"}",
+      "state": "capture_account",
+      "message": "DBTrail's port may now forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. Such a statement can do only what dbtrail_db may do on the database.",
+      "warning": "check postgres://u@host/db"
     },
     "500 with an unknown code": {
       "status": 500,
@@ -190,11 +239,11 @@
   },
   "status": {
     "not told yet": {"server": {}, "capture_forwarding": "not_asked", "line": "DBTrail's port does not serve this database yet: it serves a server only once it may send the statements the copy cannot answer to the database. The button lets it send them logged in as dbtrail_db: such a statement can do only what dbtrail_db may do on the database."},
-    "told": {"server": {"forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer."},
+    "told": {"server": {"forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. A warning DBTrail may have about dbtrail_db shows to a person with full access who saves this setting in DBTrail's web interface."},
     "told, the source address refused": {"server": {"forward_with_capture_account": true, "capture_account_refused": "the port forwards with the capture account only over a plain postgres://u:S3creta@host URL"}, "capture_forwarding": "off", "reason": "the source address is not one the port can forward with as the capture account", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the source address is not one the port can forward with as the capture account."},
     "a forwarding user": {"server": {"has_route": true, "route_user": "reports"}, "capture_forwarding": "forwarding_user", "line": "DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with dbtrail_db."},
     "a forwarding user that cannot be read": {"server": {"has_route": true, "route_unreadable": true}, "capture_forwarding": "off", "reason": "the forwarding account saved on the server cannot be read", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the forwarding account saved on the server cannot be read."},
-    "a forwarding user that is the capture account, told": {"server": {"has_route": true, "route_user": "dbtrail_db", "route_is_capture": true, "forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer."},
+    "a forwarding user that is the capture account, told": {"server": {"has_route": true, "route_user": "dbtrail_db", "route_is_capture": true, "forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. A warning DBTrail may have about dbtrail_db shows to a person with full access who saves this setting in DBTrail's web interface."},
     "captured with the published account": {"server": {"source_user": "postgres", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
     "captured with another account": {"server": {"source_user": "app_reader", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
     "no account in the list": {"server": {"source_user": ""}, "capture_forwarding": "", "line": ""}

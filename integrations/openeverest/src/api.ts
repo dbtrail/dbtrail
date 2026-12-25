@@ -1244,8 +1244,13 @@ export const forwardUnreadableText =
 // forwardingOfLogin is the forwarding part of an own-login result: none when
 // the plugin did not send one, and a "could not be read" result when what it
 // sent is not one.
-const forwardingOfLogin = (v: unknown): ForwardResult | undefined =>
-  v === undefined || v === null ? undefined : (forwardResultOf(v) ?? { state: 'unknown', message: forwardUnreadableText });
+const forwardingOfLogin = (v: unknown): ForwardResult | undefined => {
+  if (v === undefined || v === null) return undefined;
+  const r = forwardResultOf(v);
+  if (r) return r;
+  console.error("DBTrail's own login: the answer about DBTrail's port is not one.", v);
+  return { state: 'unknown', message: forwardUnreadableText };
+};
 
 // ownLoginForwardHeading names the forwarding part of an own-login result,
 // whether the plugin asked DBTrail or not.
@@ -1275,7 +1280,10 @@ export const forwardWarningText = (warning: string): string => `DBTrail warns: $
 export const forwardingLineText = (state: string | undefined, account: string, reason?: string): string => {
   switch (state) {
     case 'capture_account':
-      return `DBTrail's port may forward to this database, logged in as ${account}, the statements the copy cannot answer.`;
+      return (
+        `DBTrail's port may forward to this database, logged in as ${account}, the statements the copy cannot answer. ` +
+        `A warning DBTrail may have about ${account} shows to a person with full access who saves this setting in DBTrail's web interface.`
+      );
     case 'forwarding_user':
       return `DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with ${account}.`;
     case 'off':
@@ -1302,7 +1310,21 @@ export const forwardRunningText = 'Asking DBTrail.';
 
 export const forwardNoTokenText = 'The plugin has no registration token, so it cannot ask DBTrail for this.';
 
-export const forwardNotAllowedText = (why: string): string => `You cannot ask DBTrail for this: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
+// forwardCheckPrefix is how the backend says it could not check the
+// permission, worded for Turn on DBTrail (backend/permission.go and
+// refusalText there).
+const forwardCheckPrefix = 'whether you may turn on DBTrail for this database could not be checked';
+
+export const forwardNotAllowedText = (why: string): string => {
+  const end = /[.!?]$/.test(why) ? '' : '.';
+  if (why.startsWith(forwardCheckPrefix)) {
+    return (
+      "The button is not shown: whether you may let DBTrail's port forward with DBTrail's own login for this database could not be checked" +
+      `${why.slice(forwardCheckPrefix.length)}${end}`
+    );
+  }
+  return `You cannot ask DBTrail for this: ${why}${end}`;
+};
 
 // forwardOffText is why there is no button when the plugin has no usable
 // registration token: the plugin's problem with it, when it names one.
@@ -1360,3 +1382,9 @@ export const postForward = async (pluginFetch: PluginFetch, ref: InstanceRef): P
 
 // forwardNotAskedText is the plugin's refusal of a press, with its reason.
 export const forwardNotAskedText = (why: string): string => `DBTrail was not asked: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
+
+// forwardNotSavedText replaces a "not known" result once a reading of the
+// status after the press still says DBTrail was not told.
+export const forwardNotSavedText = (account: string): string =>
+  `DBTrail's list, read after this press, still says its port does not forward with ${account}: DBTrail has not saved the answer. ` +
+  'You can press the button again.';

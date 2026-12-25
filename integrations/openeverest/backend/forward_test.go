@@ -87,7 +87,7 @@ func shortForward(t *testing.T) {
 // forwardSecrets are what neither the tab nor the log may hold: the two
 // tokens, the password OpenEverest publishes, and a password inside a source
 // URL in DBTrail's sentences.
-var forwardSecrets = []string{"reg-tok-9999", "mon-tok-1234", "pg-secret-pw", "S3creta"}
+var forwardSecrets = []string{"reg-tok-9999", "mon-tok-1234", "pg-secret-pw", "S3creta", "S3 creta", "p@ss"}
 
 // Every answer of DBTrail's has the plugin's words, which the fixture holds
 // for the tab's test: read by code and forwarding, never by DBTrail's
@@ -141,13 +141,82 @@ func TestForwardAnswers(t *testing.T) {
 
 // The log line names the status and the code of DBTrail's answer.
 func TestForwardLogLine(t *testing.T) {
+	shortForward(t)
+	for _, c := range []struct {
+		name   string
+		set    func(*harness, *ownCore)
+		want   string
+		absent string
+	}{
+		{"a refusal of DBTrail's", func(_ *harness, oc *ownCore) {
+			oc.routeStatus, oc.routeRaw = http.StatusConflict, `{"error":"a reason in words","code":"brand_new"}`
+		}, `DBTrail server srv1: HTTP 409, code "brand_new", state refused, warning false: DBTrail did not accept it: a reason in words`, ""},
+		{"no answer in time", func(_ *harness, oc *ownCore) { oc.routeDelay = time.Second },
+			`DBTrail server srv1: no HTTP answer, code "", state unknown, warning false` + "\n", ""},
+		{"the token refused", func(h *harness, _ *ownCore) { h.srv.registration.token = "wrong" },
+			`DBTrail server srv1: HTTP 401, code "", state refused, warning false: `, "no HTTP answer"},
+		{"a word of a newer DBTrail", func(_ *harness, oc *ownCore) {
+			oc.routeStatus, oc.routeRaw = http.StatusOK, `{"forwarding":"somewhere_new"}`
+		}, `DBTrail server srv1: HTTP 200, code "", state unknown, warning false: `, "no HTTP answer"},
+		{"a 200 that is not JSON", func(_ *harness, oc *ownCore) { oc.routeStatus, oc.routeRaw = http.StatusOK, "<html>" },
+			`DBTrail server srv1: HTTP 200, code "", state unknown, warning false` + "\n", "no HTTP answer"},
+		{"a 502 without DBTrail's words", func(_ *harness, oc *ownCore) { oc.routeStatus, oc.routeRaw = http.StatusBadGateway, "<html>" },
+			`DBTrail server srv1: HTTP 502, code "", state unknown, warning false` + "\n", "no HTTP answer"},
+	} {
+		logged := captureLog(t)
+		h, oc := forwardHarness(t)
+		c.set(h, oc)
+		h.forward(t)
+		log := logged.String()
+		if !strings.Contains(log, c.want) || (c.absent != "" && strings.Contains(log, c.absent)) {
+			t.Errorf("%s: log %q, want %q without %q", c.name, log, c.want, c.absent)
+		}
+	}
+	// A call that never left: the line carries the plugin's reason, since
+	// send did not log it.
+	logged := captureLog(t)
+	h, _ := forwardHarness(t)
+	same := func(v string) string { return v }
+	h.srv.askForwarding(t.Context(), forwardAsk{where: "w", account: "dbtrail_db", hide: same})
+	want := `forward: w, DBTrail server : no HTTP answer, code "", state refused, warning false: DBTrail listed this database's server without an id, so the plugin cannot ask it` + "\n"
+	if !strings.HasSuffix(logged.String(), want) {
+		t.Errorf("log %q, want %q", logged, want)
+	}
+}
+
+// A cut of DBTrail's sentence that lands inside a URL's password leaves none
+// of it: the password goes before the cut.
+func TestForwardCutInsideAPassword(t *testing.T) {
 	logged := captureLog(t)
 	h, oc := forwardHarness(t)
-	oc.routeStatus, oc.routeRaw = http.StatusConflict, `{"error":"a reason in words","code":"brand_new"}`
-	h.forward(t)
-	want := `forward: main/ns/db by "a user the token does not name", DBTrail server srv1: HTTP 409, code "brand_new", state unknown, warning false: DBTrail did not accept it: a reason in words`
-	if !strings.Contains(logged.String(), want) {
-		t.Errorf("log %q, want %q", logged, want)
+	pw := strings.Repeat("S3creta", 10)
+	text := strings.Repeat("x", turnOnMaxMessage-len("cannot reach postgres://u:")-20) + " cannot reach postgres://u:" + pw + "@host/db"
+	raw, _ := json.Marshal(map[string]string{"error": text})
+	oc.routeStatus, oc.routeRaw = http.StatusConflict, string(raw)
+	_, res, body := h.forward(t)
+	if strings.Contains(body, "S3cr") || strings.Contains(logged.String(), "S3cr") || res.State != forwardRefused {
+		t.Errorf("a part of the password is left: %s", body)
+	}
+	if !strings.Contains(res.Message, "postgres://u@host/db") {
+		t.Errorf("the URL is not kept readable: %q", res.Message)
+	}
+}
+
+// hideURLPasswords keeps what is not a credential readable.
+func TestHideURLPasswords(t *testing.T) {
+	for in, want := range map[string]string{
+		"postgres://u:p@ss@host/db":                         "postgres://u@host/db",
+		"postgres://u@host/db":                              "postgres://u@host/db",
+		"postgresql://host/db?user=u&password=S3creta&x=1":  "postgresql://host/db?user=u&password=&x=1",
+		"host=h password=S3creta dbname=d":                  "host=h password= dbname=d",
+		"host=h password='S3 creta' dbname=d":               "host=h password= dbname=d",
+		`host=h PASSWORD="S3 creta" dbname=d`:               "host=h PASSWORD= dbname=d",
+		"write to dba@example.com or see https://e.com/a@b": "write to dba@example.com or see https://e.com/a@b",
+		"two: mysql://a:b@h1/x and postgres://c:d@h2/y":     "two: mysql://a@h1/x and postgres://c@h2/y",
+	} {
+		if got := hideURLPasswords(in); got != want {
+			t.Errorf("%q = %q, want %q", in, got, want)
+		}
 	}
 }
 

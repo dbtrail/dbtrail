@@ -693,21 +693,21 @@ func (c *registrationClient) send(ctx context.Context, method, path string, body
 		log.Printf("dbtrail %s: %v", what, err)
 		if ctx.Err() != nil {
 			return fmt.Errorf("%w: %w", errMaybeDone, &statusError{status: http.StatusGatewayTimeout,
-				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", clickBudget(ctx))})
+				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", clickBudget(ctx)), logged: true})
 		}
-		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s failed before its answer arrived", c.base))
+		return noted(fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s failed before its answer arrived", c.base)), 0, true)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if certFailure(err) {
 			log.Printf("dbtrail %s: %v", what, err)
-			return badGateway("DBTrail's web interface at %s presents a certificate the plugin does not trust, so the plugin did not send it the token or the password", c.base)
+			return noted(badGateway("DBTrail's web interface at %s presents a certificate the plugin does not trust, so the plugin did not send it the token or the password", c.base), 0, true)
 		}
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" && ctx.Err() == nil {
 			// It never connected, so nothing was sent.
 			log.Printf("dbtrail %s: %v", what, err)
-			return badGateway("DBTrail's web interface does not answer at %s, so nothing was sent", c.base)
+			return noted(badGateway("DBTrail's web interface does not answer at %s, so nothing was sent", c.base), 0, true)
 		}
 		return noAnswer(err)
 	}
@@ -720,14 +720,14 @@ func (c *registrationClient) send(ctx context.Context, method, path string, body
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		if resp.StatusCode != want || len(data) > turnOnMaxAnswer || json.Unmarshal(data, out) != nil {
 			log.Printf("dbtrail %s: the answer (HTTP %d, %d bytes) does not decode", what, resp.StatusCode, len(data))
-			return c.unreadable(what)
+			return noted(c.unreadable(what), resp.StatusCode, true)
 		}
 		return nil
 	case resp.StatusCode == http.StatusUnauthorized:
-		return c.tokenRefused()
+		return noted(c.tokenRefused(), resp.StatusCode, false)
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
-		return badGateway("DBTrail's web interface at %s answered %s with a redirect (HTTP %d). The plugin does not follow redirects, "+
-			"so its token and the database's password go only to dbtrail.url: set dbtrail.url to DBTrail's web interface itself", c.base, what, resp.StatusCode)
+		return noted(badGateway("DBTrail's web interface at %s answered %s with a redirect (HTTP %d). The plugin does not follow redirects, "+
+			"so its token and the database's password go only to dbtrail.url: set dbtrail.url to DBTrail's web interface itself", c.base, what, resp.StatusCode), resp.StatusCode, false)
 	}
 	var e struct {
 		Error string `json:"error"`
@@ -737,11 +737,11 @@ func (c *registrationClient) send(ctx context.Context, method, path string, body
 	if resp.StatusCode >= 500 && !jsonBody {
 		// Not DBTrail's refusal: a proxy's, or a DBTrail that broke halfway.
 		log.Printf("dbtrail %s: HTTP %d without DBTrail's error", what, resp.StatusCode)
-		return fmt.Errorf("%w: %w", errMaybeDone, badGateway("DBTrail's web interface at %s answered HTTP %d to %s and did not say why", c.base, resp.StatusCode, what))
+		return noted(fmt.Errorf("%w: %w", errMaybeDone, badGateway("DBTrail's web interface at %s answered HTTP %d to %s and did not say why", c.base, resp.StatusCode, what)), resp.StatusCode, true)
 	}
 	// The password goes before the spaces and the end are cut, which could
 	// leave a part of it.
-	msg := cutText(strings.Join(strings.Fields(redactText(e.Error, password)), " "), turnOnMaxMessage)
+	msg := cutText(strings.Join(strings.Fields(redactText(hideURLPasswords(e.Error), password)), " "), turnOnMaxMessage)
 	status, text := http.StatusBadGateway, fmt.Sprintf("DBTrail's web interface answered %d to %s", resp.StatusCode, what)
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusConflict:

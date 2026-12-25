@@ -48,6 +48,21 @@ type statusError struct {
 	// as "outcome_unknown", so the tab does not offer the same plan again
 	// beside it.
 	unknown bool
+	// answered: the HTTP status of an answer the plugin read and did not
+	// take as a refusal of DBTrail's (a 401, a redirect, a 2xx it cannot
+	// read, a 5xx without DBTrail's words), 0 for none. logged: send logged
+	// this failure already.
+	answered int
+	logged   bool
+}
+
+// noted sets answered and logged on the statusError err carries.
+func noted(err error, answered int, logged bool) error {
+	var se *statusError
+	if errors.As(err, &se) {
+		se.answered, se.logged = answered, logged
+	}
+	return err
 }
 
 func (e *statusError) Error() string { return e.message }

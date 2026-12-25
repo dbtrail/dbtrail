@@ -71,8 +71,8 @@ type forwardAnswer struct {
 }
 
 // forwardCapture tells DBTrail its ports may forward server id's statements
-// as the account it captures with.
-func (c *registrationClient) forwardCapture(ctx context.Context, id string) (forwardAnswer, error) {
+// as the account it captures with. password is redacted from its refusals.
+func (c *registrationClient) forwardCapture(ctx context.Context, id, password string) (forwardAnswer, error) {
 	var out forwardAnswer
 	if id == "" {
 		return out, badGateway("DBTrail listed this database's server without an id, so the plugin cannot ask it")
@@ -81,11 +81,11 @@ func (c *registrationClient) forwardCapture(ctx context.Context, id string) (for
 	body := struct {
 		CaptureAccount bool `json:"capture_account"`
 	}{true}
-	if err := c.send(ctx, http.MethodPut, path, body, "", http.StatusOK, &out); err != nil {
+	if err := c.send(ctx, http.MethodPut, path, body, password, http.StatusOK, &out); err != nil {
 		return out, err
 	}
 	if !slices.Contains([]string{forwardCapture, forwardUser, forwardOff}, out.Forwarding) {
-		return out, c.unreadable("PUT " + path)
+		return out, noted(c.unreadable("PUT "+path), http.StatusOK, false)
 	}
 	return out, nil
 }
@@ -140,38 +140,57 @@ func captureForwardingReason(srv dbtrailServer, own, published string) string {
 	return forwardOffSourceRefused
 }
 
-// urlPassword finds the password part of a URL's user info.
-var urlPassword = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://[^\s/@:]*):[^\s/@]*@`)
+// urlUserInfo is a URL's scheme and user info: everything up to the last @
+// before the host ends, so a password holding an @ is taken whole.
+var urlUserInfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#]*)@`)
 
-// hideURLPasswords takes the password out of every URL in s. DBTrail's
-// sentences may name a source URL, whose password the plugin does not know,
-// so it cannot be redacted by value.
+// passwordValue is a password=value pair, bare or quoted, as a URL query or
+// a key=value connection string writes it.
+var passwordValue = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('[^']*'|"[^"]*"|[^\s&;'"]*)`)
+
+// hideURLPasswords takes out of s the password of every URL
+// (scheme://user:password@host keeps scheme://user@host) and the value of
+// every password=. DBTrail's sentences may name a source, whose password the
+// plugin does not know, so it cannot be redacted by value. send calls it
+// before it cuts DBTrail's sentence, so a cut never leaves part of one.
 func hideURLPasswords(s string) string {
-	return urlPassword.ReplaceAllString(s, "$1@")
+	s = urlUserInfo.ReplaceAllStringFunc(s, func(m string) string {
+		sub := urlUserInfo.FindStringSubmatch(m)
+		user, _, withPassword := strings.Cut(sub[2], ":")
+		if !withPassword {
+			return m
+		}
+		return sub[1] + user + "@"
+	})
+	return passwordValue.ReplaceAllString(s, "${1}")
 }
 
 // forwardAsk is one call of the route: where names the instance and the user
-// for the log, hide takes out the passwords the plugin knows.
+// for the log, password is the one the plugin knows DBTrail may name (send
+// redacts it before it cuts), hide takes out the passwords the plugin knows.
 type forwardAsk struct {
-	where, id, account string
-	hide               func(string) string
+	where, id, account, password string
+	hide                         func(string) string
 }
 
 // askForwarding calls the route once and says how it ended, in one log line.
 // It never asks again: the route makes DBTrail log in to the database.
 func (s *server) askForwarding(ctx context.Context, a forwardAsk) forwardResult {
 	clean := func(v string) string { return hideURLPasswords(a.hide(v)) }
-	ans, err := s.registration.forwardCapture(ctx, a.id)
+	ans, err := s.registration.forwardCapture(ctx, a.id, a.password)
 	var r forwardResult
 	status, code, detail := http.StatusOK, "", ""
 	if err != nil {
-		status = 0
+		status, detail = 0, ": "+clean(err.Error())
 		var se *statusError
 		if errors.As(err, &se) {
 			status, code = se.upstream, se.code
-			if se.upstream != 0 {
-				// send logs the failures it sees itself, not DBTrail's refusals.
-				detail = ": " + clean(se.message)
+			if status == 0 {
+				status = se.answered
+			}
+			if se.logged {
+				// send logged this failure itself, with the transport's words.
+				detail = ""
 			}
 		}
 		r = forwardRefusal(err, a.account, s.registration.base, clean)
@@ -279,18 +298,20 @@ func forwardRefusal(err error, account, base string, clean func(string) string) 
 	}
 	said := strings.TrimSuffix(clean(se.message), ".")
 	const notKnown = " The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again."
-	switch {
-	case se.code != "":
+	word := ""
+	if se.code != "" {
 		// A code of a newer DBTrail: shown, as a word only.
-		word := "an unknown code"
+		word = " (an unknown code)"
 		if plainWord.MatchString(se.code) && len(se.code) <= 64 {
-			word = se.code
+			word = " (" + se.code + ")"
 		}
-		return unknown(fmt.Sprintf("%s (%s).%s", said, word, notKnown))
-	case !se.jsonBody:
-		return unknown(said + "." + notKnown)
 	}
-	return refused(said + ". Nothing changed.")
+	if !se.jsonBody {
+		// Not DBTrail's format: something else may have answered.
+		return unknown(said + word + "." + notKnown)
+	}
+	// DBTrail's own refusal: the route checks before it saves.
+	return refused(said + word + ". Nothing changed.")
 }
 
 // forwardAfterLogin is askForwarding at the end of a click of the own-login
@@ -392,7 +413,7 @@ func (s *server) forward(ctx context.Context, token string, ref instanceRef, use
 		defer cancel()
 		hide := func(v string) string { return redactText(v, t.conn.Password) }
 		where := fmt.Sprintf("%s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, *user)
-		return s.askForwarding(c, forwardAsk{where: where, id: saved.ID, account: account, hide: hide}), true, nil
+		return s.askForwarding(c, forwardAsk{where: where, id: saved.ID, account: account, password: t.conn.Password, hide: hide}), true, nil
 	}
 	// Told already: asking again would only make DBTrail log in once more.
 	reason := captureForwardingReason(*saved, account, t.conn.Username)
