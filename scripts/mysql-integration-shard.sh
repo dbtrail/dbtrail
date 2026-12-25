@@ -100,6 +100,8 @@ shard_list() {
 # 2026-12-23), and the ST_Distance_Sphere test (#3713, 44 s) took it past them.
 # The spatial tests, about 210 s of it, run in shard 1 since then. They need
 # nothing but the MySQL every shard has: they download DuckDB's extension.
+# The binary-to-text test (#3741, 171 s on 8.0 over a rest of 784-795 s) runs
+# with them for the same reason: that part took 259 s before it.
 #
 # Flashback stays in shard 2: two of its tests need the GTID source, which
 # ci.yml starts only in shard 2 (with internal/streamrun). The rest of
@@ -121,7 +123,7 @@ shard_list() {
 SPLIT_PARTS=(
   'consoleapp:3:^TestIntegrationSQLCompare[A-D]'
   'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-Z]))'
-  'consoleapp:1:^TestIntegration(Spatial|DistanceSphere)'
+  'consoleapp:1:^TestIntegration(Spatial|DistanceSphere|BinaryToText)'
   'internal/console:1:^TestIntegration'
 )
 SPLIT_REST=(
