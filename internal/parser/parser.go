@@ -617,8 +617,11 @@ func (t *schemaGapTracker) record(detail string) bool {
 // failure. Unknown times (a zero event timestamp or a zero snapshot time) are
 // treated as NOT predating (strict), so an unknown age never takes the lenient
 // path.
-func eventPredatesSnapshot(binlogEv *replication.BinlogEvent, resolver *metadata.Resolver) bool {
-	snapTime := resolver.SnapshotTime()
+//
+// The snapshot time is the one of schema.table: a snapshot that added schemas
+// to an earlier one holds tables read at different times (#3780).
+func eventPredatesSnapshot(binlogEv *replication.BinlogEvent, resolver *metadata.Resolver, schema, table string) bool {
+	snapTime := resolver.SnapshotTimeOf(schema, table)
 	if binlogEv.Header.Timestamp == 0 || snapTime.IsZero() {
 		return false
 	}
@@ -747,7 +750,7 @@ func handleRows(
 		// (persisted on the stream; run-scoped + end-of-run summary in file
 		// mode, which has no capture ledger by design — an empty stream_state
 		// is file mode's "no capture ran" marker).
-		if gapTracker != nil && !excludedByValidation && !isSnapshotExcludedSchema(schema) && !eventPredatesSnapshot(binlogEv, resolver) {
+		if gapTracker != nil && !excludedByValidation && !isSnapshotExcludedSchema(schema) && !eventPredatesSnapshot(binlogEv, resolver, schema, table) {
 			if gapTracker.record(fmt.Sprintf("%s.%s not in snapshot %d at %s:%d", schema, table, schemaVersion, filename, binlogEv.Header.LogPos)) {
 				logger.Error("schema gap: skipping rows for a table absent from the snapshot at-or-after snapshot time — the snapshot is stale; this file will be marked failed (run `bintrail snapshot`, then re-index)",
 					"file", filename, "pos", binlogEv.Header.LogPos, "schema", schema, "table", table)
@@ -796,7 +799,7 @@ func handleRows(
 		// and its consumer-side resolver swap landed too late for these buffered
 		// rows). Record it so ParseFile fails the file (#778). Pre-snapshot
 		// events stay a warn-only historical skip.
-		if gapTracker != nil && !isSnapshotExcludedSchema(schema) && !eventPredatesSnapshot(binlogEv, resolver) {
+		if gapTracker != nil && !isSnapshotExcludedSchema(schema) && !eventPredatesSnapshot(binlogEv, resolver, schema, table) {
 			if gapTracker.record(fmt.Sprintf("%s.%s column count %d vs snapshot %d at %s:%d", schema, table, rowsEv.Table.ColumnCount, len(tm.Columns), filename, binlogEv.Header.LogPos)) {
 				logger.Error("schema gap: skipping rows whose column count diverges from the snapshot at-or-after snapshot time — the snapshot is stale; this file will be marked failed (run `bintrail snapshot`, then re-index)",
 					"file", filename, "pos", binlogEv.Header.LogPos, "schema", schema, "table", table)
@@ -861,7 +864,7 @@ func handleRows(
 				continue
 			}
 			eventTime := time.Unix(int64(binlogEv.Header.Timestamp), 0).UTC()
-			if snapTime := resolver.SnapshotTime(); binlogEv.Header.Timestamp != 0 && !snapTime.IsZero() && eventTime.Before(snapTime) {
+			if snapTime := resolver.SnapshotTimeOf(schema, table); binlogEv.Header.Timestamp != 0 && !snapTime.IsZero() && eventTime.Before(snapTime) {
 				logger.Warn("column names differ from snapshot for a pre-snapshot event — indexing under the snapshot's names",
 					"file", filename,
 					"pos", binlogEv.Header.LogPos,

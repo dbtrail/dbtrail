@@ -581,6 +581,57 @@ func (m *monitorSupervisor) ReadableSchemas(ctx context.Context, e console.Serve
 	return res, nil
 }
 
+// SourceSchemas implements console.AddedSchemasChecker.
+func (m *monitorSupervisor) SourceSchemas(ctx context.Context, e console.ServerEntry) ([]string, error) {
+	fail := func(err error) ([]string, error) {
+		return nil, errors.New(config.ScrubDSNText(err.Error(), e.SourceDSN))
+	}
+	db, err := connectSourceAsked(e.SourceDSN, e.SourceSSL())
+	if err != nil {
+		return fail(err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA")
+	if err != nil {
+		return fail(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return fail(err)
+		}
+		out = append(out, n)
+	}
+	if err := rows.Err(); err != nil {
+		return fail(err)
+	}
+	return out, nil
+}
+
+// SchemasNotInSnapshot implements console.AddedSchemasChecker.
+func (m *monitorSupervisor) SchemasNotInSnapshot(ctx context.Context, e console.ServerEntry, schemas []string) ([]string, error) {
+	fail := func(err error) ([]string, error) {
+		return nil, errors.New(config.ScrubDSNText(config.ScrubDSNText(err.Error(), e.SourceDSN), e.DSN))
+	}
+	source, err := connectSourceAsked(e.SourceDSN, e.SourceSSL())
+	if err != nil {
+		return fail(err)
+	}
+	defer source.Close()
+	index, err := config.Connect(e.DSN)
+	if err != nil {
+		return fail(err)
+	}
+	defer index.Close()
+	missing, err := metadata.SchemasNotInSnapshot(ctx, index, source, schemas)
+	if err != nil {
+		return fail(err)
+	}
+	return missing, nil
+}
+
 func (m *monitorSupervisor) doctor(ctx context.Context, e console.ServerEntry, opts ...doctor.BuildOption) (*console.DoctorReport, error) {
 	if e.SourceDSN == "" {
 		return nil, errors.New("entry has no source configured")

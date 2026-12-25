@@ -1094,6 +1094,44 @@ func TestDoctorReportFooter(t *testing.T) {
 	}
 }
 
+// #3780: some schemas of the list are not there for this user. Nothing of
+// them is recorded, so the check names them instead of passing.
+func TestCheckSchemaVisibilityPartOfTheList(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		source []string
+		err    error
+		status CheckStatus
+		detail string
+	}{
+		{"all there", []string{"shop", "delta"}, nil, StatusPass, "5 tables across 1 schemas"},
+		{"one missing", []string{"shop"}, nil, StatusWarn, "5 tables across 1 schemas; not visible, so not recorded: delta"},
+		{"another case", []string{"shop", "Delta"}, nil, StatusWarn, "5 tables across 1 schemas; not visible, so not recorded: delta"},
+		{"not checked", nil, errors.New("denied"), StatusWarn, "5 tables across 1 schemas; whether every schema of the list is visible could not be checked: denied"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"t", "s"}).AddRow(5, 1))
+			rows := sqlmock.NewRows([]string{"SCHEMA_NAME"})
+			for _, n := range c.source {
+				rows.AddRow(n)
+			}
+			q := mock.ExpectQuery("SELECT SCHEMA_NAME").WillReturnRows(rows)
+			if c.err != nil {
+				q.WillReturnError(c.err)
+			}
+			got := checkSchemaVisibility(context.Background(), db, []string{"shop", "delta", "delta"})
+			if got.Status != c.status || got.Detail != c.detail || (got.Status == StatusWarn) == (got.Remediation == "") {
+				t.Errorf("got %+v, want %s %q", got, c.status, c.detail)
+			}
+		})
+	}
+}
+
 // TestCheckSchemaVisibility_emptyVsInvisible pins the #402 discrimination:
 // zero tables because the schema is EMPTY routes the operator to "create a
 // table", zero tables because the schema is INVISIBLE routes to grants — the
@@ -1157,11 +1195,12 @@ func TestCheckSchemaVisibility_emptyVsInvisible(t *testing.T) {
 		{
 			name: "tables visible → pass",
 			setup: func(m sqlmock.Sqlmock) {
-				m.ExpectQuery("SELECT COUNT").WillReturnRows(countRows(5, 2))
+				m.ExpectQuery("SELECT COUNT").WillReturnRows(countRows(5, 1))
+				m.ExpectQuery("SELECT SCHEMA_NAME").WillReturnRows(sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("shop"))
 			},
 			wantName:   "Schema visibility",
 			wantStatus: StatusPass,
-			wantDetail: "5 tables across 2 schemas",
+			wantDetail: "5 tables across 1 schemas",
 		},
 	}
 	for _, c := range cases {

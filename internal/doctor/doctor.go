@@ -1597,11 +1597,61 @@ func checkSchemaVisibility(ctx context.Context, db *sql.DB, schemas []string) Ch
 			Remediation: schemaGrantsRemediation(ctx, db, schemas),
 		}
 	}
-	return CheckResult{
+	out := CheckResult{
 		Name:   "Schema visibility",
 		Status: StatusPass,
 		Detail: fmt.Sprintf("%d tables across %d schemas", tableCount, schemaCount),
 	}
+	if len(schemas) == 0 {
+		return out
+	}
+	// Some of the list is there. The rest is named: nothing of it is recorded,
+	// and every other surface shows the list as saved (#3780).
+	unseen, err := schemasNotSeen(ctx, db, schemas)
+	switch {
+	case err != nil:
+		out.Status = StatusWarn
+		out.Detail += "; whether every schema of the list is visible could not be checked: " + err.Error()
+		out.Remediation = queryErrorRemediation("information_schema.SCHEMATA")
+	case len(unseen) > 0:
+		out.Status = StatusWarn
+		out.Detail += "; not visible, so not recorded: " + strings.Join(unseen, ", ")
+		out.Remediation = "These schemas are on the list and the source shows none of that name to this\n" +
+			"user. Names are compared with their case. A schema that is not there yet is\n" +
+			"recorded from its first table on. For one that exists:\n\n" +
+			schemaGrantsRemediation(ctx, db, unseen) +
+			"\n\nThen stop and start the recording of this server."
+	}
+	return out
+}
+
+// schemasNotSeen are the names of schemas the source lists no schema of for
+// this user, compared byte for byte, as capture compares them.
+func schemasNotSeen(ctx context.Context, db *sql.DB, schemas []string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		seen[n] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range schemas {
+		if !seen[n] {
+			seen[n] = true // a name given twice is said once
+			out = append(out, n)
+		}
+	}
+	return out, nil
 }
 
 // countVisibleSchemas reports how many of the requested schemas exist and are
