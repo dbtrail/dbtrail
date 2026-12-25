@@ -1,57 +1,66 @@
-import { useState } from 'react';
-import type { UseMutationResult } from '@tanstack/react-query';
-import { Alert, Box, Button, Stack, Typography } from '@mui/material';
-import { ReportsOffer, reportsOfferText, ReportsResult, reportsResultGood, reportsResultText } from './api';
-import { Said } from './history-view';
+import { useState } from "react";
+import type { UseMutationResult } from "@tanstack/react-query";
+import { Alert, Box, Button, Stack, Typography } from "@mui/material";
+import {
+  ForwardOffer,
+  forwardOfferText,
+  ForwardResult,
+  forwardResultGood,
+  forwardResultText,
+} from "./api";
+import { Said } from "./history-view";
 
-const pre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
+const pre = { whiteSpace: "pre-wrap", wordBreak: "break-word" } as const;
 
-// ReportsResultView is how the last click of Prepare reports ended.
-export const ReportsResultView = ({ result }: { result: ReportsResult }) => (
-  <Alert severity={reportsResultGood(result) ? 'success' : 'warning'} data-testid="reports-result">
-    {reportsResultText(result).map((p) => (
-      <Box key={p} sx={pre}>
-        {p}
-      </Box>
-    ))}
+// ForwardResultView is how the last click of Allow forwarding ended.
+export const ForwardResultView = ({ result }: { result: ForwardResult }) => (
+  <Alert
+    severity={forwardResultGood(result) ? "success" : "warning"}
+    sx={pre}
+    data-testid="forward-result"
+  >
+    {forwardResultText(result)}
   </Alert>
 );
 
 interface Props {
   // What a click would do, from the status; undefined when there is nothing.
-  offer?: ReportsOffer;
+  offer?: ForwardOffer;
   // The click, held by the tab: its result outlives this card.
-  click: UseMutationResult<ReportsResult, Error, void>;
+  click: UseMutationResult<ForwardResult, Error, void>;
   // The status is being read again: after a click, the one shown is from
   // before it.
   reading: boolean;
 }
 
-// PrepareReports is the button that starts the first full read and, on
-// PostgreSQL, lets DBTrail's port forward as DBTrail's own login. The full
-// read loads the database, so the click is confirmed first.
-export const PrepareReports = ({ offer, click, reading }: Props) => {
+// AllowForwarding is the button that, on PostgreSQL, lets DBTrail's port
+// forward as DBTrail's own login. It changes what the port may send to the
+// database, so the click is confirmed first.
+export const AllowForwarding = ({ offer, click, reading }: Props) => {
   const [confirming, setConfirming] = useState(false);
   const running = click.isPending;
-  const offered = !!offer?.button && (!!offer.read || !!offer.forward);
+  const offered = !!offer?.button && !!offer.forward;
   let action = null;
   if (running) {
     action = (
       <Stack spacing={1} alignItems="flex-start">
-        <Typography variant="body2">DBTrail is being asked. This takes a few seconds.</Typography>
+        <Typography variant="body2">
+          DBTrail is being asked. This takes a few seconds.
+        </Typography>
         <Button variant="contained" size="small" disabled>
-          Preparing reports
+          Allowing forwarding
         </Button>
       </Stack>
     );
-  } else if (offered && offer) {
+  } else if (offered) {
     action = confirming ? (
-      <Stack spacing={1} alignItems="flex-start" role="group" aria-label="Prepare reports">
-        {reportsOfferText(offer).map((line) => (
-          <Typography variant="body2" key={line}>
-            {line}
-          </Typography>
-        ))}
+      <Stack
+        spacing={1}
+        alignItems="flex-start"
+        role="group"
+        aria-label="Allow forwarding"
+      >
+        <Typography variant="body2">{forwardOfferText}</Typography>
         <Stack direction="row" spacing={1}>
           <Button
             variant="contained"
@@ -61,7 +70,7 @@ export const PrepareReports = ({ offer, click, reading }: Props) => {
               click.mutate();
             }}
           >
-            Confirm and prepare
+            Confirm and allow
           </Button>
           <Button size="small" onClick={() => setConfirming(false)}>
             Cancel
@@ -80,19 +89,24 @@ export const PrepareReports = ({ offer, click, reading }: Props) => {
           setConfirming(true);
         }}
       >
-        Prepare reports
+        Allow forwarding
       </Button>
     );
   }
   if (!action && !click.isError && !click.isSuccess) return null;
   return (
-    <Stack spacing={1} sx={{ mt: 1 }} alignItems="stretch" data-testid="prepare-reports">
+    <Stack
+      spacing={1}
+      sx={{ mt: 1 }}
+      alignItems="stretch"
+      data-testid="allow-forwarding"
+    >
       {click.isError ? (
         <Alert severity="error" sx={pre}>
           <Said text={click.error.message} bare />
         </Alert>
       ) : null}
-      {click.isSuccess ? <ReportsResultView result={click.data} /> : null}
+      {click.isSuccess ? <ForwardResultView result={click.data} /> : null}
       {action ? <Box>{action}</Box> : null}
     </Stack>
   );

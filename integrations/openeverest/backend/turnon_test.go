@@ -167,31 +167,21 @@ type registrationCore struct {
 	startStatus int
 	startDelay  time.Duration
 
-	// reads are the servers a full read was started for, and routes the
-	// bodies of PUT /api/servers/{id}/route, each "<id> <body>".
-	reads  []string
-	routes []string
-	// readStatus and readError, when set, answer every start of a full read;
-	// routeStatus and routeError every PUT of the route. readRunning: the
-	// read DBTrail refuses with 409 is one that runs.
-	readStatus int
-	readError  string
-	// readCode, routeOff: the "code" beside readError, and a saved yes
-	// DBTrail's port still does not forward with.
-	readCode    string
-	routeOff    bool
-	readRunning bool
+	// routes are the bodies of PUT /api/servers/{id}/route, each
+	// "<id> <body>". routeStatus, routeError and routeCode, when set, answer
+	// every one; routeOff: a saved yes DBTrail's port still does not forward
+	// with.
+	routes      []string
 	routeStatus int
 	routeError  string
+	routeCode   string
+	routeOff    bool
 	// routeWarning is the capture_account_warning of a saved yes.
 	routeWarning string
 	// firstRun, when set, is the answer to every GET first-run, and
 	// baselineGet the status of every GET baseline (403: full reads are off).
 	firstRun    string
 	baselineGet int
-	// readRace: a start refused with 409 is of a read that began since the
-	// plugin read the copy's state, so DBTrail says running from then on.
-	readRace bool
 }
 
 const goodStart = `{"doctor":{"checks":[{"name":"Source MySQL connection","status":"pass"}],"passed":1,"failed":0,"warnings":0,"skipped":0,"optional":0},"started":true,"monitor":{"state":"pending"}}`
@@ -244,10 +234,6 @@ func (c *registrationCore) handler() http.Handler {
 			fail(w, c.baselineGet, "snapshot creation from the web interface is not enabled")
 			return
 		}
-		if slices.Contains(c.reads, r.PathValue("id")) || c.readRunning {
-			_, _ = w.Write([]byte(`{"baseline":{"state":"running"}}`))
-			return
-		}
 		_, _ = w.Write([]byte(baselineIdle))
 	}))
 	mux.HandleFunc("GET /api/servers/{id}/first-run", auth("mon-tok-1234", func(w http.ResponseWriter, _ *http.Request) {
@@ -264,28 +250,6 @@ func (c *registrationCore) handler() http.Handler {
 	}))
 	// The two routes of internal/console that leave reports working: the
 	// answers are those of handleBaselineTrigger and registrationCaptureAnswer.
-	mux.HandleFunc("POST /api/servers/{id}/baseline", auth("reg-tok-9999", func(w http.ResponseWriter, r *http.Request) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.readStatus != 0 {
-			c.readRunning = c.readRunning || c.readRace
-			if c.readCode != "" {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(c.readStatus)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": c.readError, "code": c.readCode})
-				return
-			}
-			fail(w, c.readStatus, c.readError)
-			return
-		}
-		if slices.Contains(c.reads, r.PathValue("id")) {
-			fail(w, http.StatusConflict, "a baseline is already running for this server")
-			return
-		}
-		c.reads = append(c.reads, r.PathValue("id"))
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"baseline":{"state":"running"}}`))
-	}))
 	mux.HandleFunc("PUT /api/servers/{id}/route", auth("reg-tok-9999", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		id := r.PathValue("id")
@@ -299,6 +263,12 @@ func (c *registrationCore) handler() http.Handler {
 			return
 		}
 		if c.routeStatus != 0 {
+			if c.routeCode != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(c.routeStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": c.routeError, "code": c.routeCode})
+				return
+			}
 			fail(w, c.routeStatus, c.routeError)
 			return
 		}
@@ -957,7 +927,7 @@ func TestTurnOnChecksWhatWasSaved(t *testing.T) {
 	}
 }
 
-// The registration client sends its five routes and no other, and follows no
+// The registration client sends its four routes and no other, and follows no
 // redirect with the token and the password.
 func TestRegistrationClientRoutes(t *testing.T) {
 	var got []string
@@ -975,22 +945,18 @@ func TestRegistrationClientRoutes(t *testing.T) {
 	}
 	_, _ = c.start(context.Background(), "../a b/c", "")
 	_, _ = c.sourceLogin(context.Background(), "../a b/c", "u", "pw-long-enough")
-	_ = c.firstRead(context.Background(), "../a b/c", "")
 	_, _ = c.captureAccount(context.Background(), "../a b/c", "")
 	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start", "POST /api/servers/..%2Fa%20b%2Fc/source-login",
-		"POST /api/servers/..%2Fa%20b%2Fc/baseline", "PUT /api/servers/..%2Fa%20b%2Fc/route"}; !slices.Equal(got, want) {
+		"PUT /api/servers/..%2Fa%20b%2Fc/route"}; !slices.Equal(got, want) {
 		t.Errorf("sent %v, want %v", got, want)
 	}
-	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 5 {
+	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 4 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
-	if _, err := c.sourceLogin(context.Background(), "", "u", "pw-long-enough"); err == nil || len(got) != 5 {
+	if _, err := c.sourceLogin(context.Background(), "", "u", "pw-long-enough"); err == nil || len(got) != 4 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
-	if err := c.firstRead(context.Background(), "", ""); err == nil || len(got) != 5 {
-		t.Errorf("an empty id was sent: %v", got)
-	}
-	if _, err := c.captureAccount(context.Background(), "", ""); err == nil || len(got) != 5 {
+	if _, err := c.captureAccount(context.Background(), "", ""); err == nil || len(got) != 4 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
 }

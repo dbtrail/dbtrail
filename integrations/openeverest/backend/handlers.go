@@ -179,9 +179,9 @@ type dbtrailView struct {
 	// shown only beside the states showPortLine allows.
 	Copy     *copyView `json:"copy,omitempty"`
 	PortLine string    `json:"port_line,omitempty"`
-	// Reports is what preparing reports would still do for that server, and
-	// whether the tab offers the button for it (reports.go); left out when
-	// there is nothing to do or to say.
+	// Reports is what is left before DBTrail's PostgreSQL port serves that
+	// server, and whether the tab offers the Allow forwarding button for it
+	// (reports.go); left out when there is nothing to do or to say.
 	Reports *reportsView `json:"reports,omitempty"`
 	// PortRefused is DBTrail's reason for not serving this server on its
 	// PostgreSQL port, in place of a line that would be refused.
@@ -316,7 +316,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if rp := resp.DBTrail.Reports; rp != nil {
 		// The same user and the same token as Turn on DBTrail: with a server
 		// to show, turnOnState checked the permission.
-		rp.Button = (rp.Read || rp.Forward) && s.registration != nil && conn != nil && resp.TurnOn.NotAllowed == ""
+		rp.Button = rp.Forward && s.registration != nil && conn != nil && resp.TurnOn.NotAllowed == ""
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -635,7 +635,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	st, err := s.dbtrail.monitor(ctx, only.ID)
 	wg.Wait()
 	v.Copy = &cp
-	if needs := reportsNeeds(family, ref.name, only, cp); needs != (reportsView{}) {
+	if needs := reportsNeeds(family, ref.name, only); needs != (reportsView{}) {
 		v.Reports = &needs
 	}
 	if err != nil {

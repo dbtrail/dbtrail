@@ -29,12 +29,6 @@ const (
 // file/wire format and matches the verify history's vocabulary.
 const BaselineRunTriggerScheduled = "scheduled"
 
-// BaselineRunTriggerRegistration marks a full read the registration token
-// started (POST /api/servers/{id}/baseline, #3792): a program's request, not
-// a person's button and not the schedule. Everything that tells scheduled
-// runs apart treats it as it treats the button.
-const BaselineRunTriggerRegistration = "registration-token"
-
 // BaselineRunRecord is one completed baseline-producing run as this daemon
 // performed it. The files listing joins it to a snapshot by SnapshotTime to
 // report the run's exact duration; snapshots produced elsewhere (the CLI,
@@ -645,14 +639,8 @@ func capRecords(recs []BaselineRunRecord) []BaselineRunRecord {
 	// So is the newest successful full backup of any trigger (LastFullRead):
 	// it is what ends a miss's line, and evicting it while the miss stays
 	// would bring back an alarm that was already answered.
-	// And the newest full read whatever its outcome: a failed one is what
-	// holds the registration token back (LastFullReadFailed), and a run of
-	// updates must not push it out and let the token start another.
-	keepRun, keepSkip, keepFullRun, keepFullSkip, keepFullRead, keepEmergency, keepLastDump := -1, -1, -1, -1, -1, -1, -1
+	keepRun, keepSkip, keepFullRun, keepFullSkip, keepFullRead, keepEmergency := -1, -1, -1, -1, -1, -1
 	for i := len(recs) - 1; i >= 0; i-- {
-		if keepLastDump < 0 && recs[i].Kind == BaselineRunDump && recs[i].SkipReason == "" {
-			keepLastDump = i
-		}
 		// The newest emergency full read, failed or not: the daily cap
 		// (#2006) is measured from it, and a run of failing updates must not
 		// push it out.
@@ -685,7 +673,7 @@ func capRecords(recs []BaselineRunRecord) []BaselineRunRecord {
 	}
 	out := make([]BaselineRunRecord, 0, BaselineRunHistoryCap)
 	for i, r := range recs {
-		if excess > 0 && i != keepRun && i != keepSkip && i != keepFullRun && i != keepFullSkip && i != keepFullRead && i != keepEmergency && i != keepLastDump {
+		if excess > 0 && i != keepRun && i != keepSkip && i != keepFullRun && i != keepFullSkip && i != keepFullRead && i != keepEmergency {
 			excess--
 			continue
 		}
@@ -759,24 +747,6 @@ func (h *BaselineRunHistory) LastFullRead(serverID string) *BaselineRunRecord {
 		}
 	}
 	return nil
-}
-
-// LastFullReadFailed reports whether the newest full read of the server on
-// record (a run, not a skipped slot), whatever started it, ended with an
-// error: one that failed, or one whose process died and that the start-up
-// cleanup recorded as interrupted. False with no full read on record. Other
-// kinds of run (an update, a restore) do not count: they do not read the
-// source.
-func (h *BaselineRunHistory) LastFullReadFailed(serverID string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	recs := h.servers[serverID]
-	for i := len(recs) - 1; i >= 0; i-- {
-		if rec := recs[i]; rec.Kind == BaselineRunDump && rec.SkipReason == "" {
-			return rec.Error != ""
-		}
-	}
-	return false
 }
 
 // LastSourceRead is when the newest full backup that published a snapshot

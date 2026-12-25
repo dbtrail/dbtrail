@@ -9,21 +9,18 @@ database it shows:
 - whether reports are ready: the state of DBTrail's copy of the database
   (not prepared, being read with DBTrail's progress line, ready, or failed),
   and, once the copy is ready, the command that connects to DBTrail's port
-  for reports, from a pod of the cluster. With the registration token the
-  tab also starts the first full read of the database into the copy; without
-  it, the tab shows the command to run in the DBTrail pod (see
-  [Reports](#reports));
+  for reports, from a pod of the cluster. In this version the first full
+  read of the database into the copy is a command you run in the DBTrail
+  pod; the tab shows it (see [Reports](#reports));
 - whether a DBTrail installed with its Helm chart records the database, and
   the state of that capture;
 - whether its settings let DBTrail record it, and what to change when they do
   not;
 - optionally, a History view: its recent changes, and the SQL that undoes the
   ones a user selects (see [History view](#history-view));
-- optionally, a **Turn on DBTrail** button that adds the database to DBTrail,
-  starts recording it and, with its box ticked, prepares reports (see
-  [Turn on DBTrail](#turn-on-dbtrail)), a **Prepare reports** button for a
-  database DBTrail already records (see [Reports](#reports)), and a button
-  that creates DBTrail's own login on the database (see
+- optionally, a **Turn on DBTrail** button that adds the database to DBTrail
+  and starts recording it (see [Turn on DBTrail](#turn-on-dbtrail)), and a
+  button that creates DBTrail's own login on the database (see
   [DBTrail's login on a database](#dbtrails-login-on-a-database)).
 
 With the default values the plugin only reads. Turn on DBTrail is what
@@ -55,7 +52,6 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
                   set, and only on a click): POST /api/servers,
                   POST /api/servers/{id}/monitor/start,
                   POST /api/servers/{id}/source-login,
-                  POST /api/servers/{id}/baseline,
                   PUT /api/servers/{id}/route with {"capture_account": true}
 ```
 
@@ -68,8 +64,8 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
 - With the history token, set only for the History view, the plugin sends
   `GET /api/events` and `POST /api/recover` and nothing else. `POST
   /api/recover` generates SQL and never runs it.
-- With the registration token, set only for Turn on DBTrail, Prepare reports
-  and DBTrail's own login, the plugin sends the five requests above and
+- With the registration token, set only for Turn on DBTrail and DBTrail's own
+  login, the plugin sends the three POST requests above and that one PUT, and
   nothing else.
 - The Instance and its connection details are read with the caller's own
   token, so a user sees the tab only for databases OpenEverest lets them read,
@@ -181,7 +177,7 @@ row of the tab says where that stands, read with the monitoring token:
 
 | Row | What it means | Connection line |
 | --- | --- | --- |
-| Not prepared | DBTrail records the database and has no copy of it. The row points at the **Prepare reports** button, or, when the tab does not offer it, shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse both. | Not shown |
+| Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
 | Reading the database | A full read is running. The row shows DBTrail's progress line. When DBTrail's history names an earlier run that left a copy, the row says so; otherwise it says that reports that worked before the read still read the earlier copy. | Shown when the history names an earlier copy |
 | Ready | A copy exists. When the last full read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. DBTrail keeps that count in memory, so it is shown only while DBTrail has not restarted since that read. | Shown |
 | Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When the history names an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when the history names an earlier copy |
@@ -206,66 +202,40 @@ With DBTrail's PostgreSQL port refused for the server, the row says whether
 the copy is ready and leaves out what reports read, since the notice below it
 says they cannot read through the port yet.
 
-### Prepare reports
+In this version the first full read is a command. The tab does not start it:
+DBTrail's registration token does not start full reads.
 
-Two things are left after **Turn on DBTrail** before reports work through
-DBTrail's port, and the plugin does both with the registration token:
+### Allow forwarding (PostgreSQL)
 
-- **The first full read.** `POST /api/servers/{id}/baseline` on DBTrail. The
-  plugin reads the state of the copy first and starts nothing while a read
-  runs, when a copy exists, when DBTrail does not say whether one does, or
-  when full reads are turned off where DBTrail starts. A `409` from DBTrail
-  for a read that runs is not a failure: the tab says one was running
-  already.
-- **On PostgreSQL, forwarding.** DBTrail's PostgreSQL port answers for a
-  server only once it may send to the database what the copy does not answer.
-  The plugin allows that for the account DBTrail captures with
-  (`PUT /api/servers/{id}/route` with `{"capture_account": true}`, the only
-  body DBTrail takes from the registration token there), and only when that
-  account is DBTrail's own login, the one **DBTrail's own login** creates
-  (`dbtrail_<instance>`). It never allows it for the account OpenEverest
-  publishes, which can do everything: the tab then says to create DBTrail's
-  own login first. A server with a forwarding user of its own is left as it
-  is. The port sends, as that login, reads only, and only of tables of the
-  copy. On MySQL and MariaDB the plugin asks for no forwarding: DBTrail's
-  MySQL port does not forward with the capture account.
+DBTrail's PostgreSQL port answers for a server only once it may send to the
+database what the copy does not answer. With the registration token the
+plugin gives that answer for the account DBTrail captures with (`PUT
+/api/servers/{id}/route` with `{"capture_account": true}`), and only when
+that account is DBTrail's own login, the one **DBTrail's own login** creates.
+It never does for the account OpenEverest publishes, which can do
+everything: the notice then says to create DBTrail's own login first. A
+server with a forwarding user of its own is left as it is. The port sends, as
+that login, reads only, and only of tables of the copy. On MySQL and MariaDB
+there is nothing to allow: DBTrail's MySQL port does not forward with the
+capture account.
 
-Three places do it:
+Two places do it:
 
-- The **Turn on DBTrail** dialog has a ticked box, "Also prepare reports
-  (reads the whole database once)". Ticked, the click starts the full read
-  once the capture is on. On PostgreSQL the database was just added with the
-  account OpenEverest publishes, so the result says DBTrail's own login comes
-  next.
-- A **Prepare reports** button under the Reports row, on a database DBTrail
-  records that has no copy, or, on PostgreSQL,
-  whose port waits for the forwarding while DBTrail uses its own login. It
-  also covers a database turned on with an earlier release of the plugin. The
-  tab shows what the click does and runs it on a confirmation, since the full
-  read loads the database. It needs the same permission as Turn on DBTrail
-  (`update` on the instance), and shares its one-click-at-a-time rule.
-- **DBTrail's own login**, on PostgreSQL: once DBTrail connects with the new
-  login, the plugin allows the forwarding for it, and the plan says so before
-  the click. It comes after the change of login because DBTrail takes the
-  answer back whenever the capture account changes. When DBTrail refuses, the
-  result says so and the Prepare reports button offers it again.
+- **DBTrail's own login**: once DBTrail connects with the new login, the
+  plugin allows the forwarding for it, and the plan says so before the click.
+  It comes after the change of login because DBTrail takes the answer back
+  whenever the capture account changes.
+- An **Allow forwarding** button under the port's notice, for a server that
+  already uses DBTrail's own login and whose port still waits (the login was
+  created with an earlier release of the plugin, or DBTrail refused the first
+  time). The tab says what the click allows and runs it on a confirmation. It
+  needs the same permission as Turn on DBTrail (`update` on the instance), and
+  shares its one-click-at-a-time rule.
 
-Neither step fails the click it is part of: each says how it went, with
-DBTrail's own reason when it refuses (a server with no snapshot folder of its
-own, a source outside the cluster) and the command to run instead.
-
-DBTrail lets the plugin start only the **first** full read of a server. When
-DBTrail finds a copy, the result says so and nothing starts. While another
-job of the server runs (an update of the copy, a send to S3, a restore), the
-result says to press again when it ends. After a full read that failed the
-tab does not offer the button for a read: the row shows why it failed and the
-command, `dbtrail snapshot run <server>`, which a person runs in the DBTrail
-pod once the cause is fixed. A DBTrail
-that does not let the registration token call these two routes is older than
-this plugin, and the tab says to upgrade it.
-
-Not covered: an estimate of the size of the read before it starts. DBTrail's
-own disk check still refuses a read with no room, and the row then says so.
+The result says how it went, with DBTrail's own reason when it refuses. A
+yes DBTrail saved while its port still does not forward is said as not done,
+with DBTrail's note. A DBTrail that does not let the registration token call
+the route is older than this plugin, and the tab says to upgrade it.
 
 ## History view
 
@@ -461,18 +431,13 @@ button and added with no list. On PostgreSQL with a published database name
 nothing is read, so nothing changes. Each refusal also names the other way
 in: `dbtrail server add` in the DBTrail pod.
 
-**Reports.** Reports read DBTrail's copy, and the copy needs a first full
-read. The dialog has a ticked box, "Also prepare reports (reads the whole
-database once)": ticked, the click starts that read once the capture is on,
-and the **Reports** row of the tab shows its progress (see
-[Prepare reports](#prepare-reports)). Unticked, the result names the command,
-`dbtrail snapshot run <server>` in the DBTrail pod, and the tab keeps offering
-**Prepare reports**. On PostgreSQL, DBTrail's port also needs to be told it
-may send to the database what the copy does not answer. The plugin allows
-that only for DBTrail's own login, so create it next (see
-[DBTrail's login on a database](#dbtrails-login-on-a-database)); until then
-the tab shows DBTrail's own message in place of the connection line, and says
-that DBTrail's own login comes first.
+**What it does not do.** Reports read DBTrail's copy, and the copy needs a
+first full read: `dbtrail snapshot run <server>` in the DBTrail pod. The
+**Reports** row of the tab shows that command until the copy is ready (see
+[Reports](#reports)). On
+PostgreSQL, DBTrail's port also needs to be told it may send to the database
+what the copy does not answer; until then the tab shows DBTrail's own message,
+with the command, in place of the connection line.
 
 To set it up, use a DBTrail release after 0.173.0 (0.173.0 and earlier have no
 registration token), copy the key `registration-token` of its Secret, and name

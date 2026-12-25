@@ -25,7 +25,7 @@ func TestDefaultSchedule(t *testing.T) {
 			srv, _ = newScheduleServer(t, rep)
 		}
 		srv.mayCreateFolders = true
-		added, _, err := srv.persistNewEntry(newEntry(t.TempDir()+"/snaps", s3), false, "shop", newLocalCopy{}, nil)
+		added, _, err := srv.persistNewEntry(newEntry(t.TempDir()+"/snaps", s3), false, "shop", newLocalCopy{})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -195,15 +195,15 @@ func TestOpenEverestPluginRoutes(t *testing.T) {
 	}
 }
 
-// The two routes the plugin calls with the registration token to leave
-// reports working (integrations/openeverest/backend/reports.go), as it calls
-// them: the 202 with a "baseline" object it requires of a started read, the
-// 409 of a read that runs, the one body it sends to the route and the "id" it
-// requires of the answer, the port refusal the list drops once the yes is
-// saved, and the words of the 403 it reads as a DBTrail without the route.
-func TestOpenEverestPluginReportsRoutes(t *testing.T) {
-	srv, bctrl := newRegistrationCopyServer(t)
-	e := addCopyServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+// The route the plugin calls with the registration token so that DBTrail's
+// PostgreSQL port answers (integrations/openeverest/backend/reports.go), as
+// it calls it: the one body it sends, the "id" and the "forwarding" it reads
+// in the answer, the port refusal the list drops once the yes is saved, the
+// fields of the list it decides by, and the words and the code of the 403 it
+// reads as a DBTrail without the route.
+func TestOpenEverestPluginForwardingRoute(t *testing.T) {
+	srv, _ := newRegistrationRouteServer(t)
+	e := addRouteServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
 
 	refused := func() string {
 		t.Helper()
@@ -255,30 +255,13 @@ func TestOpenEverestPluginReportsRoutes(t *testing.T) {
 		t.Errorf("after the yes the list still says the port refuses the server: %s", why)
 	}
 
-	// The read: the plugin sends an empty JSON object.
+	// A route outside the token's list, the full read among them: the plugin
+	// tells an older DBTrail by these words in a 403 that carries this code
+	// or, before it had one, none.
 	rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "{}")
-	var started map[string]json.RawMessage
-	if rec.Code != http.StatusAccepted || json.Unmarshal(rec.Body.Bytes(), &started) != nil || len(started["baseline"]) == 0 || string(started["baseline"]) == "null" {
-		t.Errorf("read = %d %s, want 202 with a baseline object", rec.Code, rec.Body)
-	}
-	bctrl.err = ErrBaselineRunning
-	// The codes the plugin decides by (codeReadRunning, codeReadBusy and
-	// codeSnapshotExists in reports.go).
-	var e409 map[string]string
-	if rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "{}"); rec.Code != http.StatusConflict ||
-		json.Unmarshal(rec.Body.Bytes(), &e409) != nil || e409["code"] != "baseline_running" {
-		t.Errorf("a read that runs = %d %s, want 409 baseline_running", rec.Code, rec.Body)
-	}
-	if codeBaselineBusy != "baseline_busy" || reasonRegistrationSnapshotExists != "registration_snapshot_exists" || reasonRegistrationTokenRoute != "registration_token_route" {
-		t.Error("a code the OpenEverest plugin decides by changed its spelling")
-	}
-
-	// A route outside the token's list: the plugin tells an older DBTrail by
-	// these words in a 403 that carries this code or, before it had one, none.
-	rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline/restore", regTestToken, "{}")
 	var e403 map[string]string
 	if rec.Code != http.StatusForbidden || json.Unmarshal(rec.Body.Bytes(), &e403) != nil ||
-		!strings.Contains(e403["error"], "the registration token only calls") || e403["code"] != reasonRegistrationTokenRoute {
+		!strings.Contains(e403["error"], "the registration token only calls") || e403["code"] != "registration_token_route" {
 		t.Errorf("a route outside the list = %d %s", rec.Code, rec.Body)
 	}
 }

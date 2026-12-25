@@ -350,7 +350,7 @@ type turnOns struct {
 const (
 	clickTurnOn   = "turn on"
 	clickOwnLogin = "own login"
-	clickReports  = "reports"
+	clickForward  = "forward"
 )
 
 // take takes ref for a click of button. When ref is taken it changes
@@ -366,8 +366,8 @@ func (t *turnOns) take(ref instanceRef, button string) (refusal string, held boo
 	case "":
 	case clickOwnLogin:
 		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses", false
-	case clickReports:
-		return "reports are being prepared for this database. Wait for that to end: the tab then shows the state of the copy", false
+	case clickForward:
+		return "DBTrail's port is being allowed to forward for this database. Wait for that to end: the tab then shows whether the port answers for it", false
 	default:
 		return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded", false
 	}
@@ -621,8 +621,8 @@ func cutText(s string, max int) string {
 }
 
 // registrationClient calls DBTrail's web interface with the registration
-// token. It has five calls, add, start, sourceLogin (ownlogin.go), firstRead
-// and captureAccount (reports.go), and no way to send another route.
+// token. It has four calls, add, start, sourceLogin (ownlogin.go) and
+// captureAccount (reports.go), and no way to send another route.
 // Its fields are set once by config and only read afterwards.
 type registrationClient struct {
 	base  string
@@ -861,18 +861,13 @@ type turnOnResponse struct {
 	// Warnings are what the checks warned about, started or not: a table
 	// without a primary key, for one. The optional ones are left out.
 	Warnings []failedCheck `json:"warnings,omitempty"`
-	// Reports is how preparing reports went, when the click asked for it and
-	// the capture is on (reports.go); left out otherwise.
-	Reports *reportsResult `json:"reports,omitempty"`
 }
 
 // POST /api/turn-on?k8sCluster=&namespace=&instance=
 //
 // Adds the instance to DBTrail when it is not there, and starts its capture.
 // The body may name the databases to record, {"databases": [...]}, checked
-// against the instance (chosenDatabases), and ask for reports to be prepared
-// once the capture is on, {"prepare_reports": true} (reports.go); nothing
-// else in it is read.
+// against the instance (chosenDatabases); nothing else in it is read.
 func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 	// Not the request's context: a closed browser tab must not cut DBTrail's
 	// work off between the add and the start.
@@ -889,15 +884,14 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Databases      []string `json:"databases"`
-		PrepareReports bool     `json:"prepare_reports"`
+		Databases []string `json:"databases"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, turnOnMaxRequest)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, &statusError{status: http.StatusBadRequest, message: "the request body is not the plugin's: reload the tab and press again"})
 		return
 	}
 	user := "a user OpenEverest did not confirm"
-	resp, err := s.turnOn(ctx, token, ref, body.Databases, body.PrepareReports, &user)
+	resp, err := s.turnOn(ctx, token, ref, body.Databases, &user)
 	where := fmt.Sprintf("turn on: %s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, user)
 	if err != nil {
 		// Worded for the tab, without the password.
@@ -914,17 +908,13 @@ func (s *server) handleTurnOn(w http.ResponseWriter, r *http.Request) {
 	for _, c := range resp.Warnings {
 		log.Printf("%s: warning %q: %q", where, c.Name, c.Detail)
 	}
-	if resp.Reports != nil {
-		log.Printf("%s: reports: %s", where, resp.Reports.logLine())
-	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 // turnOn runs one click. chosen are the databases the browser names, used
-// only for a database DBTrail does not have yet. reports: once the capture is
-// on, also prepare reports (startReports). It sets user once OpenEverest
-// accepted the token.
-func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chosen []string, reports bool, user *string) (turnOnResponse, error) {
+// only for a database DBTrail does not have yet. It sets user once
+// OpenEverest accepted the token.
+func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chosen []string, user *string) (turnOnResponse, error) {
 	var none turnOnResponse
 	fail := func(status int, format string, a ...any) (turnOnResponse, error) {
 		return none, &statusError{status: status, message: fmt.Sprintf(format, a...)}
@@ -977,8 +967,6 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 			if len(m.found) != 1 || m.unsure {
 				return fail(http.StatusBadGateway, "DBTrail added the server %s with another address than this database's, so the plugin did not start it. Check it in DBTrail's server list", created.Name)
 			}
-			// DBTrail's answer to an add does not repeat the account.
-			created.SourceUser = reg.User
 			saved, added = &created, true
 		case isStatus(err, http.StatusConflict):
 			// The name may be another plugin pod's add of this very
@@ -1014,10 +1002,6 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 		case st.State == "stopped", st.State == "failed" && !st.Retrying:
 		case st.State == "running", st.State == "pending", st.State == "stalled", st.State == "lost_position", st.State == "failed":
 			resp.AlreadyOn, resp.State = true, st.State
-			if reports && (st.State == "running" || st.State == "pending") {
-				r := s.startReports(ctx, ref, family, *saved, false, conn.Password)
-				resp.Reports = &r
-			}
 			return resp, nil
 		default:
 			return fail(http.StatusBadGateway, "DBTrail has this database as %s, in a state this plugin does not know (%q), so it did not start it", saved.Name, st.State)
@@ -1044,10 +1028,6 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 	resp.Checks, resp.Warnings = ans.Doctor.split(clean)
 	if resp.Started {
 		resp.SnapshotCommand = serverCommand("snapshot run", saved.Name)
-		if reports {
-			r := s.startReports(ctx, ref, family, *saved, added, conn.Password)
-			resp.Reports = &r
-		}
 		return resp, nil
 	}
 	if len(resp.Checks) == 0 {

@@ -948,16 +948,16 @@ func ownForwardText(account string, r ownLoginResult) string {
 		return text
 	case reportsOldDBTrail:
 		return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: this DBTrail does not let the plugin allow it, so it is older than this plugin. "+
-			"Upgrade DBTrail and its chart, then press Prepare reports on this tab.", account)
+			"Upgrade DBTrail and its chart, then press Allow forwarding on this tab.", account)
 	case reportsMaybe:
 		return fmt.Sprintf(" The plugin asked DBTrail to let its PostgreSQL port forward as %s, which reports through the port need, and DBTrail's answer did not arrive. "+
-			"The tab shows whether the port serves this server, and offers Prepare reports when it does not.", account)
+			"The tab shows whether the port serves this server, and offers Allow forwarding when it does not.", account)
 	}
 	why := ""
 	if r.ForwardNote != "" {
 		why = ": " + strings.TrimSuffix(r.ForwardNote, ".")
 	}
-	return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: DBTrail refused it%s. Press Prepare reports on this tab to try again.", account, why)
+	return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: DBTrail refused it%s. Press Allow forwarding on this tab to try again.", account, why)
 }
 
 // ownExecError words a failure of the SQL that creates or changes the

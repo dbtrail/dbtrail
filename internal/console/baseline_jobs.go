@@ -127,21 +127,6 @@ func (h *BaselineRunHistory) DropJob(runID string, rec *BaselineRunRecord) error
 }
 
 // Jobs returns a copy of the journal, oldest start first.
-// UnfinishedFullRead reports whether the journal holds a full read of the
-// server that has not recorded how it ended: one running in another process,
-// or one whose process died and that the start-up cleanup could not settle
-// (another host's, a missing lock file with its folders left).
-func (h *BaselineRunHistory) UnfinishedFullRead(serverID string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, j := range h.jobs {
-		if j.Kind == BaselineRunDump && j.ServerID == serverID && !j.Recorded {
-			return true
-		}
-	}
-	return false
-}
-
 func (h *BaselineRunHistory) Jobs() []BaselineJob {
 	h.mu.Lock()
 	defer h.mu.Unlock()

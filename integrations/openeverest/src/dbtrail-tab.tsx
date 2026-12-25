@@ -19,12 +19,14 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  allowForwarding,
   ambiguousText,
   Check,
   copyChip,
   CopyState,
   copyText,
   getStatus,
+  forwardPortText,
   noProviderText,
   notRecordedText,
   otherClusterText,
@@ -32,18 +34,15 @@ import {
   ownLoginAccountText,
   ownLoginOffered,
   poolerUnknownText,
-  prepareReports,
   recordedDatabasesText,
-  reportsPortText,
   stateWords,
   StatusResponse,
   turnOn,
-  TurnOnClick,
   unsupportedText,
 } from './api';
 import { HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
-import { PrepareReports } from './reports';
+import { AllowForwarding } from './reports';
 import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
@@ -199,17 +198,8 @@ export const PortLine = ({ line }: { line: string }) => {
 };
 
 // ReportsRow says whether the copy reports read is ready. portRefused:
-// DBTrail's PostgreSQL port does not serve this server. canPrepare: the tab
-// offers the Prepare reports button for a full read.
-export const ReportsRow = ({
-  copy,
-  portRefused = false,
-  canPrepare = false,
-}: {
-  copy: CopyState;
-  portRefused?: boolean;
-  canPrepare?: boolean;
-}) => {
+// DBTrail's PostgreSQL port does not serve this server.
+export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; portRefused?: boolean }) => {
   const chip = copyChip(copy);
   return (
     <Box sx={{ mt: 1 }} data-testid="reports-row">
@@ -217,7 +207,7 @@ export const ReportsRow = ({
         <Typography variant="body1">Reports</Typography>
         <Chip size="small" color={chip.color} label={chip.label} />
       </Stack>
-      {copyText(copy, portRefused, canPrepare).map((p) => (
+      {copyText(copy, portRefused).map((p) => (
         <Typography key={p} variant="body2" sx={{ mt: 0.5 }} data-testid="reports-text">
           {p}
         </Typography>
@@ -226,9 +216,9 @@ export const ReportsRow = ({
   );
 };
 
-// reports: the Prepare reports button and its result, drawn under the
-// Reports row of a database DBTrail records.
-export const DBTrailCard = ({ status, action, reports }: { status: StatusResponse; action?: ReactNode; reports?: ReactNode }) => {
+// forward: the Allow forwarding button and its result, drawn under the
+// notice of a PostgreSQL port that does not serve the server.
+export const DBTrailCard = ({ status, action, forward }: { status: StatusResponse; action?: ReactNode; forward?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
   if (!d.configured) {
@@ -296,21 +286,19 @@ export const DBTrailCard = ({ status, action, reports }: { status: StatusRespons
             {d.server.last_error}
           </Alert>
         ) : null}
-        {d.copy ? (
-          <ReportsRow copy={d.copy} portRefused={!!d.port_refused} canPrepare={!!d.reports?.button && !!d.reports.read} />
-        ) : null}
+        {d.copy ? <ReportsRow copy={d.copy} portRefused={!!d.port_refused} /> : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}
-            {reportsPortText(d.reports) ? (
-              <Box sx={{ mt: 1 }} data-testid="reports-port-text">
-                {reportsPortText(d.reports)}
+            {forwardPortText(d.reports) ? (
+              <Box sx={{ mt: 1 }} data-testid="forward-port-text">
+                {forwardPortText(d.reports)}
               </Box>
             ) : null}
           </Alert>
         ) : null}
-        {reports}
+        {forward}
       </>
     );
   }
@@ -349,7 +337,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   // Held here, so its result stays through the History view and a status
   // that fails to load.
   const click = useMutation({
-    mutationFn: (sent: TurnOnClick) => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }, sent),
+    mutationFn: (databases: string[]) => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }, databases),
     // Offline it fails at once: paused, it would be sent later by itself.
     networkMode: 'always',
     // Not awaited: the result shows at once.
@@ -357,8 +345,8 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   });
 
   // Held here too: its result stays while the status is read again.
-  const reports = useMutation({
-    mutationFn: () => prepareReports(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+  const forward = useMutation({
+    mutationFn: () => allowForwarding(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
     networkMode: 'always',
     onSettled: () => void query.refetch(),
   });
@@ -410,7 +398,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
           <DBTrailCard
             status={status}
             action={<TurnOn status={status} click={click} reading={query.isFetching} />}
-            reports={<PrepareReports offer={status.dbtrail.reports} click={reports} reading={query.isFetching} />}
+            forward={<AllowForwarding offer={status.dbtrail.reports} click={forward} reading={query.isFetching} />}
           />
           <OwnLogin login={ownLogin} account={ownLoginAccountText(query.data, query.isError)} />
         </Stack>

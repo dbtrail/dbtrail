@@ -27,13 +27,8 @@ import {
   turnOnNotAllowedText,
   turnOnOffText,
   turnOnRefusedText,
-  turnOnReportsBox,
-  turnOnReportsLabel,
-  turnOnReportsText,
-  TurnOnClick,
   TurnOnResponse,
   turnOnResultText,
-  reportsResultGood,
   turnOnSent,
 } from './api';
 import { CopyBox, Said } from './history-view';
@@ -70,9 +65,7 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
   if (result.started) {
     return (
       <Stack spacing={1}>
-        <Alert severity={warnings.length || (result.reports && !reportsResultGood(result.reports)) ? 'warning' : 'success'}>
-          {turnOnResultText(result)}
-        </Alert>
+        <Alert severity={warnings.length ? 'warning' : 'success'}>{turnOnResultText(result)}</Alert>
         <CheckList checks={warnings} />
       </Stack>
     );
@@ -155,7 +148,7 @@ const DatabasePicker = ({
 interface Props {
   status: StatusResponse;
   // The click, held by the tab: its result outlives this card.
-  click: UseMutationResult<TurnOnResponse, Error, TurnOnClick>;
+  click: UseMutationResult<TurnOnResponse, Error, string[]>;
   // The status is being read again: after a click, the one shown is from
   // before it.
   reading: boolean;
@@ -164,8 +157,6 @@ interface Props {
 export const TurnOn = ({ status, click, reading }: Props) => {
   const [confirming, setConfirming] = useState(false);
   const [chosen, setChosen] = useState<string[]>([]);
-  // The box of the dialog: ticked each time the dialog opens.
-  const [reports, setReports] = useState(true);
   const offer = turnOnOffer(status);
   const running = click.isPending;
   // It records now: a click that says it does not is of before.
@@ -230,24 +221,12 @@ export const TurnOn = ({ status, click, reading }: Props) => {
             {turnOnLeftOutText(leftOut, status.family)}
           </Typography>
         ) : null}
-        {turnOnReportsBox(status, offer) ? (
-          <Box>
-            <FormControlLabel
-              label={turnOnReportsLabel}
-              control={<Checkbox size="small" checked={reports} onChange={(e) => setReports(e.target.checked)} />}
-            />
-            <Typography variant="body2" color="text.secondary">
-              {turnOnReportsText(status.family)}
-            </Typography>
-          </Box>
-        ) : null}
         <Stack direction="row" spacing={1}>
           {button(
             'Confirm and turn on',
             () => {
               setConfirming(false);
-              // A box the dialog does not show asks for nothing.
-              click.mutate({ databases: sent, reports: reports && turnOnReportsBox(status, offer) });
+              click.mutate(sent);
             },
             databases.length > 0 && sent.length === 0
           )}
@@ -260,7 +239,6 @@ export const TurnOn = ({ status, click, reading }: Props) => {
       button('Turn on DBTrail', () => {
         click.reset();
         setChosen(turnOnFirstChoice(status));
-        setReports(true);
         setConfirming(true);
       })
     );

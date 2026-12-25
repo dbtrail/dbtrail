@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -399,94 +398,37 @@ type BaselineStatus struct {
 // Gating, in order: the feature must be enabled (control-plane + opt-in), the
 // entry must be a real registry server with a source configured AND a local
 // snapshot folder (since #2431 an S3 location alone is not one; it is kept
-// beside the folder, not instead of it). Every refusal carries a code
-// (registration_copy.go).
-//
-// With the registration token, two more rules: the source must be inside the
-// cluster, checked right after the server is found (as on PUT
-// /api/servers/{id}/route), and the server must have no snapshot yet
-// (registrationSnapshotRefusal), checked last, after everything that reads
-// nothing. Each of its refusals is logged (registrationRefused), and its 202
-// is a short view of the read's state.
+// beside the folder, not instead of it).
 func (s *Server) handleBaselineTrigger(w http.ResponseWriter, r *http.Request) {
-	registration := authKindFrom(r.Context()) == authKindRegistration
-	id := r.PathValue("id")
-	name := ""
-	refuse := func(status int, msg, code string) {
-		if registration {
-			registrationRefused(w, r, status, msg, code, name, id)
-			return
-		}
-		writeJSONErrorCode(w, status, msg, code)
-	}
 	if s.baselineCtrl == nil {
-		refuse(http.StatusForbidden,
-			"snapshot creation from the web interface is not enabled; start the DBTrail service with BINTRAIL_CONSOLE_BASELINE_TRIGGER=1", codeBaselineTriggerOff)
+		writeJSONError(w, http.StatusForbidden,
+			"snapshot creation from the web interface is not enabled; start the DBTrail service with BINTRAIL_CONSOLE_BASELINE_TRIGGER=1")
 		return
 	}
-	// requireMonitorEntry's checks, with codes.
-	if s.monitorCtrl == nil {
-		refuse(http.StatusForbidden, readOnlyConsoleRefusal, codeReadOnlyConsole)
-		return
-	}
-	if id == bootServerID {
-		refuse(http.StatusConflict,
-			"the command-line server is already streamed by this process; monitor verbs apply to registry servers", codeBootServer)
-		return
-	}
-	e, ok := s.cm.reg.Get(id)
+	e, ok := s.requireMonitorEntry(w, r.PathValue("id"))
 	if !ok {
-		refuse(http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer)
-		return
-	}
-	name = e.Name
-	// The registration token reads into the copy only a source it could have
-	// added: one inside the cluster (registration_token.go). A server with no
-	// source goes on to the precheck's 400 no_source.
-	if registration && e.SourceDSN != "" && !registrationMayUseSource(w, r, e) {
 		return
 	}
 	if err := baselineTriggerPrecheck(e); err != nil {
-		refuse(http.StatusBadRequest, err.Error(), baselinePrecheckCode(e))
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// A location another server writes too is refused (#1684): the snapshot
 	// would land beside theirs with nothing saying whose it is.
 	if err := s.cm.reg.WriteRefusal(e); err != nil {
-		refuse(http.StatusConflict, err.Error(), codeSharedLocation)
+		writeJSONError(w, http.StatusConflict, err.Error())
 		return
-	}
-	req := BaselineRequestFor(e)
-	if registration {
-		if status, msg, reason := s.registrationSnapshotRefusal(r.Context(), e); status != 0 {
-			refuse(status, msg, reason)
-			return
-		}
-		req.Trigger = BaselineRunTriggerRegistration
 	}
 
-	if err := s.baselineCtrl.Trigger(req); err != nil {
+	if err := s.baselineCtrl.Trigger(BaselineRequestFor(e)); err != nil {
 		if errors.Is(err, ErrBaselineRunning) {
-			refuse(http.StatusConflict, err.Error(), baselineBusyCode(err))
+			writeJSONError(w, http.StatusConflict, err.Error())
 			return
 		}
-		msg := err.Error()
-		if registration {
-			// The real error is for the log: it can name the source or a
-			// setting the token has no part in.
-			slog.Warn("console: full read could not start (registration token)", "server", name, "id", id, "error", msg)
-			msg = registrationStartFailedMessage
-		}
-		refuse(http.StatusInternalServerError, msg, codeBaselineStartFailed)
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	st := s.baselineCtrl.Status(e.ID)
-	var view any = withholdRefusedTables(r, st)
-	if registration {
-		view = registrationBaselineDTO{State: st.State, Since: st.Since}
-		slog.Info("console: full read into the copy started with the registration token", "actor", registrationTokenActor, "server", e.Name, "id", e.ID, "remote", r.RemoteAddr)
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"baseline": view})
+	writeJSON(w, http.StatusAccepted, map[string]any{"baseline": withholdRefusedTables(r, s.baselineCtrl.Status(e.ID))})
 }
 
 // handleBaselineStatus reports the latest baseline job state for the selected
