@@ -18710,14 +18710,28 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
   // The cost of naming databases, said once beside the lines: what #3519
   // does with a database created after the server is added.
   const later = "A database created later is not recorded until you grant it and add it to Schemas on the server's page.";
-  const perSchema = scoped.length
+  // In a database-level GRANT, _ and % in the name are wildcards: `shop_eu`
+  // also covers shopXeu. They are written with a backslash (and a backslash
+  // with another), so a line covers only the schema typed (#3754); the
+  // OpenEverest backend's mysqlGrantDB writes the same. A MySQL with
+  // partial_revokes on (8.0.16 or later) reads the name as written, and
+  // escaped there the grant names a schema that does not exist. The form
+  // cannot see that setting, so the MySQL block carries the unescaped line
+  // too, commented, with how to tell. MariaDB has no such setting.
+  const grantDB = (n, literal) => "`" + (literal ? n : n.replace(/[\\_%]/g, "\\$&")).split("`").join("``") + "`";
+  const scopedLine = (n, literal) => "GRANT SELECT, SHOW VIEW ON " + grantDB(n, literal) + ".* TO " + acct + ";\n";
+  const escaped = scoped.filter((n) => /[\\_%]/.test(n));
+  const perSchema = (mysql) => scoped.length
     ? "-- SELECT and SHOW VIEW on the schemas typed above, one line each (SHOW VIEW lets the snapshot copy views). Add a schema there and this adds its line.\n" + "-- " + later + "\n" +
-      (scoped.some((n) => /[_%]/.test(n)) ? "-- In a GRANT, _ and % in a schema name match any character: a name with one also covers schemas named alike.\n" : "") +
-      scoped.map((n) => "GRANT SELECT, SHOW VIEW ON `" + n.split("`").join("``") + "`.* TO " + acct + ";\n").join("")
+      (escaped.length ? "-- In a GRANT, _ and % in a schema name stand for any character. Written \\_ and \\%, a line covers only the schema it names.\n" : "") +
+      scoped.map((n) => scopedLine(n)).join("") +
+      (escaped.length && mysql ? "-- Only where SELECT @@partial_revokes; answers 1 (MySQL 8.0.16 or later): the name is read as written there, so run " +
+        (escaped.length === 1 ? "this line" : "these lines") + " instead of the " + (escaped.length === 1 ? "one" : "ones") + " with \\ above.\n" +
+        escaped.map((n) => "-- " + scopedLine(n, true)).join("") : "")
     : (connect ? "" : "-- Type the schemas to record in Schemas above, and a line for each appears here.\n") +
       "-- Once per database to record: remove the -- and put its name where it says <database>. " + later + "\n" +
       "-- GRANT SELECT, SHOW VIEW ON <database>.* TO " + acct + ";\n";
-  const grantRead = "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO " + acct + ";\n" + perSchema +
+  const grantRead = (mysql) => "GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO " + acct + ";\n" + perSchema(mysql) +
     // The source check reads one table outside those schemas, and only
     // Amazon RDS and Aurora have it: the live line where the form knows
     // the source is one, a commented one on the full form (it fails where
@@ -18726,11 +18740,11 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
     (managed ? "-- Amazon RDS and Aurora keep their binlog retention here; the source check reads it.\nGRANT SELECT ON mysql.rds_configuration TO " + acct + ";\n"
       : connect ? ""
       : "-- On Amazon RDS or Aurora, run this too (the source check reads the binlog retention there):\n-- GRANT SELECT ON mysql.rds_configuration TO " + acct + ";\n");
-  const grantBase =
+  const grantBase = (mysql) =>
     "CREATE USER " + acct + " IDENTIFIED BY " + secret + ";\n" +
     "-- Created it already on an earlier try? Run this instead of CREATE USER:\n" +
     "-- ALTER USER " + acct + " IDENTIFIED BY " + secret + ";\n" +
-    grantRead;
+    grantRead(mysql);
   // Managed services cannot use the default lock mode (no BACKUP_ADMIN on
   // managed MySQL; RDS MariaDB's RELOAD excludes FLUSH TABLES WITH READ LOCK),
   // so they switch to lock-all, which locks tables instead of the instance.
@@ -18763,14 +18777,14 @@ function grantBlocks(user, password, hasSavedPassword, managed, connect, schemas
     "-- " + who + ": this permission lets each snapshot start every table at the same point-in-time.\n" +
     "GRANT LOCK TABLES ON *.* TO " + acct + ";";
   const blocks = managed ? {
-    mysql: grantBase + grantBackups + grantManaged("Amazon RDS and Aurora"),
-    mariadb: grantBase + grantBackups + grantManaged("Amazon RDS for MariaDB"),
+    mysql: grantBase(true) + grantBackups + grantManaged("Amazon RDS and Aurora"),
+    mariadb: grantBase(false) + grantBackups + grantManaged("Amazon RDS for MariaDB"),
   } : {
-    mysql: grantBase + grantBackups +
+    mysql: grantBase(true) + grantBackups +
       "-- BACKUP_ADMIN is MySQL/Percona 8.0 or later. On MySQL 5.7 run this instead:\n" +
       "-- GRANT RELOAD, PROCESS ON *.* TO " + acct + ";\n" +
       "GRANT RELOAD, BACKUP_ADMIN, PROCESS ON *.* TO " + acct + ";\n" + grantLockAll("On Amazon RDS, Aurora or Cloud SQL", "Amazon RDS or Aurora"),
-    mariadb: grantBase + grantBackups +
+    mariadb: grantBase(false) + grantBackups +
       "GRANT RELOAD, PROCESS ON *.* TO " + acct + ";\n" + grantLockAll("On Amazon RDS for MariaDB", "Amazon RDS"),
   };
   // Three cases where no line may be runnable, because the block would not
@@ -20132,6 +20146,20 @@ function codeOf(remediation, firstOnly) {
   return firstOnly ? (code[0] || "") : code.join("\n");
 }
 
+// restOfFix is what a check's fix says after its first code block, as text
+// remediationEl draws, when that part has a code block of its own; "" when it
+// has none. For a binary log setting that second block is the line for the
+// server's configuration file (#3769): on MariaDB and MySQL 5.7 the statement
+// of the first block lasts only until the server restarts.
+function restOfFix(remediation) {
+  const blocks = remediationBlocks(remediation);
+  const rest = blocks.slice(blocks.findIndex((b) => b.kind === "code") + 1);
+  if (rest.length === blocks.length || !rest.some((b) => b.kind === "code")) return "";
+  return rest.map((b) => b.kind === "p" ? b.text
+    : b.kind === "list" ? b.items.map((it) => "  - " + it).join("\n")
+    : b.text.split("\n").map((l) => "  " + l).join("\n")).join("\n\n");
+}
+
 const BINLOG_SETTING_WORDS = {
   log_bin: "Binary logging is off. Turn it on in the server's configuration file, then restart MySQL:",
   binlog_format: "binlog_format must be ROW. Run this on the server:",
@@ -20166,10 +20194,12 @@ function connectFindingParts(c, inLight) {
     case "binlog_settings":
       return { text: subjects.map((v) => BINLOG_SETTING_WORDS[v] || (v + " is not set the way DBTrail needs. Run this on the server:")).join(" ") ||
         "A binary log setting is wrong. Run this on the server:",
-      // Only the first block is the thing to run. The rest of the fix (the
-      // MySQL 5.7 route, a configuration file) is not SQL, and pasted with it
-      // would fail; it stays under "All checks".
-      code: codeOf(c.remediation, true) };
+      // Only the first block is the thing to run and copy. The rest of the
+      // fix (the MySQL 5.7 route, the configuration-file line) is not SQL,
+      // and pasted with it would fail: it is shown under the statement, in
+      // the check's own words (#3769). Without it the card's statement is
+      // undone by the next restart of a MariaDB or a MySQL 5.7.
+      code: codeOf(c.remediation, true), rem: restOfFix(c.remediation) };
     case "no_primary_key":
     case "not_innodb": {
       // Statements pair with Subjects, one per table, and one is empty where
