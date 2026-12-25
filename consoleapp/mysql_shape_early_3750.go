@@ -16,7 +16,8 @@ import (
 	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
 
-// An update as soon as capture passes an added column, on MySQL (#3750).
+// An update as soon as capture passes an added column, on MySQL (#3750), or
+// a dropped one (#3749).
 //
 // The MySQL sibling of pgShapeEarly (#3533). After an ALTER TABLE ... ADD
 // COLUMN on a MySQL source the scheduled update fills the column in from the
@@ -27,10 +28,13 @@ import (
 // capture recorded in schema_changes since its last look. An ALTER TABLE that
 // only adds columns (ddltext.AddedColumnDefs, the reader the fill itself
 // uses), which capture's saved position has passed, starts an update right
-// away.
+// away. So does one that only drops columns (ddltext.DroppedColumns, #3749):
+// until the update the copy still answers with the column, and the same
+// update takes it out. What follows names the ADD and its fill (#3520); the
+// update past a DROP places the statement and checks capture the same way
+// (placeWindowAlters, captureForFill).
 //
-// Only that statement. One that only drops columns is applied by an update
-// too (#3749), at the slot. Any other change of a table's columns still
+// Only those statements. Any other change of a table's columns still
 // refuses the table and has it read again from the source, and starting that
 // read early is the opposite of what this is for. Such statements, and ones
 // that cannot be placed by binlog position, are passed over: the slot
@@ -161,8 +165,9 @@ func readMySQLShapeLook(ctx context.Context, dsn string, after int64, first bool
 // mysqlShapeDue says whether the rows after the mark prev call for an update
 // now, and where the mark goes. rows are in id order.
 //
-// A row is acted on when it is an ALTER TABLE that only adds columns, in the
-// binlog sequence of capture's saved position, and passed: at or before the
+// A row is acted on when it is an ALTER TABLE that only adds columns or only
+// drops them, in the binlog sequence of capture's saved position, and
+// passed: at or before the
 // newest indexed event, itself at or before capture's saved position. Then
 // it is due. A row not passed yet holds the mark just before it, so the next
 // look sees it again, whatever comes after. Every other row is passed over.
@@ -172,7 +177,9 @@ func mysqlShapeDue(prev int64, rows []mysqlDDLRow, newest, captured query.Binlog
 	for _, r := range rows {
 		if r.ddlType == string(event.DDLAlterTable) && r.pos.File != "" && r.pos.Pos > 0 &&
 			reconstruct.SameBinlogSequence(r.pos.File, captured.File) {
-			if _, _, ok := ddltext.AddedColumnDefs(r.query, r.schema); ok {
+			_, _, adds := ddltext.AddedColumnDefs(r.query, r.schema)
+			_, _, drops := ddltext.DroppedColumns(r.query, r.schema)
+			if adds || drops {
 				if !settled || !reconstruct.SameBinlogSequence(r.pos.File, newest.File) || !r.pos.AtOrBefore(newest) {
 					return due, next
 				}
@@ -184,9 +191,9 @@ func mysqlShapeDue(prev int64, rows []mysqlDDLRow, newest, captured query.Binlog
 	return due, next
 }
 
-// mysqlShapeEarly starts an update of e now when capture passed an added
-// column since the last look; reports whether it started one. Asked by tick
-// for a scheduled server whose slot did not come this minute.
+// mysqlShapeEarly starts an update of e now when capture passed an added or
+// a dropped column since the last look; reports whether it started one.
+// Asked by tick for a scheduled server whose slot did not come this minute.
 func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerEntry, p console.ParsedBackupSchedule, now time.Time) bool {
 	if (e.Flavor != console.FlavorMySQL && e.Flavor != "") || p.Every <= 0 {
 		return false
@@ -212,7 +219,7 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 		if first {
 			level = slog.LevelWarn
 		}
-		slog.Log(ctx, level, "snapshot schedule: could not look for an added column; the copy gets it at the next slot", "server", e.Name, "error", err)
+		slog.Log(ctx, level, "snapshot schedule: could not look for an added or a dropped column; the copy catches up at the next slot", "server", e.Name, "error", err)
 		return false
 	}
 	if !ok {
@@ -242,10 +249,10 @@ func (b *backupScheduler) mysqlShapeEarly(ctx context.Context, e console.ServerE
 	if busy {
 		return false
 	}
-	why := "capture recorded an ALTER TABLE that adds columns; the copy is updated now instead of at the next slot"
+	why := "capture recorded an ALTER TABLE that adds or drops columns; the copy is updated now instead of at the next slot"
 	if err := b.startEarlyRebuild(e, p, now.Format(time.RFC3339), why); err != nil {
 		if !errors.Is(err, console.ErrBaselineRunning) {
-			slog.Warn("snapshot schedule: could not start the update for an added column", "server", e.Name, "error", err)
+			slog.Warn("snapshot schedule: could not start the update for an added or a dropped column", "server", e.Name, "error", err)
 		}
 		return false
 	}
