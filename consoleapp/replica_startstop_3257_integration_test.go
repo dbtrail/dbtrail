@@ -3,6 +3,7 @@
 package consoleapp
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -297,10 +298,16 @@ func startStopRealCapture(t *testing.T, base, flavor string, clients bool) {
 			"STOP SLAVE 'shop'; STOP SLAVE 'shop'; SHOW WARNINGS; START ALL SLAVES; SHOW WARNINGS; STOP SLAVE 'nope'"},
 			[]string{"Note  | 1255 | Slave already has been stopped", "Note  | 1937 | SLAVE 'shop' started", "ERROR 1617", "There is no master connection 'nope'"}},
 	} {
-		out, _ := exec.Command("docker", append([]string{"run", "--rm", "--network", "host"}, c.args...)...).CombinedOutput()
-		t.Logf("%s:\n%s", c.name, out)
+		// The two streams are read apart (#3835): as one, the client's error
+		// on stderr can land in the middle of what it echoes on stdout, and
+		// "ERROR 1617" is then not there in one piece.
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command("docker", append([]string{"run", "--rm", "--network", "host"}, c.args...)...)
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		_ = cmd.Run()
+		t.Logf("%s, stdout:\n%s\n%s, stderr:\n%s", c.name, stdout.String(), c.name, stderr.String())
 		for _, w := range c.want {
-			if !strings.Contains(string(out), w) {
+			if !strings.Contains(stdout.String(), w) && !strings.Contains(stderr.String(), w) {
 				t.Errorf("%s: want %q", c.name, w)
 			}
 		}
