@@ -184,6 +184,32 @@ func DiscoverDumpNames(inputDir string) ([]TableFiles, []SkippedView, []LeftOutT
 		}
 	}
 
+	// mydumper's --chunk-filesize splits a chunk into parts and names them
+	// <db>.<table>.<chunk>.<part>.sql (#3829). Read above as chunk <part> of
+	// a table called `<table>.<chunk>`, they would have no schema file and
+	// be left out without a word. A real table of that name has its own
+	// schema file and keeps its rows: mydumper gives a table whose name
+	// holds a dot a made-up file name, so the two do not meet.
+	for k, files := range data {
+		if _, ok := schemas[k]; ok {
+			continue
+		}
+		table, ok := tableOfPart(k.table)
+		if !ok {
+			continue
+		}
+		whole := tableKey{k.db, table}
+		if _, ok := schemas[whole]; !ok {
+			continue
+		}
+		data[whole] = append(data[whole], files...)
+		if formats[whole] == "" {
+			formats[whole] = formats[k]
+		}
+		delete(data, k)
+		delete(formats, k)
+	}
+
 	var views []SkippedView
 	for k, viewPath := range viewFiles {
 		holdsView, err := holdsCreateView(viewPath)
@@ -419,6 +445,17 @@ func isCompressedDump(name string) bool {
 		}
 	}
 	return false
+}
+
+// tableOfPart takes the chunk number off "<table>.<chunk>", the name the
+// parts of a chunk are filed under before DiscoverDumpNames joins them to
+// their table.
+func tableOfPart(name string) (string, bool) {
+	dot := strings.LastIndex(name, ".")
+	if dot <= 0 || !isNumericChunk(name[dot+1:]) {
+		return "", false
+	}
+	return name[:dot], true
 }
 
 // isNumericChunk returns true if s consists only of decimal digits (e.g. "00000").
