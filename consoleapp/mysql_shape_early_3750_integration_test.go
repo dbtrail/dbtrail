@@ -119,7 +119,12 @@ func TestIntegrationScheduleEarly_droppedColumnUpdatesNow_3749(t *testing.T) {
 	r.captured(t)
 	r.savedPast(t)
 
+	jobs := len(h.List(e.ID))
 	st := scheduleSlot(t, b, e.ID, t0.Add(65*time.Second))
+	// One job, and it is the update: nothing ran after it in its place.
+	if got := len(h.List(e.ID)); got != jobs+1 || st.LastFallbackAt != "" {
+		t.Fatalf("%d job(s) ran and the fallback is %q; want the one update and no fallback", got-jobs, st.LastFallbackAt)
+	}
 	if st.LastMethod != console.BackupMethodRefresh || st.Last == nil || st.Last.State != "succeeded" || !st.Last.Published {
 		t.Fatalf("the tick after the DROP ended with %+v; want an update, published", st)
 	}
@@ -127,12 +132,21 @@ func TestIntegrationScheduleEarly_droppedColumnUpdatesNow_3749(t *testing.T) {
 		t.Fatalf("a full read ran (the dump slot moved from %s to %s)", firstRead, got)
 	}
 	if !strings.Contains(st.LastUpdateWhy, "adds or drops columns") {
-		t.Fatalf("LastUpdateWhy = %q, want the dropped column named as the reason", st.LastUpdateWhy)
+		t.Fatalf("LastUpdateWhy = %q, want the look's own reason", st.LastUpdateWhy)
 	}
 	if def := footer3757(t, r, "orders"); strings.Contains(def, "`n`") {
 		t.Fatalf("the copy's definition of orders still has n:\n%s", def)
 	}
 	wantSource3749(t, r)
+
+	// The next tick, nothing new: no second update.
+	before := len(h.List(e.ID))
+	nextSecond()
+	b.tick(context.Background(), t0.Add(125*time.Second))
+	b.watchers.Wait()
+	if st := b.ScheduleState(e.ID); st.Running || len(h.List(e.ID)) != before {
+		t.Fatalf("a tick with nothing new started a job: %+v", st)
+	}
 }
 
 // savedPast waits for capture to save its position at or past the newest

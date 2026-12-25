@@ -61,6 +61,10 @@ func TestMySQLShapeDue_3750(t *testing.T) {
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "alter table shop.orders drop note, drop column extra, algorithm=instant")}, cap("binlog.000003", 900), true, 8, nil},
 		{"passed drop, then a pending add: started, mark before the pending one", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP COLUMN note"), addRow(9, "binlog.000003", 950, add)}, cap("binlog.000003", 900), true, 8, nil},
+		// The update refuses a window that adds and drops; started all the
+		// same, as an early one, and the mark goes past both.
+		{"passed add, then a passed drop: one start, mark past both", 7,
+			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, add), addRow(9, "binlog.000003", 600, "ALTER TABLE orders DROP COLUMN note")}, cap("binlog.000003", 900), true, 9, nil},
 		{"drop index: passed over", 7,
 			[]mysqlDDLRow{addRow(8, "binlog.000003", 500, "ALTER TABLE orders DROP INDEX note")}, cap("binlog.000003", 900), false, 8, nil},
 		{"drop column if exists: passed over", 7,
