@@ -242,7 +242,7 @@ const (
 // forwardWarningLost is said when the answer is not known: DBTrail's warning
 // about the account comes only in that answer.
 func forwardWarningLost(account string) string {
-	return fmt.Sprintf(" If DBTrail had a warning about %s, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface.", account)
+	return fmt.Sprintf(" If DBTrail had a warning about %s, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access.", account)
 }
 
 // forwardRefusal words an answer of DBTrail's that is not a 200, by its code
@@ -432,7 +432,7 @@ func forwardStateText(state, account, reason string) string {
 	switch state {
 	case forwardCapture:
 		return fmt.Sprintf("DBTrail was told already that its port may forward to this database, logged in as %s, the statements the copy cannot answer. "+
-			"A warning DBTrail may have about %s shows to a person with full access who saves this setting in DBTrail's web interface. Nothing was asked again.", account, account)
+			"A warning DBTrail may have about %s is not shown here: DBTrail gives it only to a caller with full access. Nothing was asked again.", account, account)
 	case forwardUser:
 		return fmt.Sprintf("DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with %s, while that user is set. Nothing was asked.", account)
 	}

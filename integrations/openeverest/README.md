@@ -658,11 +658,12 @@ is reading the tables of the publication.
   quoted, in a URL query or a key=value string), and the passwords it holds
   itself. Other text, an e-mail address among it, stays as it is.
 - **DBTrail's warning about the account** comes only in its answer to the
-  call, under the result. When that answer does not arrive, the warning does
-  not either: a person with full access sees it when saving this setting in
-  DBTrail's web interface, and the result says so. The section's line for a
-  port that may forward says the same, since a lost answer that DBTrail saved
-  is followed by that line. The plugin's log line for each call says whether a
+  call, as one fixed sentence under the result. When that answer does not
+  arrive, the sentence does not either, and the result says so. The warning
+  itself, which names the account, is not shown in the tab: DBTrail gives
+  it only to a caller with full access. The section's line for a port that
+  may forward says the same, since a lost answer that DBTrail saved is
+  followed by that line. The plugin's log line for each call says whether a
   warning came.
 - It needs a DBTrail release after 0.175.0 (0.175.0 and earlier do not let
   the registration token give this answer).

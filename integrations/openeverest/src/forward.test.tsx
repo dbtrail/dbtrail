@@ -309,13 +309,32 @@ describe('a press', () => {
     });
   }
 
-  it("keeps the result when the status could not read DBTrail's list", async () => {
+  // An empty state keeps the result only when the plugin could not read
+  // DBTrail's list. Without that error, it is a list that says something
+  // else, and the result goes.
+  const said = async (after: StatusResponse) => {
     const c = fixtures.answers["capture account"];
-    const t = await open([pg("not_asked"), pg("capture_account"), pg(undefined)], [{ status: 200, body: { state: c.state, message: c.message } }]);
+    const t = await open([pg("not_asked"), pg("capture_account"), after], [{ status: 200, body: { state: c.state, message: c.message } }]);
     await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
     await settle();
-    await t.refetch();
     expect(banner(t)).toBe(c.message);
+    await t.refetch();
+    return banner(t);
+  };
+  it("keeps the result when the status could not read DBTrail's list", async () => {
+    expect(await said(pg(undefined, { error: "DBTrail's web interface does not answer at http://dbtrail:8080", registered: false, server: undefined, source_user: undefined }))).toBe(fixtures.answers["capture account"].message);
+  });
+  it("removes the result on an empty state without an error", async () => {
+    expect(await said(pg(undefined))).toBeNull();
+  });
+  it("removes the result when DBTrail captures this database with another account", async () => {
+    expect(await said(pg(undefined, { source_user: "postgres" }))).toBeNull();
+  });
+  it("removes the result when the server is no longer in DBTrail's list", async () => {
+    expect(await said(pg(undefined, { registered: false, server: undefined, source_user: undefined }))).toBeNull();
+  });
+  it("removes the result when two servers may record this database", async () => {
+    expect(await said(pg(undefined, { server: undefined, ambiguous: true, candidates: ["db.ns", "db2.ns"] }))).toBeNull();
   });
 
   // The answer was lost and DBTrail saved it: the first reading after the
@@ -328,7 +347,7 @@ describe('a press', () => {
     await settle();
     expect(banner(t)).toBeNull();
     expect(t.line()).toBe(fixtures.status.told.line);
-    expect(t.text()).toContain("A warning DBTrail may have about dbtrail_db shows to a person with full access who saves this setting in DBTrail's web interface.");
+    expect(t.text()).toContain("A warning DBTrail may have about dbtrail_db is not shown here: DBTrail gives it only to a caller with full access.");
   });
 
   // The answer was lost and the first reading after the press still says
@@ -340,7 +359,7 @@ describe('a press', () => {
     await settle();
     expect(banner(t)).toBe(forwardNotSavedText(ACCOUNT));
     expect(forwardNotSavedText(ACCOUNT)).toBe(
-      "DBTrail's list, read after this press, still says its port does not forward with dbtrail_db: DBTrail has not saved the answer. You can press the button again."
+      "DBTrail's list, read after this press, does not show the answer saved: it says DBTrail's port does not forward with dbtrail_db. You can press the button again."
     );
     expect(t.button(forwardButtonLabel(ACCOUNT))).toBeDefined();
   });
@@ -350,6 +369,18 @@ describe('a press', () => {
     expect(forwardNotSaved(lost, pg("not_asked"), false, 3)).toBe(false);
     expect(forwardNotSaved(lost, pg("not_asked"), false, 4)).toBe(true);
     expect(forwardNotSaved(lost, pg("not_asked"), true, 4)).toBe(false);
+  });
+
+  // Each condition apart: with all the others met, it alone says no.
+  it("says not saved only of a result that is not known", () => {
+    const refused = { running: false, result: { state: "refused", message: "x" }, at: 1, before: "not_asked", readsAt: 3 };
+    expect(forwardNotSaved(refused, pg("not_asked"), false, 4)).toBe(false);
+  });
+  it("says not saved only when DBTrail was not told before the press", () => {
+    const lost = { running: false, result: { state: "unknown", message: "x" }, at: 1, readsAt: 3 };
+    expect(forwardNotSaved({ ...lost, before: "not_asked" }, pg("not_asked"), false, 4)).toBe(true);
+    expect(forwardNotSaved({ ...lost, before: undefined }, pg("not_asked"), false, 4)).toBe(false);
+    expect(forwardNotSaved({ ...lost, before: "off" }, pg("not_asked"), false, 4)).toBe(false);
   });
 });
 

@@ -1282,7 +1282,7 @@ export const forwardingLineText = (state: string | undefined, account: string, r
     case 'capture_account':
       return (
         `DBTrail's port may forward to this database, logged in as ${account}, the statements the copy cannot answer. ` +
-        `A warning DBTrail may have about ${account} shows to a person with full access who saves this setting in DBTrail's web interface.`
+        `A warning DBTrail may have about ${account} is not shown here: DBTrail gives it only to a caller with full access.`
       );
     case 'forwarding_user':
       return `DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with ${account}.`;
@@ -1384,7 +1384,8 @@ export const postForward = async (pluginFetch: PluginFetch, ref: InstanceRef): P
 export const forwardNotAskedText = (why: string): string => `DBTrail was not asked: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
 
 // forwardNotSavedText replaces a "not known" result once a reading of the
-// status after the press still says DBTrail was not told.
+// status after the press still says DBTrail was not told. It says what the
+// list shows, not that DBTrail did not save: a reading can come before a save.
 export const forwardNotSavedText = (account: string): string =>
-  `DBTrail's list, read after this press, still says its port does not forward with ${account}: DBTrail has not saved the answer. ` +
+  `DBTrail's list, read after this press, does not show the answer saved: it says DBTrail's port does not forward with ${account}. ` +
   'You can press the button again.';

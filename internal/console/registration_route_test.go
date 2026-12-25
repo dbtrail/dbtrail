@@ -285,6 +285,12 @@ func TestRegistrationTokenCaptureWarningIsFixed(t *testing.T) {
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.CaptureAccountWarning != registrationCaptureWarning {
 		t.Fatalf("= %d %s, want the fixed warning", rec.Code, rec.Body)
 	}
+	// The web interface does not show the warning (app.js never reads
+	// capture_account_warning): the sentence must not send anyone there.
+	const want = "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller with full access"
+	if out.CaptureAccountWarning != want {
+		t.Errorf("the fixed warning = %q, want %q", out.CaptureAccountWarning, want)
+	}
 	for _, leak := range []string{"pgadmin_master", "user=", "database=", "failed to connect"} {
 		if strings.Contains(rec.Body.String(), leak) {
 			t.Errorf("the answer holds %q: %s", leak, rec.Body)

@@ -439,8 +439,11 @@ const claimedStates = ['capture_account', 'forwarding_user', 'off'];
 // does not claim. The status line then says what is.
 export const forwardOutdated = (forward: ForwardState, status: StatusResponse | undefined, stale: boolean): boolean => {
   if (stale || !status || forward.at === undefined) return false;
-  // No state: the plugin could not read DBTrail's list, which contradicts nothing.
-  if (status.dbtrail.capture_forwarding === undefined) return false;
+  // No state and an error: the plugin could not read DBTrail's list, which
+  // contradicts nothing. No state without one is a list that says something
+  // else: the database is not in it, two servers may record it, or DBTrail no
+  // longer captures with its own login.
+  if (status.dbtrail.capture_forwarding === undefined) return !status.dbtrail.error;
   const now = status.dbtrail.capture_forwarding;
   if (now === (forward.before ?? '')) return false;
   const claim = forward.result && claimedStates.includes(forward.result.state) ? forward.result.state : undefined;

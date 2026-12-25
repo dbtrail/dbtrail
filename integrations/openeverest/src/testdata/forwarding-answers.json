@@ -10,10 +10,10 @@
     },
     "capture account with a warning": {
       "status": 0,
-      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"capture_account\",\"capture_account_warning\":\"DBTrail could not confirm that the account it captures with is limited to what the copy needs; a person with full access sees why when saving this setting in the web interface\"}",
+      "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"capture_account\",\"capture_account_warning\":\"DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller with full access\"}",
       "state": "capture_account",
       "message": "DBTrail's port may now forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. Such a statement can do only what dbtrail_db may do on the database.",
-      "warning": "DBTrail could not confirm that the account it captures with is limited to what the copy needs; a person with full access sees why when saving this setting in the web interface"
+      "warning": "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller with full access"
     },
     "forwarding user": {
       "status": 0,
@@ -49,23 +49,23 @@
       "status": 0,
       "body": "{\"id\":\"srv1\",\"forwarding\":\"somewhere_new\"}",
       "state": "unknown",
-      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     },
     "200 that is not JSON": {
       "status": 0,
       "body": "<html>ok</html>",
       "state": "unknown",
-      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     },
     "no answer in time": {
       "hang": true,
       "state": "unknown",
-      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     },
     "the connection cut before the answer": {
       "cut": true,
       "state": "unknown",
-      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     },
     "registration_fields": {
       "status": 400,
@@ -149,7 +149,7 @@
       "status": 400,
       "body": "<html>bad request</html>",
       "state": "unknown",
-      "message": "DBTrail did not accept it. The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "DBTrail did not accept it. The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     },
     "a refusal with no code that names a source URL": {
       "status": 409,
@@ -228,22 +228,22 @@
       "status": 500,
       "body": "{\"error\":\"something broke\",\"code\":\"brand_new\"}",
       "state": "unknown",
-      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail answered HTTP 500, which does not say whether it saved the answer. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail answered HTTP 500, which does not say whether it saved the answer. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     },
     "500 that is not JSON": {
       "status": 502,
       "body": "<html>bad gateway</html>",
       "state": "unknown",
-      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either: a person with full access sees it when saving this setting in DBTrail's web interface."
+      "message": "The plugin asked DBTrail to let its port forward with dbtrail_db, and DBTrail's answer did not arrive or cannot be read, so whether it does is not known. This section says it once the tab reads DBTrail again. If DBTrail had a warning about dbtrail_db, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access."
     }
   },
   "status": {
     "not told yet": {"server": {}, "capture_forwarding": "not_asked", "line": "DBTrail's port does not serve this database yet: it serves a server only once it may send the statements the copy cannot answer to the database. The button lets it send them logged in as dbtrail_db: such a statement can do only what dbtrail_db may do on the database."},
-    "told": {"server": {"forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. A warning DBTrail may have about dbtrail_db shows to a person with full access who saves this setting in DBTrail's web interface."},
+    "told": {"server": {"forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. A warning DBTrail may have about dbtrail_db is not shown here: DBTrail gives it only to a caller with full access."},
     "told, the source address refused": {"server": {"forward_with_capture_account": true, "capture_account_refused": "the port forwards with the capture account only over a plain postgres://u:S3creta@host URL"}, "capture_forwarding": "off", "reason": "the source address is not one the port can forward with as the capture account", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the source address is not one the port can forward with as the capture account."},
     "a forwarding user": {"server": {"has_route": true, "route_user": "reports"}, "capture_forwarding": "forwarding_user", "line": "DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with dbtrail_db."},
     "a forwarding user that cannot be read": {"server": {"has_route": true, "route_unreadable": true}, "capture_forwarding": "off", "reason": "the forwarding account saved on the server cannot be read", "line": "DBTrail's port does not forward this server's statements with dbtrail_db: the forwarding account saved on the server cannot be read."},
-    "a forwarding user that is the capture account, told": {"server": {"has_route": true, "route_user": "dbtrail_db", "route_is_capture": true, "forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. A warning DBTrail may have about dbtrail_db shows to a person with full access who saves this setting in DBTrail's web interface."},
+    "a forwarding user that is the capture account, told": {"server": {"has_route": true, "route_user": "dbtrail_db", "route_is_capture": true, "forward_with_capture_account": true}, "capture_forwarding": "capture_account", "line": "DBTrail's port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. A warning DBTrail may have about dbtrail_db is not shown here: DBTrail gives it only to a caller with full access."},
     "captured with the published account": {"server": {"source_user": "postgres", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
     "captured with another account": {"server": {"source_user": "app_reader", "forward_with_capture_account": true}, "capture_forwarding": "", "line": ""},
     "no account in the list": {"server": {"source_user": ""}, "capture_forwarding": "", "line": ""}

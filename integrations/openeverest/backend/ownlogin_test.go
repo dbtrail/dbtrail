@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -568,8 +569,10 @@ type ownCore struct {
 	routeStatus int
 	routeRaw    string
 	routeDelay  time.Duration
-	// routeCut cuts the connection before any answer.
-	routeCut bool
+	// routeCut cuts the connection before any answer; routeShort sends the
+	// status and promises more of the body than it sends.
+	routeCut   bool
+	routeShort bool
 }
 
 // routeCalls is how many times the plugin called the route.
@@ -659,13 +662,19 @@ func ownHarness(t *testing.T, provider string) (*harness, *ownCore, *fakeAdmin) 
 		b, _ := io.ReadAll(r.Body)
 		oc.mu.Lock()
 		oc.routes = append(oc.routes, r.PathValue("id")+" "+string(b))
-		status, raw, delay, cut := oc.routeStatus, oc.routeRaw, oc.routeDelay, oc.routeCut
+		status, raw, delay, cut, short := oc.routeStatus, oc.routeRaw, oc.routeDelay, oc.routeCut, oc.routeShort
 		oc.mu.Unlock()
 		time.Sleep(delay)
 		if cut {
 			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
 				_ = conn.Close()
 			}
+			return
+		}
+		if short {
+			w.Header().Set("Content-Length", strconv.Itoa(len(raw)+100))
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(raw))
 			return
 		}
 		if status != 0 {

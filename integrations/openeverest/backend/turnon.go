@@ -687,15 +687,23 @@ func (c *registrationClient) send(ctx context.Context, method, path string, body
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	noAnswer := func(err error) error {
+	// noAnswer is a failure of the transport. answered is the HTTP status
+	// when the failure came after it, while the body was read; 0 for none.
+	noAnswer := func(err error, answered int) error {
 		// The error is the transport's: it names the URL, never a header or
 		// the body.
-		log.Printf("dbtrail %s: %v", what, err)
+		failed := "failed before its answer arrived"
+		if answered != 0 {
+			log.Printf("dbtrail %s: HTTP %d, and its body could not be read: %v", what, answered, err)
+			failed = fmt.Sprintf("failed while its answer (HTTP %d) arrived", answered)
+		} else {
+			log.Printf("dbtrail %s: %v", what, err)
+		}
 		if ctx.Err() != nil {
 			return fmt.Errorf("%w: %w", errMaybeDone, &statusError{status: http.StatusGatewayTimeout,
-				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", clickBudget(ctx)), logged: true})
+				message: fmt.Sprintf("DBTrail did not answer within the %s the plugin gives one click", clickBudget(ctx)), answered: answered, logged: true})
 		}
-		return noted(fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s failed before its answer arrived", c.base)), 0, true)
+		return noted(fmt.Errorf("%w: %w", errMaybeDone, badGateway("the connection to DBTrail's web interface at %s "+failed, c.base)), answered, true)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -709,12 +717,12 @@ func (c *registrationClient) send(ctx context.Context, method, path string, body
 			log.Printf("dbtrail %s: %v", what, err)
 			return noted(badGateway("DBTrail's web interface does not answer at %s, so nothing was sent", c.base), 0, true)
 		}
-		return noAnswer(err)
+		return noAnswer(err, 0)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, turnOnMaxAnswer+1))
 	if err != nil {
-		return noAnswer(err)
+		return noAnswer(err, resp.StatusCode)
 	}
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:

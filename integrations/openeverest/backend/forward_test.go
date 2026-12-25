@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -162,6 +164,9 @@ func TestForwardLogLine(t *testing.T) {
 			`DBTrail server srv1: HTTP 200, code "", state unknown, warning false` + "\n", "no HTTP answer"},
 		{"a 502 without DBTrail's words", func(_ *harness, oc *ownCore) { oc.routeStatus, oc.routeRaw = http.StatusBadGateway, "<html>" },
 			`DBTrail server srv1: HTTP 502, code "", state unknown, warning false` + "\n", "no HTTP answer"},
+		{"an answer cut after its status", func(_ *harness, oc *ownCore) {
+			oc.routeStatus, oc.routeRaw, oc.routeShort = http.StatusOK, `{"forwarding":`, true
+		}, `DBTrail server srv1: HTTP 200, code "", state unknown, warning false`, "no HTTP answer"},
 	} {
 		logged := captureLog(t)
 		h, oc := forwardHarness(t)
@@ -388,7 +393,7 @@ func TestForwardToldAlready(t *testing.T) {
 	}{
 		{map[string]any{"forward_with_capture_account": true}, forwardCapture,
 			"DBTrail was told already that its port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. " +
-				"A warning DBTrail may have about dbtrail_db shows to a person with full access who saves this setting in DBTrail's web interface. Nothing was asked again."},
+				"A warning DBTrail may have about dbtrail_db is not shown here: DBTrail gives it only to a caller with full access. Nothing was asked again."},
 		{map[string]any{"has_route": true}, forwardUser,
 			"DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with dbtrail_db, while that user is set. Nothing was asked."},
 		{map[string]any{"forward_with_capture_account": true, "capture_account_refused": "postgres://u:S3creta@host"}, forwardOff,
@@ -720,5 +725,34 @@ func TestForwardHidesThePublishedPasswordFirst(t *testing.T) {
 			}
 			check("own login", own.Forwarding.Message, logged.String())
 		}
+	}
+}
+
+// DBTrail's web interface never shows its warning about the capture account,
+// so no sentence of the plugin may send a reader there to see it.
+func TestForwardWarningPointsNowhereFalse(t *testing.T) {
+	stale := regexp.MustCompile(`(?i)saves? (this|the) setting|saving (this|the) setting|sees (it|why) when|shows to a person`)
+	files, _ := filepath.Glob("*.go")
+	for _, p := range []string{"../README.md", "../src/*.ts", "../src/*.tsx", "../src/testdata/*.json"} {
+		m, _ := filepath.Glob(p)
+		files = append(files, m...)
+	}
+	n := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") || strings.HasSuffix(f, ".test.tsx") || strings.HasSuffix(f, ".test.ts") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+		// The README wraps its lines: read it as one line.
+		if loc := stale.FindIndex([]byte(strings.Join(strings.Fields(string(b)), " "))); loc != nil {
+			t.Errorf("%s points to a place that does not show the warning", f)
+		}
+	}
+	if n < 5 {
+		t.Fatalf("read %d files, the globs find nothing", n)
 	}
 }
