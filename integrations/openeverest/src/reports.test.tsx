@@ -137,6 +137,7 @@ describe('Reports row', () => {
     ]);
     expect(copyText({ state: 'failed' })).toEqual([
       "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run <server> in the DBTrail pod.",
+      'If reports worked before this read, they still read the earlier copy.',
     ]);
   });
 
