@@ -363,13 +363,17 @@ func (c *dbtrailClient) firstRun(ctx context.Context, id string) (firstRunReport
 
 // earlierCopy says whether DBTrail's copy-job history for the server (GET
 // /api/servers/{id}/copy-jobs, copyJobDTO in internal/console/copy_jobs_api.go)
-// names a run that left a copy: a full read or an update of it, which
-// DBTrail keeps in a file that outlives a restart. Only "published" is
+// names a run that once left a copy. Any run that published counts, whatever its
+// kind: a full read, an update of the copy, a restore. DBTrail keeps
+// the history in a file that outlives a restart, and keeps in it the newest
+// full read that worked whatever its cap (capRecords,
+// internal/console/baseline_history.go); its retention never removes the
+// newest snapshot. Even so the history only says a run once left a copy: it
+// does not see a copy made outside DBTrail's jobs (from the command line), a
+// snapshot folder that was changed, or files removed by hand. So the tab says
+// reports read that copy while it is in the snapshot folder, and says the
+// same as a possibility when the history names none. Only "published" is
 // decoded; error, summary, why and skip_reason can name tables.
-//
-// A run that left a copy means one exists now: DBTrail's retention never
-// removes the newest snapshot, and the history keeps the newest successful
-// full read whatever its cap (capRecords, internal/console/baseline_history.go).
 func (c *dbtrailClient) earlierCopy(ctx context.Context, id string) (bool, error) {
 	path := "/api/servers/" + url.PathEscape(id) + "/copy-jobs"
 	var out struct {

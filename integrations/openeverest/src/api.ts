@@ -126,53 +126,54 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
 };
 
 // copyText is what the Reports row says, one paragraph per entry.
-// portRefused: DBTrail's PostgreSQL port does not serve this server, so no
-// connection line will come when the read ends.
+// portRefused: DBTrail's PostgreSQL port does not serve this server, so the
+// row neither promises a connection line nor says that reports read a copy:
+// the notice below it says they cannot yet.
 export const copyText = (c: CopyState, portRefused = false): string[] => {
   const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
   const reason = c.reason ? ` ${c.reason}` : '';
-  const ifWorked = 'If reports worked before this read, they still read the earlier copy.';
+  // The history proves a run once left a copy, not that it is still there.
+  const earlier = portRefused
+    ? 'An earlier run left a copy.'
+    : "An earlier run left a copy. Reports read it while it is in DBTrail's snapshot folder.";
+  // No history record of an earlier copy: one made from the command line
+  // leaves none, so this is said whenever the history names none.
+  const ifWorked = portRefused ? [] : ['If reports worked before this read, they still read the earlier copy.'];
   switch (c.state) {
     case 'ready':
-      return ["Reports are ready: they read DBTrail's copy of this database.", ...(c.reason ? [c.reason] : [])];
+      return [
+        portRefused ? "DBTrail's copy of this database is ready." : "Reports are ready: they read DBTrail's copy of this database.",
+        ...(c.reason ? [c.reason] : []),
+      ];
     case 'reading': {
       const out = c.earlier
-        ? ['DBTrail is reading the database again. Reports keep reading the earlier copy.']
+        ? [`DBTrail is reading the database again. ${earlier}`]
         : [
             'DBTrail is reading the whole database into the copy that reports read.' +
               (portRefused ? '' : ' The command that connects to it shows here when the read ends.'),
           ];
       if (c.line) out.push(`Progress: ${c.line}`);
-      if (c.earlier_unknown) out.push(ifWorked);
-      return out;
+      return c.earlier ? out : [...out, ...ifWorked];
     }
     case 'none':
       return [
         'Reports need a first full read of this database into DBTrail\'s copy. ' +
           'It reads every table DBTrail records once, and loads the database while it runs.',
         c.reads_off
-          ? "Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail."
+          ? 'Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.'
           : `In this version the tab does not start it. Run ${run}.`,
       ];
     case 'failed':
       if (c.earlier) {
         return [
-          `DBTrail's last full read failed. Reports keep reading the earlier copy.${reason}`,
-          `Trying again is optional. To try it now, run ${run}.`,
+          `DBTrail's last full read failed. ${earlier}${reason}`,
+          `If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run ${run}.`,
         ];
       }
-      return [
-        `DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`,
-        ...(c.earlier_unknown ? [ifWorked] : []),
-      ];
+      return [`DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`, ...ifWorked];
   }
   return [`The plugin could not tell whether reports are ready.${reason}`];
 };
-
-// statusRefetchInterval reads the status again every 10 seconds while the
-// copy is being read, so its progress moves, and every 30 otherwise.
-export const statusRefetchInterval = (query: { state: { data?: StatusResponse } }): number =>
-  query.state.data?.dbtrail.copy?.state === 'reading' ? 10_000 : 30_000;
 
 // clusterOf is the OpenEverest cluster an instance lives in, read the way the
 // host passes the Instance to a tab: clusterName, else spec.clusterName,

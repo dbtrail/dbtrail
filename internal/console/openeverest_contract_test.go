@@ -2,7 +2,10 @@ package console
 
 import (
 	"encoding/json"
+	"net/http"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -85,8 +88,9 @@ func TestOpenEverestPluginFirstRunFields(t *testing.T) {
 	if s["name"] != "Take the first full DB snapshot" || s["state"] != "waiting" || s["note"] != "n" {
 		t.Errorf("step = %v", s)
 	}
-	// The plugin reads "waiting" as no copy unless this text starts the
-	// detail or the note (firstRunCouldNotCheck in copy.go).
+	// The plugin reads "waiting" as no copy unless this text is somewhere in
+	// the detail or the note (firstRunCouldNotCheck in copy.go): alone here,
+	// after the blocked step's own sentences in TestOpenEverestPluginRoutes.
 	if d, _ := s["detail"].(string); d != "Could not check for an existing snapshot: s3 unreachable" {
 		t.Errorf("detail = %q", d)
 	}
@@ -111,5 +115,82 @@ func TestOpenEverestPluginCopyJobFields(t *testing.T) {
 	}
 	if _, ok := jsonKeys(t, copyJobFromRecord(BaselineRunRecord{Kind: BaselineRunDump, Error: "x"}, false))["published"]; ok {
 		t.Error("a run that left nothing says published")
+	}
+}
+
+// The three routes themselves, with the monitoring token, as the plugin
+// calls them: the wrapper keys it decodes, the 403 the baseline route
+// answers when full reads from the web interface are off, "jobs" as a list
+// even when empty, and the real snapshot step for waiting, done and an
+// unreadable snapshot folder. The first-run route on this test server has
+// no index database, so its steps come from backupStep directly.
+func TestOpenEverestPluginRoutes(t *testing.T) {
+	srv, id := newMonitoringServer(t)
+	get := func(tail string) (int, map[string]json.RawMessage, string) {
+		t.Helper()
+		rec := monDo(t, srv, "GET", "/api/servers/"+id+"/"+tail, monTestToken, "")
+		var m map[string]json.RawMessage
+		if rec.Code == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+				t.Fatalf("%s: %v: %s", tail, err, rec.Body)
+			}
+		}
+		return rec.Code, m, rec.Body.String()
+	}
+
+	// Full reads off: no baseline controller.
+	if code, _, body := get("baseline"); code != http.StatusForbidden {
+		t.Errorf("baseline with full reads off = %d %s, want 403", code, body)
+	}
+	srv.baselineCtrl = &stubBaselineCtrl{status: BaselineStatus{State: "running", Progress: &ReadProgress{Line: "reading"}}}
+	code, m, body := get("baseline")
+	var b BaselineStatus
+	if code != http.StatusOK || json.Unmarshal(m["baseline"], &b) != nil || b.State != "running" || b.Progress == nil || b.Progress.Line != "reading" {
+		t.Errorf("baseline = %d %s", code, body)
+	}
+
+	code, m, body = get("first-run")
+	if _, ok := m["complete"]; code != http.StatusOK || !ok {
+		t.Errorf("first-run = %d %s", code, body)
+	}
+
+	hist, err := OpenBaselineHistory(filepath.Join(t.TempDir(), "console-baseline-history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.baselineHistory = hist
+	code, m, body = get("copy-jobs")
+	if code != http.StatusOK || string(m["jobs"]) != "[]" {
+		t.Errorf("empty copy-jobs = %d %s, want jobs as []", code, body)
+	}
+	if err := hist.Append(BaselineRunRecord{ServerID: id, Kind: BaselineRunRefresh, StartedAt: "2026-12-19T03:00:00Z", FinishedAt: "2026-12-19T03:04:00Z", SnapshotTime: "2026-12-19T03:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	code, m, body = get("copy-jobs")
+	var jobs []map[string]any
+	if code != http.StatusOK || json.Unmarshal(m["jobs"], &jobs) != nil || len(jobs) != 1 || jobs[0]["published"] != true {
+		t.Errorf("copy-jobs = %d %s", code, body)
+	}
+
+	// The real snapshot step.
+	waiting, _ := backupStep(firstRunInput{Backup: &BaselineStatus{State: "idle"}})
+	done, _ := backupStep(firstRunInput{Backup: &BaselineStatus{State: "idle"}, SnapshotExists: true})
+	unread, _ := backupStep(firstRunInput{Backup: &BaselineStatus{State: "idle"}, SnapshotCheckError: "s3: AccessDenied"})
+	off, _ := backupStep(firstRunInput{BackupOff: true, SnapshotCheckError: "s3: AccessDenied"})
+	for _, c := range []struct {
+		step  FirstRunStep
+		state string
+	}{{waiting, "waiting"}, {done, "done"}, {unread, "waiting"}, {off, "waiting"}} {
+		if c.step.Name != "Take the first full DB snapshot" || c.step.State != c.state {
+			t.Errorf("step = %+v, want %s", c.step, c.state)
+		}
+	}
+	const couldNot = "Could not check for an existing snapshot: s3: AccessDenied"
+	if unread.Detail != couldNot {
+		t.Errorf("unreadable folder detail = %q", unread.Detail)
+	}
+	// Full reads off: the text comes after the blocked step's own sentences.
+	if !strings.HasSuffix(off.Detail, " "+couldNot) || strings.HasPrefix(off.Detail, "Could not") {
+		t.Errorf("full reads off, unreadable folder detail = %q", off.Detail)
 	}
 }

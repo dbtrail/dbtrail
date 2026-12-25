@@ -176,9 +176,9 @@ row of the tab says where that stands, read with the monitoring token:
 | Row | What it means | Connection line |
 | --- | --- | --- |
 | Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
-| Reading the database | A full read is running. The row shows DBTrail's progress line and the tab reads the state every 10 seconds instead of 30. When an earlier run left a copy, the row says reports keep reading it. | Shown when an earlier run left a copy |
-| Ready | A copy exists. When the read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. | Shown |
-| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When an earlier run left a copy, the row says reports keep reading it and that trying again is optional. | Shown when an earlier run left a copy |
+| Reading the database | A full read is running. The row shows DBTrail's progress line. When DBTrail's history names an earlier run that left a copy, the row says so; otherwise it says that reports that worked before the read still read the earlier copy. | Shown when the history names an earlier copy |
+| Ready | A copy exists. When the last full read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. DBTrail keeps that count in memory, so it is shown only while DBTrail has not restarted since that read. | Shown |
+| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When the history names an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when the history names an earlier copy |
 | Not known | DBTrail did not say, and the row says what happened: it answered an HTTP error, refused the token, did not answer in time, or does not know the server. | Shown, as before the plugin read the copy |
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
@@ -186,14 +186,19 @@ DBTrail process ran, and, when that says nothing ran (as after a restart of
 DBTrail, which forgets it), `GET /api/servers/{id}/first-run`, whose snapshot
 step DBTrail fills from its snapshot folders. While a read runs or after one
 failed, it also reads `GET /api/servers/{id}/copy-jobs`, DBTrail's history of
-copy jobs, which it keeps on disk, to see whether an earlier full read or
-update left a copy. DBTrail never deletes the newest copy and its history
-always keeps the newest full read that worked, so a run that left a copy
-means one exists. When the history cannot be read, the connection line stays
-hidden and the row adds that reports that worked before the read still read
-the earlier copy. The three reads share one limit of 5 seconds. The tab never
-shows DBTrail's error texts nor the names of the tables a read left out: they
-can name tables.
+copy jobs, which it keeps on disk, to see whether an earlier run (a full
+read, an update of the copy or a restore) left a copy. The history says only
+that a run once left one: it does not see a copy made from the command line,
+a snapshot folder that was changed, or files removed by hand. So the row
+says reports read that copy while it is in DBTrail's snapshot folder. The
+three reads share one limit of 5 seconds. The tab reads the state every 30
+seconds, also while a full read runs, since each read also checks the
+database's settings. The tab never shows DBTrail's error texts nor the names
+of the tables a read left out: they can name tables.
+
+With DBTrail's PostgreSQL port refused for the server, the row says whether
+the copy is ready and leaves out what reports read, since the notice below it
+says they cannot read through the port yet.
 
 In this version the first full read is a command. The tab does not start it.
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -71,6 +72,12 @@ const firstRunFailed = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,
 const firstRunBlocked = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"waiting",` +
 	`"detail":"Creating full reads from the web interface is turned off. Restoring a whole table to a past moment needs a full read.","fix":"Creating full reads is turned on where DBTrail is started."}]}`
 
+// Full reads off and the snapshot folders unreadable: the core appends its
+// could-not-check text to the blocked step's detail (withCheckError in
+// internal/console/firstrun.go), so it sits in the MIDDLE of the detail.
+const firstRunBlockedCouldNotCheck = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"waiting",` +
+	`"detail":"Creating full reads from the web interface is turned off. Restoring a whole table to a past moment needs a full read. Could not check for an existing snapshot: s3: AccessDenied","fix":"Creating full reads is turned on where DBTrail is started."}]}`
+
 const firstRunCouldNotCheckRaw = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"waiting",` +
 	`"fix":"Create one on the Snapshots page.","detail":"Could not check for an existing snapshot: s3://bucket/shop: AccessDenied"}]}`
 
@@ -106,9 +113,11 @@ const copyJobsNonePublished = `{"jobs":[{"kind":"dump","outcome":"failed","start
 // too. It lives beside the frontend because the image build type-checks the
 // frontend tests with only src/ copied in.
 type copyFixture struct {
-	Copy     map[string]any `json:"copy"`
-	PortLine bool           `json:"port_line"`
-	Text     []string       `json:"text"`
+	Copy        map[string]any `json:"copy"`
+	PortLine    bool           `json:"port_line"`
+	Text        []string       `json:"text"`
+	MySQLOnly   bool           `json:"mysql_only"`
+	PortRefused bool           `json:"port_refused"`
 }
 
 func loadCopyFixtures(t *testing.T) map[string]copyFixture {
@@ -153,9 +162,6 @@ type copyCase struct {
 	baselineStatus, firstRunStatus, jobsSt int
 	// The reads the case must make past the baseline.
 	wantFirstRun, wantJobs bool
-	// mysqlOnly: a cause DBTrail sends only for MySQL and MariaDB
-	// (snapshotFailureOf in consoleapp/snapshot_failure.go).
-	mysqlOnly bool
 }
 
 var copyCases = []copyCase{
@@ -169,14 +175,24 @@ var copyCases = []copyCase{
 	// an earlier run left: reports keep reading that one.
 	{name: "reading again over an earlier copy", baseline: baselineRunning, jobs: copyJobsPublished, wantJobs: true},
 	{name: "reading, history refused", baseline: baselineRunning, jobsSt: 403, wantJobs: true},
+	{name: "reading, history {}", baseline: baselineRunning, jobs: `{}`, wantJobs: true},
+	{name: "reading, history jobs null", baseline: baselineRunning, jobs: `{"jobs":null,"cap":40}`, wantJobs: true},
+	{name: "reading, history HTML", baseline: baselineRunning, jobs: `<html><body>a proxy</body></html>`, wantJobs: true},
+	{name: "reading, history 404", baseline: baselineRunning, jobsSt: 404, wantJobs: true},
+	{name: "reading, history 401", baseline: baselineRunning, jobsSt: 401, wantJobs: true},
+	{name: "ready, port refused", baseline: baselineSucceeded},
+	{name: "reading, port refused", baseline: baselineRunningNoProgress, wantJobs: true},
+	{name: "reading over an earlier copy, port refused", baseline: baselineRunningNoProgress, jobs: copyJobsPublished, wantJobs: true},
+	{name: "failed over an earlier copy, port refused", baseline: baselineFailed, jobs: copyJobsPublished, wantJobs: true},
+	{name: "failed for disk over an earlier copy", baseline: baselineFailedDisk, jobs: copyJobsPublished, wantJobs: true},
 	{name: "failed, any cause", baseline: baselineFailed, jobs: copyJobsNonePublished, wantJobs: true},
 	{name: "a scheduled read failed over an earlier copy", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantJobs: true},
 	{name: "failed, history unreadable", baseline: baselineFailed, jobsSt: 500, wantJobs: true},
-	{name: "failed for a permission", baseline: baselineFailedPermission, wantJobs: true, mysqlOnly: true},
-	{name: "failed, a grant that is not one", baseline: baselineNotAGrant, wantJobs: true, mysqlOnly: true},
-	{name: "failed, a grant too long to show whole", wantJobs: true, mysqlOnly: true,
+	{name: "failed for a permission", baseline: baselineFailedPermission, wantJobs: true},
+	{name: "failed, a grant that is not one", baseline: baselineNotAGrant, wantJobs: true},
+	{name: "failed, a grant too long to show whole", wantJobs: true,
 		baseline: `{"baseline":{"state":"failed","failure":{"kind":"missing_permission","grant":"GRANT RELOAD ON *.* TO '` + strings.Repeat("a", 300) + `'@'%';"}}}`},
-	{name: "failed for mydumper", baseline: baselineFailedMydumper, wantJobs: true, mysqlOnly: true},
+	{name: "failed for mydumper", baseline: baselineFailedMydumper, wantJobs: true},
 	{name: "failed for disk", baseline: baselineFailedDisk, wantJobs: true},
 	// DBTrail restarted: its memory says idle, its folders hold a copy.
 	{name: "restart with a copy", baseline: baselineIdle, firstRun: firstRunDone, wantFirstRun: true},
@@ -184,6 +200,7 @@ var copyCases = []copyCase{
 	// Reads from the web interface off: the baseline route answers 403, and
 	// `snapshot run` would be refused the same way.
 	{name: "no copy, reads from the web off", baselineStatus: 403, firstRun: firstRunBlocked, wantFirstRun: true},
+	{name: "reads off, folders unreadable", baselineStatus: 403, firstRun: firstRunBlockedCouldNotCheck, wantFirstRun: true},
 	{name: "no copy, a step with a reason", baseline: baselineIdle, firstRun: firstRunBlocked, wantFirstRun: true},
 	{name: "first-run reading", baseline: baselineIdle, firstRun: firstRunRunning, wantFirstRun: true, wantJobs: true},
 	{name: "first-run failed", baseline: baselineIdle, firstRun: firstRunFailed, wantFirstRun: true, wantJobs: true},
@@ -204,12 +221,16 @@ var copyCases = []copyCase{
 	{name: "401 on both", baselineStatus: 401, firstRunStatus: 401, wantFirstRun: true},
 }
 
-// copyHangCase is the fixture case of TestStatusCopyBudget.
-const copyHangCase = "a DBTrail that never answers"
+// copyHangCase and copyJobsHangCase are the fixture cases of the budget
+// tests.
+const (
+	copyHangCase     = "a DBTrail that never answers"
+	copyJobsHangCase = "reading, history never answers"
+)
 
 func TestCopyFixtureEveryCaseRuns(t *testing.T) {
 	fixtures := loadCopyFixtures(t)
-	seen := map[string]bool{copyHangCase: true}
+	seen := map[string]bool{copyHangCase: true, copyJobsHangCase: true}
 	for _, tc := range copyCases {
 		if _, ok := fixtures[tc.name]; !ok {
 			t.Errorf("case %q has no fixture", tc.name)
@@ -227,7 +248,11 @@ func TestStatusCopyStates(t *testing.T) {
 	fixtures := loadCopyFixtures(t)
 	for _, family := range []string{familyMySQL, familyPostgres} {
 		for _, tc := range copyCases {
-			if tc.mysqlOnly && family == familyPostgres {
+			want := fixtures[tc.name]
+			// A port refusal is PostgreSQL's; a cause DBTrail sends only for
+			// MySQL and MariaDB (snapshotFailureOf in
+			// consoleapp/snapshot_failure.go) is not.
+			if (want.MySQLOnly && family == familyPostgres) || (want.PortRefused && family == familyMySQL) {
 				continue
 			}
 			t.Run(family+"/"+tc.name, func(t *testing.T) {
@@ -235,6 +260,9 @@ func TestStatusCopyStates(t *testing.T) {
 				if family == familyPostgres {
 					h = pgHarness(t, nil)
 					h.dt.servers = []dbtrailServer{{ID: "p1", Name: "shop", HasSource: true, SourceHost: "db-pgbouncer.ns.svc", SourcePort: "5432", SourceDatabase: "shop"}}
+					if want.PortRefused {
+						h.dt.servers[0].PGPortRefused = `the PostgreSQL port does not serve server "shop"`
+					}
 				} else {
 					h = newHarness(t, "percona-xtradb-cluster")
 				}
@@ -250,7 +278,6 @@ func TestStatusCopyStates(t *testing.T) {
 				if d.Server == nil || d.Server.State != "running" || d.Error != "" {
 					t.Fatalf("card: %s", body)
 				}
-				want := fixtures[tc.name]
 				got, raw := copyBlock(t, body)
 				if !reflect.DeepEqual(got, want.Copy) {
 					t.Errorf("copy = %s, want %s", raw, mustJSON(t, want.Copy))
@@ -291,10 +318,12 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 // A DBTrail that never answers the copy's reads: unknown, with that reason,
-// the line kept, the card drawn, and all in one budget, not one per read.
+// the line kept, the card drawn, and all in one budget, not one per read:
+// the baseline read takes the whole budget, and a first-run read with a
+// budget of its own would take as long again.
 func TestStatusCopyBudget(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
-	const budget = 300 * time.Millisecond
+	const budget = 500 * time.Millisecond
 	h.srv.copyBudget = budget
 	h.dt.baselineHang, h.dt.firstRunHang = true, true
 	start := time.Now()
@@ -305,7 +334,29 @@ func TestStatusCopyBudget(t *testing.T) {
 	if !reflect.DeepEqual(got, want.Copy) || resp.DBTrail.PortLine == "" || resp.DBTrail.Server == nil || resp.DBTrail.Server.State != "running" {
 		t.Fatalf("copy %s: %s", raw, body)
 	}
-	if took < budget || took > budget*17/10 {
+	if took < budget || took >= budget*17/10 {
+		t.Errorf("answered in %s, want one budget of %s", took, budget)
+	}
+}
+
+// A copy-job history that never answers while a read runs: reading, with the
+// history unknown, inside the same budget. The baseline read takes most of
+// it first, so a history read with a budget of its own would end past it.
+func TestStatusCopyJobsBudget(t *testing.T) {
+	h := newHarness(t, "percona-xtradb-cluster")
+	const budget = 500 * time.Millisecond
+	h.srv.copyBudget = budget
+	h.dt.baselineRaw, h.dt.baselineDelay = baselineRunning, 350*time.Millisecond
+	h.dt.copyJobsHang = true
+	start := time.Now()
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	took := time.Since(start)
+	want := loadCopyFixtures(t)[copyJobsHangCase]
+	got, raw := copyBlock(t, body)
+	if !reflect.DeepEqual(got, want.Copy) || resp.DBTrail.PortLine != "" || resp.DBTrail.Server == nil || resp.DBTrail.Server.State != "running" {
+		t.Fatalf("copy %s: %s", raw, body)
+	}
+	if took < budget || took >= budget*15/10 {
 		t.Errorf("answered in %s, want one budget of %s", took, budget)
 	}
 }
@@ -430,8 +481,10 @@ func TestCopyTextsBounded(t *testing.T) {
 	v, _ := copyFromBaseline(baselineState{State: "running", Progress: &struct {
 		Line string `json:"line"`
 	}{Line: line}}, "cmd")
-	want := string([]rune(strings.Join(strings.Fields(line), " "))[:maxCopyText]) + "..."
-	if v.Line != want {
+	// 300 characters: nine whole "reading the tables: 1 of 2 read " (32 each)
+	// and the first 12 of the tenth, then the mark of the cut.
+	want := strings.Repeat("reading the tables: 1 of 2 read ", 9) + "reading the ..."
+	if len(v.Line) != 303 || v.Line != want {
 		t.Errorf("line: %d %q", len(v.Line), v.Line)
 	}
 	// A grant of spaces says no statement: the generic sentence. So does one
@@ -502,4 +555,56 @@ func TestStatusCopyReadBesideMonitor(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no answer")
 	}
+}
+
+// Twenty tabs reading the status at once log the copy's state once: the
+// lock in copyLogs holds under the race detector.
+func TestCopyLogOnceUnderConcurrentReads(t *testing.T) {
+	var buf safeBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.dt.baselineStatus, h.dt.firstRunRaw = 403, firstRunCheckError
+	mux := newMux(h.srv)
+	var wg sync.WaitGroup
+	codes := make(chan int, 20)
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/status?namespace=ns&instance=db", nil)
+			req.Header.Set("Authorization", "Bearer tok")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			codes <- rec.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != http.StatusOK {
+			t.Errorf("status %d", c)
+		}
+	}
+	if n := strings.Count(buf.String(), "dbtrail copy of server id1:"); n != 1 {
+		t.Errorf("logged %d times:\n%s", n, buf.String())
+	}
+}
+
+// safeBuffer is a bytes.Buffer the log and the test can share.
+type safeBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

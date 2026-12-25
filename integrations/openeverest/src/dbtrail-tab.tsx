@@ -34,7 +34,6 @@ import {
   poolerUnknownText,
   recordedDatabasesText,
   stateWords,
-  statusRefetchInterval,
   StatusResponse,
   turnOn,
   unsupportedText,
@@ -321,7 +320,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   const query = useQuery({
     queryKey: ['dbtrail-status', k8sCluster, namespace, instanceName],
     queryFn: () => getStatus(pluginFetch, k8sCluster, namespace, instanceName),
-    refetchInterval: statusRefetchInterval,
+    refetchInterval: 30_000,
   });
 
   // Held here, so its result stays through the History view and a status

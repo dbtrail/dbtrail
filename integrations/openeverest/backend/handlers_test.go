@@ -124,9 +124,11 @@ type fakeDBTrail struct {
 	baselineRaw, firstRunRaw, copyJobsRaw          string
 	baselineStatus, firstRunStatus, copyJobsStatus int
 	baselineCalls, firstRunCalls, copyJobsCalls    atomic.Int32
-	// baselineHang and firstRunHang: the route never answers (until the
-	// plugin gives up on it).
-	baselineHang, firstRunHang bool
+	// baselineHang, firstRunHang and copyJobsHang: the route never answers
+	// (until the plugin gives up on it). baselineDelay: the baseline route
+	// answers after that long.
+	baselineHang, firstRunHang, copyJobsHang bool
+	baselineDelay                            time.Duration
 	// misuse records a request the plugin must never send: a cookie, a
 	// login, a token on a route it may not call.
 	misuse atomic.Value
@@ -338,6 +340,9 @@ func (f *fakeDBTrail) handler() http.Handler {
 			return
 		}
 		f.baselineCalls.Add(1)
+		if f.baselineDelay > 0 {
+			time.Sleep(f.baselineDelay)
+		}
 		if f.baselineHang {
 			<-r.Context().Done()
 			return
@@ -360,6 +365,10 @@ func (f *fakeDBTrail) handler() http.Handler {
 			return
 		}
 		f.copyJobsCalls.Add(1)
+		if f.copyJobsHang {
+			<-r.Context().Done()
+			return
+		}
 		answer(w, f.copyJobsStatus, f.copyJobsRaw, `{"jobs":[],"cap":40}`)
 	})
 	return mux

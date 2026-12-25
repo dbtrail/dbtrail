@@ -175,7 +175,7 @@ func copyFromBaseline(b baselineState, statusCmd string) (copyView, bool) {
 	case b.Published || b.State == "succeeded":
 		v := copyView{State: copyReady, LeftOut: len(b.LeftOutTables) + b.LeftOutOmitted}
 		if v.LeftOut > 0 {
-			v.Reason = fmt.Sprintf("DBTrail left %s out of the copy. To see which, run %s in the DBTrail pod.", plural(v.LeftOut, "table"), statusCmd)
+			v.Reason = fmt.Sprintf("The last full read left %s out of the copy. To see which, run %s in the DBTrail pod.", plural(v.LeftOut, "table"), statusCmd)
 		}
 		return v, true
 	case b.State == "running":

@@ -2,7 +2,7 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { copyText, statusRefetchInterval } from './api';
+import { copyText } from './api';
 import type { CopyState, StatusResponse } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 // The same file the backend's TestStatusCopyStates checks its answers
@@ -16,6 +16,10 @@ interface CopyCase {
   copy: CopyState;
   port_line: boolean;
   text: string[];
+  // A cause DBTrail sends only for MySQL and MariaDB.
+  mysql_only?: boolean;
+  // A PostgreSQL server whose port DBTrail refuses.
+  port_refused?: boolean;
 }
 const cases = fixtures.cases as unknown as Record<string, CopyCase>;
 const fx = (name: string): CopyState => {
@@ -76,25 +80,27 @@ describe('Reports row', () => {
     expect(Object.keys(cases).length).toBeGreaterThan(30);
     for (const family of ['mysql', 'postgres'] as const) {
       for (const [name, c] of Object.entries(cases)) {
+        if (c.port_refused && family === 'mysql') continue;
         // The backend's rule, as TestStatusCopyStates checks it on its own
         // answers: the tab only shows what it is sent.
         const line = c.port_line ? (family === 'postgres' ? pgLine : mysqlLine) : undefined;
-        const el = await show(card(family, c.copy, line));
+        const status = card(family, c.copy, line);
+        if (c.port_refused) status.dbtrail.port_refused = 'the PostgreSQL port does not serve server "shop"';
+        const el = await show(status);
         const got = paragraphs(el);
         console.log(`reports row (${family}, ${name}): ${got.join(' | ')}`);
         expect(got, name).toEqual(c.text);
         const whole = el.textContent ?? '';
         if (line) expect(whole, name).toContain(line);
-        else expect(whole, name).not.toContain("through DBTrail's port");
+        else expect(whole, name).not.toContain("Reports read the copy through DBTrail's port.");
         await unmount();
       }
     }
   });
 
   it('never says MySQL on a PostgreSQL database, except for the causes DBTrail sends only for MySQL', () => {
-    const mysqlOnly = ['failed for a permission', 'failed for mydumper'];
     for (const [name, c] of Object.entries(cases)) {
-      if (mysqlOnly.includes(name)) continue;
+      if (c.mysql_only) continue;
       for (const p of c.text) {
         expect(p, name).not.toContain('MySQL');
         expect(p, name).not.toContain('mydumper');
@@ -156,26 +162,18 @@ describe('Reports row', () => {
   });
 });
 
-describe('statusRefetchInterval', () => {
-  const q = (copy?: CopyState) => ({ state: { data: copy === undefined ? undefined : card('mysql', copy, undefined) } });
-  it('10 s while reading, 30 s otherwise', () => {
-    expect(statusRefetchInterval(q(fx('reading, first read')))).toBe(10_000);
-    expect(statusRefetchInterval(q(fx('reading again over an earlier copy')))).toBe(10_000);
-    for (const name of ['a read succeeded', 'no copy', 'failed, any cause', '404 on both']) {
-      expect(statusRefetchInterval(q(fx(name))), name).toBe(30_000);
-    }
-    expect(statusRefetchInterval(q({ state: 'resting' }))).toBe(30_000);
-    expect(statusRefetchInterval(q())).toBe(30_000);
-    expect(statusRefetchInterval({ state: { data: card('mysql', undefined, undefined) } })).toBe(30_000);
-  });
-
-  it('the tab asks again after 10 s while reading, and waits 30 s once ready', async () => {
+describe('refetch', () => {
+  // Each read of the status also checks the database's settings, so the tab
+  // does not read it faster while a full read loads that database.
+  it('the tab reads the status every 30 s, also while DBTrail reads the database', async () => {
     vi.useFakeTimers();
     let asked = 0;
-    let copy: CopyState = fx('reading, first read');
     const pluginFetch = async (path: string): Promise<Response> => {
       if (path.startsWith('/api/status')) asked++;
-      return new Response(JSON.stringify(card('mysql', copy, undefined)), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify(card('mysql', fx('reading, first read'), undefined)), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     };
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -196,16 +194,9 @@ describe('statusRefetchInterval', () => {
     await advance(100);
     expect(asked).toBe(1);
     expect(host.textContent).toContain('Reading the database');
-    await advance(10_000);
+    await advance(20_000);
+    expect(asked).toBe(1);
+    await advance(10_500);
     expect(asked).toBe(2);
-    copy = fx('a read succeeded');
-    await advance(10_000);
-    expect(asked).toBe(3);
-    expect(host.textContent).toContain('Reports are ready');
-    // Ready now: the next read is 30 s after the last one.
-    await advance(15_000);
-    expect(asked).toBe(3);
-    await advance(15_500);
-    expect(asked).toBe(4);
   });
 });
