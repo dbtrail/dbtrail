@@ -146,6 +146,10 @@ type ownLoginPlan struct {
 	// literalDB: the MySQL server reads _ and % in a GRANT's database name
 	// as themselves (partial_revokes on), so mysqlGrantDB leaves them.
 	literalDB bool
+	// forwards: on PostgreSQL, once DBTrail uses the new login, the plugin
+	// lets DBTrail's port forward as it (reports.go). Not for a server with
+	// a forwarding account of its own, which the port uses instead.
+	forwards bool
 }
 
 // ownPlanInput is everything a plan is made from.
@@ -326,6 +330,7 @@ func buildOwnPlan(in ownPlanInput) ownLoginPlan {
 		action = ownRotate
 	}
 	p.grantConnect = pg && f.grantConnect
+	p.forwards = pg && in.srv.RouteUser == ""
 	p.Statements = ownStatements(p, action, "<a generated password, not shown>", "")
 	p.Notes = ownNotes(p, action, f)
 	return done(action, "")
@@ -412,6 +417,9 @@ func ownNotes(p ownLoginPlan, action string, f ownFacts) []string {
 			fmt.Sprintf("A table added to the publication later needs GRANT SELECT for %s too. The plugin creates no publication and no slot.", p.Account))
 		if !p.grantConnect {
 			n = append(n, fmt.Sprintf("Every role may connect to the database %s (PUBLIC has CONNECT), so it needs no GRANT CONNECT.", p.Database))
+		}
+		if p.forwards {
+			n = append(n, fmt.Sprintf("Once DBTrail connects as %s, the plugin lets DBTrail's PostgreSQL port send to the database, as that role, what the copy does not answer: reads only, and only of tables of the copy. Reports through the port need it.", p.Account))
 		}
 	} else {
 		n = append(n, fmt.Sprintf("DBTrail connects as %s now. That account is not changed.", p.CurrentUser))
@@ -546,8 +554,14 @@ type ownLoginResult struct {
 	Warnings []failedCheck `json:"warnings,omitempty"`
 	// ForwardingOff: DBTrail's PostgreSQL port stopped forwarding this
 	// server's queries as the capture account (it was a yes about the old
-	// one).
+	// one), and the plugin did not turn it on again for the new one.
 	ForwardingOff bool `json:"forwarding_off,omitempty"`
+	// Forward, ForwardNote and ForwardWarning: on PostgreSQL, once DBTrail
+	// uses the new login, how letting its port forward as that login went
+	// (reportsResult's words); left out when the plugin did not ask.
+	Forward        string `json:"forward,omitempty"`
+	ForwardNote    string `json:"forward_note,omitempty"`
+	ForwardWarning string `json:"forward_warning,omitempty"`
 }
 
 // GET /api/own-login?k8sCluster=&namespace=&instance=
@@ -904,10 +918,46 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 	}
 	clean := func(v string) string { return cutText(hide(v), turnOnMaxCheck) }
 	res := ownLoginResult{Account: plan.Account, Server: saved.Name, Created: created, Login: ans.Login,
-		Capturing: ans.Capturing, State: ans.Monitor.State, ErrorCode: ans.ErrorCode, ForwardingOff: ans.ForwardingOff}
+		Capturing: ans.Capturing, State: ans.Monitor.State, ErrorCode: ans.ErrorCode}
+	forwarding := ""
+	if plan.forwards && ans.Login == sourceLoginNew {
+		// DBTrail uses its own login now: its port may forward as it. Only
+		// now, since a change of login takes an earlier yes back.
+		res.Forward, res.ForwardNote, res.ForwardWarning = s.allowForward(ctx, saved, clean)
+		forwarding = ownForwardText(plan.Account, res)
+		if res.Forward == reportsOn {
+			// What DBTrail took back with the old login is given again.
+			ans.ForwardingOff = false
+		}
+	}
+	res.ForwardingOff = ans.ForwardingOff
 	res.Checks, res.Warnings = ans.Doctor.split(clean)
-	res.Message = ownLoginMessage(plan, ans, word, stays, clean)
+	res.Message = ownLoginMessage(plan, ans, word, stays, clean) + forwarding
 	return plan, res, nil
+}
+
+// ownForwardText says, after DBTrail took its own login, how letting its
+// PostgreSQL port forward as that login went (allowForward).
+func ownForwardText(account string, r ownLoginResult) string {
+	switch r.Forward {
+	case reportsOn:
+		text := fmt.Sprintf(" The plugin also let DBTrail's PostgreSQL port send to the database, as %s, what the copy does not answer: reads only, and only of tables of the copy.", account)
+		if r.ForwardWarning != "" {
+			text += " DBTrail warns about that role: " + strings.TrimSuffix(r.ForwardWarning, ".") + "."
+		}
+		return text
+	case reportsOldDBTrail:
+		return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: this DBTrail does not let the plugin allow it, so it is older than this plugin. "+
+			"Upgrade DBTrail and its chart, then press Prepare reports on this tab.", account)
+	case reportsMaybe:
+		return fmt.Sprintf(" The plugin asked DBTrail to let its PostgreSQL port forward as %s, which reports through the port need, and DBTrail's answer did not arrive. "+
+			"The tab shows whether the port serves this server, and offers Prepare reports when it does not.", account)
+	}
+	why := ""
+	if r.ForwardNote != "" {
+		why = ": " + strings.TrimSuffix(r.ForwardNote, ".")
+	}
+	return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: DBTrail refused it%s. Press Prepare reports on this tab to try again.", account, why)
 }
 
 // ownExecError words a failure of the SQL that creates or changes the

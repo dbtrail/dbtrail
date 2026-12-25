@@ -10,10 +10,10 @@ metadata:
   description: |
     DBTrail is an open source replica built for reports: heavy PostgreSQL and MySQL queries come back in seconds, without touching production.
     This plugin adds a DBTrail tab to a MySQL, MariaDB or PostgreSQL instance.
-    It shows whether reports are ready and how to connect to DBTrail's port;
-    the first full read is still a command. With DBTrail's tokens it also
-    lists changes, writes the SQL that undoes them, turns DBTrail on and
-    creates DBTrail's own login. Prototype for OpenEverest 2.0.0-alpha.1.
+    It shows whether reports are ready and how to connect to DBTrail's port.
+    With DBTrail's tokens it also turns DBTrail on, prepares reports, lists
+    changes, writes the SQL that undoes them and creates DBTrail's own
+    login. Prototype for OpenEverest 2.0.0-alpha.1.
   categories:
     - database
   keywords:

@@ -32,14 +32,18 @@ import {
   ownLoginAccountText,
   ownLoginOffered,
   poolerUnknownText,
+  prepareReports,
   recordedDatabasesText,
+  reportsPortText,
   stateWords,
   StatusResponse,
   turnOn,
+  TurnOnClick,
   unsupportedText,
 } from './api';
 import { HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
+import { PrepareReports } from './reports';
 import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
@@ -195,8 +199,17 @@ export const PortLine = ({ line }: { line: string }) => {
 };
 
 // ReportsRow says whether the copy reports read is ready. portRefused:
-// DBTrail's PostgreSQL port does not serve this server.
-export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; portRefused?: boolean }) => {
+// DBTrail's PostgreSQL port does not serve this server. canPrepare: the tab
+// offers the Prepare reports button for a full read.
+export const ReportsRow = ({
+  copy,
+  portRefused = false,
+  canPrepare = false,
+}: {
+  copy: CopyState;
+  portRefused?: boolean;
+  canPrepare?: boolean;
+}) => {
   const chip = copyChip(copy);
   return (
     <Box sx={{ mt: 1 }} data-testid="reports-row">
@@ -204,7 +217,7 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
         <Typography variant="body1">Reports</Typography>
         <Chip size="small" color={chip.color} label={chip.label} />
       </Stack>
-      {copyText(copy, portRefused).map((p) => (
+      {copyText(copy, portRefused, canPrepare).map((p) => (
         <Typography key={p} variant="body2" sx={{ mt: 0.5 }} data-testid="reports-text">
           {p}
         </Typography>
@@ -213,7 +226,9 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
   );
 };
 
-export const DBTrailCard = ({ status, action }: { status: StatusResponse; action?: ReactNode }) => {
+// reports: the Prepare reports button and its result, drawn under the
+// Reports row of a database DBTrail records.
+export const DBTrailCard = ({ status, action, reports }: { status: StatusResponse; action?: ReactNode; reports?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
   if (!d.configured) {
@@ -281,13 +296,21 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
             {d.server.last_error}
           </Alert>
         ) : null}
-        {d.copy ? <ReportsRow copy={d.copy} portRefused={!!d.port_refused} /> : null}
+        {d.copy ? (
+          <ReportsRow copy={d.copy} portRefused={!!d.port_refused} canPrepare={!!d.reports?.button && !!d.reports.read} />
+        ) : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}
+            {reportsPortText(d.reports) ? (
+              <Box sx={{ mt: 1 }} data-testid="reports-port-text">
+                {reportsPortText(d.reports)}
+              </Box>
+            ) : null}
           </Alert>
         ) : null}
+        {reports}
       </>
     );
   }
@@ -326,10 +349,17 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   // Held here, so its result stays through the History view and a status
   // that fails to load.
   const click = useMutation({
-    mutationFn: (databases: string[]) => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }, databases),
+    mutationFn: (sent: TurnOnClick) => turnOn(pluginFetch, { k8sCluster, namespace, instance: instanceName }, sent),
     // Offline it fails at once: paused, it would be sent later by itself.
     networkMode: 'always',
     // Not awaited: the result shows at once.
+    onSettled: () => void query.refetch(),
+  });
+
+  // Held here too: its result stays while the status is read again.
+  const reports = useMutation({
+    mutationFn: () => prepareReports(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+    networkMode: 'always',
     onSettled: () => void query.refetch(),
   });
 
@@ -380,6 +410,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
           <DBTrailCard
             status={status}
             action={<TurnOn status={status} click={click} reading={query.isFetching} />}
+            reports={<PrepareReports offer={status.dbtrail.reports} click={reports} reading={query.isFetching} />}
           />
           <OwnLogin login={ownLogin} account={ownLoginAccountText(query.data, query.isError)} />
         </Stack>

@@ -5,19 +5,21 @@ DBTrail is an open source replica built for reports: heavy PostgreSQL and MySQL 
 This OpenEverest generic plugin adds a **DBTrail** tab to the page of a
 database instance. For reports, the tab shows whether DBTrail's copy of the
 database is ready, and once it is, the command that connects to DBTrail's
-port for them. In this version the first full read of the database into the
-copy is still a command you run in the DBTrail pod; the tab shows it. The
+port for them. With the registration token the tab also starts the first
+full read of the database into the copy; without it, the tab shows the
+command to run in the DBTrail pod. The
 tab also shows whether [DBTrail](https://dbtrail.com) records the database,
 the state of that capture, and which database settings capture needs.
 
-With its default values it only reads. Three more things are off until you
+With its default values it only reads. Four more things are off until you
 give the plugin the DBTrail token each one needs:
 
 | In the tab | What it does | Token |
 | --- | --- | --- |
 | **History** | Lists the database's recent changes, with the row before and after, and writes the SQL that undoes the ones you select. It never runs that SQL. | history |
-| **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. You choose which of the instance's databases it records (one on PostgreSQL). | registration |
-| **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. | registration |
+| **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. You choose which of the instance's databases it records (one on PostgreSQL). With its box ticked it also starts the first full read reports need. | registration |
+| **Prepare reports** | For a database DBTrail records: starts the first full read into the copy reports read, and on PostgreSQL lets DBTrail's port send to the database, as DBTrail's own login, what the copy does not answer. | registration |
+| **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. On PostgreSQL, reports through DBTrail's port need this login. | registration |
 
 Creating DBTrail's own login is the one thing that changes something in the
 database. The plugin never changes a database's settings, and its pod holds

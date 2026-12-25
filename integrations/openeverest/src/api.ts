@@ -82,7 +82,23 @@ export interface StatusResponse {
     port_line?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
+    // What preparing reports would still do for that server, and whether
+    // the tab offers the button for it.
+    reports?: ReportsOffer;
   };
+}
+
+// ReportsOffer is what the Prepare reports button would do. button: the tab
+// offers it (the plugin has a registration token and the user may update the
+// database in OpenEverest). read: a click starts the full read. forward: on
+// PostgreSQL, a click lets DBTrail's port forward as DBTrail's own login.
+// needs_own_login: on PostgreSQL, the port does not serve the server and
+// DBTrail connects with another account, so DBTrail's own login comes first.
+export interface ReportsOffer {
+  button?: boolean;
+  read?: boolean;
+  forward?: boolean;
+  needs_own_login?: boolean;
 }
 
 // CopyState is the copy reports read: none (DBTrail records the database and
@@ -129,8 +145,12 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
 // portRefused: DBTrail's PostgreSQL port does not serve this server, so the
 // row neither promises a connection line nor says that reports read a copy:
 // the notice below it says they cannot yet.
-export const copyText = (c: CopyState, portRefused = false): string[] => {
-  const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
+// canPrepare: the tab offers the Prepare reports button for a full read, so
+// the row points at it instead of the command.
+export const copyText = (c: CopyState, portRefused = false, canPrepare = false): string[] => {
+  const run = canPrepare
+    ? 'press Prepare reports below'
+    : `run ${c.command ? c.command : 'dbtrail snapshot run <server>'} in the DBTrail pod`;
   const reason = c.reason ? ` ${c.reason}` : '';
   // The history proves a run once left a copy, not that it is still there.
   const earlier = portRefused
@@ -161,16 +181,16 @@ export const copyText = (c: CopyState, portRefused = false): string[] => {
           'It reads every table DBTrail records once, and loads the database while it runs.',
         c.reads_off
           ? 'Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.'
-          : `In this version the tab does not start it. Run ${run}.`,
+          : `To start it, ${run}.`,
       ];
     case 'failed':
       if (c.earlier) {
         return [
           `DBTrail's last full read failed. ${earlier}${reason}`,
-          `If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run ${run}.`,
+          `If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, ${run}.`,
         ];
       }
-      return [`DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`, ...ifWorked];
+      return [`DBTrail's last full read of this database failed.${reason} To try again, ${run}.`, ...ifWorked];
   }
   return [`The plugin could not tell whether reports are ready.${reason}`];
 };
@@ -657,6 +677,16 @@ export interface TurnOnResponse {
   warnings?: FailedCheck[];
   // The first full read of the copy, as a command ready to paste.
   snapshot_command?: string;
+  // How preparing reports went, when the click asked for it and the capture
+  // is on.
+  reports?: ReportsResult;
+}
+
+// TurnOnClick is what a click of Turn on DBTrail sends: the databases chosen,
+// and whether to prepare reports once the capture is on.
+export interface TurnOnClick {
+  databases: string[];
+  reports: boolean;
 }
 
 // turnOnLostText is a click whose answer is not the plugin's: DBTrail may
@@ -671,14 +701,14 @@ export const turnOnDeniedText = (status: number): string =>
 // turnOn sends the click with the databases chosen. The plugin checks them
 // against the instance, and reads them only for a database DBTrail does not
 // have yet.
-export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef, databases: string[]): Promise<TurnOnResponse> => {
+export const turnOn = async (pluginFetch: PluginFetch, ref: InstanceRef, click: TurnOnClick): Promise<TurnOnResponse> => {
   const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
   let response: Response;
   try {
     response = await pluginFetch(`/api/turn-on?${params}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ databases }),
+      body: JSON.stringify({ databases: click.databases, prepare_reports: click.reports }),
     });
   } catch {
     throw new Error(turnOnLostText);
@@ -851,8 +881,10 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
           'a table they name may be left out of the history. '
         : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
       'The state above says how that goes. ' +
-      'The copy that reports read needs a first full read, which this does not take: ' +
-      `run ${r.snapshot_command} in the DBTrail pod.` +
+      (r.reports
+        ? reportsResultText(r.reports).join(' ')
+        : 'The copy that reports read needs a first full read, which this does not take: ' +
+          `run ${r.snapshot_command} in the DBTrail pod.`) +
       (r.choice_unused ? choiceUnusedText : '')
     );
   }
@@ -863,6 +895,7 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
       (turnOnIsOn(r)
         ? `DBTrail already has this database as ${r.server} and its capture is on: nothing was changed.`
         : `DBTrail already has this database as ${r.server}, and nothing was changed. Its capture: ${stateWords(r.state ?? '', true).text}.`) +
+      (r.reports ? ` ${reportsResultText(r.reports).join(' ')}` : '') +
       (r.choice_unused ? choiceUnusedText : '')
     );
   }
@@ -871,6 +904,202 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
     'the checks below failed. Fix them on the database and press Turn on DBTrail again.' +
     (r.choice_unused ? choiceUnusedText : '')
   );
+};
+
+// Prepare reports: what is left before reports work through DBTrail's port.
+// The first full read of the database into the copy, and, on PostgreSQL,
+// letting the port forward as DBTrail's own login. Turn on DBTrail does it
+// when its box is ticked, and the Prepare reports button does it for a
+// database DBTrail records already.
+
+// ReportsResult is how preparing reports went. A step that was not needed is
+// left out. read: started, running (one was running already), ready (a copy
+// exists), unknown (DBTrail did not say whether one does), off (DBTrail
+// refuses full reads), refused, old_dbtrail (this DBTrail does not let the
+// plugin ask) or maybe (DBTrail's answer did not arrive). forward: on,
+// needs_own_login, refused, old_dbtrail or maybe. The notes are why, in
+// DBTrail's words or the plugin's.
+export interface ReportsResult {
+  server: string;
+  read?: string;
+  read_note?: string;
+  // The full read as a command for the DBTrail pod, when DBTrail was asked
+  // and did not start it.
+  read_command?: string;
+  forward?: string;
+  forward_note?: string;
+  forward_warning?: string;
+}
+
+// turnOnReportsLabel is the box of the Turn on DBTrail dialog.
+export const turnOnReportsLabel = 'Also prepare reports (reads the whole database once)';
+
+// turnOnReportsBox says whether the dialog shows the box: always for a
+// database DBTrail does not have, and for one it has when the status says
+// there is something to prepare.
+export const turnOnReportsBox = (status: StatusResponse, offer: 'add' | 'start'): boolean => {
+  const r = status.dbtrail.reports;
+  return offer === 'add' || !!r?.read || !!r?.forward;
+};
+
+// turnOnReportsText goes under the box: what ticking it does.
+export const turnOnReportsText = (family: string): string =>
+  'Reports read a copy of the database that DBTrail keeps. Ticked, DBTrail reads every table it records once into that copy, ' +
+  'after it starts recording; the read loads the database while it runs. Nothing is read when DBTrail already has a copy.' +
+  (family === 'postgres'
+    ? " On PostgreSQL, reports through DBTrail's port also need DBTrail's own login: create it below once DBTrail records the database."
+    : '');
+
+const sentence = (s: string): string => (/[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
+
+const runInstead = (r: ReportsResult): string =>
+  ` Or run ${r.read_command ?? 'dbtrail snapshot run <server>'} in the DBTrail pod.`;
+
+// reportsResultText says how preparing reports went, one paragraph per step
+// that was needed. A word this tab does not know is a newer plugin's, and is
+// said as not known.
+export const reportsResultText = (r: ReportsResult): string[] => {
+  const out: string[] = [];
+  const note = (n?: string) => (n ? ` ${sentence(n)}` : '');
+  switch (r.read) {
+    case undefined:
+    case '':
+      break;
+    case 'started':
+      out.push('DBTrail started the first full read of this database into the copy that reports read. The Reports row shows how it goes.');
+      break;
+    case 'running':
+      out.push('A full read of this database was running already, so none was started. The Reports row shows how it goes.');
+      break;
+    case 'ready':
+      out.push('DBTrail already has a copy of this database, so no full read was started.');
+      break;
+    case 'off':
+      out.push('Full reads are turned off where DBTrail starts, so none was started. Turn them on there and restart DBTrail.');
+      break;
+    case 'unknown':
+      out.push(`No full read was started, because DBTrail did not say whether it already has a copy.${note(r.read_note)}`);
+      break;
+    case 'old_dbtrail':
+      out.push(
+        'The full read was not started: this DBTrail does not let the plugin start one, so it is older than this plugin. ' +
+          `Upgrade DBTrail and its chart.${runInstead(r)}`
+      );
+      break;
+    case 'maybe':
+      out.push(
+        `DBTrail's answer to the start of the full read did not arrive, so it may have started.${note(r.read_note)} ` +
+          `The Reports row shows whether it did.${runInstead(r)}`
+      );
+      break;
+    case 'refused':
+      out.push(`The full read was not started.${note(r.read_note)}${runInstead(r)}`);
+      break;
+    default:
+      out.push('The plugin answered about the full read with a word this tab does not know. Reload the tab.');
+  }
+  switch (r.forward) {
+    case undefined:
+    case '':
+      break;
+    case 'on':
+      out.push(
+        "DBTrail's PostgreSQL port may now send to the database, as DBTrail's own login, what the copy does not answer: " +
+          'reads only, and only of tables of the copy.' +
+          (r.forward_warning ? ` DBTrail warns about that login: ${sentence(r.forward_warning)}` : '')
+      );
+      break;
+    case 'needs_own_login':
+      out.push(
+        "DBTrail's PostgreSQL port does not answer for this database yet. DBTrail connects with the account OpenEverest publishes, " +
+          "which can do everything, so the plugin does not let the port use it. Create DBTrail's own login below: " +
+          'the plugin then lets the port send to the database, as that login, what the copy does not answer.'
+      );
+      break;
+    case 'old_dbtrail':
+      out.push(
+        "DBTrail's PostgreSQL port does not answer for this database yet: this DBTrail does not let the plugin allow it to forward, " +
+          'so it is older than this plugin. Upgrade DBTrail and its chart.'
+      );
+      break;
+    case 'maybe':
+      out.push(
+        `DBTrail's answer about its PostgreSQL port did not arrive, so the port may or may not forward now.${note(r.forward_note)} ` +
+          'The card above shows whether the port answers for this database.'
+      );
+      break;
+    case 'refused':
+      out.push(`DBTrail did not let its PostgreSQL port forward as DBTrail's own login.${note(r.forward_note)}`);
+      break;
+    default:
+      out.push("The plugin answered about DBTrail's PostgreSQL port with a word this tab does not know. Reload the tab.");
+  }
+  if (!out.length) out.push('There was nothing left to prepare.');
+  return out;
+};
+
+// reportsResultGood: every step that was needed went through, or was done
+// already.
+export const reportsResultGood = (r: ReportsResult): boolean =>
+  ['', 'started', 'running', 'ready'].includes(r.read ?? '') && ['', 'on'].includes(r.forward ?? '');
+
+// reportsOfferText is what the Prepare reports button's confirmation says a
+// click does, one paragraph per step.
+export const reportsOfferText = (o: ReportsOffer): string[] => {
+  const out: string[] = [];
+  if (o.read) {
+    out.push(
+      'DBTrail reads every table it records once, into the copy that reports read. ' +
+        'The read loads the database while it runs, and the Reports row shows its progress.'
+    );
+  }
+  if (o.forward) {
+    out.push(
+      "DBTrail's PostgreSQL port is allowed to send to the database, as DBTrail's own login, what the copy does not answer: " +
+        'reads only, and only of tables of the copy. The port answers for this database only then.'
+    );
+  }
+  return out;
+};
+
+// reportsPortText goes under DBTrail's reason for a port that does not serve
+// the server: what this tab does about it. '' when it does nothing.
+export const reportsPortText = (o?: ReportsOffer): string => {
+  if (o?.needs_own_login) {
+    return (
+      "From this tab: create DBTrail's own login below first. The plugin then lets the port send to the database, as that login, " +
+      'what the copy does not answer. It does not allow that for the account OpenEverest publishes, which can do everything.'
+    );
+  }
+  if (o?.forward && o.button) return "From this tab: Prepare reports below allows it for DBTrail's own login.";
+  return '';
+};
+
+export const prepareReportsLostText =
+  'The answer to the click did not arrive. DBTrail may have started the full read: the Reports row says whether it did. ' +
+  'It is safe to press Prepare reports again: it starts nothing while a read runs or a copy exists.';
+
+export const prepareReportsDeniedText = (status: number): string =>
+  `The request to prepare reports was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
+
+// prepareReports sends the click of the Prepare reports button.
+export const prepareReports = async (pluginFetch: PluginFetch, ref: InstanceRef): Promise<ReportsResult> => {
+  const params = new URLSearchParams({ k8sCluster: ref.k8sCluster, namespace: ref.namespace, instance: ref.instance });
+  let response: Response;
+  try {
+    response = await pluginFetch(`/api/prepare-reports?${params}`, { method: 'POST' });
+  } catch {
+    throw new Error(prepareReportsLostText);
+  }
+  const body = await response.json().catch(() => null);
+  if (response.ok) {
+    if (typeof body?.server === 'string') return body;
+    throw new Error(prepareReportsLostText);
+  }
+  if (typeof body?.error === 'string' && body.error) throw new Error(body.error);
+  // Not the plugin's own answer: something in front of it.
+  if (response.status === 401 || response.status === 403) throw new Error(prepareReportsDeniedText(response.status));
+  throw new Error(`${prepareReportsLostText} (HTTP ${response.status})`);
 };
 
 // DBTrail's own login: a login on the database with only what DBTrail reads,

@@ -78,6 +78,7 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /api/history/events", s.handleHistoryEvents)
 	mux.HandleFunc("POST /api/history/undo", s.handleHistoryUndo)
 	mux.HandleFunc("POST /api/turn-on", s.handleTurnOn)
+	mux.HandleFunc("POST /api/prepare-reports", s.handlePrepareReports)
 	mux.HandleFunc("GET /api/own-login", s.handleOwnLoginPlan)
 	mux.HandleFunc("POST /api/own-login", s.handleOwnLoginApply)
 	return mux

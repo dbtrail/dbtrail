@@ -133,7 +133,7 @@ describe('Reports row', () => {
   it('with no command from the backend, names the command with a placeholder', () => {
     expect(copyText({ state: 'none' })).toEqual([
       "Reports need a first full read of this database into DBTrail's copy. It reads every table DBTrail records once, and loads the database while it runs.",
-      'In this version the tab does not start it. Run dbtrail snapshot run <server> in the DBTrail pod.',
+      'To start it, run dbtrail snapshot run <server> in the DBTrail pod.',
     ]);
     expect(copyText({ state: 'failed' })).toEqual([
       "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run <server> in the DBTrail pod.",

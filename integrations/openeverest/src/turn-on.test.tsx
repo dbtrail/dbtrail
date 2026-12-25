@@ -3,7 +3,7 @@ import { createRoot, Root } from 'react-dom/client';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UseMutationResult } from '@tanstack/react-query';
-import type { LeftOutDatabase, StatusResponse, TurnOnResponse } from './api';
+import type { LeftOutDatabase, StatusResponse, TurnOnClick, TurnOnResponse } from './api';
 import { turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 import { TurnOn } from './turn-on';
@@ -143,7 +143,7 @@ describe('Turn on DBTrail', () => {
 
     await t.click('Confirm and turn on');
     expect(confirm).not.toHaveBeenCalled();
-    expect(t.posts()).toEqual([{ path: '/api/turn-on?k8sCluster=main&namespace=ns&instance=db', method: 'POST', body: '{"databases":["shop"]}' }]);
+    expect(t.posts()).toEqual([{ path: '/api/turn-on?k8sCluster=main&namespace=ns&instance=db', method: 'POST', body: '{"databases":["shop"],"prepare_reports":true}' }]);
     // The status was read again, and the button is gone.
     expect(t.calls.filter((c) => c.path.startsWith('/api/status')).length).toBe(2);
     expect(t.el.textContent).toContain('starting to record this database as db.ns');
@@ -445,7 +445,7 @@ describe('Turn on DBTrail', () => {
     await t.click('Turn on DBTrail');
     expect(t.el.querySelector('fieldset')).toBeNull();
     await t.click('Confirm and turn on');
-    expect(t.posts()[0].body).toBe('{"databases":[]}');
+    expect(t.posts()[0].body).toBe('{"databases":[],"prepare_reports":false}');
   });
 });
 
@@ -482,7 +482,7 @@ describe('Turn on DBTrail: the databases it records', () => {
     await toggle(t.el, 'Shop');
     await toggle(t.el, 'app');
     await t.click('Confirm and turn on');
-    expect(t.posts()[0].body).toBe('{"databases":["Shop","we`ird_%"]}');
+    expect(t.posts()[0].body).toBe('{"databases":["Shop","we`ird_%"],"prepare_reports":true}');
   });
 
   it('MySQL: with none chosen there is nothing to confirm', async () => {
@@ -523,7 +523,7 @@ describe('Turn on DBTrail: the databases it records', () => {
     console.log(`postgres choose, after: ${after}`);
     expect(after).toContain('DBTrail records the database My-Shop, and creates the replication slot bintrail_my_shop on it.');
     await t.click('Confirm and turn on');
-    expect(t.posts()[0].body).toBe('{"databases":["My-Shop"]}');
+    expect(t.posts()[0].body).toBe('{"databases":["My-Shop"],"prepare_reports":true}');
     expect(before + after + (t.el.textContent ?? '')).not.toMatch(/mysql/i);
   });
 
@@ -549,7 +549,7 @@ describe('Turn on DBTrail: the databases it records', () => {
     const click = { isPending: false, isIdle: true, isError: false, isSuccess: false, mutate, reset: vi.fn() } as unknown as UseMutationResult<
       TurnOnResponse,
       Error,
-      string[]
+      TurnOnClick
     >;
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -568,7 +568,7 @@ describe('Turn on DBTrail: the databases it records', () => {
     await d.draw(mysql(['app']));
     expect(box(d.el, 'shop')).toBeUndefined();
     await d.press('Confirm and turn on');
-    expect(d.mutate).toHaveBeenCalledWith(['app']);
+    expect(d.mutate).toHaveBeenCalledWith({ databases: ['app'], reports: true });
   });
 
   it('MySQL: when every chosen database is gone, there is nothing to confirm', async () => {
