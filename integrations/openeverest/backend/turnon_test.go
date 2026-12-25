@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -165,6 +166,22 @@ type registrationCore struct {
 	startRaw    string
 	startStatus int
 	startDelay  time.Duration
+
+	// routes are the bodies of PUT /api/servers/{id}/route, each
+	// "<id> <body>". routeStatus, routeError and routeCode, when set, answer
+	// every one; routeOff: a saved yes DBTrail's port still does not forward
+	// with.
+	routes      []string
+	routeStatus int
+	routeError  string
+	routeCode   string
+	routeOff    bool
+	// routeWarning is the capture_account_warning of a saved yes.
+	routeWarning string
+	// firstRun, when set, is the answer to every GET first-run, and
+	// baselineGet the status of every GET baseline (403: full reads are off).
+	firstRun    string
+	baselineGet int
 }
 
 const goodStart = `{"doctor":{"checks":[{"name":"Source MySQL connection","status":"pass"}],"passed":1,"failed":0,"warnings":0,"skipped":0,"optional":0},"started":true,"monitor":{"state":"pending"}}`
@@ -210,11 +227,67 @@ func (c *registrationCore) handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"monitor": st})
 	}))
 	// A server added through the API has run no full read and has no copy.
-	mux.HandleFunc("GET /api/servers/{id}/baseline", auth("mon-tok-1234", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/servers/{id}/baseline", auth("mon-tok-1234", func(w http.ResponseWriter, r *http.Request) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.baselineGet != 0 {
+			fail(w, c.baselineGet, "snapshot creation from the web interface is not enabled")
+			return
+		}
 		_, _ = w.Write([]byte(baselineIdle))
 	}))
 	mux.HandleFunc("GET /api/servers/{id}/first-run", auth("mon-tok-1234", func(w http.ResponseWriter, _ *http.Request) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.firstRun != "" {
+			_, _ = w.Write([]byte(c.firstRun))
+			return
+		}
 		_, _ = w.Write([]byte(firstRunWaiting))
+	}))
+	mux.HandleFunc("GET /api/servers/{id}/copy-jobs", auth("mon-tok-1234", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"jobs":[]}`))
+	}))
+	// The two routes of internal/console that leave reports working: the
+	// answers are those of handleBaselineTrigger and registrationCaptureAnswer.
+	mux.HandleFunc("PUT /api/servers/{id}/route", auth("reg-tok-9999", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		id := r.PathValue("id")
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.routes = append(c.routes, id+" "+string(raw))
+		if string(raw) != `{"capture_account":true}` {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "the registration token sends PUT /api/servers/{id}/route with the body {\"capture_account\": true} and nothing else", "code": "registration_fields"})
+			return
+		}
+		if c.routeStatus != 0 {
+			if c.routeCode != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(c.routeStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": c.routeError, "code": c.routeCode})
+				return
+			}
+			fail(w, c.routeStatus, c.routeError)
+			return
+		}
+		for _, s := range c.servers {
+			if s["id"] == id {
+				out := map[string]any{"id": id, "name": s["name"], "flavor": s["flavor"], "has_source": true, "forwarding": "capture_account"}
+				if c.routeOff {
+					out["forwarding"], out["forwarding_note"] = "off", "the source address is not one the port can forward with as the capture account"
+				} else {
+					delete(s, "pg_port_refused")
+				}
+				if c.routeWarning != "" {
+					out["capture_account_warning"] = c.routeWarning
+				}
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
+		}
+		fail(w, http.StatusNotFound, "unknown server")
 	}))
 	mux.HandleFunc("POST /api/servers", auth("reg-tok-9999", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -854,7 +927,7 @@ func TestTurnOnChecksWhatWasSaved(t *testing.T) {
 	}
 }
 
-// The registration client sends its two routes and no other, and follows no
+// The registration client sends its four routes and no other, and follows no
 // redirect with the token and the password.
 func TestRegistrationClientRoutes(t *testing.T) {
 	var got []string
@@ -872,13 +945,18 @@ func TestRegistrationClientRoutes(t *testing.T) {
 	}
 	_, _ = c.start(context.Background(), "../a b/c", "")
 	_, _ = c.sourceLogin(context.Background(), "../a b/c", "u", "pw-long-enough")
-	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start", "POST /api/servers/..%2Fa%20b%2Fc/source-login"}; !slices.Equal(got, want) {
+	_, _ = c.captureAccount(context.Background(), "../a b/c", "")
+	if want := []string{"POST /api/servers", "POST /api/servers/..%2Fa%20b%2Fc/monitor/start", "POST /api/servers/..%2Fa%20b%2Fc/source-login",
+		"PUT /api/servers/..%2Fa%20b%2Fc/route"}; !slices.Equal(got, want) {
 		t.Errorf("sent %v, want %v", got, want)
 	}
-	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 3 {
+	if _, err := c.start(context.Background(), "", ""); err == nil || len(got) != 4 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
-	if _, err := c.sourceLogin(context.Background(), "", "u", "pw-long-enough"); err == nil || len(got) != 3 {
+	if _, err := c.sourceLogin(context.Background(), "", "u", "pw-long-enough"); err == nil || len(got) != 4 {
+		t.Errorf("an empty id was sent: %v", got)
+	}
+	if _, err := c.captureAccount(context.Background(), "", ""); err == nil || len(got) != 4 {
 		t.Errorf("an empty id was sent: %v", got)
 	}
 }

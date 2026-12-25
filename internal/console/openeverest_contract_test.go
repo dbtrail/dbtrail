@@ -194,3 +194,74 @@ func TestOpenEverestPluginRoutes(t *testing.T) {
 		t.Errorf("full reads off, unreadable folder detail = %q", off.Detail)
 	}
 }
+
+// The route the plugin calls with the registration token so that DBTrail's
+// PostgreSQL port answers (integrations/openeverest/backend/reports.go), as
+// it calls it: the one body it sends, the "id" and the "forwarding" it reads
+// in the answer, the port refusal the list drops once the yes is saved, the
+// fields of the list it decides by, and the words and the code of the 403 it
+// reads as a DBTrail without the route.
+func TestOpenEverestPluginForwardingRoute(t *testing.T) {
+	srv, _ := newRegistrationRouteServer(t)
+	e := addRouteServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+
+	refused := func() string {
+		t.Helper()
+		rec := monDo(t, srv, "GET", "/api/servers", monTestToken, "")
+		var list struct {
+			Servers []struct {
+				ID            string `json:"id"`
+				PGPortRefused string `json:"pg_port_refused"`
+				SourceUser    string `json:"source_user"`
+				RouteUser     string `json:"route_user"`
+			} `json:"servers"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &list) != nil {
+			t.Fatalf("list = %d %s", rec.Code, rec.Body)
+		}
+		for _, s := range list.Servers {
+			if s.ID == e.ID {
+				// The plugin decides on these two as well (forwardStep).
+				if s.SourceUser != "repl" || s.RouteUser != "" {
+					t.Errorf("list says source_user %q, route_user %q", s.SourceUser, s.RouteUser)
+				}
+				return s.PGPortRefused
+			}
+		}
+		t.Fatalf("the list has no server %s: %s", e.ID, rec.Body)
+		return ""
+	}
+	if refused() == "" {
+		t.Error("a PostgreSQL server with no answer about forwarding is listed as served by the port")
+	}
+
+	// The body is the plugin's struct as encoding/json writes it.
+	body, err := json.Marshal(struct {
+		CaptureAccount bool `json:"capture_account"`
+	}{true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", regTestToken, string(body))
+	var saved struct {
+		ID         string `json:"id"`
+		Forwarding string `json:"forwarding"`
+	}
+	// The plugin reads "off" as a yes that changed nothing.
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &saved) != nil || saved.ID != e.ID || saved.Forwarding != "capture_account" {
+		t.Errorf("route = %d %s, want 200 with the server's id and forwarding capture_account", rec.Code, rec.Body)
+	}
+	if why := refused(); why != "" {
+		t.Errorf("after the yes the list still says the port refuses the server: %s", why)
+	}
+
+	// A route outside the token's list, the full read among them: the plugin
+	// tells an older DBTrail by these words in a 403 that carries this code
+	// or, before it had one, none.
+	rec = regDo(t, srv, "POST", "/api/servers/"+e.ID+"/baseline", regTestToken, "{}")
+	var e403 map[string]string
+	if rec.Code != http.StatusForbidden || json.Unmarshal(rec.Body.Bytes(), &e403) != nil ||
+		!strings.Contains(e403["error"], "the registration token only calls") || e403["code"] != "registration_token_route" {
+		t.Errorf("a route outside the list = %d %s", rec.Code, rec.Body)
+	}
+}

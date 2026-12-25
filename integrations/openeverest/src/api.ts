@@ -82,6 +82,9 @@ export interface StatusResponse {
     port_line?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
+    // What is left before DBTrail's PostgreSQL port serves that server, and
+    // whether the tab offers the Allow forwarding button for it.
+    reports?: ForwardOffer;
   };
 }
 
@@ -871,6 +874,131 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
     'the checks below failed. Fix them on the database and press Turn on DBTrail again.' +
     (r.choice_unused ? choiceUnusedText : '')
   );
+};
+
+// Allow forwarding: on PostgreSQL, DBTrail's port answers for a server only
+// once it may send to the database what the copy does not answer. The plugin
+// allows that for DBTrail's own login, never for the account OpenEverest
+// publishes.
+
+// ForwardOffer is what the status says about it. button: the tab offers
+// Allow forwarding (the plugin has a registration token and the user may
+// update the database in OpenEverest). forward: a click lets DBTrail's port
+// forward as DBTrail's own login. needs_own_login: DBTrail connects with
+// another account, so DBTrail's own login comes first.
+export interface ForwardOffer {
+  button?: boolean;
+  forward?: boolean;
+  needs_own_login?: boolean;
+}
+
+// ForwardResult is how a click of Allow forwarding went. forward is one of
+// on, nothing, needs_own_login, refused, old_dbtrail, maybe.
+export interface ForwardResult {
+  server: string;
+  forward?: string;
+  forward_note?: string;
+  forward_warning?: string;
+}
+
+const asSentence = (s: string): string =>
+  /[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`;
+
+// forwardResultText says how the click went. A word this tab does not know
+// is a newer plugin's, and is said as not known.
+export const forwardResultText = (r: ForwardResult): string => {
+  const note = r.forward_note ? ` ${asSentence(r.forward_note)}` : "";
+  switch (r.forward) {
+    case "on":
+      return (
+        "DBTrail's PostgreSQL port may now send to the database, as DBTrail's own login, what the copy does not answer: " +
+        "reads only, and only of tables of the copy." +
+        (r.forward_warning
+          ? ` DBTrail warns about that login: ${asSentence(r.forward_warning)}`
+          : "")
+      );
+    case "nothing":
+      return "There was nothing to allow: DBTrail's port already answers for this database, or forwards with an account of the server's own.";
+    case "needs_own_login":
+      return (
+        "DBTrail connects with the account OpenEverest publishes, which can do everything, so the plugin does not let the port use it. " +
+        "Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer."
+      );
+    case "old_dbtrail":
+      return (
+        "DBTrail's PostgreSQL port does not answer for this database yet: this DBTrail does not let the plugin allow it to forward, " +
+        "so it is older than this plugin. Upgrade DBTrail and its chart."
+      );
+    case "maybe":
+      return (
+        `DBTrail's answer about its PostgreSQL port did not arrive, so the port may or may not forward now.${note} ` +
+        "The card above shows whether the port answers for this database."
+      );
+    case "refused":
+      return `DBTrail did not let its PostgreSQL port forward as DBTrail's own login.${note}`;
+  }
+  return "The plugin answered about DBTrail's PostgreSQL port with a word this tab does not know. Reload the tab.";
+};
+
+// forwardResultGood: the port forwards, or there was nothing to do.
+export const forwardResultGood = (r: ForwardResult): boolean =>
+  r.forward === "on" || r.forward === "nothing";
+
+// forwardOfferText is what the button's confirmation says a click does.
+export const forwardOfferText =
+  "DBTrail's PostgreSQL port is allowed to send to the database, as DBTrail's own login, what the copy does not answer: " +
+  "reads only, and only of tables of the copy. The port answers for this database only then.";
+
+// forwardPortText is what the tab adds under DBTrail's reason for a port
+// that does not serve the server: what to do from this tab.
+export const forwardPortText = (o?: ForwardOffer): string => {
+  if (o?.needs_own_login) {
+    return (
+      "From this tab: create DBTrail's own login below first. The plugin then lets the port send to the database, as that login, " +
+      "what the copy does not answer. It does not allow that for the account OpenEverest publishes, which can do everything."
+    );
+  }
+  if (o?.forward && o.button)
+    return "From this tab: Allow forwarding below allows it for DBTrail's own login.";
+  return "";
+};
+
+export const allowForwardingLostText =
+  "The answer to the click did not arrive. DBTrail may have saved it: the card shows whether the port answers for this database. " +
+  "It is safe to press Allow forwarding again.";
+
+export const allowForwardingDeniedText = (status: number): string =>
+  `The request to allow forwarding was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
+
+// allowForwarding sends the click of the Allow forwarding button.
+export const allowForwarding = async (
+  pluginFetch: PluginFetch,
+  ref: InstanceRef,
+): Promise<ForwardResult> => {
+  const params = new URLSearchParams({
+    k8sCluster: ref.k8sCluster,
+    namespace: ref.namespace,
+    instance: ref.instance,
+  });
+  let response: Response;
+  try {
+    response = await pluginFetch(`/api/allow-forwarding?${params}`, {
+      method: "POST",
+    });
+  } catch {
+    throw new Error(allowForwardingLostText);
+  }
+  const body = await response.json().catch(() => null);
+  if (response.ok) {
+    if (typeof body?.server === "string") return body;
+    throw new Error(allowForwardingLostText);
+  }
+  if (typeof body?.error === "string" && body.error)
+    throw new Error(body.error);
+  // Not the plugin's own answer: something in front of it.
+  if (response.status === 401 || response.status === 403)
+    throw new Error(allowForwardingDeniedText(response.status));
+  throw new Error(`${allowForwardingLostText} (HTTP ${response.status})`);
 };
 
 // DBTrail's own login: a login on the database with only what DBTrail reads,
