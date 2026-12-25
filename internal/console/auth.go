@@ -395,8 +395,8 @@ func (s *Server) tokenMiddleware(next http.Handler) http.Handler {
 			ctx = context.WithValue(ctx, policyCtxKey{}, s.registration.policy)
 			if !routeListAllowed(registrationAllowedRoutes, r.Method, r.URL) {
 				slog.Warn("console: registration token refused a route outside its list", "method", r.Method, "path", r.URL.Path, "actor", registrationTokenActor)
-				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": "registration_token_route"})
-				writeJSONError(w, http.StatusForbidden, registrationRouteMessage)
+				recordConsoleDeny(r.WithContext(ctx), "authz.denied", "", map[string]string{"reason": reasonRegistrationTokenRoute})
+				writeJSONErrorCode(w, http.StatusForbidden, registrationRouteMessage, reasonRegistrationTokenRoute)
 				return
 			}
 			admit(ctx)

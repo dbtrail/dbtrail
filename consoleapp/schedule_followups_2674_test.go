@@ -126,6 +126,12 @@ func TestTrigger_saysWhatHoldsTheServer_2674(t *testing.T) {
 			if strings.Contains(err.Error(), "baseline") {
 				t.Errorf("the refusal %q says baseline, a word the page does not use", err)
 			}
+			// Only a full read is not another job: the console answers the
+			// others with the code baseline_busy (#3792).
+			var other interface{ OtherJob() bool }
+			if !errors.As(err, &other) || other.OtherJob() != (c.name != "a full read") {
+				t.Errorf("OtherJob of %q = %v, want %v", err, other != nil && other.OtherJob(), c.name != "a full read")
+			}
 		})
 	}
 	// A job in no slot of busyLocked's: the plain sentinel, not a guess.

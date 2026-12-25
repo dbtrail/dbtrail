@@ -29,6 +29,12 @@ const (
 // file/wire format and matches the verify history's vocabulary.
 const BaselineRunTriggerScheduled = "scheduled"
 
+// BaselineRunTriggerRegistration marks a full read the registration token
+// started (POST /api/servers/{id}/baseline, #3792): a program's request, not
+// a person's button and not the schedule. Everything that tells scheduled
+// runs apart treats it as it treats the button.
+const BaselineRunTriggerRegistration = "registration-token"
+
 // BaselineRunRecord is one completed baseline-producing run as this daemon
 // performed it. The files listing joins it to a snapshot by SnapshotTime to
 // report the run's exact duration; snapshots produced elsewhere (the CLI,

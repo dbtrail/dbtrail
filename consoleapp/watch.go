@@ -2687,11 +2687,12 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 		// The Overview asks the source whether capture is caught up (#1794).
 		// Here because both watch entry points reach this function; the
 		// read-only serve does not, and answers unknown.
-		CaptureStatus:    captureReporter,
+		CaptureStatus: captureReporter,
 		// Whether each source logs every change (#3547), read as the capture
 		// status reads its source.
 		SourceLogScope:   newSourceLogScopes(captureReporter.sourceOf),
 		BootSourceFlavor: bootSourceFlavor,
+		BootSourceDSN:    upSourceDSN,
 
 		BaselineDir:      opts.BaselineDir,
 		BaselineS3:       opts.BaselineS3,

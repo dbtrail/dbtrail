@@ -420,7 +420,7 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if msg := registrationCreateRefusal(body); msg != "" {
-			registrationRefused(w, http.StatusBadRequest, msg, reasonRegistrationFields, "", "")
+			registrationRefused(w, r, http.StatusBadRequest, msg, reasonRegistrationFields, "", "")
 			return
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -430,13 +430,13 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.SourceHost) == "" {
 			// Without a source the index would be read as typed, and the
 			// builder would ask for an index host this token cannot send.
-			registrationRefused(w, http.StatusBadRequest, registrationNoSourceMessage, reasonRegistrationNoSource, req.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, registrationNoSourceMessage, reasonRegistrationNoSource, req.Name, "")
 			return
 		}
 		if s.monitorCtrl == nil {
 			// The same reason: with nothing to derive the index on, the
 			// builder would ask for one.
-			registrationRefused(w, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, req.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, req.Name, "")
 			return
 		}
 	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -451,7 +451,7 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 	if registration && entry.SourceFlavor() == FlavorPostgres {
 		// Before the check below and the save, so both see what is stored.
 		if entry.SourceDSN, err = requirePGTLS(entry.SourceDSN); err != nil {
-			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
 			return
 		}
 	}
@@ -460,11 +460,19 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		// source must be in the cluster, on the address capture reads, and
 		// the index is made on this daemon's own index server.
 		if err := registrationSourceRefusal(entry.SourceFlavor(), entry.SourceDSN); err != nil {
-			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
 			return
 		}
 		if !deriveIndex {
-			registrationRefused(w, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, entry.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, entry.Name, "")
+			return
+		}
+		// One server per database: a second one would get its own first full
+		// read. Checked here, before the source is asked, and again under the
+		// registry's lock when the server is added.
+		if err := registrationDuplicateSource(s.cm.reg.List(), s.bootSourceEntry(), entry); err != nil {
+			code, _ := registrationDuplicateCode(err)
+			registrationRefused(w, r, http.StatusConflict, err.Error(), code, entry.Name, "")
 			return
 		}
 	}
@@ -480,8 +488,17 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, detail+". "+fix)
 		return
 	}
+	var allow func([]ServerEntry) error
+	if registration {
+		boot := s.bootSourceEntry()
+		allow = func(servers []ServerEntry) error { return registrationDuplicateSource(servers, boot, entry) }
+	}
 	added, _, err := s.persistNewEntry(entry, deriveIndex,
-		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req))
+		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req), allow)
+	if code, ok := registrationDuplicateCode(err); ok {
+		registrationRefused(w, r, http.StatusConflict, err.Error(), code, entry.Name, "")
+		return
+	}
 	if err != nil {
 		writeNewServerError(w, newEntryErrStatus(err), err)
 		return
@@ -622,7 +639,10 @@ func localCopyOf(req serverRequest) newLocalCopy {
 // none: a caller that rolls the entry back afterwards removes it with
 // removeCreatedDir. Every failure inside removes it here, so a refused create
 // leaves no empty folder behind, and a retry does not add another.
-func (s *Server) persistNewEntry(entry ServerEntry, deriveIndex bool, nameBase string, local newLocalCopy) (added ServerEntry, created string, err error) {
+//
+// allow, when set, runs on the stored servers under the registry's lock
+// before the append (Registry.AddAutoNamedIf).
+func (s *Server) persistNewEntry(entry ServerEntry, deriveIndex bool, nameBase string, local newLocalCopy, allow func([]ServerEntry) error) (added ServerEntry, created string, err error) {
 	defer func() {
 		if err != nil {
 			removeCreatedDir(created)
@@ -653,7 +673,7 @@ func (s *Server) persistNewEntry(entry ServerEntry, deriveIndex bool, nameBase s
 		}
 	}
 	entry.DefaultScheduleOnFirst = defaultScheduleBounded(entry)
-	added, err = s.cm.reg.AddAutoNamed(entry, nameBase)
+	added, err = s.cm.reg.AddAutoNamedIf(entry, nameBase, allow)
 	if err != nil {
 		return ServerEntry{}, created, err
 	}

@@ -851,3 +851,44 @@ func TestHandleFirstRunWithBackupsOff(t *testing.T) {
 		}
 	})
 }
+
+// A check the caller cancelled is not kept (#3800): the next ask, inside the
+// same minute and with a live context, reads the folders again and finds the
+// snapshot.
+func TestSnapshotCheckCancelledIsNotKept(t *testing.T) {
+	srv, _ := newBaselineTriggerServer(t)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	srv.snapshotNow = func() time.Time { return now }
+	reads := 0
+	srv.snapshotLister = func(ctx context.Context, _ string) (bool, error) {
+		reads++
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	e := ServerEntry{ID: "srv1", BaselineDir: "/backups/one"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var gone firstRunInput
+	srv.checkOwnSnapshot(ctx, e, &gone)
+	if gone.SnapshotExists || !strings.Contains(gone.SnapshotCheckError, "context canceled") {
+		t.Fatalf("the cancelled ask = %+v, want its own error", gone)
+	}
+	now = now.Add(time.Second)
+	var next firstRunInput
+	srv.checkOwnSnapshot(context.Background(), e, &next)
+	if !next.SnapshotExists || next.SnapshotCheckError != "" || reads != 2 {
+		t.Errorf("the next ask = %+v after %d reads, want the snapshot from a second read", next, reads)
+	}
+	// A real failure is still kept for the minute.
+	srv.snapshotChecks = nil
+	srv.snapshotLister = func(context.Context, string) (bool, error) { return false, errors.New("AccessDenied") }
+	srv.checkOwnSnapshot(context.Background(), e, &firstRunInput{})
+	srv.snapshotLister = func(context.Context, string) (bool, error) { t.Error("read again inside the window"); return true, nil }
+	var kept firstRunInput
+	srv.checkOwnSnapshot(context.Background(), e, &kept)
+	if kept.SnapshotCheckError == "" {
+		t.Errorf("a real failure was not kept: %+v", kept)
+	}
+}

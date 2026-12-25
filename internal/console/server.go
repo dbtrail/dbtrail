@@ -75,6 +75,12 @@ type Config struct {
 	// entry has no saved Source type, so the server list labels it with this.
 	// nil means this process runs no boot capture.
 	BootSourceFlavor func() string
+	// BootSourceDSN is the source THIS process's boot capture reads (watch
+	// --source-dsn), "" when it runs none. Only the registration token's
+	// one-server-per-database rule reads it (registrationDuplicateSource):
+	// the token must not register the database the boot capture already
+	// reads.
+	BootSourceDSN string
 	// Registry is the named-server store (a local YAML file — the only thing
 	// the console ever writes). nil means an empty in-memory registry.
 	Registry *Registry
@@ -691,6 +697,8 @@ type Server struct {
 	bootCaptureFilter *status.CaptureFilter
 	// bootSourceFlavor: see Config.BootSourceFlavor.
 	bootSourceFlavor func() string
+	// bootSourceDSN: see Config.BootSourceDSN.
+	bootSourceDSN string
 	// baselineCtrl: non-nil only when the watch daemon opted into in-process
 	// baseline creation (see Config.BaselineCtrl).
 	baselineCtrl BaselineController
@@ -1215,6 +1223,7 @@ func New(cfg Config) (*Server, error) {
 	s.cm.hideBoot = cfg.HideBoot
 	s.bootCaptureFilter = cfg.BootCaptureFilter
 	s.bootSourceFlavor = cfg.BootSourceFlavor
+	s.bootSourceDSN = cfg.BootSourceDSN
 	// The process flags are the command-line server's location. They back
 	// no registry server since #1684; the ones that read through them were
 	// given the value on upgrade (MigrateProcessBaselineLocation, run where
