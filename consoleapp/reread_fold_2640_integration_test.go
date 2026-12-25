@@ -36,6 +36,10 @@ type rereadRig struct {
 	req         refreshRequest
 	source      console.BaselineRequest
 	beat        atomic.Int64
+	// The capture and its registry entry, for a test that stops capture and
+	// starts it again.
+	capture *monitorSupervisor
+	ent     console.ServerEntry
 }
 
 var rereadRigTables = []string{"orders", "items", "plain"}
@@ -94,6 +98,7 @@ func newRereadRig(t *testing.T) *rereadRig {
 	sup.lockModeChosen = true
 	source := console.BaselineRequestFor(ent)
 	r := &rereadRig{ctx: ctx, src: src, index: index, srcName: srcName, sup: sup, reg: reg, work: work, local: local, source: source,
+		capture: capture, ent: ent,
 		req: refreshRequest{ServerID: ent.ID, ServerName: ent.Name, IndexDSN: indexDSN, BaselineDir: local, CarryForwardUnchanged: true}}
 	if _, err := sup.execute(source); err != nil {
 		t.Fatalf("the first full read: %v", err)

@@ -31,7 +31,8 @@ import (
 //     path with both readings of the path (routeListAllowed). Everything
 //     else is refused before the route is looked up. PUT and PATCH
 //     /api/servers/{id} are kept off by this list ONLY: they need
-//     servers:write, which the policy holds;
+//     servers:write, which the policy holds. So is DELETE
+//     /api/servers/{id}/route, which needs servers:write too;
 //   - with a fixed policy (registrationPermissions) that authzMiddleware
 //     enforces as a second check;
 //   - its own auth kind (authKindRegistration), audited as
@@ -41,10 +42,12 @@ import (
 // handlers apply (registrationCreateRefusal, registrationSourceRefusal):
 // POST /api/servers takes only the fields of registrationFields (a source, its
 // name and its databases: no index, forwarding account, S3 store, folder or
-// TLS file of this machine), and the source it registers or starts must be a
-// Kubernetes service name inside the cluster (inClusterServiceHost), read
-// from the address the capture itself parses. Both are checked before
-// anything connects.
+// TLS file of this machine), and the source it registers, starts or forwards
+// to must be a Kubernetes service name inside the cluster
+// (inClusterServiceHost), read from the address the capture itself parses.
+// Both are checked before anything connects. PUT /api/servers/{id}/route
+// takes from it one body only, {"capture_account": true}
+// (registrationRouteBodyRefusal).
 //
 // Like the monitoring and history tokens it is NOT a credential for the bind
 // policy and does not close first-run setup.
@@ -70,16 +73,19 @@ const registrationTokenActor = "registration-token"
 //     same checks a person's start runs.
 //   - POST /api/servers/{id}/source-login: change the user and password a server
 //     is captured with, after the same checks (source_login.go).
+//   - PUT /api/servers/{id}/route: with the body {"capture_account": true}
+//     only, let the ports forward with the capture account.
 var registrationAllowedRoutes = []tokenRoute{
 	{http.MethodGet, "/api/servers"},
 	{http.MethodPost, "/api/servers"},
 	{http.MethodPost, "/api/servers/{}/monitor/start"},
 	{http.MethodPost, "/api/servers/{}/source-login"},
+	{http.MethodPut, "/api/servers/{}/route"},
 }
 
 // registrationRouteMessage is the 403 for a route outside
 // registrationAllowedRoutes.
-const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start and POST /api/servers/{id}/source-login"
+const registrationRouteMessage = "forbidden: the registration token only calls GET /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start, POST /api/servers/{id}/source-login and PUT /api/servers/{id}/route"
 
 // Refusals to start (registration equal to a credential that grants more or
 // other access) and the one value that turns the token off instead.
@@ -164,9 +170,9 @@ const (
 
 // registrationRefused answers a refusal of the registration token and logs
 // it with its reason code and the server's name and id when known.
-func registrationRefused(w http.ResponseWriter, status int, msg, reason, name, id string) {
+func registrationRefused(w http.ResponseWriter, r *http.Request, status int, msg, reason, name, id string) {
 	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
-		"reason", reason, "server", name, "id", id, "status", status)
+		"reason", reason, "server", name, "id", id, "status", status, "remote", r.RemoteAddr)
 	writeJSONErrorCode(w, status, msg, reason)
 }
 
@@ -196,10 +202,36 @@ func registrationCreateRefusal(body []byte) string {
 		"), and the index is made on this DBTrail's own index server"
 }
 
+// registrationRouteBodyMessage is the 400 for a PUT /api/servers/{id}/route
+// body the registration token may not send.
+const registrationRouteBodyMessage = `the registration token sends PUT /api/servers/{id}/route with the body {"capture_account": true} and nothing else: it lets the ports forward with the account DBTrail captures with, and does not set, change or remove a forwarding user`
+
+// registrationRouteBodyRefusal reports whether a PUT /api/servers/{id}/route
+// body from the registration token is anything but {"capture_account": true}.
+// The keys are read exactly, as registrationCreateRefusal reads them:
+// encoding/json would take "Capture_Account" for capture_account. A key given
+// twice counts once, its last value, as the decoder of the full-access path
+// reads it. null and "true" are not true.
+func registrationRouteBodyRefusal(body []byte) bool {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &keys); err != nil || len(keys) != 1 {
+		return true
+	}
+	raw, ok := keys["capture_account"]
+	if !ok {
+		return true
+	}
+	var on *bool
+	if err := json.Unmarshal(raw, &on); err != nil || on == nil || !*on {
+		return true
+	}
+	return false
+}
+
 // errNotInCluster is inClusterServiceHost's refusal. It never repeats the
 // host: for an address read back out of a DSN, a malformed one could hold
 // part of the password.
-var errNotInCluster = errors.New("the registration token only adds a database reached by its Kubernetes service name inside the cluster: <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local (no IP address, no port in the name, no other domain)")
+var errNotInCluster = errors.New("the registration token works only with a database reached by its Kubernetes service name inside the cluster: <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local (no IP address, no port in the name, no other domain)")
 
 // inClusterServiceHost reports whether host is a Kubernetes service name
 // inside the cluster: <service>.<namespace>.svc, or
@@ -374,6 +406,6 @@ func registrationMayUseSource(w http.ResponseWriter, r *http.Request, e ServerEn
 		return true
 	}
 	recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
-	registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
+	registrationRefused(w, r, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
 	return false
 }
