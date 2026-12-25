@@ -209,6 +209,13 @@ func (c *registrationCore) handler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"monitor": st})
 	}))
+	// A server added through the API has run no full read and has no copy.
+	mux.HandleFunc("GET /api/servers/{id}/baseline", auth("mon-tok-1234", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(baselineIdle))
+	}))
+	mux.HandleFunc("GET /api/servers/{id}/first-run", auth("mon-tok-1234", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(firstRunWaiting))
+	}))
 	mux.HandleFunc("POST /api/servers", auth("reg-tok-9999", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

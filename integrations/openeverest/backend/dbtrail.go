@@ -214,7 +214,27 @@ func (c *dbtrailClient) get(ctx context.Context, path string, out any) error {
 	if resp.StatusCode == http.StatusNotFound && path == "/api/servers" {
 		text += ". Check that dbtrail.url names DBTrail's web interface"
 	}
-	return errors.New(text)
+	return &answerError{status: resp.StatusCode, text: text}
+}
+
+// answerError is DBTrail's web interface answering a status other than 200,
+// 401 or a redirect, so a caller can tell a route this DBTrail does not have
+// (404) from one it refuses. Its text is what get always said.
+type answerError struct {
+	status int
+	text   string
+}
+
+func (e *answerError) Error() string { return e.text }
+
+// answeredStatus is the HTTP status of DBTrail's answer behind err, 0 when
+// err is not one (DBTrail did not answer, or the token was refused).
+func answeredStatus(err error) int {
+	var a *answerError
+	if errors.As(err, &a) {
+		return a.status
+	}
+	return 0
 }
 
 func (c *dbtrailClient) servers(ctx context.Context) ([]dbtrailServer, error) {
@@ -248,6 +268,88 @@ func (c *dbtrailClient) monitor(ctx context.Context, id string) (monitorStatus, 
 		return monitorStatus{}, c.notAPI(path)
 	}
 	return *out.Monitor, nil
+}
+
+// baselineState is the part of DBTrail's GET /api/servers/{id}/baseline the
+// plugin reads (BaselineStatus, internal/console/baseline_trigger.go): the
+// last full read this DBTrail process ran for the server. last_error,
+// failure.summary, left_out_tables and the other lists are not read at all,
+// because they can carry table names (copy.go).
+type baselineState struct {
+	State string `json:"state"`
+	// Published: the run left a complete copy, even when it then failed to
+	// send it on to S3.
+	Published   bool         `json:"published"`
+	DiskRefused bool         `json:"disk_refused"`
+	Failure     *copyFailure `json:"failure"`
+	Progress    *struct {
+		Line string `json:"line"`
+	} `json:"progress"`
+}
+
+// copyFailure is the part of DBTrail's SnapshotFailure the plugin reads: the
+// two causes DBTrail names as data, and who started the run.
+type copyFailure struct {
+	Kind       string `json:"kind"`
+	Grant      string `json:"grant"`
+	MinVersion string `json:"min_version"`
+	Scheduled  bool   `json:"scheduled"`
+}
+
+// firstRunReport is the part of DBTrail's GET /api/servers/{id}/first-run
+// the plugin reads (FirstRunReport, internal/console/firstrun.go). Its
+// snapshot step survives a restart of DBTrail, which the baseline state does
+// not: DBTrail reads its snapshot folders for it.
+type firstRunReport struct {
+	Steps      []firstRunStep `json:"steps"`
+	CheckError string         `json:"check_error"`
+}
+
+type firstRunStep struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+	// Detail and Note are read only to find DBTrail's "Could not check for
+	// an existing snapshot", never passed on: a failed step's Detail is the
+	// error of the read.
+	Detail  string       `json:"detail"`
+	Note    string       `json:"note"`
+	Failure *copyFailure `json:"failure"`
+}
+
+func (c *dbtrailClient) baseline(ctx context.Context, id string) (baselineState, error) {
+	path := "/api/servers/" + url.PathEscape(id) + "/baseline"
+	var out struct {
+		Baseline *baselineState `json:"baseline"`
+	}
+	if err := c.get(ctx, path, &out); err != nil {
+		return baselineState{}, err
+	}
+	if out.Baseline == nil {
+		return baselineState{}, c.notAPI(path)
+	}
+	return *out.Baseline, nil
+}
+
+func (c *dbtrailClient) firstRun(ctx context.Context, id string) (firstRunReport, error) {
+	path := "/api/servers/" + url.PathEscape(id) + "/first-run"
+	// DBTrail always sends "steps" (null beside check_error): an answer
+	// without it is not DBTrail's report.
+	var out struct {
+		Steps      *[]firstRunStep `json:"steps"`
+		CheckError string          `json:"check_error"`
+		Complete   *bool           `json:"complete"`
+	}
+	if err := c.get(ctx, path, &out); err != nil {
+		return firstRunReport{}, err
+	}
+	if out.Complete == nil {
+		return firstRunReport{}, c.notAPI(path)
+	}
+	r := firstRunReport{CheckError: out.CheckError}
+	if out.Steps != nil {
+		r.Steps = *out.Steps
+	}
+	return r, nil
 }
 
 // normHost reduces a host to compare it: lower case, no trailing dot, and a

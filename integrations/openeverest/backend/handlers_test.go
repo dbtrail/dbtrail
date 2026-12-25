@@ -117,6 +117,13 @@ type fakeDBTrail struct {
 	servers      []dbtrailServer
 	requests     atomic.Int32
 	monitorDown  bool
+	// baselineRaw and firstRunRaw, when set, are the whole answers to GET
+	// /api/servers/{id}/baseline and /first-run; baselineStatus and
+	// firstRunStatus, when set, the status they answer with instead. With
+	// none set, the baseline answers a read that succeeded.
+	baselineRaw, firstRunRaw       string
+	baselineStatus, firstRunStatus int
+	baselineCalls, firstRunCalls   atomic.Int32
 	// misuse records a request the plugin must never send: a cookie, a
 	// login, a token on a route it may not call.
 	misuse atomic.Value
@@ -172,12 +179,14 @@ func (h *history) seen() []historyCall {
 
 func (f *fakeDBTrail) handler() http.Handler {
 	mux := http.NewServeMux()
-	monitoringRoutes := []string{"GET /api/servers", "GET /api/servers/{}/monitor"}
+	monitoringRoutes := []string{"GET /api/servers", "GET /api/servers/{}/monitor", "GET /api/servers/{}/baseline", "GET /api/servers/{}/first-run"}
 	historyRoutes := []string{"GET /api/servers", "GET /api/events", "POST /api/recover"}
 	routeOf := func(r *http.Request) string {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/servers/") && strings.HasSuffix(p, "/monitor") {
-			p = "/api/servers/{}/monitor"
+		for _, tail := range []string{"/monitor", "/baseline", "/first-run"} {
+			if strings.HasPrefix(p, "/api/servers/") && strings.HasSuffix(p, tail) {
+				p = "/api/servers/{}" + tail
+			}
 		}
 		return r.Method + " " + p
 	}
@@ -309,6 +318,32 @@ func (f *fakeDBTrail) handler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"monitor": map[string]string{"state": "running", "since": "2026-12-16T10:00:00Z"}})
 	})
+	answer := func(w http.ResponseWriter, status int, raw, def string) {
+		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":"refused by the fake"}`))
+			return
+		}
+		if raw == "" {
+			raw = def
+		}
+		_, _ = w.Write([]byte(raw))
+	}
+	mux.HandleFunc("/api/servers/{id}/baseline", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		f.baselineCalls.Add(1)
+		answer(w, f.baselineStatus, f.baselineRaw, baselineSucceeded)
+	})
+	mux.HandleFunc("/api/servers/{id}/first-run", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(w, r) {
+			return
+		}
+		f.firstRunCalls.Add(1)
+		answer(w, f.firstRunStatus, f.firstRunRaw, firstRunWaiting)
+	})
 	return mux
 }
 
@@ -409,8 +444,8 @@ func TestStatusRegisteredAndReady(t *testing.T) {
 	}
 }
 
-// Each answer costs DBTrail two GETs with the token (the servers, then the
-// matched one's monitor), and nothing else: no login, no cookie.
+// Each answer costs DBTrail GETs with the token only (the servers, the
+// matched one's monitor and its copy), and nothing else: no login, no cookie.
 func TestStatusTokenOnly(t *testing.T) {
 	h := newHarness(t, "percona-xtradb-cluster")
 	for i := 0; i < 3; i++ {
@@ -418,8 +453,10 @@ func TestStatusTokenOnly(t *testing.T) {
 			t.Fatalf("code %d: %s", code, body)
 		}
 	}
-	if n := h.dt.requests.Load(); n != 6 {
-		t.Errorf("requests to DBTrail = %d, want 6", n)
+	// Three per answer: the servers, the matched one's monitor and the state
+	// of its copy, which settles it here, so first-run is not asked.
+	if n := h.dt.requests.Load(); n != 9 {
+		t.Errorf("requests to DBTrail = %d, want 9", n)
 	}
 }
 

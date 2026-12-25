@@ -75,13 +75,83 @@ export interface StatusResponse {
     source_user?: string;
     ambiguous?: boolean;
     candidates?: string[];
+    // The state of the copy reports read, for the one server that records
+    // this database. port_line comes only once the copy is ready (or when
+    // its state is not known, as before the plugin read it).
+    copy?: CopyState;
     port_line?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
   };
 }
 
+// CopyState is the copy reports read: none (DBTrail records the database and
+// holds no copy), reading, ready, failed or unknown (DBTrail did not say).
+// Another state is a newer plugin's, and reads as unknown.
+export interface CopyState {
+  state: string;
+  // DBTrail's progress line while it reads.
+  line?: string;
+  // Why the read failed, or why the state is not known: the plugin's words,
+  // never DBTrail's error, which can name a table.
+  reason?: string;
+  // The command that takes the full read in the DBTrail pod.
+  command?: string;
+}
+
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
+
+// copyChip is the label of the Reports row.
+export const copyChip = (c: CopyState): { label: string; color: 'success' | 'info' | 'warning' | 'error' | 'default' } => {
+  switch (c.state) {
+    case 'ready':
+      return { label: 'Ready', color: 'success' };
+    case 'reading':
+      return { label: 'Reading the database', color: 'info' };
+    case 'none':
+      return { label: 'Not prepared', color: 'warning' };
+    case 'failed':
+      return { label: 'Failed', color: 'error' };
+  }
+  return { label: 'Not known', color: 'default' };
+};
+
+// copyText is what the Reports row says, one paragraph per entry. lineShown
+// is whether the connection line is drawn below it.
+export const copyText = (c: CopyState, lineShown: boolean): string[] => {
+  const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
+  switch (c.state) {
+    case 'ready':
+      return ["Reports are ready: they read DBTrail's copy of this database."];
+    case 'reading': {
+      const out = [
+        'DBTrail is reading the whole database once, to make the copy that reports read. ' +
+          'The command that connects to it shows here when the read ends.',
+      ];
+      if (c.line) out.push(`Progress: ${c.line}`);
+      return out;
+    }
+    case 'none':
+      return [
+        'Reports need a first full read of this database into DBTrail\'s copy. ' +
+          'It reads every table DBTrail records once, and loads the database while it runs.',
+        `In this version the tab does not start it. Run ${run}.`,
+      ];
+    case 'failed': {
+      const out = [
+        `DBTrail's last full read of this database failed.${c.reason ? ` ${c.reason}` : ''} To try again, run ${run}.`,
+      ];
+      if (lineShown) out.push('Reports still read the copy from an earlier read.');
+      return out;
+    }
+  }
+  return [`The plugin could not tell whether reports are ready.${c.reason ? ` ${c.reason}` : ''}`];
+};
+
+// statusRefetchInterval reads the status again every 10 seconds while the
+// copy is being read, so its progress moves, and every 30 otherwise.
+export const statusRefetchInterval = (query: { state: { data?: StatusResponse } }): number =>
+  query.state.data?.dbtrail.copy?.state === 'reading' ? 10_000 : 30_000;
 
 // clusterOf is the OpenEverest cluster an instance lives in, read the way the
 // host passes the Instance to a tab: clusterName, else spec.clusterName,

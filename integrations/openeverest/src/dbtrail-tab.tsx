@@ -21,6 +21,9 @@ import {
 import {
   ambiguousText,
   Check,
+  copyChip,
+  CopyState,
+  copyText,
   getStatus,
   noProviderText,
   notRecordedText,
@@ -31,6 +34,7 @@ import {
   poolerUnknownText,
   recordedDatabasesText,
   stateWords,
+  statusRefetchInterval,
   StatusResponse,
   turnOn,
   unsupportedText,
@@ -191,6 +195,24 @@ export const PortLine = ({ line }: { line: string }) => {
   );
 };
 
+// ReportsRow says whether the copy reports read is ready.
+export const ReportsRow = ({ copy, lineShown }: { copy: CopyState; lineShown: boolean }) => {
+  const chip = copyChip(copy);
+  return (
+    <Box sx={{ mt: 1 }} data-testid="reports-row">
+      <Stack direction="row" spacing={1} alignItems="center">
+        <Typography variant="body1">Reports</Typography>
+        <Chip size="small" color={chip.color} label={chip.label} />
+      </Stack>
+      {copyText(copy, lineShown).map((p) => (
+        <Typography key={p} variant="body2" sx={{ mt: 0.5 }}>
+          {p}
+        </Typography>
+      ))}
+    </Box>
+  );
+};
+
 export const DBTrailCard = ({ status, action }: { status: StatusResponse; action?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
@@ -259,6 +281,7 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
             {d.server.last_error}
           </Alert>
         ) : null}
+        {d.copy ? <ReportsRow copy={d.copy} lineShown={!!d.port_line} /> : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
@@ -297,7 +320,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
   const query = useQuery({
     queryKey: ['dbtrail-status', k8sCluster, namespace, instanceName],
     queryFn: () => getStatus(pluginFetch, k8sCluster, namespace, instanceName),
-    refetchInterval: 30_000,
+    refetchInterval: statusRefetchInterval,
   });
 
   // Held here, so its result stays through the History view and a status
