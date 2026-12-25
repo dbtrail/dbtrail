@@ -88,6 +88,8 @@ func newPGCopyLanes(r *sqlsandbox.Runner) *pgCopyLanes {
 type pgLaneWaiter struct {
 	granted chan struct{}
 	got     bool
+	// ahead: it had a turn and gave it back to wait for memory (enterAhead).
+	ahead bool
 }
 
 // limitLocked is how many long statements may hold a place at once: the
@@ -102,6 +104,18 @@ func (l *pgCopyLanes) limitLocked() int { return l.workers() - 1 }
 // runner's own kind (a *sqlsandbox.BusyError past the wait,
 // sqlsandbox.ErrBusy for a full line), or ctx's when the client left.
 func (l *pgCopyLanes) enter(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
+	return l.enterAt(ctx, opts, false)
+}
+
+// enterAhead is enter for a long statement that had its turn already and
+// gave it back to wait for memory (place): it waits in front of those that
+// have not had one, behind the others that come back as it does, and the
+// line's length does not refuse it, since it was in it once.
+func (l *pgCopyLanes) enterAhead(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
+	return l.enterAt(ctx, opts, true)
+}
+
+func (l *pgCopyLanes) enterAt(ctx context.Context, opts pgshim.RunOptions, ahead bool) (release func(), err error) {
 	if l == nil || opts.FastLane || opts.Probe {
 		return func() {}, nil
 	}
@@ -120,15 +134,22 @@ func (l *pgCopyLanes) enter(ctx context.Context, opts pgshim.RunOptions) (releas
 		return l.releaser(), nil
 	}
 	wait := l.maxWait()
-	if wait < 0 || len(l.waiters) >= l.maxWaiters() {
+	if wait < 0 || !ahead && len(l.waiters) >= l.maxWaiters() {
 		l.refusedFull++
 		waiting := len(l.waiters)
 		l.mu.Unlock()
 		slog.Debug("PostgreSQL router: a long statement was refused, the line among the long statements full", "long_limit", limit, "waiting", waiting)
 		return nil, sqlsandbox.ErrBusy
 	}
-	w := &pgLaneWaiter{granted: make(chan struct{})}
-	l.waiters = append(l.waiters, w)
+	w := &pgLaneWaiter{granted: make(chan struct{}), ahead: ahead}
+	at := len(l.waiters)
+	if ahead {
+		at = 0
+		for at < len(l.waiters) && l.waiters[at].ahead {
+			at++
+		}
+	}
+	l.waiters = slices.Insert(l.waiters, at, w)
 	l.mu.Unlock()
 
 	// The wait is not the statement running, as in the runner's line.
@@ -240,6 +261,15 @@ func (l *pgCopyLanes) grantLocked() {
 // place takes a statement's place: a long one waits for its turn, and gives it
 // back while it waits for memory. Neither wait holds a worker or a lock. The
 // release gives both back; with an error nothing is held.
+//
+// A report is charged memory only with a turn in its hand, or on its way to
+// one it is first in line for (#3804). One that waited for memory comes back
+// in front of the statements that have not had a turn (enterAhead), and one
+// that the memory's line held while no turn was free leaves that line, takes
+// a turn in front the same way, and asks for memory again with it: the
+// memory's line is for a machine short of memory, and the wait for a turn is
+// this line's. The time a report spends in the memory's line adds up over
+// its returns to it, and is bounded as one wait.
 func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
 	turn, err := l.enter(ctx, opts)
 	if err != nil {
@@ -248,18 +278,30 @@ func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (releas
 	if l == nil {
 		return turn, nil
 	}
-	mem, waiter := l.memory.enter(opts)
-	if waiter != nil {
+	var spent time.Duration
+	for {
+		mem, waiter := l.memory.enter(opts)
+		if waiter == nil {
+			return func() { mem(); turn() }, nil
+		}
 		turn()
-		if mem, err = l.memory.await(ctx, opts, waiter); err != nil {
+		l.mu.Lock()
+		turns := l.limitLocked()
+		l.mu.Unlock()
+		mem, err = l.memory.awaitTurns(ctx, opts, waiter, turns, &spent)
+		if err != nil && !errors.Is(err, errPGMemoryNoTurn) {
 			return nil, err
 		}
-		if turn, err = l.enter(ctx, opts); err != nil {
-			mem()
+		if turn, err = l.enterAhead(ctx, opts); err != nil {
+			if mem != nil {
+				mem()
+			}
 			return nil, err
+		}
+		if mem != nil {
+			return func() { mem(); turn() }, nil
 		}
 	}
-	return func() { mem(); turn() }, nil
 }
 
 // run runs f in its place (place), given back when f returns.
