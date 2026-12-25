@@ -97,6 +97,14 @@ func TestConnectFindingsSayEveryKind(t *testing.T) {
 	// A privilege fix with no code block still shows the fix, never a colon
 	// with nothing under it.
 	checks["privNoCode"] = DoctorCheck{Kind: doctor.KindMissingPrivilege, Status: "fail", Subjects: []string{"SELECT"}, Remediation: "Ask your DBA for SELECT."}
+	// #3769: the fixes the check writes for a MariaDB source and for log_bin,
+	// taken from the check's own text further down in doctor.go.
+	checks["mariadbFormat"] = DoctorCheck{Kind: doctor.KindBinlogSettings, Status: "fail", Subjects: []string{"binlog_format"},
+		Remediation: "Set on the source MariaDB:\n\n  SET GLOBAL binlog_format = 'ROW';\n\nMariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n  [mysqld]\n  binlog_format = ROW"}
+	checks["mariadbRowImage"] = DoctorCheck{Kind: doctor.KindBinlogSettings, Status: "fail", Subjects: []string{"binlog_row_image"},
+		Remediation: "Set on the source MariaDB:\n\n  SET GLOBAL binlog_row_image = 'FULL';\n\nMariaDB has no SET PERSIST, so to keep it after the server restarts, also add it to the server's configuration file (my.cnf):\n\n  [mysqld]\n  binlog_row_image = FULL\n\nWithout FULL, UPDATE/DELETE binlog events omit unchanged columns, so DBTrail cannot reconstruct full before/after images for recovery."}
+	checks["logBin"] = DoctorCheck{Kind: doctor.KindBinlogSettings, Status: "fail", Subjects: []string{"log_bin"},
+		Remediation: "Binary logging is disabled. Set in my.cnf and restart MySQL:\n\n  [mysqld]\n  log_bin = mysql-bin\n  server_id = 1\n\nThen restart MySQL. log_bin cannot be enabled at runtime."}
 	in, err := json.Marshal(checks)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +112,7 @@ func TestConnectFindingsSayEveryKind(t *testing.T) {
 	js := readAsset(t, "app.js")
 	script := functionBody(t, js, "function remediationBlocks(") + "\n" +
 		functionBody(t, js, "function codeOf(") + "\n" +
+		functionBody(t, js, "function restOfFix(") + "\n" +
 		functionBody(t, js, "function connectFindingParts(") + `
 (async () => {
   const { bannedHits, countWords } = await import(process.argv[3]);
@@ -165,6 +174,30 @@ func TestConnectFindingsSayEveryKind(t *testing.T) {
 	}
 	if c := got[doctor.KindBinlogSettings].Code; c != "SET PERSIST binlog_format = 'ROW';" {
 		t.Errorf("binlog_format fix missing: %q", c)
+	}
+	// #3769: the card also shows the rest of the fix when it has the line for
+	// the server's configuration file. On MariaDB the statement alone is
+	// undone by the next restart.
+	if r := got[doctor.KindBinlogSettings].Rem; !strings.Contains(r, "On MySQL 5.7 use SET GLOBAL and also add to my.cnf:") || !strings.Contains(r, "\n\n  [mysqld]\n  binlog_format = ROW") {
+		t.Errorf("binlog_format on MySQL: the configuration-file part of the fix is not on the card: %q", r)
+	}
+	for k, stmt := range map[string]string{"mariadbFormat": "SET GLOBAL binlog_format = 'ROW';", "mariadbRowImage": "SET GLOBAL binlog_row_image = 'FULL';"} {
+		p := got[k]
+		if p == nil || p.Code != stmt {
+			t.Errorf("%s: code %+v, want %q", k, p, stmt)
+			continue
+		}
+		setting := strings.TrimSuffix(strings.Fields(stmt)[2], ";")
+		if !strings.Contains(p.Rem, "to keep it after the server restarts") || !strings.Contains(p.Rem, "\n\n  [mysqld]\n  "+setting+" = ") {
+			t.Errorf("%s: the card does not say the statement is lost at restart, with the configuration-file line: %q", k, p.Rem)
+		}
+		if strings.Contains(p.Rem, stmt) {
+			t.Errorf("%s: the statement is shown twice: %q", k, p.Rem)
+		}
+	}
+	// A fix whose only code is the first block adds nothing under it.
+	if p := got["logBin"]; p == nil || !strings.HasPrefix(p.Code, "[mysqld]") || p.Rem != "" {
+		t.Errorf("log_bin: %+v, want the configuration block as the code and nothing after it", p)
 	}
 	if !strings.Contains(got[doctor.KindBinlogSettings].Text, "binlog_format must be ROW") {
 		t.Errorf("binlog_format not named: %q", got[doctor.KindBinlogSettings].Text)
