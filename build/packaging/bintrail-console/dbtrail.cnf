@@ -746,27 +746,29 @@
 #console-history-token-file = /run/secrets/history_token
 
 # A token for a program that adds a database running in the same Kubernetes
-# cluster, starts its capture and changes the user it is captured with, sent
-# as a bearer token, on GET /api/servers, POST /api/servers, POST
-# /api/servers/{id}/monitor/start and POST /api/servers/{id}/source-login
-# only. Every other request gets 403. POST /api/servers takes the source
-# fields only (name, flavor, schemas, no_archive, local_copy, source_host,
-# source_port, source_user, source_password, source_database, source_slot,
+# cluster, starts its capture, changes the user it is captured with and lets
+# the ports forward with the capture account, sent as a bearer token, on GET
+# /api/servers, POST /api/servers, POST /api/servers/{id}/monitor/start, POST
+# /api/servers/{id}/source-login and PUT /api/servers/{id}/route only. Every
+# other request gets 403. POST /api/servers takes the source fields only
+# (name, flavor, schemas, no_archive, local_copy, source_host, source_port,
+# source_user, source_password, source_database, source_slot,
 # source_publication, source_server_id, ssl_mode): the history store database
-# is made on this DBTrail's own index server. The database host must be a
-# Kubernetes service name, <service>.<namespace>.svc or
-# <service>.<namespace>.svc.cluster.local; an IP address, another domain or
-# more than one host is refused with 400, and starting or changing the login
-# of a server whose host is not one gets 403, as does changing the login of a
-# server whose source connection does not require TLS. It reads no row data.
-# Refused by /mcp, the session cookie and the MySQL and PostgreSQL ports. It
-# does not count as authentication for a non-local address. Read once at
-# start. When it equals console-token, the managed MCP token, the token
-# DBTrail makes for commands on this machine or console-history-token, the web
-# interface does not start, and under watch neither does capture. When it
-# equals console-monitoring-token, or cannot be used, the startup log has an
-# error, the registration token stays off, everything else starts, and GET
-# /api/capabilities says why. Secret.
+# is made on this DBTrail's own index server. PUT /api/servers/{id}/route
+# takes the body {"capture_account": true} only; any other body gets 400. The
+# database host must be a Kubernetes service name, <service>.<namespace>.svc
+# or <service>.<namespace>.svc.cluster.local; an IP address, another domain or
+# more than one host is refused with 400, and starting, forwarding for or
+# changing the login of a server whose host is not one gets 403, as does
+# changing the login of a server whose source connection does not require TLS.
+# It reads no row data. Refused by /mcp, the session cookie and the MySQL and
+# PostgreSQL ports. It does not count as authentication for a non-local
+# address. Read once at start. When it equals console-token, the managed MCP
+# token, the token DBTrail makes for commands on this machine or
+# console-history-token, the web interface does not start, and under watch
+# neither does capture. When it equals console-monitoring-token, or cannot be
+# used, the startup log has an error, the registration token stays off,
+# everything else starts, and GET /api/capabilities says why. Secret.
 # Default: none: no registration token.
 # Read by: watch, serve.
 # It holds a secret: keep this file readable by DBTrail only.

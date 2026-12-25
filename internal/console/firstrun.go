@@ -466,6 +466,12 @@ func (s *Server) checkOwnSnapshot(ctx context.Context, e ServerEntry, in *firstR
 		}
 	}
 	in.SnapshotCheckError = strings.Join(errs, "; ")
+	if ctx.Err() != nil {
+		// The caller gave up, not the folders (#3800): stored, the cancel
+		// would tell every caller for a minute that a fine folder could not
+		// be read. The next request reads them again.
+		return
+	}
 	s.storeSnapshotCheck(e, snapshotCheck{err: in.SnapshotCheckError})
 }
 

@@ -3389,8 +3389,13 @@ PostgreSQL cannot be reached by then: that is the error it gets.
   `53000` and sends nothing to the source.
 - A report that waits holds nothing of the copy, its turn included: others
   take turns meanwhile, and `--max-wait` does not run for it. Reports that
-  wait do so side by side, not one after another. The 5 seconds count whatever the workers
-  do. The wait counts in the
+  wait do so side by side, not one after another. Once it has memory it takes
+  its turn before the statements that have not had one.
+- **Only memory makes a report wait here.** A report is charged memory when
+  it has its turn, not while it waits for one, and the 5 seconds count only
+  the time the machine was short of memory: with every turn taken, a report
+  waits for a turn, as long as `--max-wait` allows, and does not go to your
+  PostgreSQL. The wait for memory counts in the
   client's `statement_timeout` and in the 300 seconds a statement may take; one
   that can go to your PostgreSQL waits at most half of what is left of its
   `statement_timeout`, so your PostgreSQL has the rest.
