@@ -1167,6 +1167,10 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 			resolve = func(ctx context.Context, db *sql.DB, at time.Time) (*query.BinlogPos, uint64, error) {
 				return resolveCutPastCapture(ctx, db, at, true)
 			}
+		} else if columnAlterAwaitsCut(ctx, db, cfg.At) {
+			// A column change the update can apply, recorded past the
+			// newest row change (#3749): see resolveCutPastAlter.
+			resolve = resolveCutPastAlter
 		}
 		cut, cutID, cutErr := resolve(ctx, db, cfg.At)
 		if cutErr != nil {
@@ -1850,6 +1854,7 @@ func ReconstructTable(
 	var added *addedColumnsPlan
 	var dropped *droppedColumnsPlan
 	var renamed *renamedColumnsPlan
+	var widened *widenedColumnsPlan
 	// recorded is the definition capture recorded that this run publishes in
 	// place of the backup's (#3757); its Text is "" when it publishes the
 	// backup's.
@@ -1887,7 +1892,23 @@ func ReconstructTable(
 			// Columns renamed inside the window are renamed in the copy
 			// (#3749). Asked first: to the two plans below a renamed column
 			// is one gone and one added, which neither takes.
-			ren, rwhy := planRenamedColumns(ctx, shapeIn)
+			// Columns given a wider type inside the window are written from
+			// the copy under the new type (#3749). Asked before the others:
+			// it is the one plan for a table whose column names all stand.
+			wid, wwhy := planWidenedColumns(ctx, shapeIn)
+			if wid != nil {
+				if perr := checkBaselineSchemaCurrent(wid.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
+					wid, wwhy = nil, "with the new definitions, the table still differs from the schema snapshot: "+perr.Error()
+				}
+			}
+			if wid == nil && wwhy != "" {
+				return nil, explainWidenedColumns(explainUnplacedColumns(err, unplaced), wwhy)
+			}
+			var ren *renamedColumnsPlan
+			rwhy := ""
+			if wid == nil {
+				ren, rwhy = planRenamedColumns(ctx, shapeIn)
+			}
 			if ren != nil {
 				if perr := checkBaselineSchemaCurrent(ren.CreateTableSQL, namesTM, typesTM, schema, table); perr != nil {
 					ren, rwhy = nil, "with the new names, the table still differs from the schema snapshot: "+perr.Error()
@@ -1902,7 +1923,7 @@ func ReconstructTable(
 			// not, the refusal is the one above, with the reason.
 			var plan *addedColumnsPlan
 			why := ""
-			if ren == nil {
+			if ren == nil && wid == nil {
 				plan, why = planAddedColumns(ctx, shapeIn)
 			}
 			if plan != nil {
@@ -1912,7 +1933,9 @@ func ReconstructTable(
 			}
 			// Columns dropped inside the window leave the copy the same way
 			// (#3749), when nothing was added as well.
-			if ren != nil {
+			if wid != nil {
+				createSQL, widened = wid.CreateTableSQL, wid
+			} else if ren != nil {
 				createSQL, renamed = ren.CreateTableSQL, ren
 			} else if plan == nil && why == "" {
 				drop, dwhy := planDroppedColumns(ctx, shapeIn)
@@ -1954,6 +1977,9 @@ func ReconstructTable(
 				}
 				if renamed != nil {
 					renamed.CreateTableSQL = def.Text
+				}
+				if widened != nil {
+					widened.CreateTableSQL = def.Text
 				}
 			case def.Same:
 				// The recorded definition is the backup's less the column
@@ -2015,6 +2041,11 @@ func ReconstructTable(
 			slog.Info("columns renamed since the backup are renamed in the copy from the recorded ALTER TABLE; "+
 				"the table is written again from the copy, not read from the source",
 				"schema", schema, "table", table, "columns", renamed.names())
+		}
+		if widened != nil {
+			slog.Info("columns given a wider type since the backup are written under it from the recorded ALTER TABLE; "+
+				"the table is written again from the copy, not read from the source",
+				"schema", schema, "table", table, "columns", widened.names())
 		}
 		if added != nil {
 			slog.Info("columns added since the backup are filled in from the recorded ALTER TABLE; "+
@@ -2177,6 +2208,11 @@ func ReconstructTable(
 		// The same, for columns dropped (#3749).
 		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, and capture has not passed the full read yet",
 			ErrSchemaChanged, schema, table, dropped.names())
+	}
+	if idw.postpone && widened != nil {
+		// The same, for columns given a wider type (#3749).
+		return nil, fmt.Errorf("%w: %s.%s: the type of column(s) %s changed since the backup, and capture has not passed the full read yet",
+			ErrSchemaChanged, schema, table, widened.names())
 	}
 	if idw.postpone && renamed != nil {
 		// The same, for columns renamed (#3749).
@@ -2389,6 +2425,7 @@ func ReconstructTable(
 			added:         added,
 			dropped:       dropped,
 			renamed:       renamed,
+			widened:       widened,
 			recorded:      recorded,
 			stagedAdopted: res.staged,
 		}, rep)
@@ -2416,7 +2453,7 @@ func ReconstructTable(
 	// Nor with columns added in the window (#3520): the file carried would
 	// keep the old CREATE TABLE and lack them.
 	// Nor with a definition capture recorded (#3757), for the same reason.
-	if added == nil && dropped == nil && renamed == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
+	if added == nil && dropped == nil && renamed == nil && widened == nil && recorded.Text == "" && !narrowings.Checked() && carryForwardEligible(cfg.CarryForwardUnchanged, cfg.OutputFormat, baselinePath, fold.changeCount(), capGap) {
 		linked, cerr := carryForward(ctx, baselinePath, cfg.snapshotDir, schema, table)
 		if cerr != nil {
 			return nil, fmt.Errorf("carry %s.%s forward unchanged: %w", schema, table, cerr)
