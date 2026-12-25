@@ -175,9 +175,9 @@ const (
 
 // registrationRefused answers a refusal of the registration token and logs
 // it with its reason code and the server's name and id when known.
-func registrationRefused(w http.ResponseWriter, status int, msg, reason, name, id string) {
+func registrationRefused(w http.ResponseWriter, r *http.Request, status int, msg, reason, name, id string) {
 	slog.Warn("console: registration token refused", "actor", registrationTokenActor,
-		"reason", reason, "server", name, "id", id, "status", status)
+		"reason", reason, "server", name, "id", id, "status", status, "remote", r.RemoteAddr)
 	writeJSONErrorCode(w, status, msg, reason)
 }
 
@@ -236,7 +236,7 @@ func registrationRouteBodyRefusal(body []byte) bool {
 // errNotInCluster is inClusterServiceHost's refusal. It never repeats the
 // host: for an address read back out of a DSN, a malformed one could hold
 // part of the password.
-var errNotInCluster = errors.New("the registration token only adds a database reached by its Kubernetes service name inside the cluster: <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local (no IP address, no port in the name, no other domain)")
+var errNotInCluster = errors.New("the registration token works only with a database reached by its Kubernetes service name inside the cluster: <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local (no IP address, no port in the name, no other domain)")
 
 // inClusterServiceHost reports whether host is a Kubernetes service name
 // inside the cluster: <service>.<namespace>.svc, or
@@ -411,6 +411,6 @@ func registrationMayUseSource(w http.ResponseWriter, r *http.Request, e ServerEn
 		return true
 	}
 	recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
-	registrationRefused(w, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
+	registrationRefused(w, r, http.StatusForbidden, err.Error(), reasonRegistrationSourceRefused, e.Name, e.ID)
 	return false
 }

@@ -2320,10 +2320,17 @@ func nowStamp() string { return time.Now().UTC().Format(time.RFC3339) }
 // while the only job was the send to S3 of a snapshot kept on this machine,
 // which the page names differently and which nobody calls a baseline. It is
 // still ErrBaselineRunning to errors.Is, so every caller keeps its 409.
-type busyError struct{ what string }
+type busyError struct {
+	what string
+	// other: the job holding the server is not a full read of it (an update,
+	// a send to S3, a restore, an export, a merge). The console answers it
+	// with the code baseline_busy instead of baseline_running (#3792).
+	other bool
+}
 
 func (e *busyError) Error() string        { return e.what }
 func (e *busyError) Is(target error) bool { return target == console.ErrBaselineRunning }
+func (e *busyError) OtherJob() bool       { return e.other }
 
 // busyErrLocked says which job holds serverID, for a full read refused by the
 // one-job-per-server rule; s.mu held, and busyLocked true. The job kinds are
@@ -2345,17 +2352,17 @@ func (s *baselineSupervisor) busyErrLocked(serverID string) error {
 	const after = "; the full read can start once it finishes"
 	switch {
 	case running(s.jobs) != nil:
-		return &busyError{"a full read of this server is already running" + since(running(s.jobs))}
+		return &busyError{what: "a full read of this server is already running" + since(running(s.jobs))}
 	case running(s.refreshes) != nil && running(s.refreshes).SendingHeld:
-		return &busyError{"a snapshot kept on this machine is being sent to S3" + since(running(s.refreshes)) + after}
+		return &busyError{what: "a snapshot kept on this machine is being sent to S3" + since(running(s.refreshes)) + after, other: true}
 	case running(s.refreshes) != nil:
-		return &busyError{"an update of this server's snapshot from the recorded changes is running" + since(running(s.refreshes)) + after}
+		return &busyError{what: "an update of this server's snapshot from the recorded changes is running" + since(running(s.refreshes)) + after, other: true}
 	case running(s.restores) != nil:
-		return &busyError{"a snapshot restore for this server is running" + since(running(s.restores)) + after}
+		return &busyError{what: "a snapshot restore for this server is running" + since(running(s.restores)) + after, other: true}
 	case running(s.exports) != nil:
-		return &busyError{"a SQL export of this server's snapshot is running" + since(running(s.exports)) + after}
+		return &busyError{what: "a SQL export of this server's snapshot is running" + since(running(s.exports)) + after, other: true}
 	case running(s.compacts) != nil:
-		return &busyError{"the table changes of this server's snapshots are being merged" + since(running(s.compacts)) + after}
+		return &busyError{what: "the table changes of this server's snapshots are being merged" + since(running(s.compacts)) + after, other: true}
 	}
 	return console.ErrBaselineRunning
 }

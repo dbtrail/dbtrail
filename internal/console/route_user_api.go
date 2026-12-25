@@ -41,16 +41,16 @@ func (s *Server) handleRouteUserPut(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil {
-		writeBodyDecodeError(w, err)
+		writeRouteBodyError(w, err)
 		return
 	}
 	if dec.More() {
-		writeJSONError(w, http.StatusBadRequest, "the body holds more than one JSON value")
+		writeJSONErrorCode(w, http.StatusBadRequest, "the body holds more than one JSON value", codeInvalidBody)
 		return
 	}
 	if body.CaptureAccount != nil {
 		if body.User != nil || body.Password != nil {
-			writeJSONError(w, http.StatusBadRequest, `send "capture_account" alone, or "user" and "password" without it: they are two settings`)
+			writeJSONErrorCode(w, http.StatusBadRequest, `send "capture_account" alone, or "user" and "password" without it: they are two settings`, codeInvalidBody)
 			return
 		}
 		s.saveCaptureAnswer(w, r, *body.CaptureAccount)
@@ -61,7 +61,7 @@ func (s *Server) handleRouteUserPut(w http.ResponseWriter, r *http.Request) {
 	if (body.User == nil && body.Password == nil) ||
 		(body.User != nil && strings.TrimSpace(*body.User) == "") ||
 		(body.Password != nil && *body.Password == "") {
-		writeJSONError(w, http.StatusBadRequest, `send "user", "password" or both, none of them empty, or "capture_account" alone; DELETE removes the forwarding account`)
+		writeJSONErrorCode(w, http.StatusBadRequest, `send "user", "password" or both, none of them empty, or "capture_account" alone; DELETE removes the forwarding account`, codeInvalidBody)
 		return
 	}
 	s.saveRouteUser(w, r, serverRequest{RouteUser: body.User, RoutePassword: body.Password})
@@ -76,7 +76,7 @@ func (s *Server) handleRouteUserDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serverRequest) {
 	id := r.PathValue("id")
 	if id == bootServerID {
-		writeJSONError(w, http.StatusConflict, "the command-line server cannot be edited; it mirrors --index-dsn")
+		writeJSONErrorCode(w, http.StatusConflict, "the command-line server cannot be edited; it mirrors --index-dsn", codeBootServer)
 		return
 	}
 	// The login is tried before anything is saved, and outside the registry's
@@ -116,10 +116,10 @@ func (s *Server) saveRouteUser(w http.ResponseWriter, r *http.Request, req serve
 		writeJSONError(w, http.StatusConflict, changedErr.Error())
 		return
 	case errors.Is(err, ErrUnknownServer):
-		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
+		writeJSONErrorCode(w, http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer)
 		return
 	case err != nil:
-		writeJSONError(w, registryErrStatus(err), err.Error())
+		writeJSONErrorCode(w, registryErrStatus(err), err.Error(), registryErrCode(err))
 		return
 	}
 	// Connections the port opened as the old account must not outlive it.
@@ -199,7 +199,7 @@ func (s *Server) routeLoginNeeded(cur ServerEntry, dsn string) bool {
 // saveCaptureAnswer saves the answer about forwarding with the capture
 // account (#3054) through the registry's only writer of it.
 func (s *Server) saveCaptureAnswer(w http.ResponseWriter, r *http.Request, on bool) {
-	saved, warning, ok := s.storeCaptureAnswer(w, r, r.PathValue("id"), on)
+	saved, warning, ok := s.storeCaptureAnswer(w, r, r.PathValue("id"), on, nil)
 	if !ok {
 		return
 	}
@@ -210,27 +210,42 @@ func (s *Server) saveCaptureAnswer(w http.ResponseWriter, r *http.Request, on bo
 
 // storeCaptureAnswer is saveCaptureAnswer up to its answer: it saves the
 // answer for server id and returns the entry saved and, for a yes, the
-// warning about the capture role. False: the refusal is written.
-func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id string, on bool) (ServerEntry, string, bool) {
+// warning about the capture role. allow, when set, runs on the stored entry
+// under the registry's lock before the save (SetForwardWithCaptureAccountIf);
+// a *sourceRefusal from it is the registration token's 403. False: the
+// refusal is written, with a code.
+func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id string, on bool, allow func(ServerEntry) error) (ServerEntry, string, bool) {
+	refuse := func(status int, msg, code string) {
+		if authKindFrom(r.Context()) == authKindRegistration {
+			registrationRefused(w, r, status, msg, code, "", id)
+			return
+		}
+		writeJSONErrorCode(w, status, msg, code)
+	}
 	if id == bootServerID {
-		writeJSONError(w, http.StatusConflict, "the command-line server cannot be edited; it mirrors --index-dsn")
+		refuse(http.StatusConflict, "the command-line server cannot be edited; it mirrors --index-dsn", codeBootServer)
 		return ServerEntry{}, "", false
 	}
 	old, ok := s.cm.reg.Get(id)
 	if !ok {
-		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
+		refuse(http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer)
 		return ServerEntry{}, "", false
 	}
-	saved, err := s.cm.reg.SetForwardWithCaptureAccount(id, on)
+	saved, err := s.cm.reg.SetForwardWithCaptureAccountIf(id, on, allow)
+	var refused *sourceRefusal
 	switch {
-	case errors.Is(err, errNoSourceToForward), errors.Is(err, errSourceUnreadable):
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.As(err, &refused):
+		recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
+		refuse(http.StatusForbidden, refused.Error(), reasonRegistrationSourceRefused)
 		return ServerEntry{}, "", false
-	case errors.Is(err, ErrUnknownServer):
-		writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
+	case errors.Is(err, errNoSourceToForward):
+		refuse(http.StatusBadRequest, err.Error(), codeNoSource)
+		return ServerEntry{}, "", false
+	case errors.Is(err, errSourceUnreadable):
+		refuse(http.StatusBadRequest, err.Error(), codeSourceUnreadable)
 		return ServerEntry{}, "", false
 	case err != nil:
-		writeJSONError(w, registryErrStatus(err), err.Error())
+		refuse(registryErrStatus(err), err.Error(), registryErrCode(err))
 		return ServerEntry{}, "", false
 	}
 	if forwardChanged(old, saved) {
@@ -243,48 +258,77 @@ func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id s
 	return saved, warning, true
 }
 
+// sourceRefusal is registrationSourceRefusal's answer when it comes back
+// from under the registry's lock.
+type sourceRefusal struct{ error }
+
 // registrationCaptureAnswer is PUT /api/servers/{id}/route from the
 // registration token: {"capture_account": true} only, for a server whose
 // source is inside the cluster, answered with the short view of the server
-// GET /api/servers gives the token. Checked in this order, each before
-// anything is saved: the body (400), the command-line server (409), the
-// server (404), its source (403).
+// GET /api/servers gives the token, what the ports now do with it, and a
+// fixed sentence for any warning about the capture role. Checked in this
+// order, each before anything is saved: the body (400, 413), the
+// command-line server (409), the server (404), its source (403, checked
+// again under the registry's lock when the answer is saved). Every refusal
+// is logged (registrationRefused).
 func (s *Server) registrationCaptureAnswer(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 	if err != nil {
-		writeBodyDecodeError(w, err)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			registrationRefused(w, r, http.StatusRequestEntityTooLarge, fmt.Sprintf("request body too large (limit %d bytes)", tooLarge.Limit), codeBodyTooLarge, "", id)
+			return
+		}
+		registrationRefused(w, r, http.StatusBadRequest, registrationBodyUnreadableMessage, codeBodyUnreadable, "", id)
 		return
 	}
-	id := r.PathValue("id")
 	if registrationRouteBodyRefusal(body) {
-		registrationRefused(w, http.StatusBadRequest, registrationRouteBodyMessage, reasonRegistrationFields, "", id)
+		registrationRefused(w, r, http.StatusBadRequest, registrationRouteBodyMessage, reasonRegistrationFields, "", id)
 		return
 	}
 	if id != bootServerID {
 		e, ok := s.cm.reg.Get(id)
 		if !ok {
-			writeJSONError(w, http.StatusNotFound, ErrUnknownServer.Error())
+			registrationRefused(w, r, http.StatusNotFound, ErrUnknownServer.Error(), codeUnknownServer, "", id)
 			return
 		}
 		if !registrationMayUseSource(w, r, e) {
 			return
 		}
 	}
-	saved, warning, ok := s.storeCaptureAnswer(w, r, id, true)
+	allow := func(e ServerEntry) error {
+		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
+			return &sourceRefusal{err}
+		}
+		return nil
+	}
+	saved, warning, ok := s.storeCaptureAnswer(w, r, id, true, allow)
 	if !ok {
 		return
 	}
-	slog.Info("console: forwarding with the capture account allowed with the registration token", "actor", registrationTokenActor, "server", saved.Name, "id", saved.ID)
+	if warning != "" {
+		warning = registrationCaptureWarning
+	}
+	state, note := registrationForwarding(saved)
+	slog.Info("console: forwarding with the capture account allowed with the registration token", "actor", registrationTokenActor,
+		"server", saved.Name, "id", saved.ID, "forwarding", state, "remote", r.RemoteAddr)
 	writeJSON(w, http.StatusOK, registrationCaptureAnswerDTO{
 		scopedServerDTO:       scopedServerView(s.entryDTO(saved)),
+		Forwarding:            state,
+		ForwardingNote:        note,
 		CaptureAccountWarning: warning,
 	})
 }
 
 // registrationCaptureAnswerDTO is the answer to registrationCaptureAnswer:
-// the short view, and the warning about the capture role a person's yes
-// gets too.
+// the short view; forwarding, what the ports do with the server now
+// (registrationForwarding), and why when it is "off"; and the fixed sentence
+// registrationCaptureWarning when DBTrail has a warning about the capture
+// role.
 type registrationCaptureAnswerDTO struct {
 	scopedServerDTO
+	Forwarding            string `json:"forwarding"`
+	ForwardingNote        string `json:"forwarding_note,omitempty"`
 	CaptureAccountWarning string `json:"capture_account_warning,omitempty"`
 }

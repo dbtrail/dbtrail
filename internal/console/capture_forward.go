@@ -69,6 +69,14 @@ func sameSourceAccount(old, next ServerEntry) bool {
 // writer of ServerEntry.ForwardWithCaptureAccount and changes nothing else.
 // A server with no source has nothing to forward to: refused.
 func (r *Registry) SetForwardWithCaptureAccount(id string, on bool) (ServerEntry, error) {
+	return r.SetForwardWithCaptureAccountIf(id, on, nil)
+}
+
+// SetForwardWithCaptureAccountIf is SetForwardWithCaptureAccount that first
+// runs allow on the entry as stored, under the registry's lock, and saves
+// nothing when it refuses: a check made before the lock could pass on an
+// entry that an edit changes before the save. nil allows.
+func (r *Registry) SetForwardWithCaptureAccountIf(id string, on bool, allow func(ServerEntry) error) (ServerEntry, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.readOnly {
@@ -77,6 +85,11 @@ func (r *Registry) SetForwardWithCaptureAccount(id string, on bool) (ServerEntry
 	for i, old := range r.file.Servers {
 		if old.ID != id {
 			continue
+		}
+		if allow != nil {
+			if err := allow(old); err != nil {
+				return ServerEntry{}, err
+			}
 		}
 		if on && old.SourceDSN == "" {
 			return ServerEntry{}, errNoSourceToForward
