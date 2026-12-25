@@ -255,3 +255,84 @@ func TestIntegrationRestoreIndex_corruptFileNoSidecar(t *testing.T) {
 		t.Fatalf("corrupt file must get NO archive_state row and no sidecar means NO snapshots: state=%d snaps=%d", stateRows, snaps)
 	}
 }
+
+// TestIntegrationRestoreIndex_earlyCopies rebuilds an index whose newest hour
+// had no archive yet, only an early copy (#3748): the hour comes back from
+// the copy, is not registered as an archive, and the early copy of an hour
+// that also has an archive is not loaded a second time.
+func TestIntegrationRestoreIndex_earlyCopies(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	ctx := context.Background()
+
+	srcDB, srcName := testutil.CreateTestDB(t)
+	testutil.InitIndexTables(t, srcDB)
+	if err := indexer.EnsureSchema(srcDB); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	h1 := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
+	h2 := h1.Add(time.Hour)
+	testutil.SetupPartitionedTable(t, srcDB, srcName, []time.Time{h1, h2})
+	ts1 := h1.Add(30 * time.Minute).Format("2006-01-02 15:04:05")
+	ts2 := h2.Add(30 * time.Minute).Format("2006-01-02 15:04:05")
+	testutil.InsertEvent(t, srcDB, "binlog.000001", 100, 200, ts1, nil,
+		"shop", "orders", 1, "1", nil, nil, []byte(`{"id":1}`))
+	testutil.InsertEvent(t, srcDB, "binlog.000001", 300, 400, ts2, nil,
+		"shop", "orders", 1, "2", nil, nil, []byte(`{"id":2}`))
+	testutil.InsertEvent(t, srcDB, "binlog.000001", 400, 500, ts2, nil,
+		"shop", "orders", 1, "3", nil, nil, []byte(`{"id":3}`))
+
+	archiveDir := t.TempDir()
+	const id = "restore-early-id"
+	write := func(path, partition string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archive.ArchivePartition(ctx, srcDB, srcName, partition, path, "zstd"); err != nil {
+			t.Fatalf("ArchivePartition %s: %v", partition, err)
+		}
+	}
+	p1, p2 := indexer.PartitionName(h1), indexer.PartitionName(h2)
+	regular1, err := rotation.HiveArchivePath(archiveDir, id, p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	early1, err := archive.EarlyPath(archiveDir, id, p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	early2, err := archive.EarlyPath(archiveDir, id, p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(regular1, p1)
+	write(early1, p1) // left behind beside its archive: must not load twice
+	write(early2, p2)
+
+	dstDB, dstName := testutil.CreateTestDB(t)
+	resetRestoreIndexGlobals(t)
+	riIndexDSN, riArchiveDir, riPartitions = testutil.IntegrationDSN(dstName), archiveDir, 4
+	if err := runRestoreIndex(newQueryTestCmd(), nil); err != nil {
+		t.Fatalf("runRestoreIndex: %v", err)
+	}
+
+	var events, inH2, stateRows int64
+	if err := dstDB.QueryRow("SELECT COUNT(*) FROM binlog_events").Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 3 {
+		t.Fatalf("restored events = %d, want 3 (one archived hour, one hour from its early copy)", events)
+	}
+	if err := dstDB.QueryRow("SELECT COUNT(*) FROM binlog_events PARTITION (`" + p2 + "`)").Scan(&inH2); err != nil {
+		t.Fatalf("the hour of the early copy has no partition: %v", err)
+	}
+	if inH2 != 2 {
+		t.Fatalf("the hour loaded from its early copy holds %d rows, want 2", inH2)
+	}
+	if err := dstDB.QueryRow("SELECT COUNT(*) FROM archive_state").Scan(&stateRows); err != nil {
+		t.Fatal(err)
+	}
+	if stateRows != 1 {
+		t.Fatalf("archive_state rows = %d, want 1: an early copy is not an archive", stateRows)
+	}
+}

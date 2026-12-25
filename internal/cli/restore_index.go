@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -43,7 +44,12 @@ for the one stateful component that had none ("who backs up the backup"):
      re-partitions binlog_events to cover exactly the archived hours plus
      a forward horizon (one ALTER on the empty table, instant), and
      bulk-loads every archived partition back, rebuilding archive_state
-     from the scan (it is a rebuildable cache by design).
+     from the scan (it is a rebuildable cache by design). An hour that
+     has no archive and has an early copy (the early/ folder beside the
+     archives, written by the built-in rotation for hours that were still
+     in the index) is loaded from the copy, and the report names it with
+     the time the copy was written: a change indexed into that hour after
+     that time is not in it.
   4. Restores schema_snapshots and server identity from the index-meta
      sidecar that rotation persists alongside the archives; when present
      and readable.
@@ -101,6 +107,10 @@ type restoreIndexReport struct {
 	PartialRows       int64 `json:"partial_rows_from_failed_files,omitempty"`
 	PartitionsCreated int   `json:"partitions_created"`
 	ArchiveStateRows  int   `json:"archive_state_rows"`
+	// EarlyCopies are the hours loaded from an early copy (#3748) because
+	// they had no archive: hours that were still in the lost index. Each is
+	// complete only up to WrittenAt, so every one is named.
+	EarlyCopies []restoredEarlyCopy `json:"early_copies,omitempty"`
 	// StateRowFailures: the events LOADED but the archive_state row could
 	// not be recorded — a rebuildable-cache failure `archive reconcile
 	// --repair` fixes, kept apart from FailedFiles so the exit message
@@ -118,6 +128,122 @@ type restoreIndexReport struct {
 	// an entry is a recovery claim, so unknowns are listed, never omitted.
 	NotRecovered []string `json:"not_recovered"`
 	NextSteps    []string `json:"next_steps"`
+}
+
+// restoredEarlyCopy is one hour restore-index loaded from an early copy.
+type restoredEarlyCopy struct {
+	Partition string `json:"partition"`
+	// WrittenAt is when the copy was uploaded (the object's, or the file's,
+	// modification time): what the index held of this hour then is what
+	// came back.
+	WrittenAt time.Time `json:"written_at"`
+	Rows      int64     `json:"rows"`
+}
+
+// earlyCopiesToLoad returns the early copies restore-index loads: those of a
+// partition that has no archive from the same source. An archive is written
+// when the partition is dropped, from the whole partition, so it is never
+// older than the copy; a copy beside one was only not removed yet.
+func earlyCopiesToLoad(files, early []archive.ScannedFile) []archive.ScannedFile {
+	archived := make(map[[2]string]bool, len(files))
+	for _, f := range files {
+		archived[[2]string{f.BintrailID, f.PartitionName}] = true
+	}
+	var out []archive.ScannedFile
+	for _, f := range early {
+		if !archived[[2]string{f.BintrailID, f.PartitionName}] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// scanLocalEarly finds the early copies under a local archive root. A root
+// with no early folder has none.
+func scanLocalEarly(root string) ([]archive.ScannedFile, error) {
+	dir := filepath.Join(root, archive.EarlyDir)
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	var out []archive.ScannedFile
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if path == dir {
+				return walkErr
+			}
+			slog.Warn("restore-index: skipping unreadable entry", "path", path, "error", walkErr)
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		id, part := archive.ParseEarlyPath(path)
+		if id == "" {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			slog.Warn("restore-index: cannot stat an early copy, skipping", "path", path, "error", err)
+			return nil
+		}
+		out = append(out, archive.ScannedFile{
+			PartitionName: part, BintrailID: id, Backend: archive.BackendLocal,
+			LocalPath: path, SizeBytes: info.Size(), LastModified: info.ModTime().UTC(),
+		})
+		return nil
+	})
+	return out, err
+}
+
+// scanS3Early lists the early copies under an S3 archive location.
+func scanS3Early(ctx context.Context, s3URL, region string) ([]archive.ScannedFile, error) {
+	bucket, prefix, err := storage.ParseS3URL(s3URL)
+	if err != nil {
+		return nil, err
+	}
+	client, err := s3ClientForBucket(ctx, bucket, region)
+	if err != nil {
+		return nil, err
+	}
+	earlyPrefix := archive.EarlyDir + "/"
+	if prefix != "" {
+		earlyPrefix = strings.TrimSuffix(prefix, "/") + "/" + earlyPrefix
+	}
+	var out []archive.ScannedFile
+	var token *string
+	for {
+		page, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &bucket, Prefix: &earlyPrefix, ContinuationToken: token,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list s3://%s/%s: %w", bucket, earlyPrefix, err)
+		}
+		for _, obj := range page.Contents {
+			if obj.Key == nil {
+				continue
+			}
+			id, part := archive.ParseEarlyPath(*obj.Key)
+			if id == "" {
+				continue
+			}
+			f := archive.ScannedFile{
+				PartitionName: part, BintrailID: id, Backend: archive.BackendS3,
+				S3Bucket: bucket, S3Key: *obj.Key,
+			}
+			if obj.Size != nil {
+				f.SizeBytes = *obj.Size
+			}
+			if obj.LastModified != nil {
+				f.LastModified = obj.LastModified.UTC()
+			}
+			out = append(out, f)
+		}
+		if page.IsTruncated == nil || !*page.IsTruncated {
+			break
+		}
+		token = page.NextContinuationToken
+	}
+	return out, nil
 }
 
 // ExitError is the single exit decision for both output formats. Load
@@ -194,6 +320,20 @@ func runRestoreIndex(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("scan archives: %w", err)
 	}
+	// Early copies (#3748): the hours that were still in the lost index.
+	// Loaded after the archives, and only for an hour that has none.
+	var early []archive.ScannedFile
+	if riArchiveDir != "" {
+		early, err = scanLocalEarly(riArchiveDir)
+	} else {
+		early, err = scanS3Early(ctx, riArchiveS3, riRegion)
+	}
+	if err != nil {
+		return fmt.Errorf("scan early copies: %w", err)
+	}
+	early = earlyCopiesToLoad(files, early)
+	firstEarly := len(files)
+	files = append(files, early...)
 	if len(files) == 0 {
 		return fmt.Errorf("no archive files found under the given location; nothing to restore")
 	}
@@ -221,7 +361,8 @@ func runRestoreIndex(cmd *cobra.Command, args []string) error {
 
 	// ── Load every archived partition, rebuilding archive_state as we go ──
 	s3c := newBucketClients(riRegion)
-	for _, f := range files {
+	for i, f := range files {
+		isEarly := i >= firstEarly
 		path := f.LocalPath
 		if f.Backend == archive.BackendS3 {
 			client, cerr := s3c.client(ctx, f.S3Bucket)
@@ -241,7 +382,7 @@ func runRestoreIndex(cmd *cobra.Command, args []string) error {
 		// recordRestoredArchive. A file that cannot be read is registered
 		// without the range.
 		var content *archive.Content
-		if lerr == nil {
+		if lerr == nil && !isEarly {
 			if c, cerr := archive.ReadContent(ctx, path); cerr == nil {
 				content = &c
 			} else {
@@ -264,6 +405,18 @@ func runRestoreIndex(cmd *cobra.Command, args []string) error {
 		}
 		report.EventsLoaded += n
 		report.FilesLoaded++
+		if isEarly {
+			// Not registered in archive_state: the hour is in the index
+			// again and has no archive. Rotation archives it at the
+			// retention, as it would have.
+			report.EarlyCopies = append(report.EarlyCopies,
+				restoredEarlyCopy{Partition: f.PartitionName, WrittenAt: f.LastModified, Rows: n})
+			if riFormat != "json" {
+				fmt.Printf("loaded %s from its early copy, written %s (%d rows)\n",
+					f.PartitionName, f.LastModified.UTC().Format(time.RFC3339), n)
+			}
+			continue
+		}
 		if err := recordRestoredArchive(ctx, db, f, n, content); err != nil {
 			report.StateRowFailures = append(report.StateRowFailures, f.PartitionName+": "+err.Error())
 			continue
@@ -291,6 +444,13 @@ func runRestoreIndex(cmd *cobra.Command, args []string) error {
 	report.NotRecovered = append(report.NotRecovered,
 		"stream_state (replication position; deliberately never persisted: resuming a stale position would fake continuity)",
 		"index_state (per-file indexing ledger)")
+	if len(report.EarlyCopies) > 0 {
+		report.NotRecovered = append(report.NotRecovered, fmt.Sprintf(
+			"changes indexed into the %d hour(s) loaded from an early copy after that copy was written (early_copies lists each hour and time): a copy is written again within one rotation cycle of its hour changing, so what reached an hour less than one cycle before the index was lost is not in it",
+			len(report.EarlyCopies)))
+	}
+	report.NotRecovered = append(report.NotRecovered,
+		"every change captured after the newest hour loaded (the hour that was still open, and what capture had not passed yet)")
 	// Gated on the RESTORE succeeding, not just the sidecar existing —
 	// "absence of an entry is a recovery claim", and a found-but-failed
 	// sidecar recovered nothing (the restore is transactional).
@@ -572,6 +732,12 @@ func writeRestoreIndexText(r *restoreIndexReport) {
 	fmt.Println("=== restore-index ===")
 	fmt.Printf("Events loaded:      %d (%d file(s), %d partition(s) created)\n", r.EventsLoaded, r.FilesLoaded, r.PartitionsCreated)
 	fmt.Printf("archive_state rows: %d\n", r.ArchiveStateRows)
+	if len(r.EarlyCopies) > 0 {
+		fmt.Printf("From early copies:  %d hour(s) that had no archive yet; each holds what the index held when the copy was written:\n", len(r.EarlyCopies))
+		for _, c := range r.EarlyCopies {
+			fmt.Printf("  - %s: copy written %s (%d rows)\n", c.Partition, c.WrittenAt.UTC().Format(time.RFC3339), c.Rows)
+		}
+	}
 	if r.SidecarFound {
 		fmt.Printf("Sidecar restored:   %d schema-snapshot row(s), %d server identity row(s)\n", r.SnapshotsRestored, r.ServersRestored)
 	}
