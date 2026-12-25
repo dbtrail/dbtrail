@@ -243,7 +243,6 @@ func TestOpenEverestPluginForwardRoute(t *testing.T) {
 	if s := listed(pg.ID); s["forward_with_capture_account"] != true {
 		t.Errorf("after the answer: forward_with_capture_account %v", s["forward_with_capture_account"])
 	}
-	}
 	own := addRouteServer(t, srv, ServerEntry{Name: "own", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
 		RouteDSN: "postgres://fwdself:" + monTestRouteSecret + "@pg.shop.svc:5432/app?sslmode=require"})
 	if code, m := put(own.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "forwarding_user" {
