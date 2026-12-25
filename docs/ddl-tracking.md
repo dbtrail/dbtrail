@@ -171,7 +171,7 @@ The statement must do nothing but drop columns: `DROP [COLUMN] name`, several of
 - a statement capture has not passed yet, or one capture read while behind the source (the schema snapshot it took then does not show the table as the statement left it), or row changes capture dropped that may be of this table: the conditions listed above for an added column, for the same reasons;
 - a MariaDB source, and a system-versioned table.
 
-On a scheduled server this update comes right away, by the rule described above for an added column: on an idle server, within a minute of a row change indexed after the statement. It reads nothing from the source, with the one exception described there (a slot that came while it ran). When an index named the column and capture has not yet saved its position past its read of the table's definition, that update fails without publishing anything, and the slot's update takes the column out, or reads the table again if it still cannot. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
+On a scheduled server this update comes right away, by the rule in [The update comes right away](#updating-a-copy-past-an-added-column) above: within about a minute of a row change indexed after the statement, unless another snapshot job is running for the server. The update itself never reads the source; when it fails, the table waits for its slot, as described there. When an index named the column and capture has not yet saved its position past its read of the table's definition, that update fails without publishing anything, and the slot's update takes the column out, or reads the table again if it still cannot. `reconstruct` to a dump, and a PostgreSQL source, refuse as before.
 
 ---
 
