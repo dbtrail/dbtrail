@@ -1,9 +1,11 @@
 package reconstruct
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +60,9 @@ func MapEventEnumLabels(db *sql.DB, latest *metadata.Resolver, schema, table str
 // or string (VARCHAR/CHAR) when the event was captured, so a VARCHAR→TEXT
 // widening must not make a wrong-epoch lookup wrongly decode an old plain-string
 // value that happens to be valid base64. A column that snapshot does not have
-// is typed by the snapshot capture stamped on the event (#3817, capturedOnly).
+// is typed by the snapshot capture stamped on the event (#3817, capturedOnly),
+// and so is every column when the index shows that snapshot is the right one
+// for the event (#3837, stampedSnapshot).
 //
 // Unlike MapEventEnumLabels there is deliberately NO latest-snapshot fallback:
 // relabeling an ENUM by the latest definition is harmless (strings pass through),
@@ -118,6 +122,11 @@ type eventDecoder struct {
 	// See capturedOnly.
 	captured  map[[2]int]*capturedCols
 	resolvers map[int]*metadata.Resolver
+	// The statements the index recorded for the table, and how each snapshot
+	// describes the whole table (#3837). See stampedSnapshot.
+	ddls       []tableDDL
+	ddlsLoaded bool
+	whole      map[int]*capturedCols
 	// typed reports whether every event seen so far could be typed against a
 	// real snapshot. It only ever goes false — a single untypable epoch means
 	// the run cannot claim its BLOB/TEXT values were decoded. Accumulates
@@ -145,7 +154,7 @@ type capturedCols struct {
 
 func newEventDecoder(db *sql.DB, schema, table string, latest *metadata.Resolver) *eventDecoder {
 	d := &eventDecoder{db: db, schema: schema, table: table, binMemo: map[int]binMemo{}, typed: true,
-		captured: map[[2]int]*capturedCols{}, resolvers: map[int]*metadata.Resolver{}}
+		captured: map[[2]int]*capturedCols{}, resolvers: map[int]*metadata.Resolver{}, whole: map[int]*capturedCols{}}
 	if db == nil {
 		d.typed = false
 		return d
@@ -181,7 +190,8 @@ func newEventDecoder(db *sql.DB, schema, table string, latest *metadata.Resolver
 // that snapshot is the one on record that describes it.
 //
 // Only what the snapshot of the change's time does not describe is taken
-// from there. A column both describe keeps the type of the change's time: a
+// from there. A column both describe keeps the type of the change's time, unless
+// stampedSnapshot shows the stamped snapshot is the right one: a
 // value decoded as base64 under the wrong type is destroyed, and the stamped
 // snapshot is the wrong one for a change indexed from binlog files with a
 // snapshot taken after a later statement.
@@ -235,9 +245,177 @@ func (d *eventDecoder) capturedOnly(t time.Time, version uint32) *capturedCols {
 	return c
 }
 
+// tableDDL is one statement on the table as schema_changes recorded it.
+type tableDDL struct {
+	at       time.Time // when the source ran it
+	file     string
+	pos      uint64
+	snapshot sql.NullInt64 // the snapshot capture took for it
+}
+
+// stampedSnapshot returns how the snapshot capture stamped on a change
+// (its schema_version) describes the whole table, when that snapshot is not
+// the one in effect at the change's time and the index shows it is the right
+// one for the change. nil otherwise: the change is then typed by its time,
+// and by capturedOnly for what that snapshot lacks.
+//
+// A snapshot is dated when capture takes it, a change when the source made
+// it. So a change that follows an ALTER TABLE ... MODIFY in the binlog can be
+// dated before the snapshot taken for that statement, and a change that
+// precedes the statement can be dated in the second of that snapshot. Typed
+// by its time, such a change is read with the column's type from the wrong
+// side of the statement (#3837): a VARCHAR that became a BLOB is answered as
+// the base64 the index stores, a TEXT that became a VARCHAR is decoded as
+// base64 it never was, a reordered ENUM gets the other label.
+//
+// The stamped snapshot is the one capture named the change's columns with.
+// It describes the table as the change saw it when both of these hold:
+//
+//   - The last statement on the table before the change in the binlog, if
+//     there is one, has a snapshot capture took for it, and that snapshot is
+//     the stamped one or an earlier one. So the stamped snapshot was taken
+//     after every statement that precedes the change.
+//   - No statement on the table that follows the change in the binlog had
+//     run on the source when the stamped snapshot was taken. A snapshot
+//     reads the source as it is at that moment, so with capture behind it
+//     can already hold a later statement (#3838); and a snapshot taken by
+//     hand before indexing binlog files holds every statement in them.
+//
+// It is asked only when a statement on the table has a snapshot between the
+// two, that is, when the table's statements are why they differ. A statement
+// whose place in the binlog cannot be compared with the change's (another
+// naming, a PostgreSQL source) counts as following it.
+func (d *eventDecoder) stampedSnapshot(ev *query.ResultRow) *capturedCols {
+	if ev.SchemaVersion == 0 || ev.BinlogFile == "" {
+		return nil
+	}
+	stamped := int(ev.SchemaVersion)
+	at, ok := metadata.EpochAt(d.epochs, ev.EventTimestamp)
+	if !ok || at == stamped {
+		return nil
+	}
+	var takenAt time.Time
+	found := false
+	for _, e := range d.epochs {
+		if e.ID == stamped {
+			takenAt, found = e.At, true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	lo, hi := int64(min(at, stamped)), int64(max(at, stamped))
+	between := false
+	var last *tableDDL
+	ddls := d.tableDDLs()
+	for i := range ddls {
+		r := &ddls[i]
+		if r.snapshot.Valid && r.snapshot.Int64 > lo && r.snapshot.Int64 <= hi {
+			between = true
+		}
+		if c, ok := compareBinlogPos(r.file, r.pos, ev.BinlogFile, ev.StartPos); ok && c <= 0 {
+			if last == nil {
+				last = r
+			} else if c, ok := compareBinlogPos(r.file, r.pos, last.file, last.pos); ok && c > 0 {
+				last = r
+			}
+			continue
+		}
+		// A snapshot's time is rounded to the second: a statement of that
+		// second counts as run before it.
+		if !r.at.After(takenAt) {
+			return nil
+		}
+	}
+	if !between {
+		return nil
+	}
+	if last != nil && (!last.snapshot.Valid || last.snapshot.Int64 > int64(stamped)) {
+		return nil
+	}
+	if c, seen := d.whole[stamped]; seen {
+		return c
+	}
+	d.whole[stamped] = nil
+	r, err := d.resolver(stamped)
+	if err != nil {
+		return nil
+	}
+	tm, err := r.Resolve(d.schema, d.table)
+	if err != nil {
+		return nil
+	}
+	c := &capturedCols{
+		bin:   binMemo{cols: binaryColsFromTableMeta(tm), fixed: mariaDBFixedColsFromTableMeta(tm), ok: true},
+		enums: metadata.NewEnumLabelMapper(tm),
+	}
+	d.whole[stamped] = c
+	return c
+}
+
+// tableDDLs loads, once, the statements schema_changes holds for the table.
+// An index that cannot answer has none: every change is then typed by its
+// time, as before #3837.
+func (d *eventDecoder) tableDDLs() []tableDDL {
+	if d.ddlsLoaded {
+		return d.ddls
+	}
+	d.ddlsLoaded = true
+	rows, err := d.db.Query(`SELECT detected_at, binlog_file, binlog_pos, snapshot_id FROM schema_changes
+		WHERE schema_name = ? AND table_name = ?`, d.schema, d.table)
+	if err != nil {
+		slog.Debug("schema_changes lookup failed; typing every change by the snapshot of its time",
+			"schema", d.schema, "table", d.table, "err", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []tableDDL
+	for rows.Next() {
+		var r tableDDL
+		if err := rows.Scan(&r.at, &r.file, &r.pos, &r.snapshot); err != nil {
+			return nil
+		}
+		out = append(out, r)
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	d.ddls = out
+	return out
+}
+
+// compareBinlogPos orders two places in a MySQL or MariaDB binlog: negative
+// when a is before b, zero when they are the same place. ok is false when the
+// two files are not of one series (base.NNNNNN with the same base), so their
+// order is not known.
+func compareBinlogPos(aFile string, aPos uint64, bFile string, bPos uint64) (c int, ok bool) {
+	aBase, aSeq, aOK := splitBinlogName(aFile)
+	bBase, bSeq, bOK := splitBinlogName(bFile)
+	if !aOK || !bOK || aBase != bBase {
+		return 0, false
+	}
+	if aSeq != bSeq {
+		return cmp.Compare(aSeq, bSeq), true
+	}
+	return cmp.Compare(aPos, bPos), true
+}
+
+func splitBinlogName(name string) (base string, seq uint64, ok bool) {
+	i := strings.LastIndexByte(name, '.')
+	if i <= 0 || i == len(name)-1 {
+		return "", 0, false
+	}
+	seq, err := strconv.ParseUint(name[i+1:], 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return name[:i], seq, true
+}
+
 // resolver loads a snapshot once for the decoder's run. A snapshot that
-// fails to load is asked for again: only capturedOnly comes here, once per
-// pair of snapshots.
+// fails to load is asked for again: only capturedOnly and stampedSnapshot
+// come here, once per pair of snapshots and once per snapshot.
 func (d *eventDecoder) resolver(id int) (*metadata.Resolver, error) {
 	if r, ok := d.resolvers[id]; ok {
 		return r, nil
@@ -260,6 +438,11 @@ func (d *eventDecoder) mapEnums(events []query.ResultRow) {
 		return
 	}
 	for i := range events {
+		if c := d.stampedSnapshot(&events[i]); c != nil {
+			c.enums.MapImage(events[i].RowBefore)
+			c.enums.MapImage(events[i].RowAfter)
+			continue
+		}
 		m := d.enum.MapperAt(d.schema, d.table, events[i].EventTimestamp)
 		m.MapImage(events[i].RowBefore)
 		m.MapImage(events[i].RowAfter)
@@ -280,8 +463,12 @@ func (d *eventDecoder) decodeBinaries(events []query.ResultRow) {
 	for i := range events {
 		// Before binColsAt: the table may be one the snapshot of the change's
 		// time does not have, which binColsAt counts as not typed.
-		c := d.capturedOnly(events[i].EventTimestamp, events[i].SchemaVersion)
-		m := d.binColsAt(events[i].EventTimestamp, c != nil)
+		c := d.stampedSnapshot(&events[i])
+		var m binMemo
+		if c == nil {
+			c = d.capturedOnly(events[i].EventTimestamp, events[i].SchemaVersion)
+			m = d.binColsAt(events[i].EventTimestamp, c != nil)
+		}
 		for _, m := range []binMemo{m, capturedBin(c)} {
 			decodeImageBinaries(events[i].RowBefore, m.cols)
 			decodeImageBinaries(events[i].RowAfter, m.cols)
