@@ -2048,6 +2048,19 @@ func ReconstructTable(
 		return nil, err
 	}
 	afterDestructiveDDLCheck()
+	// ── 3b-bis. Refuse a copy an earlier update wrote stored values into ──
+	// (#3836). Asked once per table: a file written after it says so.
+	valuesChecked := false
+	if cfg.OutputFormat == OutputFormatParquet {
+		var tip *baseline.DumpMetadata
+		if prevDelta != nil {
+			tip = &prevDelta.Meta
+		}
+		valuesChecked, err = addedValuesChecked(ctx, db, schema, table, bmeta, tip, AnchorOf(anchorMeta))
+		if err != nil {
+			return nil, err
+		}
+	}
 	// An ALTER that narrowed a column's character set (#2735) changed values
 	// with no row events only where a value held a character the new set
 	// cannot: the merge checks each value it carries from before it
@@ -2391,6 +2404,7 @@ func ReconstructTable(
 			renamed:       renamed,
 			recorded:      recorded,
 			stagedAdopted: res.staged,
+			valuesChecked: valuesChecked,
 		}, rep)
 		if err != nil {
 			return nil, err
@@ -2487,6 +2501,7 @@ func ReconstructTable(
 		// With deltas off the fold resumes from the base's own anchor, a chain
 		// beside it or not, so the base alone is what it folds.
 		in.FoldedFrom = baseline.SourceReadOf(bmeta)
+		in.AddedValuesChecked = valuesChecked
 		if err := mergeBaselineIntoParquet(ctx, in, rep); err != nil {
 			return nil, err
 		}
@@ -2915,6 +2930,10 @@ type mergeInput struct {
 	// stamps nothing, which reads back as not on record: a caller that forgets
 	// it makes the chain unknown, never fresher than it is.
 	FoldedFrom baseline.SourceRead
+	// AddedValuesChecked says the state this run folds holds no value of an
+	// added column as the index stores it (#3836, addedValuesChecked), so
+	// the file is stamped baseline.MetaKeyAddedValuesChecked.
+	AddedValuesChecked bool
 	// CaptureGap is the permanent-loss finding this run OVERRODE under
 	// AllowGaps, or nil when the window was verifiably clean. Non-nil means the
 	// emitted snapshot is knowingly incomplete and must say so in its metadata.

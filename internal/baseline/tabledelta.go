@@ -1482,6 +1482,11 @@ func writeEmptyTableDelta(base string) error {
 	if m.EventMark != "" {
 		md[MetaKeyEventMark] = m.EventMark
 	}
+	// And what the base says of its added columns' values (#3836): the next
+	// update reads it from the chain's newest pair.
+	if m.AddedValuesChecked {
+		md[MetaKeyAddedValuesChecked] = "1"
+	}
 	// The empty pair applies nothing, so the state's rows are the base's
 	// (#2505): the first window's arithmetic starts from this count.
 	if rows, err := TableFileRows(base); err == nil {

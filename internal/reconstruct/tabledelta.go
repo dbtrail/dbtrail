@@ -1479,6 +1479,9 @@ type tableDeltaPublish struct {
 	// and the chain this publish starts over it is not one "beside a table
 	// that had none".
 	stagedAdopted string
+	// valuesChecked is mergeInput.AddedValuesChecked for what this run
+	// writes (#3836).
+	valuesChecked bool
 }
 
 // foldedFromChain is the source read of the state a run with deltas on folds
@@ -1558,6 +1561,7 @@ func publishWithTableDelta(ctx context.Context, p tableDeltaPublish, rep *TableR
 		FoldedFrom:       foldedFromChain(p),
 		DefinitionFrom:   p.recorded.From,
 	}
+	in.AddedValuesChecked = p.valuesChecked
 	newBase := filepath.Join(p.cfg.snapshotDir, p.schema, p.table+".parquet")
 
 	// Columns added inside the window (#3520): a delta keeps the base file and

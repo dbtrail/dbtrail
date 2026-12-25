@@ -528,6 +528,8 @@ func stageInto(ctx context.Context, plan *RewritePlan, cfg StageConfig, dir stri
 		SnapshotAt:        d.Meta.SnapshotTimestamp,
 		SourceBaseline:    baselineMeta{Path: plan.BasePath, Time: d.Meta.DeltaChainStart, Metadata: anchor},
 		FoldedFrom:        baseline.ChainSourceRead(plan.BaseMeta, &last),
+		// A rewrite folds no change: it says what pair N says (#3836).
+		AddedValuesChecked: last.AddedValuesChecked,
 	}
 	rep := newTableReport(plan.Schema, plan.Table)
 	if err := mergeBaselineIntoParquet(ctx, in, rep); err != nil {
