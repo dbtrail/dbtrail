@@ -328,6 +328,7 @@ func TestFold_droppedColumnStillRefused_3749(t *testing.T) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
 			f.ddl(t, 10*time.Minute, 900, dropFlag3749, 2)
 			f.snapshot(t, 2, 10*time.Minute, false)
+			f.captureState(t, "mysql", 600, "{}")
 		}, "capture has not passed"},
 		{"no record of the DROP", orders3749Create, func(t *testing.T, f *fold3520) {
 			f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
