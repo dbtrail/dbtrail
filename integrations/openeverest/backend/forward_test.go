@@ -126,7 +126,8 @@ func TestForwardTokenRefused(t *testing.T) {
 	if code != http.StatusOK || res.State != forwardRefused || !strings.HasPrefix(res.Message, "The plugin could not ask DBTrail: DBTrail's web interface refused the plugin's registration token (HTTP 401).") {
 		t.Errorf("%d %s", code, body)
 	}
-	if strings.Contains(body, "wrong") || oc.routeCalls() != 1 {
+	// The fake DBTrail refuses the token before it records the call.
+	if strings.Contains(body, "wrong") || oc.routeCalls() != 0 {
 		t.Errorf("token in the answer, or %d calls: %s", oc.routeCalls(), body)
 	}
 }
@@ -278,6 +279,10 @@ func TestForwardConcurrent(t *testing.T) {
 		t.Errorf("the refusal: %v", bodies)
 	}
 	// And a change of login waits for it too, as it does for the reverse.
+	// DBTrail lists the answer as saved now: take it back, so the press calls.
+	oc.registrationCore.mu.Lock()
+	oc.registrationCore.servers[0]["forward_with_capture_account"] = false
+	oc.registrationCore.mu.Unlock()
 	oc.routeDelay = 300 * time.Millisecond
 	done := make(chan struct{})
 	go func() {
@@ -285,7 +290,11 @@ func TestForwardConcurrent(t *testing.T) {
 		h.forward(t)
 	}()
 	time.Sleep(100 * time.Millisecond)
-	if refusal, _ := h.srv.turnOns.take(instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}, clickOwnLogin); !strings.Contains(refusal, "asking DBTrail") {
+	ref := instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}
+	if refusal, _ := h.srv.turnOns.take(ref, clickOwnLogin); !strings.Contains(refusal, "asking DBTrail") {
+		if refusal == "" {
+			h.srv.turnOns.end(ref)
+		}
 		t.Errorf("own login during a press: %q", refusal)
 	}
 	<-done

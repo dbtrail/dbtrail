@@ -298,7 +298,9 @@ func (s *server) forward(ctx context.Context, token string, ref instanceRef, use
 		return fail(http.StatusConflict, "DBTrail connects to this database as %s, not with its own login %s, so the plugin does not let its port forward with that account. "+
 			"Create DBTrail's own login first, in this section", current, account)
 	case forwardNotAsked:
-		return s.askForwarding(ctx, saved.ID, account), nil
+		c, cancel := context.WithTimeout(ctx, forwardTimeout)
+		defer cancel()
+		return s.askForwarding(c, saved.ID, account), nil
 	}
 	// Told already: asking again would only make DBTrail log in once more.
 	return forwardResult{State: state, Message: forwardStateText(state, account)}, nil
