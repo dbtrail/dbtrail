@@ -3,6 +3,7 @@
 package reconstruct_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -45,6 +46,15 @@ func mustUpdate3836(t *testing.T, f *fold3520, at time.Duration, deltas bool) {
 	}
 }
 
+// runNamed3836 is the update with shop.orders named as a table to read again.
+func runNamed3836(f *fold3520, at time.Duration, deltas bool) ([]*reconstruct.TableReport, []reconstruct.TableFailure, error) {
+	return reconstruct.ReconstructTablesDetailed(context.Background(), reconstruct.FullTableConfig{
+		IndexDSN: f.dsn, BaselineSrc: f.root, Tables: []string{"shop.orders"},
+		At: f.h0.Add(at), OutputDir: f.root, OutputFormat: reconstruct.OutputFormatParquet, TableDeltas: deltas,
+		RereadStoredValues: []string{"shop.orders"},
+	})
+}
+
 // tip3836 is the footer the next update of shop.orders resumes from.
 func tip3836(t *testing.T, f *fold3520, at time.Duration) baseline.DumpMetadata {
 	t.Helper()
@@ -62,10 +72,11 @@ func tip3836(t *testing.T, f *fold3520, at time.Duration) baseline.DumpMetadata 
 	return md
 }
 
-// A copy that an update before #3827 wrote is refused for the table whose
-// added column may hold values as the index stores them, as a change of its
-// columns (the verdict that reads that table again alone), and a copy this
-// build wrote is not asked again (#3836).
+// A copy that an update before #3827 wrote: the table whose added column may
+// hold values as the index stores them is updated and said, at every update;
+// named by the operator it is refused as a change of its columns (the
+// verdict that reads that table again alone). A copy this build wrote clean
+// is not asked again (#3836).
 func TestUpdate_copyWithStoredValuesOfAnAddedColumn_3836(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	for _, deltas := range []bool{false, true} {
@@ -82,16 +93,34 @@ func TestUpdate_copyWithStoredValuesOfAnAddedColumn_3836(t *testing.T) {
 			}
 			f.event(t, 35*time.Minute, 600, 2, "4", `{"id":4,"status":"d-after","memo":null}`)
 			testutil.MustExec(t, f.db, "UPDATE binlog_events SET schema_version = 2 WHERE start_pos = 600")
-			// The run's own error repeats the one table's.
-			_, failures, _ := f.run(t, 40*time.Minute, deltas)
+			// Not named: the table is updated, and the report says it. The
+			// file is not stamped, so the next update says it again.
+			for _, at := range []time.Duration{40 * time.Minute, 41 * time.Minute} {
+				reports, failures, err := f.run(t, at, deltas)
+				if err != nil || len(failures) > 0 || len(reports) != 1 {
+					t.Fatalf("the update at %s: err=%v failures=%+v", at, err, failures)
+				}
+				for _, want := range []string{"`memo`", "binlog.000001:400", "BINTRAIL_BASELINE_REREAD_STORED_VALUES=shop.orders"} {
+					if !strings.Contains(reports[0].StoredValues, want) {
+						t.Errorf("at %s the report does not say %q:\n%s", at, want, reports[0].StoredValues)
+					}
+				}
+				outcomes := reconstruct.RefreshOutcomes([]string{"shop.orders"}, reports, nil)
+				if len(outcomes) != 1 || outcomes[0].Refused() || !strings.Contains(outcomes[0].Detail, "`memo`") {
+					t.Errorf("at %s outcomes = %+v, want the table updated and the finding in its detail", at, outcomes)
+				}
+				if tip3836(t, f, at).AddedValuesChecked {
+					t.Errorf("at %s the file was stamped as checked", at)
+				}
+			}
+			// Named: refused as a change of its columns, the verdict that
+			// reads the table again alone. The run's own error repeats it.
+			_, failures, _ := runNamed3836(f, 42*time.Minute, deltas)
 			if len(failures) != 1 || !errors.Is(failures[0].Err, reconstruct.ErrSchemaChanged) {
 				t.Fatalf("failures = %+v, want shop.orders refused as a change of its columns", failures)
 			}
-			msg := failures[0].Err.Error()
-			for _, want := range []string{"`memo`", "binlog.000001:400", "read again from the source"} {
-				if !strings.Contains(msg, want) {
-					t.Errorf("the refusal does not say %q:\n%s", want, msg)
-				}
+			if msg := failures[0].Err.Error(); !strings.Contains(msg, "`memo`") || !strings.Contains(msg, "baseline-reread-stored-values") {
+				t.Errorf("the refusal does not name the column and the option:\n%s", msg)
 			}
 			outcomes := reconstruct.RefreshOutcomes([]string{"shop.orders"}, nil, failures)
 			if len(outcomes) != 1 || outcomes[0].Verdict != reconstruct.RefreshVerdictRefusedDDL {
@@ -165,7 +194,7 @@ func TestUpdate_storedValuesByColumnType_3836(t *testing.T) {
 			restore()
 			f.event(t, 35*time.Minute, 600, 2, "4", `{"id":4,"status":"d-after","memo":null}`)
 			testutil.MustExec(t, f.db, "UPDATE binlog_events SET schema_version = 2 WHERE start_pos = 600")
-			_, failures, _ := f.run(t, 40*time.Minute, true)
+			_, failures, _ := runNamed3836(f, 40*time.Minute, true)
 			switch {
 			case c.refused && (len(failures) != 1 || !errors.Is(failures[0].Err, reconstruct.ErrSchemaChanged)):
 				t.Fatalf("failures=%+v, want the table refused", failures)
@@ -205,13 +234,15 @@ func TestUpdate_storedValuesWalk_3836(t *testing.T) {
 	}
 	t.Run("found beyond one page", func(t *testing.T) {
 		f := seed(t, 0)
-		_, failures, _ := f.run(t, 40*time.Minute, true)
+		_, failures, _ := runNamed3836(f, 40*time.Minute, true)
 		if len(failures) != 1 || !errors.Is(failures[0].Err, reconstruct.ErrSchemaChanged) {
 			t.Fatalf("failures=%+v, want the table refused", failures)
 		}
 	})
 	t.Run("ends at the changes from before the statement", func(t *testing.T) {
 		f := seed(t, 4)
-		mustUpdate3836(t, f, 40*time.Minute, true)
+		if _, failures, err := runNamed3836(f, 40*time.Minute, true); err != nil || len(failures) > 0 {
+			t.Fatalf("err=%v failures=%+v, want the table updated", err, failures)
+		}
 	})
 }

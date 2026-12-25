@@ -25,10 +25,14 @@ import (
 // that already holds such a value, because an update writes only the rows
 // changed since the one before it.
 //
-// So an update asks once per table whether the state it folds may hold one,
-// from the index alone, and refuses the table when it may. The refusal is an
-// ErrSchemaChanged one: the schedule then reads that table again from the
-// source, alone (#2640), and every other table is updated as usual.
+// So an update asks, from the index alone, whether the state it folds may
+// hold one, and says so when it may: in the log and in the table's detail of
+// the update's report (TableReport.StoredValues). The table is updated all
+// the same. Reading it again from the source reads the operator's database,
+// so that is theirs to ask for: a table named in
+// FullTableConfig.RereadStoredValues is refused instead, as ErrSchemaChanged,
+// and the schedule then reads that table again, alone (#2640), with every
+// other table updated as usual.
 //
 // "May" is: a recorded ALTER TABLE on the table, read by capture after the
 // table was last read from the source, is followed by a row change that
@@ -41,10 +45,12 @@ import (
 //     folded it.
 //
 // Whether that earlier update had #3827 is not on record for a file written
-// before this check, which is why the answer is stamped on what an update
+// before this check, which is why a clean answer is stamped on what an update
 // writes (baseline.MetaKeyAddedValuesChecked): a table is asked about until
-// one update has written it, and not again. A file read from the source
-// needs no stamp, it holds the source's own values.
+// one update has written it clean, and not again. A table with a finding is
+// not stamped, so the finding is said at every update until the table is
+// read again. A file read from the source needs no stamp, it holds the
+// source's own values.
 //
 // What it costs: one read of schema_changes per table that has no stamp yet,
 // and nothing else for a table with no such ALTER TABLE. With one, the
@@ -82,40 +88,56 @@ var (
 
 // addedValuesChecked answers for the state a Parquet-mode run folds: base is
 // the table file's footer, tip the footer of the chain's newest pair (nil
-// with no chain), anchor where the run resumes from. true means the files
-// this run writes may say so; an error is the refusal, or a failed read.
+// with no chain), anchor where the run resumes from.
 //
-// false with no error is "not asked": the source's flavor is not on record
-// right now, so nothing is stamped and the next update asks again.
-func addedValuesChecked(ctx context.Context, db *sql.DB, schema, table string, base baseline.DumpMetadata, tip *baseline.DumpMetadata, anchor *query.BinlogPos) (bool, error) {
+// checked means the files this run writes may say so. warning is the finding
+// for a table the operator did not name (reread false): the table is updated
+// as usual, the finding is said, and nothing is stamped, so it is said again
+// at every update until the table is read again from the source. With reread
+// the finding is the error instead, an ErrSchemaChanged one.
+//
+// Neither checked nor a warning nor an error is "not asked": the source's
+// flavor is not on record right now, and the next update asks again.
+func addedValuesChecked(ctx context.Context, db *sql.DB, schema, table string, base baseline.DumpMetadata, tip *baseline.DumpMetadata,
+	anchor *query.BinlogPos, reread bool) (checked bool, warning string, err error) {
 	if tip != nil && tip.AddedValuesChecked || tip == nil && base.AddedValuesChecked {
-		return true, nil
+		return true, "", nil
 	}
 	read := baseline.ChainSourceRead(base, tip)
 	if read.Known() && read.Folds == 0 {
 		// The source's own values, with nothing folded over them.
-		return true, nil
+		return true, "", nil
 	}
 	var floor time.Time
 	if read.Known() {
 		floor = read.At.Add(-addedValuesSlack)
 	}
 	found, asked, err := findStoredAddedValue(ctx, db, schema, table, floor, anchor)
-	if err == nil && !asked {
-		return false, nil
-	}
 	if err != nil {
-		return false, fmt.Errorf("%s.%s: could not check for values of an added column published as the index stores them: %w", schema, table, err)
+		return false, "", fmt.Errorf("%s.%s: could not check for values of an added column published as the index stores them: %w", schema, table, err)
 	}
 	if found == nil {
-		return true, nil
+		return asked, "", nil
 	}
-	return false, fmt.Errorf("%w: %s.%s: the copy may hold a value of %s as the index stores it "+
+	finding := fmt.Sprintf("the copy may hold a value of %s as the index stores it "+
 		"(base64 text for TEXT and BLOB, a number for ENUM and SET), published by an update of version 0.169.0 to 0.175.0 (#3817): "+
 		"the row change at %s:%d (%s) was read after the ALTER TABLE that added the column and is dated before the schema snapshot taken for it. "+
-		"An update writes only the rows changed since the one before it, so the value stays until the table is read again from the source",
-		ErrSchemaChanged, schema, table, quotedNames(found.cols), found.file, found.pos, found.at.UTC().Format(time.RFC3339))
+		"An update writes only the rows changed since the one before it, so the value stays until the row changes again or the table is read again from the source",
+		quotedNames(found.cols), found.file, found.pos, found.at.UTC().Format(time.RFC3339))
+	if reread {
+		return false, "", fmt.Errorf("%w: %s.%s: %s. The table is named in %s, so it is refused here for the schedule to read it again alone",
+			ErrSchemaChanged, schema, table, finding, RereadStoredValuesOption)
+	}
+	return false, finding + ". To have the next scheduled update read this table again from the source, alone, name it in " +
+		RereadStoredValuesOption + " (" + RereadStoredValuesEnv + "=" + schema + "." + table + ")", nil
 }
+
+// The daemon option that names the tables an update may refuse for this, so
+// that the schedule reads them again (FullTableConfig.RereadStoredValues).
+const (
+	RereadStoredValuesOption = "baseline-reread-stored-values"
+	RereadStoredValuesEnv    = "BINTRAIL_BASELINE_REREAD_STORED_VALUES"
+)
 
 // storedValue is one row change that may have reached the copy undecoded.
 type storedValue struct {

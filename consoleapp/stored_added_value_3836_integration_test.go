@@ -15,10 +15,12 @@ import (
 // A copy that an update before #3827 may have written a stored value into
 // (#3836), end to end: the real mydumper, capture and fold. The update that
 // folded the late-read change of an added TEXT column writes its files as a
-// build before the check did. The next update refuses that table alone, as a
-// change of its columns; the schedule's choice is to read that table again;
-// the update from that read goes through and the copy equals the source; and
-// the update after it is not refused again.
+// build before the check did. The next update goes through and names the
+// table as one that may hold such a value, and reads nothing from the source.
+// Only once the operator names the table is it refused, alone, as a change of
+// its columns; the schedule's choice is then to read that table again; the
+// update from that read goes through and the copy equals the source; and the
+// update after it says nothing more about the table.
 func TestIntegrationStoredAddedValueReadAgain_3836(t *testing.T) {
 	r := newRereadRig(t)
 	r.captured(t)
@@ -44,9 +46,25 @@ func TestIntegrationStoredAddedValueReadAgain_3836(t *testing.T) {
 
 	testutil.MustExec(t, r.src, "UPDATE items SET val = 'later' WHERE id = 7")
 	r.captured(t)
+	for range 2 {
+		st = r.refresh(r.req)
+		if st.State != "succeeded" {
+			t.Fatalf("the next update: %q (%s), want it to go through and warn", st.State, st.LastError)
+		}
+		if len(st.StoredValueTables) != 1 || st.StoredValueTables[0].Name != r.srcName+".orders" ||
+			!strings.Contains(st.StoredValueTables[0].Reason, "`memo`") {
+			t.Fatalf("tables that may hold a stored value = %+v, want orders alone, naming memo", st.StoredValueTables)
+		}
+		if len(st.RefusedTables) != 0 {
+			t.Fatalf("refused tables = %+v, want none: nothing is read again unasked", st.RefusedTables)
+		}
+	}
+
+	// As the option does at start: every update of this process carries it.
+	r.sup.rereadStoredValues = []string{r.srcName + ".orders"}
 	st = r.refresh(r.req)
 	if st.State != "failed" {
-		t.Fatalf("the next update: %q, want it refused for orders", st.State)
+		t.Fatalf("the update with orders named: %q, want it refused for orders", st.State)
 	}
 	if len(st.RefusedTables) != 1 || st.RefusedTables[0].Name != r.srcName+".orders" ||
 		st.RefusedTables[0].Verdict != reconstruct.RefreshVerdictRefusedDDL {
@@ -68,8 +86,12 @@ func TestIntegrationStoredAddedValueReadAgain_3836(t *testing.T) {
 
 	testutil.MustExec(t, r.src, "UPDATE orders SET memo = 'again' WHERE id = 4")
 	r.captured(t)
-	if st := r.refresh(r.req); st.State != "succeeded" {
+	st = r.refresh(r.req)
+	if st.State != "succeeded" {
 		t.Fatalf("the update after the read: %q (%s)", st.State, st.LastError)
+	}
+	if len(st.StoredValueTables) != 0 {
+		t.Fatalf("after the read, tables that may hold a stored value = %+v, want none", st.StoredValueTables)
 	}
 	r.wantSource(t)
 }

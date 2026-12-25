@@ -136,6 +136,11 @@ type baselineSupervisor struct {
 	// tables again instead of the whole server (rereadInstead). Off in a
 	// supervisor built without the daemon's configuration, as in most tests.
 	rereadRefused bool
+	// rereadStoredValues is --baseline-reread-stored-values (#3836): the
+	// tables, "schema.table", an update refuses when their copy may hold a
+	// value of an added column as the index stores it, so that the schedule
+	// reads them again alone. Empty: such a table is updated and said.
+	rereadStoredValues []string
 	// sqlChainLine is the console's live SQL-on-the-copy line (#2210); a
 	// refresh ends a table's chain at half of it. Unset: no such rule (a
 	// supervisor without a console, as in most tests). Atomic: watch starts

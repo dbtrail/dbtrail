@@ -32,7 +32,7 @@ func TestRunLines_countTablesCopiedInsideS3(t *testing.T) {
 	}, "\n") + `
 const backupFoldError = (e) => e, budgetRefusedTail = () => "", utcLabel = (s) => s;
 const el = (tag, o) => ({ cls: o.class, text: o.text });
-const leftOutTablesBlock = () => null, newTablesBlock = () => null, b = null;
+const leftOutTablesBlock = () => null, storedValueTablesBlock = () => null, newTablesBlock = () => null, b = null;
 function lastRun(sch) {
   const out = [], body = { append: (n) => out.push(n.text) };
   let alarm = false, everyRunCode = "";
