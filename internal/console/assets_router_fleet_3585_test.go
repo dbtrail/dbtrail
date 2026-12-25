@@ -3,8 +3,6 @@ package console
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,16 +34,17 @@ func TestRouterFleetPanelSaysEachRouter(t *testing.T) {
 		doc: routerDoc(t, "2026-12-10T09:00:00Z", map[string]RouterServerNumbers{
 			"s1": {Copy: 2, MySQL: 1, Reasons: map[string]uint64{"expensive_plan": 2, "cheap_plan": 1},
 				Answers: map[string]RouteAnswers{"copy": {Count: 2}, "mysql": {Count: 1, Errors: 1}}, SQLMode: "fast", SQLModeFrom: "saved"}})}
-	down := httptest.NewServer(http.NotFoundHandler())
-	downURL := down.URL
-	down.Close()
-	list, err := ParseRouterURLs(ready.server(t).URL + "," + stopping.server(t).URL + "," + downURL)
+	// Every server that answers is started before the one that does not
+	// (downRouterURL).
+	readyURL, stoppingURL, singleURL := ready.server(t).URL, stopping.server(t).URL, ready.server(t).URL
+	downURL := downRouterURL(t)
+	list, err := ParseRouterURLs(readyURL + "," + stoppingURL + "," + downURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fleet := (&Server{routerURL: list}).routerView(context.Background())
 	all := (&Server{routerURL: mustRouterURLs(t, downURL)}).routerView(context.Background())
-	one, _ := ParseRouterURLs(ready.server(t).URL)
+	one, _ := ParseRouterURLs(singleURL)
 	single := (&Server{routerURL: one, routerClient: newRouterClient(routerStatusTimeout)}).routerView(context.Background())
 	views, err := json.Marshal(map[string]any{"fleet": fleet, "none": all, "single": single})
 	if err != nil {
