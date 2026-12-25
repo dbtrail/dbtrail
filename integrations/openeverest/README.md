@@ -177,7 +177,7 @@ row of the tab says where that stands, read with the monitoring token:
 | Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. | Not shown |
 | Reading the database | A full read is running. The row shows DBTrail's progress line and the tab reads the state every 10 seconds instead of 30. | Not shown |
 | Ready | A copy exists. | Shown |
-| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. | Shown only after a read the backup schedule started, since the copy from before it still answers |
+| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. | Not shown |
 | Not known | DBTrail did not say, for example a DBTrail too old to answer. | Shown, as before the plugin read the copy |
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
@@ -186,6 +186,10 @@ DBTrail, which forgets it), `GET /api/servers/{id}/first-run`, whose snapshot
 step DBTrail fills from its snapshot folders. The tab never shows DBTrail's
 error text for a failed read, nor the tables a read left out: both can name
 tables.
+
+While a later read runs, or after one fails, the row hides the connection
+line even when an earlier copy still answers: neither route says whether one
+exists, and the backup schedule also takes a server's first read.
 
 In this version the first full read is a command. The tab does not start it.
 

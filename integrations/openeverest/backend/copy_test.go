@@ -89,7 +89,8 @@ func TestStatusCopyStates(t *testing.T) {
 		{name: "reading, no progress yet", baseline: baselineRunningNoProgress, state: copyReading},
 		{name: "failed, any cause", baseline: baselineFailed, state: copyFailed,
 			reason: "To see why, run dbtrail snapshot status shop in the DBTrail pod.", command: "dbtrail snapshot run shop"},
-		{name: "a scheduled read failed", baseline: baselineFailedScheduled, state: copyFailed, portLine: true,
+		// A read the backup schedule started may be the first one: no line.
+		{name: "a scheduled read failed", baseline: baselineFailedScheduled, state: copyFailed,
 			reason: "To see why, run dbtrail snapshot status shop in the DBTrail pod.", command: "dbtrail snapshot run shop"},
 		{name: "failed for a permission", baseline: baselineFailedPermission, state: copyFailed, command: "dbtrail snapshot run shop",
 			reason: "The account DBTrail reads the database with lacks a permission the full read needs. Run this on the database: " + grantText},

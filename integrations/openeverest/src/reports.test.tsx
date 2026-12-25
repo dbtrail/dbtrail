@@ -45,7 +45,7 @@ const copies: Record<string, CopyState> = {
 };
 
 // The backend's rule: the line comes with ready and unknown (a state this
-// tab does not know is one), and with a failed scheduled read, tested apart.
+// tab does not know is one) only.
 const lineWith = (c: CopyState) => c.state === 'ready' || c.state === 'unknown' || c.state === 'resting';
 
 const card = (family: 'mysql' | 'postgres', copy: CopyState | undefined, portLine: string | undefined): StatusResponse => ({
@@ -122,22 +122,21 @@ describe('Reports row', () => {
   });
 
   it('none: the first full read, its cost and the command', () => {
-    expect(copyText(copies.none, false)).toEqual([
+    expect(copyText(copies.none)).toEqual([
       "Reports need a first full read of this database into DBTrail's copy. It reads every table DBTrail records once, and loads the database while it runs.",
       'In this version the tab does not start it. Run dbtrail snapshot run shop in the DBTrail pod.',
     ]);
   });
 
   it('reading: the progress line when DBTrail sends one, nothing in its place when not', () => {
-    expect(copyText(copies.reading, false)[1]).toBe(`Progress: ${copies.reading.line}`);
-    expect(copyText(copies.readingNoLine, false)).toHaveLength(1);
+    expect(copyText(copies.reading)[1]).toBe(`Progress: ${copies.reading.line}`);
+    expect(copyText(copies.readingNoLine)).toHaveLength(1);
   });
 
-  it('failed: the reason and the command; an earlier copy only when the line is shown', () => {
-    expect(copyText(copies.failed, false)).toEqual([
+  it('failed: the reason and the command', () => {
+    expect(copyText(copies.failed)).toEqual([
       "DBTrail's last full read of this database failed. To see why, run dbtrail snapshot status shop in the DBTrail pod. To try again, run dbtrail snapshot run shop in the DBTrail pod.",
     ]);
-    expect(copyText(copies.failed, true)[1]).toBe('Reports still read the copy from an earlier read.');
   });
 
   it('a backend that sends no copy: no row, and the line as before', async () => {

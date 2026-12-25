@@ -288,12 +288,11 @@ type baselineState struct {
 }
 
 // copyFailure is the part of DBTrail's SnapshotFailure the plugin reads: the
-// two causes DBTrail names as data, and who started the run.
+// two causes DBTrail names as data.
 type copyFailure struct {
 	Kind       string `json:"kind"`
 	Grant      string `json:"grant"`
 	MinVersion string `json:"min_version"`
-	Scheduled  bool   `json:"scheduled"`
 }
 
 // firstRunReport is the part of DBTrail's GET /api/servers/{id}/first-run

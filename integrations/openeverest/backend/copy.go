@@ -52,25 +52,16 @@ type copyView struct {
 	// Command takes the full read in the DBTrail pod, for "none" and
 	// "failed".
 	Command string `json:"command,omitempty"`
-
-	// scheduled: the failed read was one DBTrail's backup schedule started.
-	scheduled bool
 }
 
 // showPortLine says whether the tab shows the connection line beside this
-// state of the copy. Not before a copy exists: the port would have nothing
-// to answer reports from. Kept when the state is unknown, as before the plugin
-// read it, so an older DBTrail loses nothing; and after a failed scheduled
-// read, which DBTrail runs on a server that had a copy, and that copy still
-// answers.
+// state of the copy: once a copy exists, and when the state is unknown, as
+// before the plugin read it, so an older DBTrail loses nothing. Not while a
+// read runs or after one failed: neither route says whether an earlier copy
+// exists (the backup schedule also takes a server's first read), so the line
+// waits for the next read that succeeds.
 func showPortLine(c copyView) bool {
-	switch c.State {
-	case copyReady, copyUnknown:
-		return true
-	case copyFailed:
-		return c.scheduled
-	}
-	return false
+	return c.State == copyReady || c.State == copyUnknown
 }
 
 // readCopy reads the state of server's copy with the monitoring token. The
@@ -80,6 +71,10 @@ func showPortLine(c copyView) bool {
 // says whether a copy exists. A read that fails is logged and gives unknown,
 // never an error of the tab.
 func (s *server) readCopy(ctx context.Context, id, name string) copyView {
+	// Both reads together get the time of one, so a DBTrail slow on them
+	// does not take the time the settings checks need after it.
+	ctx, cancel := context.WithTimeout(ctx, dbtrailRequestTimeout)
+	defer cancel()
 	statusCmd := serverCommand("snapshot status", name)
 	b, err := s.dbtrail.baseline(ctx, id)
 	if err != nil {
@@ -116,11 +111,7 @@ func copyFromBaseline(b baselineState, statusCmd string) (copyView, bool) {
 		}
 		return v, true
 	case b.State == "failed":
-		return copyView{
-			State:     copyFailed,
-			Reason:    failureReason(b.Failure, b.DiskRefused, statusCmd),
-			scheduled: b.Failure != nil && b.Failure.Scheduled,
-		}, true
+		return copyView{State: copyFailed, Reason: failureReason(b.Failure, b.DiskRefused, statusCmd)}, true
 	}
 	return copyView{}, false
 }
@@ -142,11 +133,7 @@ func copyFromFirstRun(f firstRunReport, statusCmd string) copyView {
 		case "running":
 			return copyView{State: copyReading}
 		case "failed":
-			return copyView{
-				State:     copyFailed,
-				Reason:    failureReason(st.Failure, false, statusCmd),
-				scheduled: st.Failure != nil && st.Failure.Scheduled,
-			}
+			return copyView{State: copyFailed, Reason: failureReason(st.Failure, false, statusCmd)}
 		case "waiting":
 			if strings.Contains(st.Detail, firstRunCouldNotCheck) || strings.Contains(st.Note, firstRunCouldNotCheck) {
 				return copyView{State: copyUnknown, Reason: "DBTrail could not read its snapshot folders to say whether a copy exists."}

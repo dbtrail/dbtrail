@@ -116,16 +116,15 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
   return { label: 'Not known', color: 'default' };
 };
 
-// copyText is what the Reports row says, one paragraph per entry. lineShown
-// is whether the connection line is drawn below it.
-export const copyText = (c: CopyState, lineShown: boolean): string[] => {
+// copyText is what the Reports row says, one paragraph per entry.
+export const copyText = (c: CopyState): string[] => {
   const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
   switch (c.state) {
     case 'ready':
       return ["Reports are ready: they read DBTrail's copy of this database."];
     case 'reading': {
       const out = [
-        'DBTrail is reading the whole database once, to make the copy that reports read. ' +
+        'DBTrail is reading the whole database into the copy that reports read. ' +
           'The command that connects to it shows here when the read ends.',
       ];
       if (c.line) out.push(`Progress: ${c.line}`);
@@ -137,13 +136,8 @@ export const copyText = (c: CopyState, lineShown: boolean): string[] => {
           'It reads every table DBTrail records once, and loads the database while it runs.',
         `In this version the tab does not start it. Run ${run}.`,
       ];
-    case 'failed': {
-      const out = [
-        `DBTrail's last full read of this database failed.${c.reason ? ` ${c.reason}` : ''} To try again, run ${run}.`,
-      ];
-      if (lineShown) out.push('Reports still read the copy from an earlier read.');
-      return out;
-    }
+    case 'failed':
+      return [`DBTrail's last full read of this database failed.${c.reason ? ` ${c.reason}` : ''} To try again, run ${run}.`];
   }
   return [`The plugin could not tell whether reports are ready.${c.reason ? ` ${c.reason}` : ''}`];
 };

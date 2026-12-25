@@ -196,7 +196,7 @@ export const PortLine = ({ line }: { line: string }) => {
 };
 
 // ReportsRow says whether the copy reports read is ready.
-export const ReportsRow = ({ copy, lineShown }: { copy: CopyState; lineShown: boolean }) => {
+export const ReportsRow = ({ copy }: { copy: CopyState }) => {
   const chip = copyChip(copy);
   return (
     <Box sx={{ mt: 1 }} data-testid="reports-row">
@@ -204,7 +204,7 @@ export const ReportsRow = ({ copy, lineShown }: { copy: CopyState; lineShown: bo
         <Typography variant="body1">Reports</Typography>
         <Chip size="small" color={chip.color} label={chip.label} />
       </Stack>
-      {copyText(copy, lineShown).map((p) => (
+      {copyText(copy).map((p) => (
         <Typography key={p} variant="body2" sx={{ mt: 0.5 }}>
           {p}
         </Typography>
@@ -281,7 +281,7 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
             {d.server.last_error}
           </Alert>
         ) : null}
-        {d.copy ? <ReportsRow copy={d.copy} lineShown={!!d.port_line} /> : null}
+        {d.copy ? <ReportsRow copy={d.copy} /> : null}
         {d.port_line ? <PortLine line={d.port_line} /> : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
