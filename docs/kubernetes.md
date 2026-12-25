@@ -282,10 +282,13 @@ check covers them.
   one until `dbtrail-0` is recreated: programs get `401` until then.
 
 **A token for a program that adds a database.** The key `registration-token`
-of the Secret adds a database running in the same cluster, starts its capture
-and changes the user it is captured with, on `GET /api/servers`,
-`POST /api/servers`, `POST /api/servers/{id}/monitor/start` and
-`POST /api/servers/{id}/source-login` only
+of the Secret adds a database running in the same cluster, starts its capture,
+changes the user it is captured with, starts the first full read into the
+copy and lets the ports forward with the capture account, on
+`GET /api/servers`, `POST /api/servers`,
+`POST /api/servers/{id}/monitor/start`,
+`POST /api/servers/{id}/source-login`, `POST /api/servers/{id}/baseline` and
+`PUT /api/servers/{id}/route` (with `{"capture_account": true}` only)
 ([Registration token](console.md#registration-token)). The database is
 named by its service, `<service>.<namespace>.svc` or
 `<service>.<namespace>.svc.cluster.local`; an IP address or a name outside

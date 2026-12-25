@@ -2886,9 +2886,10 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
 
 ### Registration token
 
-A program that adds a database running in the same Kubernetes cluster and
-starts its capture (an operator's plugin, for example) can use a registration
-token instead of the access token. It reads no row data.
+A program that adds a database running in the same Kubernetes cluster,
+starts its capture and prepares it for reports (an operator's plugin, for
+example) can use a registration token instead of the access token. It reads
+no row data.
 
 ```console
 $ export BINTRAIL_CONSOLE_REGISTRATION_TOKEN="$(openssl rand -hex 32)"
@@ -2904,11 +2905,15 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 ```
 
 - It reaches these routes and no others: `GET /api/servers`,
-  `POST /api/servers`, `POST /api/servers/{id}/monitor/start` and
-  `POST /api/servers/{id}/source-login`. Every other
+  `POST /api/servers`, `POST /api/servers/{id}/monitor/start`,
+  `POST /api/servers/{id}/source-login`, `POST /api/servers/{id}/baseline`
+  and `PUT /api/servers/{id}/route`. Every other
   request gets `403`, including any other method on these paths (`PUT`,
-  `PATCH` and `DELETE /api/servers/{id}`), `/api/events`, and a path spelled
-  with an encoded slash, a doubled slash or a `.` or `..` segment.
+  `PATCH` and `DELETE /api/servers/{id}`, `GET /api/servers/{id}/baseline`,
+  `DELETE /api/servers/{id}/route`), the other snapshot routes
+  (`baseline/restore`, `baseline/estimate`, `sql-export`, `verify`),
+  `/api/events`, and a path spelled with an encoded slash, a doubled slash or
+  a `.` or `..` segment.
 - `POST /api/servers` takes these fields only: `name`, `flavor`, `schemas`,
   `no_archive`, `local_copy`, `source_host`, `source_port`, `source_user`,
   `source_password`, `source_database`, `source_slot`,
@@ -2947,6 +2952,32 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `verify-identity`, so send it when the database is added; for PostgreSQL,
   `sslmode=require`, `verify-ca` or `verify-full`, which a database added
   with this token has already.
+- `POST /api/servers/{id}/baseline` starts the first full read of the
+  database into its copy, the read reports need
+  ([The Snapshots page](#the-snapshots-page)). It runs the same checks as a person's request
+  and answers the same way: `202` with the read's state, `409` when a read
+  already runs for that server (or its snapshot folder is another server's),
+  `400` for a server with no snapshot folder of its own or a PostgreSQL
+  server with no slot or publication, and `403` when the DBTrail service was
+  started without `BINTRAIL_CONSOLE_BASELINE_TRIGGER=1` (the Kubernetes
+  charts set it). With this token it also answers `403` for a server whose
+  host is not such a service name, and starts nothing. DBTrail's disk check
+  still refuses a read with no room. The size estimate
+  (`baseline/estimate`) stays closed to this token.
+- `PUT /api/servers/{id}/route` takes from this token one body only,
+  `{"capture_account": true}`: the ports may send to the source, as the
+  account DBTrail captures with, what the copy does not answer
+  ([Forwarding with the capture account](postgres.md#forwarding-with-the-capture-account)).
+  Any other body is refused with `400` and the code `registration_fields`:
+  `false`, `null` or `"true"`, a `user` or `password`, any other key, a key
+  in another letter case, an empty body or one that is not a single JSON
+  object. It answers `403` for a server whose host is not such a service
+  name, and saves nothing. The answer is the short view of the server below,
+  with `capture_account_warning` when DBTrail has one about the capture
+  account. Only the PostgreSQL port acts on the answer: on a MySQL or
+  MariaDB server it is saved, as it is for a person, and the MySQL port
+  still forwards only with a forwarding user of its own. The access token
+  and a session keep every body this route takes.
 - `GET /api/servers` lists, to this token and to the history token, only
   each server's `id`, `name`, `flavor`, `has_source`, `source_host`,
   `source_port`, `source_database` and `monitor_state`, plus `default_id`:
@@ -2973,18 +3004,21 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   count as a credential for a non-loopback bind and does not close first-run
   setup.
 - Its refusals are audit records (`authz.denied`) by `registration-token`:
-  a route outside its list, and a start or a change of login refused because
-  the source address breaks its rules or the source does not require TLS.
-  Each refusal by its own rules (a field outside the list, no source, no
-  capture under `serve`, a source address or its TLS refused) of
-  `POST /api/servers`, of a start or of a change of login is also a
+  a route outside its list, and a start, a change of login, a full read or
+  a change of forwarding refused because the source address breaks its
+  rules or the source does not require TLS.
+  Each refusal by its own rules (a field or body outside the list, no
+  source, no capture under `serve`, a source address or its TLS refused) of
+  `POST /api/servers`, of a start, of a change of login, of a full read or
+  of a change of forwarding is also a
   warning in the log with a fixed reason (`registration_fields`,
   `registration_no_source`, `registration_needs_watch`,
   `registration_source_refused`, `registration_source_tls`) and the server's
   name or id, never the host
-  or a password. A server added, a capture started or a login changed with it is a line in
-  the log naming `registration-token` and the server; it is not an audit
-  record.
+  or a password. A server added, a capture started, a login changed, a full
+  read started or forwarding with the capture account allowed with it is a
+  line in the log naming `registration-token` and the server; it is not an
+  audit record.
 
 ### External login providers
 

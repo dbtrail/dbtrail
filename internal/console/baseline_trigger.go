@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -413,6 +414,12 @@ func (s *Server) handleBaselineTrigger(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The registration token reads into the copy only a source it could have
+	// added: one inside the cluster (registration_token.go).
+	registration := authKindFrom(r.Context()) == authKindRegistration
+	if registration && !registrationMayUseSource(w, r, e) {
+		return
+	}
 	// A location another server writes too is refused (#1684): the snapshot
 	// would land beside theirs with nothing saying whose it is.
 	if err := s.cm.reg.WriteRefusal(e); err != nil {
@@ -427,6 +434,9 @@ func (s *Server) handleBaselineTrigger(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if registration {
+		slog.Info("console: full read into the copy started with the registration token", "actor", registrationTokenActor, "server", e.Name, "id", e.ID)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"baseline": withholdRefusedTables(r, s.baselineCtrl.Status(e.ID))})
 }
