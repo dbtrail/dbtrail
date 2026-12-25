@@ -179,6 +179,12 @@ func TestReclaim_deadOwnersLeftoversAreRemovedAndRecorded(t *testing.T) {
 			t.Errorf("the full read lost why it ran: %+v", r)
 		}
 	}
+	// The registration token's first-read rule reads this record: the
+	// interrupted full read is a failed one, so a token does not start
+	// another after the restart (#3803).
+	if !boot.history.LastFullReadFailed("s1") {
+		t.Error("the interrupted full read does not read as failed")
+	}
 	if c := strings.Count(logs.String(), "level=WARN"); c != 2 {
 		t.Errorf("%d warnings, want one per interrupted run:\n%s", c, logs)
 	}

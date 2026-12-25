@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -95,10 +96,13 @@ func baselineBusyCode(err error) string {
 // holds a complete one (checkOwnSnapshot, the first-run list's check, with
 // its cache). A location that cannot be read refuses too: a full read takes
 // the source's global read lock and can push older snapshots out of a folder
-// that keeps a count, so it is not started on a guess. A first read of this
-// process that failed is not started again either: a person reads why and
-// starts the next one. The state lives in this process, so after a restart
-// one more attempt is let through. status 0: let through.
+// that keeps a count, so it is not started on a guess. A full read that
+// failed is not started again either, so a person reads why and starts the
+// next one: this process's last read failed, or the newest full read in the
+// run history on disk ended with an error, which covers a read whose process
+// died (the start-up cleanup records it as interrupted). With no run history
+// (it could not be opened) the answer is unknown, so refused. status 0: let
+// through.
 func (s *Server) registrationSnapshotRefusal(ctx context.Context, e ServerEntry) (status int, msg, reason string) {
 	st := s.baselineCtrl.Status(e.ID)
 	in := firstRunInput{Backup: &st}
@@ -110,7 +114,9 @@ func (s *Server) registrationSnapshotRefusal(ctx context.Context, e ServerEntry)
 	switch {
 	case in.SnapshotExists:
 		return http.StatusConflict, registrationSnapshotExistsMessage, reasonRegistrationSnapshotExists
-	case st.State == "failed":
+	case s.baselineHistory == nil:
+		return http.StatusServiceUnavailable, registrationSnapshotUnknownMessage, reasonRegistrationSnapshotUnknown
+	case st.State == "failed" || s.baselineHistory.LastFullReadFailed(e.ID):
 		return http.StatusConflict, registrationReadFailedMessage, reasonRegistrationReadFailed
 	case in.SnapshotCheckError != "":
 		return http.StatusServiceUnavailable, registrationSnapshotUnknownMessage, reasonRegistrationSnapshotUnknown
@@ -196,7 +202,12 @@ func normalizeSourceHost(host string) string {
 }
 
 // registrationSourceKey is the family, normalised host and port of e's
-// source; false when e has none or it cannot be read.
+// source, and for PostgreSQL its database too: a full read of a PostgreSQL
+// source reads one database, so a second database on one server is another
+// first read, while a MySQL or MariaDB full read locks the whole server. The
+// database is the URL's path, or the user when it is empty, as pgconn reads
+// it; a dbname or database parameter makes the key unreadable. False when e
+// has no source or it cannot be read.
 func registrationSourceKey(e ServerEntry) (string, bool) {
 	if e.SourceDSN == "" {
 		return "", false
@@ -206,7 +217,22 @@ func registrationSourceKey(e ServerEntry) (string, bool) {
 		return "", false
 	}
 	n, _ := strconv.ParseUint(port, 10, 16) // checked by registrationSourceAddr
-	return e.Family() + "|" + normalizeSourceHost(host) + "|" + strconv.FormatUint(n, 10), true
+	key := e.Family() + "|" + normalizeSourceHost(host) + "|" + strconv.FormatUint(n, 10)
+	if e.SourceFlavor() == FlavorPostgres {
+		u, err := url.Parse(e.SourceDSN)
+		if err != nil {
+			return "", false
+		}
+		if q := u.Query(); q.Has("dbname") || q.Has("database") {
+			return "", false
+		}
+		db := strings.TrimPrefix(u.Path, "/")
+		if db == "" && u.User != nil {
+			db = u.User.Username()
+		}
+		key += "|" + db
+	}
+	return key, true
 }
 
 // reasonRegistrationSourceUnknown is the registration token's refusal of a
@@ -233,9 +259,12 @@ var errSourceNotComparable = errors.New("a database is registered here under an 
 // it before it connects and again under the registry's lock
 // (Registry.AddAutoNamedIf), so two creates at once cannot both pass.
 func registrationDuplicateSource(servers []ServerEntry, boot ServerEntry, e ServerEntry) error {
+	if e.SourceDSN == "" {
+		return nil
+	}
 	key, ok := registrationSourceKey(e)
 	if !ok {
-		return nil
+		return errSourceNotComparable
 	}
 	all := append([]ServerEntry(nil), servers...)
 	if boot.SourceDSN != "" {
@@ -246,11 +275,12 @@ func registrationDuplicateSource(servers []ServerEntry, boot ServerEntry, e Serv
 		if o.SourceDSN == "" || o.Family() != e.Family() {
 			continue
 		}
-		if registrationSourceRefusal(o.SourceFlavor(), o.SourceDSN) != nil {
+		k, ok := registrationSourceKey(o)
+		if !ok || registrationSourceRefusal(o.SourceFlavor(), o.SourceDSN) != nil {
 			unknown = errSourceNotComparable
 			continue
 		}
-		if k, ok := registrationSourceKey(o); ok && k == key {
+		if k == key {
 			return &sourceExistsError{name: o.Name, id: o.ID}
 		}
 	}

@@ -755,6 +755,24 @@ func (h *BaselineRunHistory) LastFullRead(serverID string) *BaselineRunRecord {
 	return nil
 }
 
+// LastFullReadFailed reports whether the newest full read of the server on
+// record (a run, not a skipped slot), whatever started it, ended with an
+// error: one that failed, or one whose process died and that the start-up
+// cleanup recorded as interrupted. False with no full read on record. Other
+// kinds of run (an update, a restore) do not count: they do not read the
+// source.
+func (h *BaselineRunHistory) LastFullReadFailed(serverID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	recs := h.servers[serverID]
+	for i := len(recs) - 1; i >= 0; i-- {
+		if rec := recs[i]; rec.Kind == BaselineRunDump && rec.SkipReason == "" {
+			return rec.Error != ""
+		}
+	}
+	return false
+}
+
 // LastSourceRead is when the newest full backup that published a snapshot
 // at or before atOrBefore STARTED, zero when there is none on record or its
 // start does not parse: the instant the capture's dropped rows are dated

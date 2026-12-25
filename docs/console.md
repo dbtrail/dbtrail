@@ -2950,14 +2950,23 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   captures from the command line (`watch --source-dsn`) counts too. Hosts
   compare without letter case and a final dot, and
   `<service>.<namespace>.svc` is the same host as
-  `<service>.<namespace>.svc.cluster.local`. Another port or another
-  namespace is another database. Only an address this token could send
+  `<service>.<namespace>.svc.cluster.local`. For PostgreSQL the database
+  name counts too (the path of the address, or the user when there is
+  none), since a full read reads one database; for MySQL and MariaDB it
+  does not, since the full read locks the whole server. The token compares
+  the address it was given: two service names or two ports that reach one
+  server are not detected, and a person who adds such a server by hand can
+  still get a second full read. The rule is checked when a database is
+  added, not when a read is started, so servers a person registered twice
+  are not covered. Only an address this token could send
   itself is compared: one host written as such a service name, with no
   `host` or `port` parameter. When a saved server of the same family, or
   the command-line server, has any other address (an IP, a short name such
   as `db.shop`, parameters, several hosts, one that does not parse), the
   answer is `409` with `registration_source_unknown` and nothing is added;
-  a person adds the database on the Servers page. This is deliberate: two
+  a person adds the database on the Servers page. For example, a command-line
+  source written with a short name (`tcp(mysql:3306)`) keeps this token
+  from adding any MySQL or MariaDB database. This is deliberate: two
   spellings of an address can reach one database, and the token does not
   guess, so it refuses rather than risk a second full read of a database
   already registered. Servers of the other family are not compared. The check is made again when the server is
@@ -2986,11 +2995,14 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   global read lock on the source, and a folder that keeps a number of
   snapshots drops the oldest after each one. When the locations cannot be
   read the answer is `503` with `registration_snapshot_unknown`, and
-  nothing starts. When this DBTrail's last full read of the server failed
-  and left no snapshot, the answer is `409` with `registration_read_failed`:
-  a person reads why on the Snapshots page and starts the next one. That
-  state is kept in memory, so after DBTrail restarts the token gets one
-  more attempt. Once the server is found, its host is checked before the
+  nothing starts. When the server's last full read failed and left no
+  snapshot, the answer is `409` with `registration_read_failed`: a person
+  reads why on the Snapshots page and starts the next one. The run history
+  on disk is read for this too, so it holds across a restart, and a read
+  whose process died (out of memory, killed) counts as failed: DBTrail
+  records it as interrupted when it starts again. Without a run history (it
+  could not be opened) the answer is `503` with
+  `registration_snapshot_unknown`. Once the server is found, its host is checked before the
   server's other settings: `403` for a host that is not such a service
   name. A server with no source gets the `400` `no_source` a person gets.
   The `202` carries only the read's `state` and `since`, and the read is
