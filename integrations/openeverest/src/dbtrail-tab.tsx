@@ -19,12 +19,14 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  allowForwarding,
   ambiguousText,
   Check,
   copyChip,
   CopyState,
   copyText,
   getStatus,
+  forwardPortText,
   noProviderText,
   notRecordedText,
   otherClusterText,
@@ -40,6 +42,7 @@ import {
 } from './api';
 import { HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
+import { AllowForwarding } from './reports';
 import { TurnOn } from './turn-on';
 
 const DOCS_URL = 'https://dbtrail.com/docs';
@@ -213,7 +216,9 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
   );
 };
 
-export const DBTrailCard = ({ status, action }: { status: StatusResponse; action?: ReactNode }) => {
+// forward: the Allow forwarding button and its result, drawn under the
+// notice of a PostgreSQL port that does not serve the server.
+export const DBTrailCard = ({ status, action, forward }: { status: StatusResponse; action?: ReactNode; forward?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
   if (!d.configured) {
@@ -286,8 +291,14 @@ export const DBTrailCard = ({ status, action }: { status: StatusResponse; action
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}
+            {forwardPortText(d.reports) ? (
+              <Box sx={{ mt: 1 }} data-testid="forward-port-text">
+                {forwardPortText(d.reports)}
+              </Box>
+            ) : null}
           </Alert>
         ) : null}
+        {forward}
       </>
     );
   }
@@ -330,6 +341,13 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
     // Offline it fails at once: paused, it would be sent later by itself.
     networkMode: 'always',
     // Not awaited: the result shows at once.
+    onSettled: () => void query.refetch(),
+  });
+
+  // Held here too: its result stays while the status is read again.
+  const forward = useMutation({
+    mutationFn: () => allowForwarding(pluginFetch, { k8sCluster, namespace, instance: instanceName }),
+    networkMode: 'always',
     onSettled: () => void query.refetch(),
   });
 
@@ -380,6 +398,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
           <DBTrailCard
             status={status}
             action={<TurnOn status={status} click={click} reading={query.isFetching} />}
+            forward={<AllowForwarding offer={status.dbtrail.reports} click={forward} reading={query.isFetching} />}
           />
           <OwnLogin login={ownLogin} account={ownLoginAccountText(query.data, query.isError)} />
         </Stack>

@@ -350,6 +350,7 @@ type turnOns struct {
 const (
 	clickTurnOn   = "turn on"
 	clickOwnLogin = "own login"
+	clickForward  = "forward"
 )
 
 // take takes ref for a click of button. When ref is taken it changes
@@ -365,6 +366,8 @@ func (t *turnOns) take(ref instanceRef, button string) (refusal string, held boo
 	case "":
 	case clickOwnLogin:
 		return "a login of DBTrail's own is being created for this database. Wait for that to end: the tab then shows which login DBTrail uses", false
+	case clickForward:
+		return "DBTrail's port is being allowed to forward for this database. Wait for that to end: the tab then shows whether the port answers for it", false
 	default:
 		return "DBTrail is already being turned on for this database. Wait for that to end: the tab then shows whether it is being recorded", false
 	}
@@ -618,8 +621,8 @@ func cutText(s string, max int) string {
 }
 
 // registrationClient calls DBTrail's web interface with the registration
-// token. It has three calls, add, start and sourceLogin (ownlogin.go), and no
-// way to send another route.
+// token. It has four calls, add, start, sourceLogin (ownlogin.go) and
+// captureAccount (reports.go), and no way to send another route.
 // Its fields are set once by config and only read afterwards.
 type registrationClient struct {
 	base  string
@@ -667,12 +670,18 @@ var errMaybeDone = errors.New("no answer")
 // post sends body to path and decodes an answer of status want into out.
 // Every error is worded for the tab, without password.
 func (c *registrationClient) post(ctx context.Context, path string, body any, password string, want int, out any) error {
-	what := "POST " + path
+	return c.send(ctx, http.MethodPost, path, body, password, want, out)
+}
+
+// send is post with the method named: PUT for the one route that takes it
+// (reports.go).
+func (c *registrationClient) send(ctx context.Context, method, path string, body any, password string, want int, out any) error {
+	what := method + " " + path
 	b, err := json.Marshal(body)
 	if err != nil {
 		return &statusError{status: http.StatusInternalServerError, message: "the plugin could not write its request to DBTrail"}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(b))
 	if err != nil {
 		return &statusError{status: http.StatusInternalServerError, message: "the plugin could not make its request to DBTrail"}
 	}

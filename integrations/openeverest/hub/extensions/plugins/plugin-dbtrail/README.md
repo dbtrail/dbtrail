@@ -17,7 +17,7 @@ give the plugin the DBTrail token each one needs:
 | --- | --- | --- |
 | **History** | Lists the database's recent changes, with the row before and after, and writes the SQL that undoes the ones you select. It never runs that SQL. | history |
 | **Turn on DBTrail** | Adds the database to DBTrail and starts recording it, with the account OpenEverest publishes for it. You choose which of the instance's databases it records (one on PostgreSQL). | registration |
-| **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. | registration |
+| **DBTrail's own login** | Creates a database account with only the privileges DBTrail needs, and makes DBTrail connect with it. The tab shows the SQL first and runs it on a confirmation. On MariaDB and MySQL before 8.0.21 it shows the SQL to run by hand. On PostgreSQL, once DBTrail uses that login, the plugin lets DBTrail's port send to the database, as it, what the copy does not answer; reports through the port need it. | registration |
 
 Creating DBTrail's own login is the one thing that changes something in the
 database. The plugin never changes a database's settings, and its pod holds

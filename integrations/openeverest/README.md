@@ -51,7 +51,8 @@ plugin backend -> DBTrail's web interface, with its history token (only when set
 plugin backend -> DBTrail's web interface, with its registration token (only when
                   set, and only on a click): POST /api/servers,
                   POST /api/servers/{id}/monitor/start,
-                  POST /api/servers/{id}/source-login
+                  POST /api/servers/{id}/source-login,
+                  PUT /api/servers/{id}/route with {"capture_account": true}
 ```
 
 - With the monitoring token the plugin sends those GET requests only.
@@ -64,7 +65,8 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
   `GET /api/events` and `POST /api/recover` and nothing else. `POST
   /api/recover` generates SQL and never runs it.
 - With the registration token, set only for Turn on DBTrail and DBTrail's own
-  login, the plugin sends the three POST requests above and nothing else.
+  login, the plugin sends the three POST requests above and that one PUT, and
+  nothing else.
 - The Instance and its connection details are read with the caller's own
   token, so a user sees the tab only for databases OpenEverest lets them read,
   and the settings only for databases whose connection details they may read
@@ -200,7 +202,40 @@ With DBTrail's PostgreSQL port refused for the server, the row says whether
 the copy is ready and leaves out what reports read, since the notice below it
 says they cannot read through the port yet.
 
-In this version the first full read is a command. The tab does not start it.
+In this version the first full read is a command. The tab does not start it:
+DBTrail's registration token does not start full reads.
+
+### Allow forwarding (PostgreSQL)
+
+DBTrail's PostgreSQL port answers for a server only once it may send to the
+database what the copy does not answer. With the registration token the
+plugin gives that answer for the account DBTrail captures with (`PUT
+/api/servers/{id}/route` with `{"capture_account": true}`), and only when
+that account is DBTrail's own login, the one **DBTrail's own login** creates.
+It never does for the account OpenEverest publishes, which can do
+everything: the notice then says to create DBTrail's own login first. A
+server with a forwarding user of its own is left as it is. The port sends, as
+that login, reads only, and only of tables of the copy. On MySQL and MariaDB
+there is nothing to allow: DBTrail's MySQL port does not forward with the
+capture account.
+
+Two places do it:
+
+- **DBTrail's own login**: once DBTrail connects with the new login, the
+  plugin allows the forwarding for it, and the plan says so before the click.
+  It comes after the change of login because DBTrail takes the answer back
+  whenever the capture account changes.
+- An **Allow forwarding** button under the port's notice, for a server that
+  already uses DBTrail's own login and whose port still waits (the login was
+  created with an earlier release of the plugin, or DBTrail refused the first
+  time). The tab says what the click allows and runs it on a confirmation. It
+  needs the same permission as Turn on DBTrail (`update` on the instance), and
+  shares its one-click-at-a-time rule.
+
+The result says how it went, with DBTrail's own reason when it refuses. A
+yes DBTrail saved while its port still does not forward is said as not done,
+with DBTrail's note. A DBTrail that does not let the registration token call
+the route is older than this plugin, and the tab says to upgrade it.
 
 ## History view
 
