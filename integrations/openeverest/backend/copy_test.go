@@ -76,12 +76,12 @@ const firstRunNoSnapshotStep = `{"complete":false,"steps":[` + firstRunCaptureSt
 
 func TestStatusCopyStates(t *testing.T) {
 	cases := []struct {
-		name                            string
-		baseline, firstRun              string
-		baselineStatus, firstRunStatus  int
-		state, line, reason, command    string
-		portLine                        bool
-		wantFirstRun                    bool
+		name                           string
+		baseline, firstRun             string
+		baselineStatus, firstRunStatus int
+		state, line, reason, command   string
+		portLine                       bool
+		wantFirstRun                   bool
 	}{
 		{name: "a read succeeded", baseline: baselineSucceeded, state: copyReady, portLine: true},
 		{name: "published, then the upload failed", baseline: baselinePublishedUploadFailed, state: copyReady, portLine: true},
