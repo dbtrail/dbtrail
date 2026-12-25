@@ -23,6 +23,7 @@ import {
   ownLoginRereadText,
   ownLoginRunningText,
   ownLoginSeverity,
+  textBlocks,
 } from './api';
 import { DBTrailTab } from './dbtrail-tab';
 import { OwnLoginHandle, useOwnLogin } from './own-login';
@@ -166,6 +167,15 @@ const open = async (o: Scripted & { db2?: Scripted }) => {
   const progress = () => el.querySelector('[role="status"][aria-live="polite"]:not([aria-label])');
   const planNotice = () => el.querySelector('[role="status"][aria-live="polite"][aria-label="Reading of the plan"]');
   return { el, text, button, click, tab, calls, gets, posts, alert, sql, confirmButtons, show, progress, planNotice };
+};
+
+// drawn is the text of the tab where it draws s (#3774): as it is when it
+// holds no command, else its paragraphs with each command in a box of its
+// own, which has a Copy button after it.
+const drawn = (s = ''): string => {
+  const blocks = textBlocks(s);
+  if (!blocks.some((b) => b.kind === 'code')) return s;
+  return blocks.map((b) => (b.kind === 'code' ? `${b.text}Copy` : b.text)).join('');
 };
 
 const SHOW = 'Show what it would do';
@@ -336,7 +346,7 @@ describe("DBTrail's own login", () => {
     expect(t.gets().length).toBe(1);
     await t.click(SHOW);
     expect(t.gets().length).toBe(2);
-    expect(t.text()).toContain(fx.mysqlAlready.reason);
+    expect(t.text()).toContain(drawn(fx.mysqlAlready.reason));
     expect(t.text()).not.toContain(ownLoginPlanText(fx.mysqlCreate));
     expect(t.confirmButtons()).toEqual([]);
     // How the click ended stays above the new plan.
@@ -362,7 +372,7 @@ describe("DBTrail's own login", () => {
     expect(t.sql()).toBe(fx.mariadbManual.statements?.join('\n'));
     expect(t.sql()).toContain('<choose a password>');
     expect(text).toContain('The SQL to run by hand. The plugin ran none of it.');
-    expect(text).toContain(fx.mariadbManual.next_step);
+    expect(text).toContain(drawn(fx.mariadbManual.next_step));
     expect(t.confirmButtons()).toEqual([]);
     await t.click('Close');
     expect(t.posts()).toEqual([]);
@@ -370,10 +380,26 @@ describe("DBTrail's own login", () => {
     console.log(`manual plan: ${text}`);
   });
 
+  // #3774: the command is a box of its own to copy, not words in a sentence.
+  it('a command inside a plan and inside a refusal is drawn in a box of its own', async () => {
+    const commands = (t: { el: HTMLElement }) => [...t.el.querySelectorAll('pre[aria-label="Command to run"]')].map((p) => p.textContent);
+    const manual = await open({ plans: [ok(fx.mariadbManual)] });
+    await manual.click(SHOW);
+    expect(commands(manual)).toEqual(['dbtrail server edit --user=dbtrail_db -p db.ns']);
+    const refused = await open({ plans: [ok(fx.mysqlCreate)], applies: [refuse(fx.busyTimedOut)] });
+    await refused.click(SHOW);
+    expect(commands(refused)).toEqual([]);
+    await refused.click(CREATE);
+    expect(commands(refused)).toEqual(['dbtrail server edit --user=root -p db.ns']);
+    // The words around it stay, in the alert.
+    expect(refused.alert('Warning')[0]).toContain('then press the button again:');
+    expect(refused.alert('Warning')[0]).toContain('stays in the database');
+  });
+
   it('a plan that is already done says so, with nothing to confirm', async () => {
     const t = await open({ plans: [ok(fx.mysqlAlready)] });
     await t.click(SHOW);
-    expect(t.text()).toContain(fx.mysqlAlready.reason);
+    expect(t.text()).toContain(drawn(fx.mysqlAlready.reason));
     expect(t.sql()).toBeNull();
     expect(t.confirmButtons()).toEqual([]);
     expect(t.button('Close')).toBeTruthy();
@@ -383,7 +409,7 @@ describe("DBTrail's own login", () => {
   it('a refused plan shows the reason, with nothing to confirm', async () => {
     const t = await open({ plans: [ok(fx.mysqlRefused)] });
     await t.click(SHOW);
-    expect(t.text()).toContain(`Nothing would be created: ${fx.mysqlRefused.reason}`);
+    expect(t.text()).toContain(drawn(`Nothing would be created: ${fx.mysqlRefused.reason}`));
     expect(t.confirmButtons()).toEqual([]);
     expect(t.posts()).toEqual([]);
     console.log(`refused: ${t.text()}`);
@@ -596,7 +622,7 @@ describe("DBTrail's own login", () => {
     await t.click(SHOW);
     await t.click(CREATE);
     // The plugin's words, as a warning.
-    expect(t.alert('Warning')).toEqual([refusal.error]);
+    expect(t.alert('Warning')).toEqual([drawn(refusal.error)]);
     expect(t.alert('Error')).toEqual([]);
     // No plan read again, none on screen, nothing to confirm next to words
     // that say to wait.
@@ -608,7 +634,7 @@ describe("DBTrail's own login", () => {
     // Until the plan is asked for again: the warning stays above it.
     await t.click(SHOW);
     expect(t.gets().length).toBe(2);
-    expect(t.alert('Warning')).toEqual([refusal.error]);
+    expect(t.alert('Warning')).toEqual([drawn(refusal.error)]);
     expect(t.button(CREATE)?.disabled).toBe(false);
     expect(t.posts().length).toBe(1);
     console.log(`not known: ${t.text()}`);
@@ -660,7 +686,7 @@ describe("DBTrail's own login", () => {
     const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [refuse(refusal)] });
     await t.click(SHOW);
     await t.click(CREATE);
-    expect(t.alert(severity)).toEqual([refusal.error]);
+    expect(t.alert(severity)).toEqual([drawn(refusal.error)]);
     expect(t.alert('Success')).toEqual([]);
     expect(t.posts().length).toBe(1);
     // The plan was read again, and waits for a new confirmation.
@@ -708,7 +734,8 @@ describe("DBTrail's own login", () => {
     for (const c of result.checks ?? []) {
       expect(t.text()).toContain(c.name);
       if (c.detail) expect(t.text()).toContain(c.detail);
-      if (c.remediation) expect(t.text()).toContain(c.remediation);
+      // A fix's statements are drawn in a box of their own (#3774).
+      if (c.remediation) expect(t.text()).toContain(drawn(c.remediation));
     }
     if (result.checks?.length) expect(t.text()).toContain("DBTrail's checks that failed with the new login:");
     console.log(`${code}: ${t.text()}`);
@@ -716,7 +743,9 @@ describe("DBTrail's own login", () => {
 
   it.each<[string, Partial<OwnLoginResult>, string]>([
     ['the new login, capturing, nothing else', {}, 'success'],
-    ['the new login with warnings', { warnings: [{ name: 'Primary keys', detail: 'shop.log has no primary key' }] }, 'warning'],
+    // #3773: the click did what it was asked; the warnings are listed under it.
+    ['the new login with warnings', { warnings: [{ name: 'Primary keys', detail: 'shop.log has no primary key' }] }, 'success'],
+    ['the new login with a failed check', { checks: [{ name: 'Primary keys', detail: 'shop.log has no primary key' }] }, 'warning'],
     ['the new login, capture not confirmed', { capturing: false, state: 'pending' }, 'warning'],
     ['the new login, capture stopped', { capturing: false, state: 'stopped' }, 'warning'],
     ['the new login with an error code', { error_code: 'not_reached_yet', capturing: false }, 'warning'],
@@ -729,7 +758,7 @@ describe("DBTrail's own login", () => {
     expect(ownLoginSeverity({ ...fx.mysqlApplied, ...change })).toBe(want);
   });
 
-  it('a result with warnings lists them and is not shown as plain success', async () => {
+  it('a result with warnings is a success, with the warnings listed under it (#3773)', async () => {
     const warned: OwnLoginResult = {
       ...fx.mysqlApplied,
       warnings: [{ name: 'Primary keys', detail: 'shop.log has no primary key', remediation: 'ALTER TABLE shop.log ADD PRIMARY KEY (id)' }],
@@ -737,8 +766,8 @@ describe("DBTrail's own login", () => {
     const t = await open({ plans: [ok(fx.mysqlCreate)], applies: [ok(warned)] });
     await t.click(SHOW);
     await t.click(CREATE);
-    expect(t.alert('Warning')).toEqual([warned.message]);
-    expect(t.alert('Success')).toEqual([]);
+    expect(t.alert('Success')).toEqual([warned.message]);
+    expect(t.alert('Warning')).toEqual([]);
     for (const want of ["DBTrail's checks gave these warnings with the new login:", 'Primary keys', 'shop.log has no primary key', 'ALTER TABLE shop.log ADD PRIMARY KEY (id)']) {
       expect(t.text()).toContain(want);
     }
@@ -876,7 +905,7 @@ describe("DBTrail's own login", () => {
     expect(t.text()).toContain(`This would create the login ${fx.mysqlCreate.account}`);
     expect(t.sql()).toBeNull();
     await t.click(CREATE);
-    expect(t.alert('Warning')).toEqual([fx.mysqlApplied.message]);
+    expect(t.alert('Success')).toEqual([fx.mysqlApplied.message]);
     expect(t.text()).toContain('Primary keys');
   });
 
@@ -895,7 +924,7 @@ describe("DBTrail's own login", () => {
     expect(t.text()).toContain(`${AS} ${fx.pgApplied.account}.`);
     await t.click(SHOW);
     seen += t.text();
-    expect(t.text()).toContain(fx.pgAlready.reason);
+    expect(t.text()).toContain(drawn(fx.pgAlready.reason));
     console.log(`postgres result: ${t.text()}`);
     // Someone looking at a PostgreSQL database never reads the other name.
     expect(seen).not.toMatch(/mysql|mariadb/i);
@@ -1378,7 +1407,7 @@ describe('which click the kept answer is about', () => {
       await settle();
       expect(t.text()).toContain(`${AS} ${fx.mysqlApplied.account}.`);
       await t.click(SHOW);
-      expect(t.text()).toContain(ownLoginPlanText(fx.mysqlAlready));
+      expect(t.text()).toContain(drawn(ownLoginPlanText(fx.mysqlAlready)));
       expect(t.confirmButtons()).toEqual([]);
       expect(t.alert('Warning')).toEqual([fx.maybeDone.error]);
       expect(t.text()).toContain(ownLoginClickTimeText(pressed));
@@ -1390,7 +1419,7 @@ describe('which click the kept answer is about', () => {
       expect(t.button(ownLoginDismissLabel)).toBeUndefined();
       // Putting it away asks the plugin nothing and leaves the rest as it was.
       expect(t.calls.length).toBe(before);
-      expect(t.text()).toContain(ownLoginPlanText(fx.mysqlAlready));
+      expect(t.text()).toContain(drawn(ownLoginPlanText(fx.mysqlAlready)));
       expect(t.text()).toContain(`${AS} ${fx.mysqlApplied.account}.`);
       expect(t.posts().length).toBe(1);
     } finally {

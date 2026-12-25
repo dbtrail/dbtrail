@@ -31,7 +31,7 @@ import {
   turnOnResultText,
   turnOnSent,
 } from './api';
-import { CopyBox } from './history-view';
+import { CopyBox, Said } from './history-view';
 
 const pre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
 
@@ -48,9 +48,7 @@ export const CheckList = ({ checks }: { checks: FailedCheck[] }) => (
           </Typography>
         ) : null}
         {c.remediation ? (
-          <Typography variant="body2" color="text.secondary" sx={pre}>
-            {c.remediation}
-          </Typography>
+          <Said text={c.remediation} color="text.secondary" />
         ) : null}
       </Box>
     ))}
@@ -247,7 +245,9 @@ export const TurnOn = ({ status, click, reading }: Props) => {
   }
   return (
     <Stack spacing={1} sx={{ mt: 1 }} alignItems="stretch">
-      {click.isError && !recording ? <Alert severity="error">{click.error.message}</Alert> : null}
+      {click.isError && !recording ? <Alert severity="error" sx={pre}>
+          <Said text={click.error.message} bare />
+        </Alert> : null}
       {click.isSuccess && !(recording && notRecorded(click.data)) ? <TurnOnResult result={click.data} /> : null}
       {action ? <Box>{action}</Box> : null}
     </Stack>

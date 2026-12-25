@@ -657,6 +657,14 @@ describe('DBTrail card: the databases a MySQL server records', () => {
     expect(text).not.toContain('dbtrail server edit');
   });
 
+  // #3782: nothing is recorded while the server does not run.
+  it.each(['stopped', 'failed', 'pending', 'stalled'])('a server that is %s: the list is not said as something recorded now', async (state) => {
+    const text = await card(with_({ state, schemas: ['mshop'] }));
+    expect(text).toContain('Once its capture runs, DBTrail records the database mshop, and no other. A database created later is not recorded.');
+    const every = await card(with_({ state, records_every: true }));
+    expect(every).toContain('Once its capture runs, DBTrail records every database of this server, those created later too.');
+  });
+
   it('a saved name the plugin cannot read: named, and where to look', async () => {
     const text = await card(with_({ schemas_unread: '"a\\x01b"' }));
     console.log(`card, unread name: ${text}`);

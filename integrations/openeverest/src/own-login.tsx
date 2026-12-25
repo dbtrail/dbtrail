@@ -22,7 +22,7 @@ import {
   ownLoginSeverity,
   ownLoginSQLText,
 } from './api';
-import { CopyBox } from './history-view';
+import { CopyBox, Said } from './history-view';
 import { CheckList } from './turn-on';
 
 const pre = { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } as const;
@@ -178,9 +178,7 @@ const PlanView = ({ plan }: { plan: OwnLoginPlan }) => {
   const notes = plan.notes ?? [];
   return (
     <>
-      <Typography variant="body2" sx={pre}>
-        {ownLoginPlanText(plan)}
-      </Typography>
+      <Said text={ownLoginPlanText(plan)} />
       {statements.length ? (
         <>
           <Typography variant="body2">{ownLoginSQLText(plan)}</Typography>
@@ -188,9 +186,7 @@ const PlanView = ({ plan }: { plan: OwnLoginPlan }) => {
         </>
       ) : null}
       {plan.next_step ? (
-        <Typography variant="body2" sx={pre}>
-          {plan.next_step}
-        </Typography>
+        <Said text={plan.next_step} />
       ) : null}
       {notes.length ? (
         <Box component="ul" aria-label="What the plan does" sx={{ m: 0, pl: 3 }}>
@@ -213,7 +209,7 @@ export const OwnLoginResultView = ({ result }: { result: OwnLoginResult }) => {
   return (
     <Stack spacing={1}>
       <Alert severity={ownLoginSeverity(result)} sx={pre}>
-        {result.message}
+        <Said text={result.message} bare />
       </Alert>
       {checks.length ? (
         <>
@@ -279,7 +275,7 @@ export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: s
             {result ? <OwnLoginResultView result={result} /> : null}
             {failure ? (
               <Alert severity={failure.severity} sx={pre}>
-                {failure.text}
+                <Said text={failure.text} bare />
               </Alert>
             ) : null}
             {result || failure ? (
@@ -293,7 +289,7 @@ export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: s
           <Box role="status" aria-live="polite" aria-label="Reading of the plan">
             {planError && !reading ? (
               <Alert severity={planError.severity} role="presentation" sx={pre}>
-                {planError.text}
+                <Said text={planError.text} bare />
               </Alert>
             ) : null}
           </Box>

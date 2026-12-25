@@ -18,6 +18,10 @@
 // (mysqlStatus, mysqlStatusOwn, pgStatus, pgStatusOwn) from the real
 // bintrail-console watch, and held, maybeDone and busyTimedOut with the
 // stand-in for DBTrail.
+//
+// On 2026-12-25 the texts that give a dbtrail command were edited here by
+// hand to the backend's new form (#3774): the command on a line of its own,
+// two spaces in, between blank lines. Nothing else of them changed.
 import type { OwnLoginPlan, OwnLoginResult, StatusResponse } from './api';
 
 export const mysqlRefused: OwnLoginPlan = {
@@ -27,7 +31,7 @@ export const mysqlRefused: OwnLoginPlan = {
   "current_user": "root",
   "account": "dbtrail_db",
   "host": "%",
-  "reason": "DBTrail records every database of this server (it has no list of databases), those created later too. An account of its own reads only the databases it is granted, so name them first in DBTrail, then press again. The databases there now: shop. In the DBTrail pod: dbtrail server edit --schemas=shop db.ns.",
+  "reason": "DBTrail records every database of this server (it has no list of databases), those created later too. An account of its own reads only the databases it is granted, so name them first in DBTrail, then press again. The databases there now: shop. In the DBTrail pod:\n\n  dbtrail server edit --schemas=shop db.ns",
   "hash": "140250e23c638b5306c9c7fbb1656930"
 };
 
@@ -136,13 +140,13 @@ export const mysqlAlready: OwnLoginPlan = {
   "current_user": "dbtrail_db",
   "account": "dbtrail_db",
   "host": "%",
-  "reason": "DBTrail already connects to this database as dbtrail_db, the account this button creates. There is nothing to do. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit --user=root -p db.ns (it asks for that account's password), then press the button again.",
+  "reason": "DBTrail already connects to this database as dbtrail_db, the account this button creates. There is nothing to do. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes with this in the DBTrail pod (it asks for that account's password), then press the button again:\n\n  dbtrail server edit --user=root -p db.ns",
   "hash": "456ccf11859ab5a0bb96d4e525bf060b"
 };
 
 export const noAccountToCreate = {
   "status": 409,
-  "error": "the plan creates no account: DBTrail already connects to this database as dbtrail_db, the account this button creates. There is nothing to do. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit --user=root -p db.ns (it asks for that account's password), then press the button again"
+  "error": "the plan creates no account: DBTrail already connects to this database as dbtrail_db, the account this button creates. There is nothing to do. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes with this in the DBTrail pod (it asks for that account's password), then press the button again:\n\n  dbtrail server edit --user=root -p db.ns"
 };
 
 export const pgCreate: OwnLoginPlan = {
@@ -241,7 +245,7 @@ export const pgAlready: OwnLoginPlan = {
   "account": "dbtrail_db",
   "database": "shop",
   "publication": "bintrail_pub",
-  "reason": "DBTrail already connects to this database as dbtrail_db, the role this button creates. There is nothing to do. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the role is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit --user=postgres -p db.ns (it asks for that account's password), then press the button again.",
+  "reason": "DBTrail already connects to this database as dbtrail_db, the role this button creates. There is nothing to do. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the role is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes with this in the DBTrail pod (it asks for that account's password), then press the button again:\n\n  dbtrail server edit --user=postgres -p db.ns",
   "hash": "4b8610d5568612841138d1008ccffc89"
 };
 
@@ -310,7 +314,7 @@ export const mariadbManual: OwnLoginPlan = {
     "GRANT RELOAD, PROCESS ON *.* TO 'dbtrail_db'@'%';"
   ],
   "reason": "MariaDB keeps no attribute on an account, so the plugin cannot mark one as its own and does not create it. Run the SQL below yourself.",
-  "next_step": "Run this as an administrator, with a password of your own where it says <choose a password> (in quotes; as written the line is refused on purpose). Then, in the DBTrail pod, run dbtrail server edit --user=dbtrail_db -p db.ns and type that password: DBTrail stops recording while it checks the new login, and starts again.",
+  "next_step": "Run this as an administrator, with a password of your own where it says <choose a password> (in quotes; as written the line is refused on purpose). Then, in the DBTrail pod, run this and type that password:\n\n  dbtrail server edit --user=dbtrail_db -p db.ns\n\nDBTrail stops recording while it checks the new login, and starts again.",
   "hash": "3f1cdc09b54e8d1c7d8dbf62f6dcb9e1"
 };
 
@@ -647,6 +651,6 @@ export const pgStatusOwn = {
 
 export const busyTimedOut = {
   "status": 409,
-  "error": "the account dbtrail_db was created in the database, and DBTrail refused it 8 time(s) because it was changing this server's login already, maybe for an earlier click. What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show dbtrail_db. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes: dbtrail server edit --user=root -p db.ns (it asks for that account's password), then press the button again. The account dbtrail_db stays in the database, marked as this plugin's: pressing the button again gives it a new password and tries again.",
+  "error": "the account dbtrail_db was created in the database, and DBTrail refused it 8 time(s) because it was changing this server's login already, maybe for an earlier click. What DBTrail connects with when that ends is not known here. Wait a minute: the tab then shows which login DBTrail uses. Press again if it does not show dbtrail_db. If the tab shows dbtrail_db and DBTrail does not record, the password DBTrail saved for the account is an older one than the database has, from an earlier click. To repair it, point DBTrail back at the account OpenEverest publishes with this in the DBTrail pod (it asks for that account's password), then press the button again:\n\n  dbtrail server edit --user=root -p db.ns\n\n The account dbtrail_db stays in the database, marked as this plugin's: pressing the button again gives it a new password and tries again.",
   "outcome_unknown": true
 };

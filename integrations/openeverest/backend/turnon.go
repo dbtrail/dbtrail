@@ -1007,7 +1007,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 	if errors.Is(err, errMaybeDone) {
 		after := ", so its recording may or may not have started. " + turnOnAgain
 		if isStatus(err, http.StatusGatewayTimeout) {
-			after += " If it takes this long every time, run " + serverCommand("server start", saved.Name) + " in the DBTrail pod."
+			after += " If it takes this long every time, run this in the DBTrail pod:" + strings.TrimRight(commandLine(serverCommand("server start", saved.Name)), "\n")
 		}
 		return none, wrapStatus(err, had+". ", after)
 	}

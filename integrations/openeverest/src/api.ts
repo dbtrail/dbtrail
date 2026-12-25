@@ -678,11 +678,14 @@ export const turnOnSent = (status: StatusResponse, chosen: string[]): string[] =
 
 // recordedDatabasesText says which databases DBTrail records on a MySQL or
 // MariaDB server, that one created later is not, or that the saved list
-// holds a name the plugin cannot read. null on PostgreSQL.
+// holds a name the plugin cannot read. null on PostgreSQL. Only a capture
+// that runs records: in any other state the sentence says what the list is
+// for once it does, not that something is recorded now (#3782).
 export const recordedDatabasesText = (family: string, server: ServerState): string | null => {
   if (family === 'postgres') return null;
+  const records = server.state === 'running' ? 'DBTrail records' : 'Once its capture runs, DBTrail records';
   if (server.records_every) {
-    return 'DBTrail records every database of this server, those created later too.';
+    return `${records} every database of this server, those created later too.`;
   }
   if (server.schemas_unread) {
     return (
@@ -692,7 +695,7 @@ export const recordedDatabasesText = (family: string, server: ServerState): stri
   }
   if (!server.schemas?.length) return null;
   return (
-    `DBTrail records ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
+    `${records} ${server.schemas.length === 1 ? 'the database' : 'the databases'} ${server.schemas.join(', ')}, and no other. ` +
     'A database created later is not recorded. Adding a database to this list is not done from this tab yet.'
   );
 };
@@ -1054,13 +1057,41 @@ export const ownLoginPlanErrorText = (why: string): string => `The plan was not 
 
 type Severity = 'success' | 'info' | 'warning' | 'error';
 
+// TextBlock is one piece of a text of the plugin or of DBTrail: running
+// text, or code to copy.
+export interface TextBlock {
+  kind: 'text' | 'code';
+  text: string;
+}
+
+// textBlocks splits a text into running text and code (#3774). Code is a
+// paragraph, between blank lines, whose every line starts with two spaces:
+// how the plugin backend writes a command to run (commandLine) and how
+// DBTrail's checks write the statements of a fix. The two spaces are taken
+// off. A text with no such paragraph is one block.
+export const textBlocks = (text: string): TextBlock[] => {
+  const out: TextBlock[] = [];
+  for (const part of text.split(/\n{2,}/)) {
+    if (!part.trim()) continue;
+    const lines = part.split('\n');
+    const code = lines.every((l) => l.startsWith('  '));
+    const piece = code ? lines.map((l) => l.slice(2)).join('\n') : part.trim();
+    const last = out[out.length - 1];
+    if (!code && last?.kind === 'text') last.text += '\n\n' + piece;
+    else out.push({ kind: code ? 'code' : 'text', text: piece });
+  }
+  return out;
+};
+
 // ownLoginSeverity says how a click the plugin answered ended, from DBTrail's
-// own fields: success only when DBTrail uses the new login, its capture runs,
-// and nothing was reported next to it.
+// own fields: success when DBTrail uses the new login, its capture runs and
+// no check failed. A warning of DBTrail's checks does not make it less of a
+// success (#3773): the click did what it was asked, and the warnings are
+// listed under it. Some providers always carry one.
 export const ownLoginSeverity = (r: OwnLoginResult): Severity => {
   if (r.login === 'old') return 'error';
   if (r.login !== 'new') return 'warning';
-  if (r.error_code || !r.capturing || r.forwarding_off || r.checks?.length || r.warnings?.length) return 'warning';
+  if (r.error_code || !r.capturing || r.forwarding_off || r.checks?.length) return 'warning';
   return 'success';
 };
 
