@@ -658,3 +658,67 @@ func TestOwnLoginForwardLogsTheWarning(t *testing.T) {
 		}
 	}
 }
+
+// A published password DBTrail names in its refusal is taken out by value
+// before the patterns run: a pattern stops at &, ; or a quote and would leave
+// the rest of the password where the value no longer matches. Below
+// minRedactable a found password withholds the whole message instead.
+func TestForwardHidesThePublishedPasswordFirst(t *testing.T) {
+	const tail = "Qz7vKp9"
+	type form struct{ name, text, keep string }
+	forms := func(pw string) []form {
+		return []form{
+			{"bare", "cannot log in with " + pw + " right now", "cannot log in with"},
+			{"url", "cannot reach postgres://u:" + pw + "@host/db right now", "right now"},
+			{"keyword", "host=h password=" + pw + " dbname=d failed", "dbname=d failed"},
+		}
+	}
+	for _, c := range []struct{ name, pw, leak string }{
+		{"amp", "Tx&" + tail, tail},
+		{"semicolon", "Tx;" + tail, tail},
+		{"single quote", "Tx'" + tail, tail},
+		{"double quote", `Tx"` + tail, tail},
+		{"at", "Tx@" + tail, tail},
+		{"slash", "Tx/" + tail, tail},
+		{"short", "Kq&Zw9", "Zw9"},
+	} {
+		for _, f := range forms(c.pw) {
+			check := func(path, msg, log string) {
+				t.Helper()
+				for _, v := range []string{c.pw, c.leak} {
+					if strings.Contains(msg, v) || strings.Contains(log, v) {
+						t.Errorf("%s %s %s: %q is left: %q, log %q", path, c.name, f.name, v, msg, log)
+					}
+				}
+				keep := f.keep
+				if len(c.pw) < minRedactable {
+					keep = withheldText
+				}
+				if !strings.Contains(msg, keep) {
+					t.Errorf("%s %s %s: %q is not kept: %q", path, c.name, f.name, keep, msg)
+				}
+			}
+			raw, _ := json.Marshal(map[string]string{"error": f.text})
+
+			logged := captureLog(t)
+			h, oc := forwardHarness(t)
+			h.ev.conn["password"] = c.pw
+			oc.routeStatus, oc.routeRaw = http.StatusConflict, string(raw)
+			_, res, _ := h.forward(t)
+			check("button", res.Message, logged.String())
+
+			logged = captureLog(t)
+			h, oc, _ = ownHarness(t, "provider-cloudnative-pg")
+			h.ev.conn["password"] = c.pw
+			fixedPassword(t, testPassword)
+			oc.routeStatus, oc.routeRaw = http.StatusConflict, string(raw)
+			_, p, _ := h.ownPlan(t)
+			_, own, body := h.ownApply(t, planBody(p))
+			if own.Forwarding == nil {
+				t.Errorf("own login %s %s: no forwarding: %s", c.name, f.name, body)
+				continue
+			}
+			check("own login", own.Forwarding.Message, logged.String())
+		}
+	}
+}

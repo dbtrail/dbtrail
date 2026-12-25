@@ -670,11 +670,11 @@ var errMaybeDone = errors.New("no answer")
 // post sends body to path and decodes an answer of status want into out.
 // Every error is worded for the tab, without password.
 func (c *registrationClient) post(ctx context.Context, path string, body any, password string, want int, out any) error {
-	return c.send(ctx, http.MethodPost, path, body, password, want, out)
+	return c.send(ctx, http.MethodPost, path, body, want, out, password)
 }
 
 // send is post with another method.
-func (c *registrationClient) send(ctx context.Context, method, path string, body any, password string, want int, out any) error {
+func (c *registrationClient) send(ctx context.Context, method, path string, body any, want int, out any, passwords ...string) error {
 	what := method + " " + path
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -741,7 +741,11 @@ func (c *registrationClient) send(ctx context.Context, method, path string, body
 	}
 	// The password goes before the spaces and the end are cut, which could
 	// leave a part of it.
-	msg := cutText(strings.Join(strings.Fields(redactText(hideURLPasswords(e.Error), password)), " "), turnOnMaxMessage)
+	said := e.Error
+	for _, p := range passwords {
+		said = redactText(said, p)
+	}
+	msg := cutText(strings.Join(strings.Fields(hideURLPasswords(said)), " "), turnOnMaxMessage)
 	status, text := http.StatusBadGateway, fmt.Sprintf("DBTrail's web interface answered %d to %s", resp.StatusCode, what)
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusConflict:

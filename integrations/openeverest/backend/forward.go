@@ -71,8 +71,8 @@ type forwardAnswer struct {
 }
 
 // forwardCapture tells DBTrail its ports may forward server id's statements
-// as the account it captures with. password is redacted from its refusals.
-func (c *registrationClient) forwardCapture(ctx context.Context, id, password string) (forwardAnswer, error) {
+// as the account it captures with. passwords are redacted from its refusals.
+func (c *registrationClient) forwardCapture(ctx context.Context, id string, passwords ...string) (forwardAnswer, error) {
 	var out forwardAnswer
 	if id == "" {
 		return out, badGateway("DBTrail listed this database's server without an id, so the plugin cannot ask it")
@@ -81,7 +81,7 @@ func (c *registrationClient) forwardCapture(ctx context.Context, id, password st
 	body := struct {
 		CaptureAccount bool `json:"capture_account"`
 	}{true}
-	if err := c.send(ctx, http.MethodPut, path, body, password, http.StatusOK, &out); err != nil {
+	if err := c.send(ctx, http.MethodPut, path, body, http.StatusOK, &out, passwords...); err != nil {
 		return out, err
 	}
 	if !slices.Contains([]string{forwardCapture, forwardUser, forwardOff}, out.Forwarding) {
@@ -170,18 +170,20 @@ func hideURLPasswords(s string) string {
 }
 
 // forwardAsk is one call of the route: where names the instance and the user
-// for the log, password is the one the plugin knows DBTrail may name (send
-// redacts it before it cuts), hide takes out the passwords the plugin knows.
+// for the log, passwords are the ones the plugin knows DBTrail may name (send
+// redacts them before it hides the patterns and cuts), hide takes out the
+// same passwords from what the plugin writes.
 type forwardAsk struct {
-	where, id, account, password string
-	hide                         func(string) string
+	where, id, account string
+	passwords          []string
+	hide               func(string) string
 }
 
 // askForwarding calls the route once and says how it ended, in one log line.
 // It never asks again: the route makes DBTrail log in to the database.
 func (s *server) askForwarding(ctx context.Context, a forwardAsk) forwardResult {
 	clean := func(v string) string { return hideURLPasswords(a.hide(v)) }
-	ans, err := s.registration.forwardCapture(ctx, a.id, a.password)
+	ans, err := s.registration.forwardCapture(ctx, a.id, a.passwords...)
 	var r forwardResult
 	status, code, detail := http.StatusOK, "", ""
 	if err != nil {
@@ -417,7 +419,7 @@ func (s *server) forward(ctx context.Context, token string, ref instanceRef, use
 		defer cancel()
 		hide := func(v string) string { return redactText(v, t.conn.Password) }
 		where := fmt.Sprintf("%s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, *user)
-		return s.askForwarding(c, forwardAsk{where: where, id: saved.ID, account: account, password: t.conn.Password, hide: hide}), true, nil
+		return s.askForwarding(c, forwardAsk{where: where, id: saved.ID, account: account, passwords: []string{t.conn.Password}, hide: hide}), true, nil
 	}
 	// Told already: asking again would only make DBTrail log in once more.
 	reason := captureForwardingReason(*saved, account, t.conn.Username)

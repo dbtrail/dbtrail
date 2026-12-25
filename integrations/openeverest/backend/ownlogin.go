@@ -916,7 +916,7 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 		// DBTrail captures with the role now: its port may forward with it.
 		// Asked once, as part of this click, and reported apart from it.
 		where := fmt.Sprintf("own login of %s/%s/%s", ref.k8sCluster, ref.namespace, ref.name)
-		f := s.forwardAfterLogin(ctx, forwardAsk{where: where, id: saved.ID, account: plan.Account, password: pw, hide: hide})
+		f := s.forwardAfterLogin(ctx, forwardAsk{where: where, id: saved.ID, account: plan.Account, passwords: []string{pw, conn.Password}, hide: hide})
 		forwarding = &f
 		if slices.Contains([]string{forwardCapture, forwardUser, forwardOff}, f.State) {
 			// DBTrail's answer about forwarding replaces the one it gave
