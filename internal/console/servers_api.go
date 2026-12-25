@@ -420,7 +420,7 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if msg := registrationCreateRefusal(body); msg != "" {
-			registrationRefused(w, http.StatusBadRequest, msg, reasonRegistrationFields, "", "")
+			registrationRefused(w, r, http.StatusBadRequest, msg, reasonRegistrationFields, "", "")
 			return
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -430,13 +430,13 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.SourceHost) == "" {
 			// Without a source the index would be read as typed, and the
 			// builder would ask for an index host this token cannot send.
-			registrationRefused(w, http.StatusBadRequest, registrationNoSourceMessage, reasonRegistrationNoSource, req.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, registrationNoSourceMessage, reasonRegistrationNoSource, req.Name, "")
 			return
 		}
 		if s.monitorCtrl == nil {
 			// The same reason: with nothing to derive the index on, the
 			// builder would ask for one.
-			registrationRefused(w, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, req.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, req.Name, "")
 			return
 		}
 	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -451,7 +451,7 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 	if registration && entry.SourceFlavor() == FlavorPostgres {
 		// Before the check below and the save, so both see what is stored.
 		if entry.SourceDSN, err = requirePGTLS(entry.SourceDSN); err != nil {
-			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
 			return
 		}
 	}
@@ -460,11 +460,11 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		// source must be in the cluster, on the address capture reads, and
 		// the index is made on this daemon's own index server.
 		if err := registrationSourceRefusal(entry.SourceFlavor(), entry.SourceDSN); err != nil {
-			registrationRefused(w, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, err.Error(), reasonRegistrationSourceRefused, entry.Name, "")
 			return
 		}
 		if !deriveIndex {
-			registrationRefused(w, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, entry.Name, "")
+			registrationRefused(w, r, http.StatusBadRequest, registrationNeedsWatchMessage, reasonRegistrationNeedsWatch, entry.Name, "")
 			return
 		}
 	}

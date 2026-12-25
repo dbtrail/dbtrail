@@ -241,6 +241,11 @@ func TestRegistrationRouteAllowed(t *testing.T) {
 		{"POST", "/api/servers/check", false},
 		{"POST", "/api/servers/test", false},
 		{"POST", "/api/servers/abc/baseline", false},
+		{"POST", "/api/servers/abc/baseline/", false},
+		{"PUT", "/api/servers/abc/route", true},
+		{"POST", "/api/servers/abc/route", false},
+		{"DELETE", "/api/servers/abc/route", false},
+		{"PUT", "/api/servers/../route", false},
 		{"GET", "/api/capabilities", false},
 		{"POST", "/api/sql", false},
 		// Doubled slash: an empty id is no id.

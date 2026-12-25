@@ -2,7 +2,9 @@ package reconstruct
 
 import (
 	"database/sql"
+	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/metadata"
@@ -55,7 +57,8 @@ func MapEventEnumLabels(db *sql.DB, latest *metadata.Resolver, schema, table str
 // base64-stored depends on whether the column was delivered as []byte (BLOB/TEXT)
 // or string (VARCHAR/CHAR) when the event was captured, so a VARCHAR→TEXT
 // widening must not make a wrong-epoch lookup wrongly decode an old plain-string
-// value that happens to be valid base64.
+// value that happens to be valid base64. A column that snapshot does not have
+// is typed by the snapshot capture stamped on the event (#3817, capturedOnly).
 //
 // Unlike MapEventEnumLabels there is deliberately NO latest-snapshot fallback:
 // relabeling an ENUM by the latest definition is harmless (strings pass through),
@@ -110,6 +113,11 @@ type eventDecoder struct {
 	epochs  []metadata.SnapshotEpoch
 	enum    metadata.EnumMapperSource
 	binMemo map[int]binMemo
+	// What only the snapshot capture stamped on a change says about the
+	// table (#3817), by {the epoch of the change's time, that snapshot}.
+	// See capturedOnly.
+	captured  map[[2]int]*capturedCols
+	resolvers map[int]*metadata.Resolver
 	// typed reports whether every event seen so far could be typed against a
 	// real snapshot. It only ever goes false — a single untypable epoch means
 	// the run cannot claim its BLOB/TEXT values were decoded. Accumulates
@@ -128,8 +136,16 @@ type binMemo struct {
 	ok    bool
 }
 
+// capturedCols is how to decode the columns of a change that the snapshot of
+// its time does not describe and the snapshot capture read it with does.
+type capturedCols struct {
+	bin   binMemo
+	enums *metadata.EnumLabelMapper
+}
+
 func newEventDecoder(db *sql.DB, schema, table string, latest *metadata.Resolver) *eventDecoder {
-	d := &eventDecoder{db: db, schema: schema, table: table, binMemo: map[int]binMemo{}, typed: true}
+	d := &eventDecoder{db: db, schema: schema, table: table, binMemo: map[int]binMemo{}, typed: true,
+		captured: map[[2]int]*capturedCols{}, resolvers: map[int]*metadata.Resolver{}}
 	if db == nil {
 		d.typed = false
 		return d
@@ -149,6 +165,94 @@ func newEventDecoder(db *sql.DB, schema, table string, latest *metadata.Resolver
 	return d
 }
 
+// capturedOnly returns how to decode the columns of a change that the
+// snapshot in effect at its time does not describe, from the snapshot capture
+// read the change with (its schema_version). nil when there are none.
+//
+// A snapshot is dated by the host clock when capture takes it, which is when
+// capture reads the statement, and a change is dated by the source. So a
+// change that follows an ALTER TABLE ... ADD COLUMN or a CREATE TABLE in the
+// binlog can be dated before the snapshot taken for that statement: with
+// capture behind the source, and with capture up to date too when the two
+// fall on either side of a second. The snapshot of the change's time then
+// has no such column, or no such table, and the value stayed as the index
+// stores it: base64 for BLOB and TEXT, an ordinal for ENUM and SET (#3817).
+// Capture named the column from the snapshot it stamped on the change, so
+// that snapshot is the one on record that describes it.
+//
+// Only what the snapshot of the change's time does not describe is taken
+// from there. A column both describe keeps the type of the change's time: a
+// value decoded as base64 under the wrong type is destroyed, and the stamped
+// snapshot is the wrong one for a change indexed from binlog files with a
+// snapshot taken after a later statement.
+func (d *eventDecoder) capturedOnly(t time.Time, version uint32) *capturedCols {
+	if version == 0 {
+		return nil
+	}
+	id, ok := metadata.EpochAt(d.epochs, t)
+	if !ok || id == int(version) {
+		return nil
+	}
+	key := [2]int{id, int(version)}
+	if c, seen := d.captured[key]; seen {
+		return c
+	}
+	d.captured[key] = nil
+	at, err := d.resolver(id)
+	if err != nil {
+		// The snapshot of the change's time cannot be read, so which columns
+		// it describes is not known.
+		return nil
+	}
+	stamped, err := d.resolver(int(version))
+	if err != nil {
+		return nil
+	}
+	tm, err := stamped.Resolve(d.schema, d.table)
+	if err != nil {
+		return nil
+	}
+	known := map[string]bool{}
+	if atTM, err := at.Resolve(d.schema, d.table); err == nil {
+		for _, c := range atTM.Columns {
+			known[strings.ToLower(c.Name)] = true
+		}
+	}
+	only := &metadata.TableMeta{Schema: tm.Schema, Table: tm.Table}
+	for _, c := range tm.Columns {
+		if !known[strings.ToLower(c.Name)] {
+			only.Columns = append(only.Columns, c)
+		}
+	}
+	if len(only.Columns) == 0 {
+		return nil
+	}
+	c := &capturedCols{
+		bin:   binMemo{cols: binaryColsFromTableMeta(only), fixed: mariaDBFixedColsFromTableMeta(only), ok: true},
+		enums: metadata.NewEnumLabelMapper(only),
+	}
+	d.captured[key] = c
+	return c
+}
+
+// resolver loads a snapshot once for the decoder's run. A snapshot that
+// fails to load is asked for again: only capturedOnly comes here, once per
+// pair of snapshots.
+func (d *eventDecoder) resolver(id int) (*metadata.Resolver, error) {
+	if r, ok := d.resolvers[id]; ok {
+		return r, nil
+	}
+	r, err := metadata.NewResolver(d.db, id)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, errors.New("no resolver")
+	}
+	d.resolvers[id] = r
+	return r, nil
+}
+
 // mapEnums rewrites ENUM/SET ordinals to labels in place, per event, using the
 // snapshot in effect at that event's own timestamp.
 func (d *eventDecoder) mapEnums(events []query.ResultRow) {
@@ -159,6 +263,10 @@ func (d *eventDecoder) mapEnums(events []query.ResultRow) {
 		m := d.enum.MapperAt(d.schema, d.table, events[i].EventTimestamp)
 		m.MapImage(events[i].RowBefore)
 		m.MapImage(events[i].RowAfter)
+		if c := d.capturedOnly(events[i].EventTimestamp, events[i].SchemaVersion); c != nil {
+			c.enums.MapImage(events[i].RowBefore)
+			c.enums.MapImage(events[i].RowAfter)
+		}
 	}
 }
 
@@ -170,11 +278,16 @@ func (d *eventDecoder) decodeBinaries(events []query.ResultRow) {
 	}
 	unrendered := 0
 	for i := range events {
-		m := d.binColsAt(events[i].EventTimestamp)
-		decodeImageBinaries(events[i].RowBefore, m.cols)
-		decodeImageBinaries(events[i].RowAfter, m.cols)
-		unrendered += renderImageMariaDBFixed(events[i].RowBefore, m.fixed)
-		unrendered += renderImageMariaDBFixed(events[i].RowAfter, m.fixed)
+		// Before binColsAt: the table may be one the snapshot of the change's
+		// time does not have, which binColsAt counts as not typed.
+		c := d.capturedOnly(events[i].EventTimestamp, events[i].SchemaVersion)
+		m := d.binColsAt(events[i].EventTimestamp, c != nil)
+		for _, m := range []binMemo{m, capturedBin(c)} {
+			decodeImageBinaries(events[i].RowBefore, m.cols)
+			decodeImageBinaries(events[i].RowAfter, m.cols)
+			unrendered += renderImageMariaDBFixed(events[i].RowBefore, m.fixed)
+			unrendered += renderImageMariaDBFixed(events[i].RowAfter, m.fixed)
+		}
 	}
 	if unrendered > 0 {
 		slog.Warn("MariaDB UUID/INET values in the index have no correct text form (captured before this build could store them, or their schema snapshot could not be read); they are left as stored",
@@ -186,14 +299,18 @@ func (d *eventDecoder) decodeBinaries(events []query.ResultRow) {
 // The memo check sits before NewResolver so a snapshot whose resolver fails to
 // load is probed at most once, not once per row — and, since #1097, at most
 // once for the whole window rather than once per page.
-func (d *eventDecoder) binColsAt(t time.Time) binMemo {
+//
+// described says the snapshot capture read the change with describes the
+// columns this one does not (capturedOnly), so a table missing from this one
+// is typed all the same.
+func (d *eventDecoder) binColsAt(t time.Time, described bool) binMemo {
 	id, ok := metadata.EpochAt(d.epochs, t)
 	if !ok {
 		d.typed = false
 		return binMemo{} // no snapshots → no safe typing → leave values as base64
 	}
 	if m, seen := d.binMemo[id]; seen {
-		if !m.ok {
+		if !m.ok && !described {
 			d.typed = false
 		}
 		return m
@@ -205,10 +322,17 @@ func (d *eventDecoder) binColsAt(t time.Time) binMemo {
 		}
 	}
 	d.binMemo[id] = m
-	if !m.ok {
+	if !m.ok && !described {
 		d.typed = false
 	}
 	return m
+}
+
+func capturedBin(c *capturedCols) binMemo {
+	if c == nil {
+		return binMemo{}
+	}
+	return c.bin
 }
 
 // renderImageMariaDBFixed turns each MariaDB UUID/INET4/INET6 value of one

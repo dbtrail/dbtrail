@@ -2897,9 +2897,10 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_HISTORY_TOKEN" \
 
 ### Registration token
 
-A program that adds a database running in the same Kubernetes cluster and
-starts its capture (an operator's plugin, for example) can use a registration
-token instead of the access token. It reads no row data.
+A program that adds a database running in the same Kubernetes cluster,
+starts its capture and lets the ports forward with the capture account (an
+operator's plugin, for example) can use a registration token instead of the
+access token. It reads no row data.
 
 ```console
 $ export BINTRAIL_CONSOLE_REGISTRATION_TOKEN="$(openssl rand -hex 32)"
@@ -2915,11 +2916,13 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
 ```
 
 - It reaches these routes and no others: `GET /api/servers`,
-  `POST /api/servers`, `POST /api/servers/{id}/monitor/start` and
-  `POST /api/servers/{id}/source-login`. Every other
-  request gets `403`, including any other method on these paths (`PUT`,
-  `PATCH` and `DELETE /api/servers/{id}`), `/api/events`, and a path spelled
-  with an encoded slash, a doubled slash or a `.` or `..` segment.
+  `POST /api/servers`, `POST /api/servers/{id}/monitor/start`,
+  `POST /api/servers/{id}/source-login` and `PUT /api/servers/{id}/route`.
+  Every other request gets `403`, including any other method on these paths
+  (`PUT`, `PATCH` and `DELETE /api/servers/{id}`,
+  `DELETE /api/servers/{id}/route`), `POST /api/servers/{id}/baseline`,
+  `/api/events`, and a path spelled with an encoded slash, a doubled slash or
+  a `.` or `..` segment.
 - `POST /api/servers` takes these fields only: `name`, `flavor`, `schemas`,
   `no_archive`, `local_copy`, `source_host`, `source_port`, `source_user`,
   `source_password`, `source_database`, `source_slot`,
@@ -2958,6 +2961,41 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `verify-identity`, so send it when the database is added; for PostgreSQL,
   `sslmode=require`, `verify-ca` or `verify-full`, which a database added
   with this token has already.
+- `PUT /api/servers/{id}/route` takes from this token one body only,
+  `{"capture_account": true}`: the ports may send to the source, as the
+  account DBTrail captures with, what the copy does not answer
+  ([Forwarding with the capture account](postgres.md#forwarding-with-the-capture-account)).
+  Any other body is refused with `400` and the code `registration_fields`:
+  `false`, `null`, `"true"`, an object or an array, a `user` or
+  `password`, any other key, a key in another letter case, a byte order
+  mark, an empty body or one that is not a single JSON object. A body over
+  4096 bytes is `413` (`body_too_large`), and one that cannot be read is
+  `400` (`body_unreadable`). It answers `403` for a server whose host is
+  not such a service name, checked again when the answer is saved, and
+  saves nothing. A server with no source gets the `400` `no_source` a
+  person gets. The answer is the short view of the server below, plus
+  `forwarding`, what a port does with this server's statements after the
+  answer: `capture_account`, `forwarding_user` (an account of the
+  server's own, used instead) or `off`, with `forwarding_note` saying why.
+  It does not say that a port is listening. A MySQL or MariaDB server is
+  `off`: the answer is saved, as it is for a person, and the MySQL port
+  forwards only with a forwarding user of its own. When DBTrail has a
+  warning about the capture account, the answer carries one fixed sentence
+  in `capture_account_warning`; the warning itself, which names the
+  account, is shown to a person who saves the setting. The access token
+  and a session keep every body this route takes.
+- Codes. Every refusal of `PUT` and `DELETE /api/servers/{id}/route` carries a `code`
+  beside the sentence, for any caller: `boot_server` (`409`),
+  `unknown_server` (`404`), `no_source` and `source_unreadable` (`400`),
+  `registry_read_only` (`409`), `save_failed` (`500`), `invalid_body` (`400`),
+  `body_unreadable` (`400`, with this token only), `body_too_large` (`413`), and on the
+  forwarding user's path `forwarding_login_failed` (`400`, the login was
+  tried and refused), `invalid_forwarding_user` (`400`) and
+  `server_changed` (`409`, the server was edited while the login was
+  tried). With this token the sentence of a `500` is a fixed one, and the
+  error itself is in the service's log. A route outside this token's list
+  is `403` with `registration_token_route`. The token's own refusals carry
+  the reasons below.
 - `GET /api/servers` lists, to this token and to the history token, only
   each server's `id`, `name`, `flavor`, `has_source`, `source_host`,
   `source_port`, `source_database` and `monitor_state`, plus `default_id`:
@@ -2984,18 +3022,21 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   count as a credential for a non-loopback bind and does not close first-run
   setup.
 - Its refusals are audit records (`authz.denied`) by `registration-token`:
-  a route outside its list, and a start or a change of login refused because
-  the source address breaks its rules or the source does not require TLS.
-  Each refusal by its own rules (a field outside the list, no source, no
-  capture under `serve`, a source address or its TLS refused) of
-  `POST /api/servers`, of a start or of a change of login is also a
-  warning in the log with a fixed reason (`registration_fields`,
-  `registration_no_source`, `registration_needs_watch`,
-  `registration_source_refused`, `registration_source_tls`) and the server's
-  name or id, never the host
-  or a password. A server added, a capture started or a login changed with it is a line in
-  the log naming `registration-token` and the server; it is not an audit
-  record.
+  a route outside its list, and a start, a change of login or a change of
+  forwarding refused because the source address breaks its rules or the
+  source does not require TLS. Each refusal by its own rules (a field or body
+  outside the list, no source, no capture under `serve`, a source address or
+  its TLS refused) of `POST /api/servers`, of a start, of a change of login
+  or of a change of forwarding is also a warning in the log with a fixed
+  reason (`registration_fields`, `registration_no_source`,
+  `registration_needs_watch`, `registration_source_refused`,
+  `registration_source_tls`), the server's name or id and the caller's
+  address, never the host or a password. On `PUT /api/servers/{id}/route`
+  every refusal of a request with this token is such a warning, with the
+  code above as its reason. A server added, a capture started, a login
+  changed or forwarding with the capture account allowed with it is a line in
+  the log naming `registration-token` and the server (and, for the last one,
+  the caller's address); it is not an audit record.
 
 ### External login providers
 
