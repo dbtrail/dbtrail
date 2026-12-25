@@ -194,3 +194,95 @@ func TestOpenEverestPluginRoutes(t *testing.T) {
 		t.Errorf("full reads off, unreadable folder detail = %q", off.Detail)
 	}
 }
+
+// The plugin's own-login section (integrations/openeverest/backend/forward.go)
+// tells DBTrail, with the registration token, that the PostgreSQL port may
+// forward with the capture account: PUT /api/servers/{id}/route with exactly
+// {"capture_account": true}. It decides by "forwarding" and "code", never by
+// the sentences, and reads what the port does from GET /api/servers with the
+// monitoring token: source_user, forward_with_capture_account,
+// capture_account_refused, has_route, route_unreadable and route_is_capture.
+// It calls the route once per press, never on a status read: each call makes
+// DBTrail log in to the source (#3831).
+func TestOpenEverestPluginForwardRoute(t *testing.T) {
+	srv, _ := newRegistrationRouteServer(t)
+	listed := func(id string) map[string]any {
+		t.Helper()
+		rec := monDo(t, srv, "GET", "/api/servers", monTestToken, "")
+		var out struct {
+			Servers []map[string]any `json:"servers"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("GET /api/servers = %d %s", rec.Code, rec.Body)
+		}
+		for _, s := range out.Servers {
+			if s["id"] == id {
+				return s
+			}
+		}
+		t.Fatalf("server %s not listed: %s", id, rec.Body)
+		return nil
+	}
+	put := func(id, bearer, body string) (int, map[string]any) {
+		t.Helper()
+		rec := regDo(t, srv, "PUT", "/api/servers/"+id+"/route", bearer, body)
+		var m map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &m)
+		return rec.Code, m
+	}
+
+	pg := addRouteServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	s := listed(pg.ID)
+	if s["source_user"] != "repl" || s["forward_with_capture_account"] != false {
+		t.Errorf("before the answer: source_user %v, forward_with_capture_account %v", s["source_user"], s["forward_with_capture_account"])
+	}
+	code, m := put(pg.ID, regTestToken, `{"capture_account": true}`)
+	if code != http.StatusOK || m["forwarding"] != "capture_account" {
+		t.Errorf("the answer = %d %v, want 200 with forwarding capture_account", code, m)
+	}
+	if s := listed(pg.ID); s["forward_with_capture_account"] != true {
+		t.Errorf("after the answer: forward_with_capture_account %v", s["forward_with_capture_account"])
+	}
+	}
+	own := addRouteServer(t, srv, ServerEntry{Name: "own", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
+		RouteDSN: "postgres://fwdself:" + monTestRouteSecret + "@pg.shop.svc:5432/app?sslmode=require"})
+	if code, m := put(own.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "forwarding_user" {
+		t.Errorf("own forwarding user = %d %v", code, m)
+	}
+	if s := listed(own.ID); s["has_route"] != true {
+		t.Errorf("own forwarding user listed: has_route %v", s["has_route"])
+	}
+	bad := addRouteServer(t, srv, ServerEntry{Name: "bad", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
+		RouteDSN: "postgres://pg.shop.svc:5432/app"})
+	if s := listed(bad.ID); s["route_unreadable"] != true {
+		t.Errorf("unreadable forwarding account listed: route_unreadable %v", s["route_unreadable"])
+	}
+	repl := addRouteServer(t, srv, ServerEntry{Name: "repl", SourceDSN: regPGInCluster + "&replication=database", Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	if code, m := put(repl.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "off" || m["forwarding_note"] == "" {
+		t.Errorf("refused source URL = %d %v, want off with a note", code, m)
+	}
+	if s := listed(repl.ID); s["forward_with_capture_account"] != true || s["capture_account_refused"] == "" || s["capture_account_refused"] == nil {
+		t.Errorf("refused source URL listed: %v %v", s["forward_with_capture_account"], s["capture_account_refused"])
+	}
+	// The refusals the plugin decides by, by code.
+	for _, c := range []struct {
+		id, bearer, body string
+		status           int
+		code             string
+	}{
+		{pg.ID, regTestToken, `{"capture_account": false}`, http.StatusBadRequest, "registration_fields"},
+		{pg.ID, regTestToken, `{"capture_account": true}` + strings.Repeat(" ", 4096), http.StatusRequestEntityTooLarge, "body_too_large"},
+		{"nope", regTestToken, `{"capture_account": true}`, http.StatusNotFound, "unknown_server"},
+	} {
+		if code, m := put(c.id, c.bearer, c.body); code != c.status || m["code"] != c.code {
+			t.Errorf("%s %q = %d %v, want %d %s", c.id, c.body, code, m, c.status, c.code)
+		}
+	}
+	// A route the token may not call: 403 with its code. A DBTrail before
+	// the route answered this 403 with no code, which the plugin reads as
+	// "this DBTrail cannot do this".
+	rec := regDo(t, srv, "PUT", "/api/servers/"+pg.ID, regTestToken, `{}`)
+	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusForbidden || code != "registration_token_route" {
+		t.Errorf("PUT /api/servers/{id} with the token = %d %s, want 403 registration_token_route", rec.Code, rec.Body)
+	}
+}
