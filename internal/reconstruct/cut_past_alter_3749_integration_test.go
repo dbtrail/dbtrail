@@ -120,7 +120,7 @@ func TestFold_columnAlterPastTheCutStillRefused_3749(t *testing.T) {
 		{"the statement ran after the run's target", widenFlag3749, func(t *testing.T, f *fold3520) {
 			testutil.MustExec(t, f.db, `UPDATE schema_changes SET detected_at = ?`, f.stamp(45*time.Minute))
 		}, "type changed since: flag (int -> bigint)"},
-		{"a statement the update does not apply", "ALTER TABLE orders CHANGE COLUMN flag flag BIGINT NOT NULL", func(t *testing.T, f *fold3520) {}, "type changed since: flag (int -> bigint)"},
+		{"a statement the update does not apply", "ALTER TABLE orders CHANGE COLUMN flag flag2 BIGINT NOT NULL", func(t *testing.T, f *fold3520) {}, "type changed since: flag (int -> bigint)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFold3749(t, orders3749Create)

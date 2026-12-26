@@ -240,7 +240,7 @@ The statement must do nothing but `MODIFY [COLUMN] name definition`, several of 
 - `NULL` to `NOT NULL`: the server may have changed the rows that held `NULL`, and no row change records it;
 - a `VARCHAR` that had its own character set, different from the table's: a `MODIFY` that names none moves the column to the table's;
 - a definition with anything else in it: `CHARACTER SET`, `COLLATE`, a `DEFAULT` that is an expression or a function, `ZEROFILL` (also on the column as it was), `INVISIBLE`, `UNIQUE`, a generated column, `FIRST` or `AFTER`;
-- `CHANGE [COLUMN]`, which can rename the column as well;
+- `CHANGE [COLUMN]` that gives the column another name, or the same name in another case: it renames the column as well. `CHANGE [COLUMN] name name definition`, with the one name twice, is read as `MODIFY name definition`;
 - any other DDL on the table inside the window, a statement that modifies a column and does something else, or a window that also adds, drops or renames a column;
 - a statement that cannot be read, a statement capture has not passed yet or read while behind the source, or row changes capture dropped that may be of this table: the conditions listed above for a dropped column, for the same reasons;
 - a system-versioned table.

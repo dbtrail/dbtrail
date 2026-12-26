@@ -109,7 +109,7 @@ func columnChangesOn3749(t *testing.T, source, intType, bigintType, three string
 
 			// Widened, with values the old type cannot hold.
 			testutil.MustExec(t, r.src, "UPDATE plain SET n = 2 WHERE id = 2")
-			testutil.MustExec(t, r.src, "ALTER TABLE plain MODIFY COLUMN n BIGINT NOT NULL, MODIFY val VARCHAR(80) NOT NULL")
+			testutil.MustExec(t, r.src, "ALTER TABLE plain MODIFY COLUMN n BIGINT NOT NULL, CHANGE COLUMN val val VARCHAR(80) NOT NULL")
 			testutil.MustExec(t, r.src, "UPDATE plain SET n = 5000000000 WHERE id = 3")
 			update("plain, widened", false)
 			check("plain, widened", "plain", nil, "`n` "+bigintType+" NOT NULL", "`val` varchar(80) NOT NULL")
