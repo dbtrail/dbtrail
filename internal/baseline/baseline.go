@@ -297,6 +297,17 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	}
 	sem := make(chan struct{}, concurrency)
 
+	// The workers that parse the dump text, for every table of the run
+	// (#3852): a table is one stream to its Parquet writer, and its text is
+	// parsed on as many CPUs as are free. With many tables the CPUs are
+	// already taken by one table each and this changes little; a database
+	// that is mostly one table no longer converts on one CPU.
+	var pool *parsePool
+	if workers := tableWorkers(); workers > 1 {
+		pool = newParsePool(workers)
+		defer pool.close()
+	}
+
 	var (
 		mu   sync.Mutex
 		errs []error
@@ -416,7 +427,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				TextDictionary: true,
 			}
 
-			n, err := processTable(ctx, tf, outPath, writerCfg)
+			n, err := processTableOn(ctx, tf, outPath, writerCfg, pool)
 			if err == nil {
 				// The key index beside the table's file (#2496), for the
 				// refreshes that will look its rows up; logged, never a
@@ -519,6 +530,14 @@ func removeConvertedData(tf TableFiles) {
 // processTable converts a single table's mydumper files to Parquet.
 // Returns the number of rows written.
 func processTable(ctx context.Context, tf TableFiles, outPath string, cfg WriterConfig) (int64, error) {
+	return processTableOn(ctx, tf, outPath, cfg, nil)
+}
+
+// processTableOn is processTable with the rows of a "sql" dump parsed on
+// pool (see parallel.go); with a nil pool, or a "tab" dump, this goroutine
+// does it all. The file written holds the same rows in the same order
+// either way.
+func processTableOn(ctx context.Context, tf TableFiles, outPath string, cfg WriterConfig, pool *parsePool) (int64, error) {
 	// Parse schema.
 	cols, err := ParseSchema(tf.SchemaFile)
 	if err != nil {
@@ -604,6 +623,14 @@ func processTable(ctx context.Context, tf TableFiles, outPath string, cfg Writer
 		return nil
 	}
 
+	if pool != nil && tf.Format == "sql" {
+		// On the run's workers (#3852); the writer is still this goroutine.
+		rowCount, err = convertSQLTableParallel(ctx, tf, cols, isLatin1, textCheck, w, hasher, pool)
+		if err != nil {
+			return rowCount, err
+		}
+		tf.DataFiles = nil // read; what follows writes the footer
+	}
 	for _, dataFile := range tf.DataFiles {
 		if ctx.Err() != nil {
 			return rowCount, ctx.Err()
@@ -681,4 +708,18 @@ func filterTables(tables []TableFiles, filter []string) []TableFiles {
 		}
 	}
 	return result
+}
+
+// TableWorkersEnv names the environment variable that sets how many
+// goroutines parse the dump text of a run (#3852). 1 converts each table on
+// one goroutine, as before #3852.
+const TableWorkersEnv = "BINTRAIL_BASELINE_TABLE_WORKERS"
+
+// tableWorkers is how many goroutines parse a run's dump text: one per CPU,
+// or what TableWorkersEnv says.
+func tableWorkers() int {
+	if n, err := strconv.Atoi(os.Getenv(TableWorkersEnv)); err == nil && n >= 1 {
+		return n
+	}
+	return max(runtime.NumCPU(), 1)
 }

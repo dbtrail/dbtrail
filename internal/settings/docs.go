@@ -314,6 +314,13 @@ var docs = map[string]Doc{
 		Example: "off",
 		ReadBy:  "watch, bintrail baseline refresh",
 	},
+	"BINTRAIL_BASELINE_TABLE_WORKERS": {
+		Group:   "archives",
+		Text:    "How many goroutines parse the text of a mydumper .sql dump while it is converted to Parquet, shared by all the tables of the run. A large table is parsed on all of them and written by one. 1 converts each table on one goroutine, which uses less memory and one CPU per table.",
+		Default: "one per CPU",
+		Example: "1",
+		ReadBy:  "watch, bintrail baseline",
+	},
 	"BINTRAIL_PG_TABLE_DELTAS": {
 		Group:   "archives",
 		Text:    "For PostgreSQL servers only: when a snapshot is updated, a changed table keeps its previous file and gets small files with its changes beside it, instead of being written again in full. Everything that reads the copy on this machine reads those files with the table's file. 0, false, no or off turns it off: every changed table is written in full at every update.",

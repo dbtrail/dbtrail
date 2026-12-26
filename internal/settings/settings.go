@@ -222,6 +222,8 @@ var table = []Entry{
 	{Env: "BINTRAIL_BASELINE_REREAD_REFUSED_TABLES"},
 	{Env: "BINTRAIL_BASELINE_REREAD_STORED_VALUES"},
 	{Env: "BINTRAIL_KEY_INDEX"},
+	// How many goroutines parse a dump's text: see baseline.TableWorkersEnv.
+	{Env: "BINTRAIL_BASELINE_TABLE_WORKERS"},
 	// PostgreSQL only, on by default: see reconstruct.PGTableDeltaEnv.
 	{Env: "BINTRAIL_PG_TABLE_DELTAS"},
 	// PostgreSQL only, on by default: see baseline.PGTypedDisableEnv.

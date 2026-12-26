@@ -58,3 +58,11 @@ func (h *Hasher) Digest() string { return digestVersion + h.rh.digest() }
 
 // Count returns the number of rows folded in.
 func (h *Hasher) Count() int64 { return h.rh.count() }
+
+// Merge folds into h every row other holds. Rows add in any order, so a
+// table hashed in parts by several goroutines, each with its own Hasher,
+// merges to the digest one Hasher would give.
+func (h *Hasher) Merge(other *Hasher) {
+	h.rh.acc += other.rh.acc
+	h.rh.cnt += other.rh.cnt
+}

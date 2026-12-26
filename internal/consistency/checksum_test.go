@@ -157,3 +157,26 @@ func TestQuoteIdent(t *testing.T) {
 		}
 	}
 }
+
+// #3852: a table hashed in parts, each part by its own Hasher, merges to
+// the digest and count of one Hasher fed every row.
+func TestHasher_MergeIsOneHasher(t *testing.T) {
+	rows := [][]string{{"1", "a"}, {"2", ""}, {"3", "c"}, {"1", "a"}, {"5", "e"}}
+	nulls := [][]bool{{false, false}, {false, true}, {false, false}, {false, false}, {true, false}}
+	whole := NewHasher()
+	parts := []*Hasher{NewHasher(), NewHasher(), NewHasher()}
+	for i, r := range rows {
+		whole.AddStrings(r, nulls[i])
+		parts[i%len(parts)].AddStrings(r, nulls[i])
+	}
+	merged := NewHasher()
+	for _, p := range []int{2, 0, 1} {
+		merged.Merge(parts[p])
+	}
+	if merged.Digest() != whole.Digest() || merged.Count() != whole.Count() {
+		t.Fatalf("merged %s (%d rows), one hasher %s (%d rows)", merged.Digest(), merged.Count(), whole.Digest(), whole.Count())
+	}
+	if merged.Digest() == NewHasher().Digest() {
+		t.Fatal("the merged digest is the empty one")
+	}
+}
