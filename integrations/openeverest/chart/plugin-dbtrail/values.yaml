@@ -70,7 +70,10 @@ dbtrail:
   # to DBTrail with the account OpenEverest publishes for it, whose password
   # DBTrail then stores, and starts recording it. Empty name: no button. A user
   # who may read a database's connection details and update it in OpenEverest can
-  # press it; see the README before setting it.
+  # press it; see the README before setting it. With a name the Plugin object
+  # also declares update on instances to OpenEverest 2.0.0-alpha.2, which
+  # answers whether a user may update a database only to a plugin that
+  # declares it. The plugin never updates one.
   registrationTokenSecret:
     name: ""
     key: registration-token

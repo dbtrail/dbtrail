@@ -60,6 +60,10 @@ published version is another one, change it in `formula.yaml`
 line of `README.md`. It must be a version that exists in the registry: the
 hub's `verify-charts` check runs `helm show chart` on it.
 
+The chart at `0.175.0` works on OpenEverest 2.0.0-alpha.1 only: on
+2.0.0-alpha.2 its tab cannot read a database. The first release after it
+works on both, so for a hub that serves 2.0.0-alpha.2 set that version.
+
 ## 5. Open the pull request
 
 ```bash
