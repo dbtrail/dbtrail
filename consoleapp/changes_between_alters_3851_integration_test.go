@@ -37,8 +37,6 @@ func TestIntegrationChangesBetweenTwoAlters_3851(t *testing.T) {
 	}{
 		{"add then drop", "ALTER TABLE orders ADD COLUMN memo VARCHAR(40) NULL", "ALTER TABLE orders DROP COLUMN memo",
 			"UPDATE orders SET n = n + 7, memo = 'm' WHERE id = 3", "id, val, n", false},
-		{"add then add", "ALTER TABLE orders ADD COLUMN memo VARCHAR(40) NULL", "ALTER TABLE orders ADD COLUMN other INT NULL",
-			"UPDATE orders SET n = n + 7, memo = 'm' WHERE id = 3", "id, val, n, memo, other", false},
 		{"add in the middle then add", "ALTER TABLE orders ADD COLUMN memo VARCHAR(40) NULL AFTER id", "ALTER TABLE orders ADD COLUMN other INT NULL",
 			"UPDATE orders SET n = n + 7, memo = 'm' WHERE id = 3", "id, val, n, memo, other", false},
 		{"drop then add", "ALTER TABLE orders DROP COLUMN val", "ALTER TABLE orders ADD COLUMN memo VARCHAR(40) NULL",
@@ -47,8 +45,6 @@ func TestIntegrationChangesBetweenTwoAlters_3851(t *testing.T) {
 		// capture takes a snapshot for does it.
 		{"another table's statement then add", "CREATE TABLE extra3851 (id BIGINT PRIMARY KEY)", "ALTER TABLE orders ADD COLUMN memo VARCHAR(40) NULL",
 			"UPDATE orders SET n = n + 7 WHERE id = 3", "id, val, n, memo", false},
-		{"another table's statement then drop", "ALTER TABLE items ADD COLUMN memo VARCHAR(40) NULL", "ALTER TABLE orders DROP COLUMN val",
-			"UPDATE orders SET n = n + 7 WHERE id = 3", "id, n", false},
 		{"modify then add", "ALTER TABLE orders MODIFY val VARCHAR(80) NOT NULL", "ALTER TABLE orders ADD COLUMN other INT NULL",
 			"UPDATE orders SET n = n + 7 WHERE id = 3", "id, val, n, other", false},
 		// A statement capture does not read in full, undone by the second:

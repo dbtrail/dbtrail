@@ -115,6 +115,19 @@ shard_list() {
 # mydumper. The time of a part is the sum of its top-level tests in the log
 # (`--- PASS: TestName (12.34s)`): they run one after another.
 #
+# The rest was back at 849 s of its 900 on 2026-12-26 (main's run of a8481f9,
+# 9.7), and the tests of #3851 took it past them with no test failing. What
+# needs neither mydumper nor the rest's company left it, by the seconds of
+# that run: the Copy, Router, Forwarded, Schemas and Terminal tests (155 s)
+# to the part in shard 4; the capture-only tests of #3851 (CaptureBetween,
+# CaptureRestart, about 85 s and as much again for their GTID cases) to the
+# Flashback part, where the GTID source lets those cases run; the Boot,
+# Monitor and Start tests (43 s) and the two admin login tests (42 s) to the
+# spatial part. That leaves about 610 s
+# in the rest before the #3851 tests that run mydumper (about 110 s). A test
+# that runs mydumper must stay in the rest: anywhere else it skips. So a test
+# of the rest must not be named TestIntegrationUpdate..., Copy... and so on.
+#
 # Flashback stays in shard 2: two of its tests need the GTID source, which
 # ci.yml starts only in shard 2 (with internal/streamrun). The rest of
 # consoleapp stays in shard 5, where ci.yml installs mydumper.
@@ -150,9 +163,9 @@ shard_list() {
 #     a run of its own package (check-split).
 SPLIT_PARTS=(
   'consoleapp:3:^TestIntegrationSQLCompare[A-D]'
-  'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-S]))'
-  'consoleapp:1:^TestIntegration(Spatial|DistanceSphere|BinaryToText)'
-  'consoleapp:4:^TestIntegration(PlainPort|Update|SQLCompare[T-Z])'
+  'consoleapp:2:^TestIntegration(Flashback|SQLCompare($|[E-S])|CaptureBetween|CaptureRestart)'
+  'consoleapp:1:^Test(Integration(Spatial|DistanceSphere|BinaryToText|Boot|Monitor|Start)|Admin(NotLockedOut|LoginEndToEnd))'
+  'consoleapp:4:^TestIntegration(PlainPort|Update|SQLCompare[T-Z]|Copy|Router|Forwarded|Schemas|Terminal)'
   'internal/console:1:^TestIntegration'
   'internal/reconstruct:5:^Test(PG|Stage|Find)'
 )

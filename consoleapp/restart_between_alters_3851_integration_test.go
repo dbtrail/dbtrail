@@ -144,7 +144,9 @@ func TestIntegrationCaptureRestartBetweenTwoAlters_3851(t *testing.T) {
 // restart in the middle the update succeeds with the copy equal to the
 // source, or it refuses orders alone and the read of it leaves the copy equal
 // to the source. It never succeeds with a copy that differs.
-func TestIntegrationUpdateAfterRestartBetweenTwoAlters_3851(t *testing.T) {
+// Its name keeps it in the part of the package that has mydumper
+// (scripts/mysql-integration-shard.sh).
+func TestIntegrationChangesBetweenTwoAltersRestart_3851(t *testing.T) {
 	for _, c := range []struct {
 		name          string
 		first, second string
