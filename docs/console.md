@@ -646,7 +646,9 @@ the port was turned off or only never turned on, so it is read as turned off:
 after an upgrade, turn the port on with `dbtrail port on`.
  A session that may not
 change settings, or that has a data access policy, adds its server and the
-port is left as it was; the command says so. The web interface's Connect
+port is left as it was; the command says so. The one exception is the
+[registration token](#registration-token): its first server turns the port
+on, and it is never shown the password. The web interface's Connect
 screen does the same and shows the same password. Its step 2 has an optional
 **Forwarding user**, folded, saved with the server; the capture user is
 refused there too. The web interface's long
@@ -3007,8 +3009,32 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   `source_port`, `source_database` and `monitor_state`, plus `default_id`:
   none of the index, storage, TLS or account settings (`monitor_state` only
   under `watch`, where something captures). The answer to
-  `POST /api/servers` with this token is that same short view. A session
-  and the access token keep the full list.
+  `POST /api/servers` with this token is that same short view, plus `port`
+  (below). A session and the access token keep the full list.
+- The first server this token adds turns the port for SQL clients on (the
+  MySQL port, with Engine Routing on, or the PostgreSQL port on an
+  installation that serves PostgreSQL), as the first server added with
+  `dbtrail server add` or the Connect screen does, and on the same terms:
+  only the first server, only when nobody turned the port on or off before,
+  and a password made ahead is kept ("The first copy and the MySQL port" in
+  [From the terminal](#from-the-terminal)). The answer carries
+  `port`: `enabled` (the port's setting is saved as on; the router, a
+  separate process, opens the port from that setting, so `enabled` does not
+  say it is already listening), `turned_on` (this request saved it as on)
+  and, when it was left off, `not_turned_on` with why. That reason is a
+  fixed sentence when it is an error of this machine, such as a settings
+  file that could not be saved, or when the port was turned off before.
+  Each time this token adds a server and the port is left off, the
+  service's log has one warning that says why, with the error itself, and
+  the command that turns it on (`dbtrail port on`): the program holding the
+  token may show that answer to nobody. Nothing else about the port, and never
+  its password: the password made then is saved and shown to nobody. On the
+  Helm charts, clients connect with the Secret's key `port-password`, which
+  the port takes too. Elsewhere, `dbtrail port new-password` replaces it
+  and prints the new one. This is the one setting of the whole installation
+  the token changes: the port's own routes (`/api/flashback`) stay closed
+  to it, and a person who adds a server with `POST /api/servers` still
+  leaves the port as it is.
 - Set it with `BINTRAIL_CONSOLE_REGISTRATION_TOKEN`, or with
   `BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE` naming a file that holds it.
   There is no flag. It is read once, at start, with the same value rules and
@@ -3607,7 +3633,7 @@ All endpoints return JSON except `GET /api/views.sql`, which serves a SQL file. 
 | `GET /api/capabilities` | Reports enabled optional surfaces for the **selected server**, e.g. `{"reconstruct": true, "recover_cascade": true, "recover_cascade_baseline": false, "source": "mysql", "auth": {"password_set": true, "auth_kind": "session"}}`. The frontend uses it to show/hide gated tabs on every switch (`reconstruct` → Time-travel) and to gate the logout affordance (`auth_kind` says how this request authenticated). `recover_cascade` reports whether cascade synthesis is available (false under an RBAC redaction profile) — it gates the standalone `POST /api/recover-cascade` endpoint; the **Recover** tab's auto-detection follows the same server-side rule. `data_profile` is true while a data profile governs the request (a named startup `--profile`, even one with no rules yet, or the session's); the page then does not offer surfaces that hand out unredacted data, such as the Iceberg export command. `source` (`"mysql"` or `"postgresql"`, read from the index's `stream_state.flavor`) drives **source-aware presentation** only — never a gate; see [PostgreSQL sources](#postgresql-sources). `version` is the running build and `started_at` is when this process started (RFC 3339 UTC); the Overview's **Running for** tile reads `started_at` ([#2330](https://github.com/dbtrail/dbtrail/issues/2330)). |
 | `GET /api/reconstruct` | Single-row point-in-time reconstruct (baseline-gated **per server**; 404 when not configured). Query params: `schema, table, pk, at, history, allow_gaps`. Returns `{found, deleted, state, history, baseline_time, event_count, warnings}`. Refuses with `422` when a `TRUNCATE`, `DROP`, `RENAME` or `CREATE OR REPLACE` on the table falls between the snapshot and `at`, placed by time and by the snapshot's binlog position, as the CLI and the MCP tool do: that statement wrote no row changes, so the row would show as present when it was removed. `allow_gaps` does not override it; a newer snapshot does. The same `422` when an `ALTER TABLE` in that window narrowed a column's character set and the row carries a value from before it the new set cannot hold, which the source replaced with `?` ([#2750](https://github.com/dbtrail/dbtrail/issues/2750)); a change that cannot be checked value by value comes back as a `charset_narrowing_unchecked:` entry in `warnings`. Also refuses when the index recorded a permanent capture loss in that window, or is too old to say; `allow_gaps` overrides that one and the finding comes back as a `capture_gap:` entry in `warnings`. A snapshot whose file footer cannot be read is a `500`. |
 | `GET /api/servers` | List servers (masked: parsed host/port/user/dbname + `has_password`, never a DSN or password) plus `default_id`. |
-| `POST /api/servers` | Add a server to the registry (validates; never runs DDL). It does not run the startup checks. A MySQL or MariaDB source with no `schemas` is the one thing it connects for, on a daemon that captures: it asks which databases the user can read and saves them as `schemas` (see "Without `--schemas`" above). A user that reads none is `400`, a source it cannot ask `502`, and nothing is saved: name `schemas` to save one that cannot be reached yet. |
+| `POST /api/servers` | Add a server to the registry (validates; never runs DDL). It does not run the startup checks. A MySQL or MariaDB source with no `schemas` is the one thing it connects for, on a daemon that captures: it asks which databases the user can read and saves them as `schemas` (see "Without `--schemas`" above). A user that reads none is `400`, a source it cannot ask `502`, and nothing is saved: name `schemas` to save one that cannot be reached yet. It leaves the port for SQL clients as it is, except with the registration token, whose first server turns it on (see [Registration token](#registration-token)). |
 | `POST /api/servers/check` | Supervisor only: the startup checks against the source as typed and, when none fails, save the server and start its capture, in one call (what the Connect step and `server add` use). A failed check is `200` with `ok: false` and the report, and nothing is saved. `start: false` saves the server with its capture stopped and nothing recorded to start it, so a restart does not start it either; `POST /api/servers/{id}/monitor/start` starts it later, running the checks again. The answer is then `ok: true`, `started: false`, the server and its stopped `monitor` state. Adding the first server turns the MySQL port on either way, when nothing was saved about it, as `server add` does (see "The first copy and the MySQL port" above). A MySQL or MariaDB with no `schemas` is saved with the databases its user can read, asked before the checks; the answer then holds them as `schemas_readable`, and `schemas_unlisted` the ones it reads and a list cannot hold. Neither is there when the user reads every database. A user that reads none, or a source that cannot be asked while the other checks pass, fails the `Readable databases` check. |
 | `GET /api/servers/{id}` | One masked entry (prefills the edit form). |
 | `PUT /api/servers/{id}` | Edit. Omitted password = keep stored; `""` = clear; value = replace. `409` for the command-line entry. |
