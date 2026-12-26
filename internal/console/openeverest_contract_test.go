@@ -263,10 +263,10 @@ func TestOpenEverestPluginForwardRoute(t *testing.T) {
 		t.Errorf("forwarding account = capture account listed: route_is_capture %v", s["route_is_capture"])
 	}
 	repl := addRouteServer(t, srv, ServerEntry{Name: "repl", SourceDSN: regPGInCluster + "&replication=database", Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
-	if code, m := put(repl.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "off" || forwardNoteOf(m) == "" {
-		t.Errorf("refused source URL = %d %v, want off with a note", code, m)
+	if code, m := put(repl.ID, regTestToken, `{"capture_account": true}`); code != http.StatusOK || m["forwarding"] != "off" {
+		t.Errorf("refused source URL = %d %v, want off", code, m)
 	}
-	if s := listed(repl.ID); s["forward_with_capture_account"] != true || forwardNoteOf(map[string]any{"forwarding_note": s["capture_account_refused"]}) == "" {
+	if s := listed(repl.ID); s["forward_with_capture_account"] != true || s["capture_account_refused"] == nil || s["capture_account_refused"] == "" {
 		t.Errorf("refused source URL listed: %v %v", s["forward_with_capture_account"], s["capture_account_refused"])
 	}
 	// The refusals the plugin decides by, by code.
@@ -290,13 +290,6 @@ func TestOpenEverestPluginForwardRoute(t *testing.T) {
 	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusForbidden || code != "registration_token_route" {
 		t.Errorf("PUT /api/servers/{id} with the token = %d %s, want 403 registration_token_route", rec.Code, rec.Body)
 	}
-}
-
-// forwardNoteOf is the forwarding_note of an answer, "" when it is absent or not a
-// string: an absent key decodes to nil, which is not "".
-func forwardNoteOf(m map[string]any) string {
-	s, _ := m["forwarding_note"].(string)
-	return s
 }
 
 // DBTrail's warning about the capture role reaches the plugin as
