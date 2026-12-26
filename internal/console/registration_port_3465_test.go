@@ -105,6 +105,9 @@ func TestRegistrationPort_aPasswordMadeAheadIsKept_3465(t *testing.T) {
 	}
 }
 
+// A port turned off before stays off, and the token's program shows nobody
+// that: it is told a fixed reason, and the log says the port was left off
+// and how to turn it on. A person is told nothing new and nothing is logged.
 func TestRegistrationPort_aPortTurnedOffStaysOff_3465(t *testing.T) {
 	s, ctl, path := newManagedFlashback(t, Config{})
 	if code, _, raw := doFlashback(t, s, "PUT", "/api/flashback", `{"enabled":false}`); code != 200 {
@@ -112,22 +115,54 @@ func TestRegistrationPort_aPortTurnedOffStaysOff_3465(t *testing.T) {
 	}
 	before, _ := os.ReadFile(path)
 	calls := len(ctl.calls)
+	logs := captureSlog(t)
 	got := s.portOnForNewServer(registrationPortRequest(), true)
 	onlyEnabled(t, got, false, false)
+	if got.NotTurnedOn != registrationPortChosenOffMessage {
+		t.Fatalf("reason: %+v", got)
+	}
+	out := logs.String()
+	if line := lineWith(out, "registration token added the first server and the MySQL port is off and was left off: it was turned off before"); !strings.Contains(line, "Turn it on:  dbtrail port on") || !strings.Contains(line, "level=WARN") {
+		t.Errorf("log: %s", out)
+	}
+	t.Logf("logged: %s", lineWith(out, "was left off"))
 	if after, _ := os.ReadFile(path); string(after) != string(before) || len(ctl.calls) != calls {
 		t.Fatalf("the saved setting changed or the port was asked to open:\n%s\nwas\n%s", after, before)
 	}
+	logs.Reset()
+	if p := s.portOnForNewServer(newServerRequest(), true); p.NotTurnedOn != "" || p.Enabled {
+		t.Fatalf("a person's answer: %+v", p)
+	}
+	if out := logs.String(); strings.Contains(out, "left off") {
+		t.Errorf("a person's add logged: %s", out)
+	}
 }
 
+// Not the first server, nobody chose: the token is told why, as before, and
+// the log says so with the command, once.
 func TestRegistrationPort_notTheFirstServerTurnsNothingOn_3465(t *testing.T) {
 	s, ctl, path := newManagedFlashback(t, Config{})
+	logs := captureSlog(t)
 	got := s.portOnForNewServer(registrationPortRequest(), false)
 	onlyEnabled(t, got, false, false)
 	if !strings.Contains(got.NotTurnedOn, "already had servers") {
 		t.Fatalf("reason: %+v", got)
 	}
+	out := logs.String()
+	line := lineWith(out, "registration token added a server and the MySQL port is off and was left off: DBTrail already had servers")
+	if !strings.Contains(line, "Turn it on:  dbtrail port on") || !strings.Contains(line, "level=WARN") || strings.Count(out, "was left off") != 1 {
+		t.Errorf("log: %s", out)
+	}
+	t.Logf("logged: %s", line)
 	if _, err := os.Stat(path); err == nil || len(ctl.calls) != 0 {
 		t.Fatalf("something was saved or opened: stat err %v, calls %v", err, ctl.calls)
+	}
+	logs.Reset()
+	if p := s.portOnForNewServer(newServerRequest(), false); !strings.Contains(p.NotTurnedOn, "already had servers") {
+		t.Fatalf("a person's answer: %+v", p)
+	}
+	if out := logs.String(); strings.Contains(out, "left off") {
+		t.Errorf("a person's add logged: %s", out)
 	}
 }
 
@@ -136,14 +171,25 @@ func TestRegistrationPort_whereThePortIsNotManagedHere_3465(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	logs := captureSlog(t)
-	got := s.portOnForNewServer(registrationPortRequest(), true)
-	onlyEnabled(t, got, false, false)
-	if got.NotTurnedOn != registrationPortFailedMessage {
-		t.Fatalf("reason: %+v, want the fixed sentence", got)
-	}
-	if out := logs.String(); !strings.Contains(out, "was not turned on as the registration token added the first server") || !strings.Contains(out, "does not run") {
-		t.Errorf("log: %s", out)
+	// The fixed sentence sends the reader to the log, so the log has the
+	// line on every add, the first or not.
+	for _, first := range []bool{true, false} {
+		logs := captureSlog(t)
+		got := s.portOnForNewServer(registrationPortRequest(), first)
+		onlyEnabled(t, got, false, false)
+		if got.NotTurnedOn != registrationPortFailedMessage {
+			t.Fatalf("first %v: reason: %+v, want the fixed sentence", first, got)
+		}
+		added := "a server"
+		if first {
+			added = "the first server"
+		}
+		out := logs.String()
+		line := lineWith(out, "registration token added "+added+" and the MySQL port is off and was left off: this console does not run the MySQL port")
+		if !strings.Contains(line, "When that is resolved, turn it on:  dbtrail port on") {
+			t.Errorf("first %v: log: %s", first, out)
+		}
+		t.Logf("logged: %s", line)
 	}
 	// A person is told the reason itself, as before.
 	if p := s.portOnForNewServer(newServerRequest(), true); !strings.Contains(p.NotTurnedOn, "does not run") {
@@ -172,9 +218,12 @@ func TestRegistrationPort_aSettingThatCannotBeSavedIsAFixedSentence_3465(t *test
 	if got.NotTurnedOn != registrationPortFailedMessage || strings.Contains(got.NotTurnedOn, dir) {
 		t.Fatalf("reason: %+v, want the fixed sentence", got)
 	}
-	if out := logs.String(); !strings.Contains(out, "could not be saved") || !strings.Contains(out, dir) {
-		t.Errorf("log: %s, want the error with its path", out)
+	out := logs.String()
+	line := lineWith(out, "registration token added the first server and the MySQL port is off and was left off: its setting could not be saved")
+	if !strings.Contains(line, dir) || !strings.Contains(line, "Fix the cause, then turn it on:  dbtrail port on. No later server turns it on by itself") {
+		t.Errorf("log: %s, want the error with its path and the next step", out)
 	}
+	t.Logf("logged: %s", line)
 	if len(ctl.calls) != 0 {
 		t.Fatalf("the port was opened with nothing saved: %v", ctl.calls)
 	}
@@ -272,7 +321,9 @@ func TestRegistrationPort_tokenAndPersonAtOnceMakeOnePassword_3465(t *testing.T)
 		if err != nil || !f.Enabled || f.Password == "" {
 			t.Fatalf("file %+v (%v)", f, err)
 		}
-		if tok.Password != "" || !tok.Enabled {
+		// Whoever won, the token's whole answer is the reduced one.
+		onlyEnabled(t, tok, true, tok.TurnedOn)
+		if tok.NotTurnedOn != "" {
 			t.Fatalf("the token's answer: %+v", tok)
 		}
 		if tok.TurnedOn == person.TurnedOn {
@@ -453,6 +504,65 @@ func TestRegistrationPort_aPersonsCreateLeavesThePortAsItWas_3465(t *testing.T) 
 		if _, ok := top[k]; ok {
 			t.Fatalf("a person's create answer has %q: %s", k, rec.Body)
 		}
+	}
+	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
+		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)
+	}
+}
+
+// A server given where DBTrail is started counts as a server: the token's
+// first registry entry beside it is not the first server, so the port is
+// left as it is and the token is told why.
+func TestRegistrationPort_aServerGivenAtStartIsNotTheFirst_3465(t *testing.T) {
+	clearStores(t)
+	db, _, closeFn := newSQLMock(t)
+	defer closeFn()
+	reg, err := LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state", FlashbackFileName)
+	srv, err := New(Config{Listen: regTestHost, Token: monTestAccess, RegistrationToken: regTestToken, Registry: reg,
+		DB: db, DBName: "binlog_index", BootDSN: "cli:pw@tcp(127.0.0.1:3306)/binlog_index",
+		MonitorCtrl: &stubMonitorCtrl{}, FlashbackPath: path, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeFlashbackControl{fail: map[string]error{}}
+	srv.ManageFlashback(fc)
+	if !srv.cm.bootSelectable() || srv.cm.reg.Len() != 0 {
+		t.Fatalf("setup: boot selectable %v, registry %d", srv.cm.bootSelectable(), srv.cm.reg.Len())
+	}
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("code=%d %s", rec.Code, rec.Body)
+	}
+	port := regPortAnswer(t, rec.Body.Bytes())
+	var why string
+	_ = json.Unmarshal(port["not_turned_on"], &why)
+	if string(port["turned_on"]) != "false" || string(port["enabled"]) != "false" || !strings.Contains(why, "already had servers") {
+		t.Fatalf("answer: %s", rec.Body)
+	}
+	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
+		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)
+	}
+}
+
+// An add that is not saved turns nothing on: the port is looked at only
+// after the server is in the registry.
+func TestRegistrationPort_anAddThatIsNotSavedOpensNothing_3465(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only folder")
+	}
+	srv, fc, path := newRegistrationPortServer(t, &stubMonitorCtrl{})
+	dir := filepath.Dir(srv.cm.reg.Path())
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	if rec.Code < 400 || srv.cm.reg.Len() != 0 {
+		t.Fatalf("code=%d %s, %d saved; want a refusal and nothing saved", rec.Code, rec.Body, srv.cm.reg.Len())
 	}
 	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
 		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)

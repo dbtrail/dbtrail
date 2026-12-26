@@ -453,7 +453,10 @@ has, unless someone turned the port on or off before; the password is the
 key `port-password` of DBTrail's Secret, and the plugin never gets it. With
 DBTrail 0.175.0 and earlier the port stays off after **Turn on**, and the
 connection line is refused until someone runs `dbtrail port on` in the
-DBTrail pod.
+DBTrail pod. Upgrading does not change that for a DBTrail that already has
+databases, since only the first one turns the port on: run
+`dbtrail port on` in the DBTrail pod once. DBTrail's log says so each time
+the plugin adds a database while the port is off.
 
 To set it up, use a DBTrail release after 0.173.0 (0.173.0 and earlier have no
 registration token), copy the key `registration-token` of its Secret, and name

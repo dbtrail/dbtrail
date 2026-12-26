@@ -3018,11 +3018,16 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   only the first server, only when nobody turned the port on or off before,
   and a password made ahead is kept ("The first copy and the MySQL port" in
   [From the terminal](#from-the-terminal)). The answer carries
-  `port`: `enabled` (whether the port is on), `turned_on` (whether this
-  request turned it on) and, when a port nobody chose for was left off,
-  `not_turned_on` with why (a fixed sentence when the reason is an error of
-  this machine, such as a settings file that could not be saved; the error
-  itself is in the service's log). Nothing else about the port, and never
+  `port`: `enabled` (the port's setting is saved as on; the router, a
+  separate process, opens the port from that setting, so `enabled` does not
+  say it is already listening), `turned_on` (this request saved it as on)
+  and, when it was left off, `not_turned_on` with why. That reason is a
+  fixed sentence when it is an error of this machine, such as a settings
+  file that could not be saved, or when the port was turned off before.
+  Each time this token adds a server and the port is left off, the
+  service's log has one warning that says why, with the error itself, and
+  the command that turns it on (`dbtrail port on`): the program holding the
+  token may show that answer to nobody. Nothing else about the port, and never
   its password: the password made then is saved and shown to nobody. On the
   Helm charts, clients connect with the Secret's key `port-password`, which
   the port takes too. Elsewhere, `dbtrail port new-password` replaces it

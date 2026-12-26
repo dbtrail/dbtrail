@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/dbtrail/dbtrail/ext"
@@ -447,6 +448,11 @@ func (s *Server) handleFlashbackPut(w http.ResponseWriter, r *http.Request) {
 // (portOnForNewServer); the reason itself is in the log.
 const registrationPortFailedMessage = "DBTrail could not turn it on from here; the reason is in the DBTrail service's log"
 
+// registrationPortChosenOffMessage is why the port was left off, as the
+// registration token is told it, when its settings file says it was turned
+// off (or is from before that choice was written down).
+const registrationPortChosenOffMessage = "it was turned off before, or its settings file is from before DBTrail wrote that choice down, so it is left off; the DBTrail service's log says how to turn it on"
+
 // newServerPortDTO is what adding a server says about the MySQL port
 // (#2686): its state, whether this request turned it on, and, only then,
 // the password that was made for it. NotTurnedOn is why a port with nothing
@@ -514,27 +520,45 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 		}
 		return out
 	}
+	// The program that holds the registration token does not show the port
+	// to anyone, so for it the log is the only place an operator learns the
+	// port was left off: every way it is left off logs one line (leftOff),
+	// and a person's path, who sees the answer, logs as before.
+	leftOff := func(why, next string) {
+		if !registration {
+			return
+		}
+		added := "a server"
+		if first {
+			added = "the first server"
+		}
+		slog.Warn("console: the registration token added "+added+" and "+s.sqlPortName()+" is off and was left off: "+strings.TrimRight(why, ".")+". "+next, "actor", registrationTokenActor)
+	}
 	// failed is answer for a reason that can carry an error's own text, with
 	// a path of this machine in it. The registration token is given a fixed
 	// sentence and the reason goes to the log, as with its other failures
-	// (registrationSaveFailedMessage).
-	failed := func(why string) *newServerPortDTO {
+	// (registrationSaveFailedMessage). next is what an operator does then.
+	failed := func(why, next string) *newServerPortDTO {
 		if !registration {
 			return answer(why)
 		}
-		if first {
-			slog.Warn("console: "+s.sqlPortName()+" was not turned on as the registration token added the first server", "reason", why, "actor", registrationTokenActor)
-		}
+		leftOff(why, next)
 		return answer(registrationPortFailedMessage)
 	}
 	path, control, saved, _, refusal := s.flashbackManageable()
 	if refusal != "" {
-		return failed(refusal)
+		return failed(refusal, "When that is resolved, turn it on:  dbtrail port on")
 	}
 	if saved.portChosen() {
-		return answer("")
+		why := ""
+		if registration && !saved.Enabled {
+			why = registrationPortChosenOffMessage
+			leftOff("it was turned off before, or its settings file is from before DBTrail wrote that choice down, and a choice is left as it is", "Turn it on:  dbtrail port on")
+		}
+		return answer(why)
 	}
 	if !first {
+		leftOff("DBTrail already had servers when this one was added, and the port turns on by itself only with the first", "Turn it on:  dbtrail port on")
 		return answer("DBTrail already had servers when this one was added, and the port turns on by itself only with the first. Turn it on:  dbtrail port on")
 	}
 	// The port's own routes need settings:write and refuse a session with a
@@ -562,13 +586,13 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 	if next.Password == "" {
 		pw, err := newFlashbackPassword()
 		if err != nil {
-			return failed("its password could not be made: " + err.Error())
+			return failed("its password could not be made: "+err.Error(), "Fix the cause, then turn it on:  dbtrail port on. No later server turns it on by itself")
 		}
 		created = pw
 		next.Password, next.PasswordCreatedAt = pw, time.Now().UTC().Format(time.RFC3339)
 	}
 	if err := saveFlashbackFile(path, &next); err != nil {
-		return failed("its setting could not be saved: " + err.Error())
+		return failed("its setting could not be saved: "+err.Error(), "Fix the cause, then turn it on:  dbtrail port on. No later server turns it on by itself")
 	}
 	_ = control.Apply(next.Listen)
 	fb.mu.Lock()
