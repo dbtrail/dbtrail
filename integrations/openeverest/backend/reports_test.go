@@ -325,7 +325,7 @@ func TestOwnLoginForwardingGivenAgain(t *testing.T) {
 	oc.routeStatus, oc.routeError = http.StatusForbidden, "forbidden: the registration token only calls GET /api/servers"
 	_, p, _ = h.ownPlan(t)
 	code, res, body = h.ownApply(t, planBody(p))
-	if code != http.StatusOK || res.Forward != reportsOldDBTrail || !res.ForwardingOff ||
+	if code != http.StatusOK || res.Forward != reportsOldDBTrail || !strings.Contains(body, `"forward":"old_dbtrail"`) || !res.ForwardingOff ||
 		!strings.Contains(res.Message, "allow it again") || !strings.Contains(res.Message, "older than this plugin") {
 		t.Fatalf("refused: %d %s", code, body)
 	}
