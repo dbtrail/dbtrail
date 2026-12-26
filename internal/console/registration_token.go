@@ -166,7 +166,12 @@ const (
 	reasonRegistrationNeedsWatch    = "registration_needs_watch"
 	reasonRegistrationSourceRefused = "registration_source_refused"
 	reasonRegistrationSourceTLS     = "registration_source_tls"
+	reasonRegistrationNotPostgres   = "registration_not_postgres"
 )
+
+// errRegistrationNotPostgres is the registration token's 400 for {"capture_account":
+// true} on a MySQL or MariaDB server (#3832): nothing is saved.
+var errRegistrationNotPostgres = errors.New("the registration token allows forwarding with the account DBTrail captures with on a PostgreSQL server only: the MySQL port does not forward with that account, so nothing was saved for this server")
 
 // registrationRefused answers a refusal of the registration token and logs
 // it with its reason code and the server's name and id when known.

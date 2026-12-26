@@ -2222,8 +2222,10 @@ forward, the next connection is served, without a restart.
 
 When the user DBTrail connects with is a superuser, or can bypass row-level
 security (`BYPASSRLS`), the checks of `server add` and of the web form warn
-(**Power of the user DBTrail connects with**), and so does saving the yes
-(`server forward-user <server> --capture-account`). What the port sends as
+(**Power of the user DBTrail connects with**), and so does saving the yes:
+`server forward-user <server> --capture-account` prints the warning, and
+the Servers page of the web interface shows it in a message that stays
+until it is closed. What the port sends as
 that user is still a read-only `SELECT` whose every table is a plain table of
 the copy, and a table under row-level security is never sent; the warning
 says that less power leaves less behind that check, and gives the statements

@@ -20533,8 +20533,22 @@ async function saveCaptureChoice(on, hadYes, saved, before) {
     return { said: "", failed: true };
   }
   const said = captureSaid(after);
+  // What DBTrail found about the user the port now forwards as (#3839): a
+  // message that stays, under the save's own line, which fades.
+  const warning = captureWarningSaid(after);
+  if (warning) toastError(warning);
   if (said.tone === "err") { toastError(said.text); return { server: after, said: "" }; }
   return { server: after, said: " " + said.text };
+}
+
+// captureWarningSaid is the warning PUT /api/servers/{id}/route answers a
+// yes with, in capture_account_warning, when the user DBTrail connects with
+// can do more than the copy needs (a superuser) or could not be checked:
+// what `server forward-user <server> --capture-account` prints after "Warning:". "" when the
+// answer carries none. Pure, so it is rendered with node.
+function captureWarningSaid(s) {
+  const w = String((s && s.capture_account_warning) || "").trim();
+  return w ? (s.name || "This server") + ": saved, with a warning about the user DBTrail connects with. " + w : "";
 }
 
 // noCaptureReason names why a saved server will not stream, or null when it

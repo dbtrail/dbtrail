@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -49,7 +50,10 @@ const run = async (f, base, route) => {
     ctx.__calls.push({ method, path, body: (opts && opts.body) || {} });
     if (path.endsWith("/route")) {
       if (route === "fail") throw new Error("this session may not change servers");
-      return { ...base, forward_with_capture_account: route === "ignored" ? !opts.body.capture_account : opts.body.capture_account };
+      const answer = { ...base, forward_with_capture_account: route === "ignored" ? !opts.body.capture_account : opts.body.capture_account };
+      // The warning about the capture role (#3839), as the route sends it.
+      if (ctx.__warning !== undefined) answer.capture_account_warning = ctx.__warning;
+      return answer;
     }
     if (ctx.__during) ctx.__during();
     if (ctx.__refuse) throw new Error("a server named shop already exists");
@@ -172,6 +176,32 @@ const look = (f) => ({ box: on(f, "forward_capture"), ticked: !!f.elements.forwa
   f = show({ monitor: true }, { ...mySaved, forward_with_capture_account: true });
   out.myEditYesLook = look(f);
   out.myEditYes = await run(f, { ...mySaved, forward_with_capture_account: true }, "ok");
+  // 5. The route's warning about the capture role (#3839): shown, in a
+  // message that stays, when the answer carries one; nothing extra when it
+  // carries none, an empty one, or the box was unticked.
+  const superuser = 'The role "postgres" is a superuser. Give DBTrail a role that can only replicate:\n\n  CREATE ROLE dbtrail_repl LOGIN REPLICATION PASSWORD \'<password>\';';
+  ctx.__warning = superuser;
+  f = fresh("postgres"); f.elements.forward_capture.checked = true;
+  out.pgNewWarned = await run(f, pgNew, "ok");
+  f = show({ monitor: true }, pgSaved); f.elements.forward_capture.checked = true;
+  out.pgEditWarned = await run(f, pgSaved, "ok");
+  // Saved and not used, with a warning: both stay.
+  f = show({ monitor: true }, pgSaved); f.elements.forward_capture.checked = true;
+  out.pgEditWarnedRefused = await run(f, { ...pgSaved, route_unreadable: true }, "ok");
+  // A save that did not store the answer says that, not the warning.
+  f = fresh("postgres"); f.elements.forward_capture.checked = true;
+  out.pgWarnedIgnored = await run(f, pgNew, "ignored");
+  ctx.__warning = "";
+  f = fresh("postgres"); f.elements.forward_capture.checked = true;
+  out.pgNewEmptyWarning = await run(f, pgNew, "ok");
+  ctx.__warning = undefined;
+  const warned = (s) => { ctx.__s = s; return vm.runInContext("captureWarningSaid(__s)", ctx); };
+  out.warned = {
+    named: warned({ ...pgSaved, capture_account_warning: superuser }),
+    noName: warned({ capture_account_warning: " could not be checked " }),
+    none: warned(pgSaved), empty: warned({ ...pgSaved, capture_account_warning: "" }), blank: warned({ ...pgSaved, capture_account_warning: " \n" }),
+    nothing: warned(null),
+  };
   // The texts, each from the data that brings it.
   ctx.__s = null;
   const said = (s) => { ctx.__s = s; return vm.runInContext("captureSaid(__s)", ctx); };
@@ -221,6 +251,8 @@ const look = (f) => ({ box: on(f, "forward_capture"), ticked: !!f.elements.forwa
 		PgEditOwnTicked, MyNew, MyNewAfterPGTick, MariaNew, MyEdit, MyEditYes                                                    ran
 		PgRemoveYes, PgRemoveNo, PgRemoveFails, PgRemoveKept, PgRemoveAndTick, MyRemove                                          ran
 		PgRemoveSaveRefused, MyNewTypeChangedMeanwhile                                                                           ran
+		PgNewWarned, PgEditWarned, PgEditWarnedRefused, PgWarnedIgnored, PgNewEmptyWarning                                       ran
+		Warned                                                                                                                   map[string]string
 		PgRemoveSaveRefusedBox                                                                                                   struct {
 			Ticked bool
 			Again  ran
@@ -387,6 +419,46 @@ const look = (f) => ({ box: on(f, "forward_capture"), ticked: !!f.elements.forwa
 	}
 	if got.TypedThenPG != (look{Box: true, Ticked: true, User: true, Password: true}) {
 		t.Errorf("a forwarding user typed, then PostgreSQL picked = %+v, want the typed user in sight", got.TypedThenPG)
+	}
+
+	// The warning about the capture role (#3839).
+	const superuser = "The role \"postgres\" is a superuser. Give DBTrail a role that can only replicate:\n\n  CREATE ROLE dbtrail_repl LOGIN REPLICATION PASSWORD '<password>';"
+	const warnedLine = "stays: shop: saved, with a warning about the user DBTrail connects with. " + superuser
+	stays := func(g ran) (n int) {
+		for _, l := range g.Said {
+			if strings.HasPrefix(l, "stays: ") {
+				n++
+			}
+		}
+		return n
+	}
+	for name, g := range map[string]ran{"a new PostgreSQL": got.PgNewWarned, "an edited PostgreSQL": got.PgEditWarned} {
+		if !slices.Contains(g.Said, warnedLine) || stays(g) != 1 {
+			t.Errorf("%s, the route answers with a warning: says\n  %s\nwant one message that stays:\n  %s", name, strings.Join(g.Said, "\n  "), warnedLine)
+		}
+		// The confirmation is still given, in its own line.
+		says(name+", warned", g, "the PostgreSQL port now sends to this PostgreSQL")
+	}
+	if g := got.PgEditWarnedRefused; !slices.Contains(g.Said, warnedLine) || stays(g) != 2 {
+		t.Errorf("saved and not used, with a warning: says\n  %s\nwant the warning and the refusal, both staying", strings.Join(g.Said, "\n  "))
+	}
+	says("saved and not used, with a warning", got.PgEditWarnedRefused, "saved, and not used yet")
+	if g := got.PgWarnedIgnored; stays(g) != 1 || strings.Contains(strings.Join(g.Said, "\n"), "superuser") {
+		t.Errorf("an answer that was not stored, with a warning: says\n  %s\nwant only that the box was not saved", strings.Join(g.Said, "\n  "))
+	}
+	if g := got.PgNewEmptyWarning; stays(g) != 0 || !reflect.DeepEqual(g.Said, got.PgNewTicked.Said) {
+		t.Errorf("an empty warning: says\n  %s\nwant what a save with no warning says:\n  %s", strings.Join(g.Said, "\n  "), strings.Join(got.PgNewTicked.Said, "\n  "))
+	}
+	if stays(got.PgNewTicked) != 0 {
+		t.Errorf("no warning in the answer: says\n  %s\nwant nothing that stays", strings.Join(got.PgNewTicked.Said, "\n  "))
+	}
+	wantWarned := map[string]string{
+		"named":  "shop: saved, with a warning about the user DBTrail connects with. " + superuser,
+		"noName": "This server: saved, with a warning about the user DBTrail connects with. could not be checked",
+		"none":   "", "empty": "", "blank": "", "nothing": "",
+	}
+	if !reflect.DeepEqual(got.Warned, wantWarned) {
+		t.Errorf("captureWarningSaid = %q\nwant %q", got.Warned, wantWarned)
 	}
 
 	// The texts, whole.
