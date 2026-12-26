@@ -395,3 +395,47 @@ func closingParen(s string, i int) int {
 	}
 	return -1
 }
+
+// AddedColumnPlace reads where a definition AddedColumnDefs or
+// ModifiedColumns returned puts its column: first, after the column named,
+// or neither (an added column then goes last, a modified one stays where it
+// is). The definition was checked when it was read: FIRST, or AFTER with its
+// name, is its end, and is looked for outside strings and parentheses.
+func AddedColumnPlace(definition string) (first bool, after string) {
+	s := definition
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == '`' || c == '\'' || c == '"':
+			end := closingQuote(s, i)
+			if end < 0 {
+				return false, ""
+			}
+			i = end + 1
+		case c == '(':
+			end := closingParen(s, i)
+			if end < 0 {
+				return false, ""
+			}
+			i = end + 1
+		case IsNameRune(rune(c)):
+			j := i
+			for j < len(s) && IsNameRune(rune(s[j])) {
+				j++
+			}
+			switch w := strings.ToUpper(s[i:j]); {
+			case w == "FIRST" && strings.TrimSpace(s[j:]) == "":
+				return true, ""
+			case w == "AFTER":
+				sc := Scanner{S: s[j:]}
+				sc.Space()
+				if name, ok := sc.Ident(); ok && strings.TrimSpace(sc.S[sc.I:]) == "" {
+					return false, name
+				}
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	return false, ""
+}

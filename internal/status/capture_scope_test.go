@@ -280,3 +280,30 @@ func TestWriteStatusJSON_legacyLedgerUnderPredicate(t *testing.T) {
 		t.Errorf("the legacy wording must survive a predicate:\n%s", body)
 	}
 }
+
+// The per-table places of the last drop (#3851) are keyed by table name, so
+// they are scoped with the names: a table the reader may not read must not
+// reappear as a key beside a list it was withheld from.
+func TestScopeCaptureSkips_perTablePlacesFollowTheNames_3851(t *testing.T) {
+	at := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	in := map[string]CaptureSkipStat{
+		CaptureSkipReasonColumnCountMismatch: {
+			Count:  3,
+			Tables: []string{"app.users", "hr.payroll"},
+			TableLast: map[string]CaptureSkipWhere{
+				"app.users":  {At: at, File: "binlog.000002", Pos: 400},
+				"hr.payroll": {At: at, File: "binlog.000002", Pos: 900},
+			},
+		},
+	}
+	st := ScopeCaptureSkips(in, onlyApp)[CaptureSkipReasonColumnCountMismatch]
+	if _, leaked := st.TableLast["hr.payroll"]; leaked || len(st.TableLast) != 1 {
+		t.Errorf("per-table places after scoping = %v, want app.users alone", st.TableLast)
+	}
+	if got := st.TableLast["app.users"].Pos; got != 400 {
+		t.Errorf("the visible table's place = %d, want 400 (untouched)", got)
+	}
+	if len(in[CaptureSkipReasonColumnCountMismatch].TableLast) != 2 {
+		t.Errorf("ScopeCaptureSkips mutated its input: %v", in[CaptureSkipReasonColumnCountMismatch].TableLast)
+	}
+}

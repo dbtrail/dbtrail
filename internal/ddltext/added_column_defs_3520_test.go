@@ -70,3 +70,24 @@ func TestAddedColumnDefs_sameStatementsAsAddedColumns(t *testing.T) {
 		}
 	}
 }
+
+func TestAddedColumnPlace_3851(t *testing.T) {
+	for _, c := range []struct {
+		def   string
+		first bool
+		after string
+	}{
+		{"INT NULL", false, ""},
+		{"VARCHAR(40) NOT NULL DEFAULT 'x' FIRST", true, ""},
+		{"INT AFTER id", false, "id"},
+		{"INT AFTER `my col`", false, "my col"},
+		{"VARCHAR(40) DEFAULT 'AFTER id' COMMENT 'FIRST'", false, ""},
+		{"ENUM('FIRST','AFTER') NULL", false, ""},
+		{"INT COMMENT 'x' AFTER `first`", false, "first"},
+	} {
+		first, after := AddedColumnPlace(c.def)
+		if first != c.first || after != c.after {
+			t.Errorf("AddedColumnPlace(%q) = %v, %q; want %v, %q", c.def, first, after, c.first, c.after)
+		}
+	}
+}

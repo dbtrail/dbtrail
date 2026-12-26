@@ -122,6 +122,27 @@ type SkipStat struct {
 	// state (today: the snapshot validator's exclusion reason). Display-only
 	// free text, never parsed.
 	LastDetail string `json:"last_detail,omitempty"`
+	// TableLast is where the newest skip of each table in Tables happened
+	// (#3851). LastFile/LastPos/LastAt are of the reason's newest skip, of
+	// whichever table: a reader that judges ONE table by them takes a table
+	// skipped once, long ago, for skipped again whenever another table is.
+	// Absent for a table whose skips were all recorded before this field
+	// existed until Seed fills it in from the reason's own newest skip, the
+	// latest that table's can be.
+	TableLast map[string]SkipWhere `json:"table_last,omitempty"`
+	// UnnamedLast is where the newest skip that Tables does not name
+	// happened: one recorded with no table, or of a table the capped list
+	// had no room for. nil when every skip is of a table in Tables.
+	UnnamedLast *SkipWhere `json:"unnamed_last,omitempty"`
+}
+
+// SkipWhere is where and when one skip happened: the binlog coordinate of
+// the skipped event's end (empty when the detection site gave none) and the
+// daemon's clock when it read the event.
+type SkipWhere struct {
+	At   time.Time `json:"at"`
+	File string    `json:"file,omitempty"`
+	Pos  uint64    `json:"pos,omitempty"`
 }
 
 // MaxLedgerTables caps SkipStat.Tables — enough names to act on in one sitting
@@ -152,9 +173,12 @@ type SkipAttribution struct {
 // use; every method is nil-receiver-safe so the file-index path (which has its
 // own failure mechanism, the #778 gap tracker) can simply pass nil.
 type SkipCounters struct {
-	mu          sync.Mutex
-	logger      *slog.Logger
-	byReason    map[string]SkipStat
+	mu       sync.Mutex
+	logger   *slog.Logger
+	byReason map[string]SkipStat
+	// recorded counts the skips recorded by this value, so a writer can tell
+	// whether the document changed since it last saved it (Recorded).
+	recorded    uint64
 	consecutive int64
 	escalated   bool
 }
@@ -180,6 +204,26 @@ func (c *SkipCounters) Seed(raw string) error {
 	m := map[string]SkipStat{}
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return err
+	}
+	// A document written before skips were placed per table (#3851): the
+	// reason's newest skip is the latest any of its tables' can be.
+	for reason, st := range m {
+		if st.Count == 0 {
+			continue
+		}
+		last := SkipWhere{At: st.LastAt, File: st.LastFile, Pos: st.LastPos}
+		for _, t := range st.Tables {
+			if _, ok := st.TableLast[t]; !ok {
+				if st.TableLast == nil {
+					st.TableLast = map[string]SkipWhere{}
+				}
+				st.TableLast[t] = last
+			}
+		}
+		if (len(st.Tables) == 0 || st.TablesTruncated) && st.UnnamedLast == nil {
+			st.UnnamedLast = &last
+		}
+		m[reason] = st
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -220,7 +264,24 @@ func (c *SkipCounters) RecordSkipAttributed(reason string, attr SkipAttribution)
 	defer c.mu.Unlock()
 	st := c.byReason[reason]
 	st.Count++
+	c.recorded++
 	st.LastAt = time.Now().UTC()
+	// Placed per table (#3851): under its own name when Tables names it,
+	// else as the newest skip Tables does not name.
+	where := SkipWhere{At: st.LastAt, File: attr.File, Pos: attr.Pos}
+	named := false
+	defer func() {
+		st := c.byReason[reason]
+		if named {
+			if st.TableLast == nil {
+				st.TableLast = map[string]SkipWhere{}
+			}
+			st.TableLast[attr.Schema+"."+attr.Table] = where
+		} else {
+			st.UnnamedLast = &where
+		}
+		c.byReason[reason] = st
+	}()
 	if attr != (SkipAttribution{}) {
 		st.LastFile, st.LastPos = attr.File, attr.Pos
 		st.LastStatementType, st.LastConnectionID = attr.StatementType, attr.ConnectionID
@@ -239,6 +300,7 @@ func (c *SkipCounters) RecordSkipAttributed(reason string, attr SkipAttribution)
 				st.TablesTruncated = true
 			}
 			addLedgerTable(&st, attr.Schema, attr.Table)
+			named = slices.Contains(st.Tables, attr.Schema+"."+attr.Table)
 		}
 	}
 	// The other order (#3621): a count with no table after the list was
@@ -306,6 +368,17 @@ func (c *SkipCounters) RecordCaptured() {
 	defer c.mu.Unlock()
 	c.consecutive = 0
 	c.escalated = false
+}
+
+// Recorded returns how many skips this value has recorded since it was made.
+// It changes exactly when Snapshot's document does, apart from Seed.
+func (c *SkipCounters) Recorded() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.recorded
 }
 
 // Count returns how many events were skipped under reason so far.

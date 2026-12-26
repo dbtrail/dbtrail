@@ -2091,6 +2091,14 @@ func ReconstructTable(
 		return nil, err
 	}
 	afterDestructiveDDLCheck()
+	// A row change capture dropped for its number of columns is in no window
+	// (#3851): the table would be published without it, as up to date. Only
+	// where the result is the next update's base, as for 3a-bis.
+	if cfg.OutputFormat == OutputFormatParquet {
+		if err := checkCaptureDropped(ctx, db, schema, table, ddlWin.Anchor, ddlWin.Since); err != nil {
+			return nil, err
+		}
+	}
 	// ── 3b-bis. A copy an earlier update wrote stored values into (#3836) ──
 	// Said, or refused for a table the operator named. A table found clean
 	// is asked once: a file written after it says so.

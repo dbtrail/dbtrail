@@ -74,6 +74,12 @@ type ColumnMeta struct {
 	// it from a reverse-UPDATE SET (PostgreSQL rejects SET on it). Always false for
 	// MySQL/MariaDB snapshots (AUTO_INCREMENT accepts explicit values freely).
 	IsIdentityAlways bool
+	// NotRecorded marks a column whose place in the row is known and whose
+	// definition is not (#3851): one that existed only between two ALTER
+	// TABLE a capture read late, so that no schema snapshot ever showed it.
+	// MapRow leaves its value out of the row. Only a capture's own resolver
+	// holds such a column, in memory; no snapshot stores one.
+	NotRecorded bool
 }
 
 // TableMeta holds the column mapping for a table, derived from a schema snapshot.
@@ -539,6 +545,81 @@ func NewResolverFromTablesAtExcluding(snapshotID int, snapshotTime time.Time, ta
 	return &Resolver{snapshotID: snapshotID, snapshotTime: snapshotTime, tables: tables, excluded: excluded}
 }
 
+// WithTables returns a resolver equal to r except for the tables given
+// ("schema.table" → its columns), which replace r's. r is not changed.
+func (r *Resolver) WithTables(tables map[string]*TableMeta) *Resolver {
+	out := &Resolver{snapshotID: r.snapshotID, snapshotTime: r.snapshotTime, tableTimes: r.tableTimes, excluded: r.excluded,
+		tables: make(map[string]*TableMeta, len(r.tables)+len(tables))}
+	for k, tm := range r.tables {
+		out.tables[k] = tm
+	}
+	for k, tm := range tables {
+		out.tables[k] = tm
+	}
+	return out
+}
+
+// SnapshotColumnFrom names one column as a snapshot stores it.
+type SnapshotColumnFrom struct {
+	SnapshotID int
+	Column     string
+}
+
+// RewriteSnapshotTable replaces what snapshot snapshotID holds of
+// schema.table with the columns cols name, in that order, each copied as
+// its own snapshot stores it and renumbered (#3851). All in one transaction:
+// on any error the snapshot is as it was. A column that is not stored exactly
+// once under its name is an error.
+//
+// For a capture that reads a statement late: the snapshot it just took shows
+// every table as the source has it now, and a table whose columns a later
+// statement changed must be stored as it was at the statement being read.
+func RewriteSnapshotTable(db *sql.DB, snapshotID int, schema, table string, cols []SnapshotColumnFrom) (err error) {
+	if len(cols) == 0 {
+		return fmt.Errorf("rewrite %s.%s in snapshot %d: no columns", schema, table, snapshotID)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	var maxID sql.NullInt64
+	var at sql.NullTime
+	if err = tx.QueryRow(`SELECT MAX(id), MIN(snapshot_time) FROM schema_snapshots WHERE snapshot_id = ? AND schema_name = ? AND table_name = ?`,
+		snapshotID, schema, table).Scan(&maxID, &at); err != nil {
+		return err
+	}
+	if !maxID.Valid || !at.Valid {
+		return fmt.Errorf("rewrite %s.%s in snapshot %d: the snapshot does not hold the table", schema, table, snapshotID)
+	}
+	for i, c := range cols {
+		// id <= maxID: never a row this loop wrote.
+		res, ierr := tx.Exec(`INSERT INTO schema_snapshots
+			    (snapshot_id, snapshot_time, schema_name, table_name, column_name,
+			     ordinal_position, column_key, data_type, column_type, character_set_name, is_nullable, column_default, is_generated)
+			SELECT ?, ?, schema_name, table_name, column_name,
+			       ?, column_key, data_type, column_type, character_set_name, is_nullable, column_default, is_generated
+			FROM schema_snapshots
+			WHERE snapshot_id = ? AND schema_name = ? AND table_name = ? AND BINARY column_name = ? AND id <= ?`,
+			snapshotID, at.Time, i+1, c.SnapshotID, schema, table, c.Column, maxID.Int64)
+		if ierr != nil {
+			return ierr
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return fmt.Errorf("rewrite %s.%s in snapshot %d: snapshot %d stores column %q %d times, not once", schema, table, snapshotID, c.SnapshotID, c.Column, n)
+		}
+	}
+	if _, err = tx.Exec(`DELETE FROM schema_snapshots WHERE snapshot_id = ? AND schema_name = ? AND table_name = ? AND id <= ?`,
+		snapshotID, schema, table, maxID.Int64); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // SnapshotID returns the snapshot ID this resolver was loaded from.
 func (r *Resolver) SnapshotID() int { return r.snapshotID }
 
@@ -656,6 +737,9 @@ func (r *Resolver) MapRow(schema, table string, row []any) (map[string]any, erro
 	}
 	named := make(map[string]any, len(row))
 	for i, col := range tm.Columns {
+		if col.NotRecorded {
+			continue
+		}
 		v, err := coerceTextEncoding(coerceUnsigned(row[i], col), col)
 		if err != nil {
 			return nil, fmt.Errorf("%s.%s.%s: %w", schema, table, col.Name, err)
