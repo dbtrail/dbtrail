@@ -1,5 +1,5 @@
 {
-  "_comment": "Forwarding with DBTrail's own login. answers: what DBTrail answers to PUT /api/servers/{id}/route (status 0 is 200; hang: no answer in time; cut: the connection is cut before the answer) and what the plugin's POST /api/forward then answers, state, message and warning (TestForwardAnswers, backend/forward_test.go). shown is what the tab then shows under the button ({time} stands for the press time, At HH:MM; empty: nothing, since the line says what the port does) and login what it shows inside an own-login result (forward.test.tsx). status: a PostgreSQL server as DBTrail lists it to the monitoring token, the capture_forwarding and capture_forwarding_reason the plugin's status answer carries for it (TestForwardStatus), and the line the tab writes for it (forward.test.tsx). <dbtrail.url> stands for the plugin's dbtrail.url. Both tests read this file, so the backend and the tab cannot drift apart.",
+  "_comment": "Forwarding with DBTrail's own login. answers: what DBTrail answers to PUT /api/servers/{id}/route (status 0 is 200; hang: no answer in time; cut: the connection is cut before the answer) and what the plugin's POST /api/forward then answers, state, message and warning (TestForwardAnswers, backend/forward_test.go). shown is what the tab then shows under the button ({time} stands for the press time, At HH:MM) and login what it shows inside an own-login result (forward.test.tsx). status: a PostgreSQL server as DBTrail lists it to the monitoring token, the capture_forwarding and capture_forwarding_reason the plugin's status answer carries for it (TestForwardStatus), and the line the tab writes for it (forward.test.tsx). <dbtrail.url> stands for the plugin's dbtrail.url. Both tests read this file, so the backend and the tab cannot drift apart.",
   "account": "dbtrail_db",
   "answers": {
     "capture account": {
@@ -7,8 +7,8 @@
       "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"flavor\":\"postgres\",\"has_source\":true,\"source_host\":\"db-primary.ns.svc\",\"source_port\":\"5432\",\"source_database\":\"shop\",\"monitor_state\":\"running\",\"forwarding\":\"capture_account\"}",
       "state": "capture_account",
       "message": "",
-      "shown": "",
-      "login": "DBTrail was asked to let its port forward with dbtrail_db. The line for DBTrail's port in this section says what it does."
+      "shown": "{time} DBTrail answered. The line for DBTrail's port says what it does once the tab has read DBTrail again.",
+      "login": "DBTrail was asked to let its port forward with dbtrail_db, and answered. The line for DBTrail's port says what it does once the tab has read DBTrail again."
     },
     "capture account with a warning": {
       "status": 0,
@@ -16,24 +16,24 @@
       "state": "capture_account",
       "message": "",
       "warning": "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers",
-      "shown": "{time} DBTrail warned: DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers.",
-      "login": "DBTrail warned: DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers."
+      "shown": "{time} DBTrail answered with a warning: DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers. The line for DBTrail's port says what it does once the tab has read DBTrail again.",
+      "login": "DBTrail was asked to let its port forward with dbtrail_db, and answered with a warning: DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers. The line for DBTrail's port says what it does once the tab has read DBTrail again."
     },
     "forwarding user": {
       "status": 0,
       "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"forwarding_user\",\"forwarding_note\":\"the port forwards with this server's own forwarding user, not the capture account\"}",
       "state": "forwarding_user",
       "message": "",
-      "shown": "",
-      "login": "DBTrail was asked to let its port forward with dbtrail_db. The line for DBTrail's port in this section says what it does."
+      "shown": "{time} DBTrail answered. The line for DBTrail's port says what it does once the tab has read DBTrail again.",
+      "login": "DBTrail was asked to let its port forward with dbtrail_db, and answered. The line for DBTrail's port says what it does once the tab has read DBTrail again."
     },
     "off, the source address": {
       "status": 0,
       "body": "{\"id\":\"srv1\",\"name\":\"db.ns\",\"forwarding\":\"off\",\"forwarding_note\":\"the source address is not one the port can forward with as the capture account\"}",
       "state": "off",
       "message": "",
-      "shown": "",
-      "login": "DBTrail was asked to let its port forward with dbtrail_db. The line for DBTrail's port in this section says what it does."
+      "shown": "{time} DBTrail answered. The line for DBTrail's port says what it does once the tab has read DBTrail again.",
+      "login": "DBTrail was asked to let its port forward with dbtrail_db, and answered. The line for DBTrail's port says what it does once the tab has read DBTrail again."
     },
     "a forwarding word of a newer DBTrail": {
       "status": 0,
@@ -271,8 +271,8 @@
       "state": "capture_account",
       "message": "",
       "warning": "check postgres://u@host/db",
-      "shown": "{time} DBTrail warned: check postgres://u@host/db.",
-      "login": "DBTrail warned: check postgres://u@host/db."
+      "shown": "{time} DBTrail answered with a warning: check postgres://u@host/db. The line for DBTrail's port says what it does once the tab has read DBTrail again.",
+      "login": "DBTrail was asked to let its port forward with dbtrail_db, and answered with a warning: check postgres://u@host/db. The line for DBTrail's port says what it does once the tab has read DBTrail again."
     },
     "500 with an unknown code": {
       "status": 500,

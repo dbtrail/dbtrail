@@ -641,22 +641,24 @@ is reading the tables of the publication.
   database, shared with the button above and Turn on DBTrail.
 - **What a press shows** never says what the port does: the section's line
   says that, read from DBTrail's list, and the press makes the tab read the
-  list again. When DBTrail answers, the press shows nothing, or, when DBTrail
-  has a warning about the account, "At HH:MM DBTrail warned:" and its one
-  fixed sentence. Any other end shows "At HH:MM:" and what happened, chosen
-  from DBTrail's `code` and status, never from its sentence: what DBTrail
-  refused, that a DBTrail without this route cannot do this, or, for an
-  answer that did not arrive or that the plugin does not know, that how it
-  ended is not known and that the line above says what the port does once
-  the tab has read DBTrail again. A code this plugin does not know is shown in
+  list again. When DBTrail answers, the press shows "At HH:MM DBTrail
+  answered." (or "answered with a warning:" and DBTrail's one fixed sentence
+  about the account), then that the line for DBTrail's port says what it
+  does once the tab has read DBTrail again, so a press is never silent, also
+  when that read fails. Any other end shows "At HH:MM:" and what happened,
+  chosen from DBTrail's `code` and status, never from its sentence: what
+  DBTrail refused, that a DBTrail without this route cannot do this, or, for
+  an answer that did not arrive or that the plugin does not know, that how it
+  ended is not known and that the line above says what the port does once the
+  tab has read DBTrail again. A code this plugin does not know is shown in
   parentheses after DBTrail's sentence; a refusal in DBTrail's own format
   changed nothing, since DBTrail checks before it saves. The text goes at the
   next press, and when the tab reads a state of the port other than the one
   the press left (DBTrail's answer, else the state before the press). An
   empty state counts as another one, except when the tab could not read
   DBTrail's list. Under "DBTrail's port, after this login", the own-login
-  result says that DBTrail was asked and that the line says what the port
-  does, or gives the warning, or what happened.
+  result says that DBTrail was asked and answered (with the warning, when it
+  has one), or what happened.
 - Before DBTrail's sentences reach the tab or the plugin's log, and before
   they are cut to length, the plugin takes out the passwords it holds, then
   the password of every URL (`scheme://user:password@host` keeps

@@ -1233,10 +1233,12 @@ export interface ForwardResult {
   warning?: string;
 }
 
-// forwardResultOf keeps a forwarding result only when it is one.
+// forwardResultOf keeps a forwarding result only when it is one: a state,
+// and a sentence for every state but the ones DBTrail answered.
 export const forwardResultOf = (v: unknown): ForwardResult | undefined => {
   const r = v as Partial<ForwardResult> | null | undefined;
   if (!r || typeof r.state !== 'string' || typeof r.message !== 'string') return undefined;
+  if (!r.message && !answeredStates.includes(r.state)) return undefined;
   return { state: r.state, message: r.message, warning: typeof r.warning === 'string' && r.warning ? r.warning : undefined };
 };
 
@@ -1276,22 +1278,22 @@ export const forwardSeverity = (r: ForwardResult): Severity => {
   return 'warning';
 };
 
-// forwardWarningText is DBTrail's warning about the capture account.
-export const forwardWarningText = (warning: string): string => `DBTrail warned: ${warning}${/[.!?]$/.test(warning) ? '' : '.'}`;
-
 // The states in which DBTrail answered the press: the line says the rest.
 export const answeredStates = ['capture_account', 'forwarding_user', 'off'];
 
-// forwardResultText is what the tab says of a press, never what the port
-// does: the section's line, read from DBTrail's list, says that. at is the
-// press time, for the button; an own-login result has its own.
+// forwardAnsweredText ends the text of a press DBTrail answered.
+export const forwardAnsweredText = "The line for DBTrail's port says what it does once the tab has read DBTrail again.";
+
+// forwardResultText is what the tab says of a press, in the past and never
+// what the port does: the section's line, read from DBTrail's list, says that.
+// at is the press time, for the button; an own-login result has its own.
 export const forwardResultText = (r: ForwardResult, account: string, at?: number): string => {
   const when = at === undefined ? '' : `At ${clockText(at)}`;
   if (answeredStates.includes(r.state)) {
-    if (r.warning) return `${when ? `${when} ` : ''}${forwardWarningText(r.warning)}`;
+    const said = r.warning ? `answered with a warning: ${r.warning}${/[.!?]$/.test(r.warning) ? '' : '.'}` : 'answered.';
     return when
-      ? ''
-      : `DBTrail was asked to let its port forward with ${account}. The line for DBTrail's port in this section says what it does.`;
+      ? `${when} DBTrail ${said} ${forwardAnsweredText}`
+      : `DBTrail was asked to let its port forward with ${account}, and ${said} ${forwardAnsweredText}`;
   }
   return when ? `${when}: ${r.message}` : r.message;
 };

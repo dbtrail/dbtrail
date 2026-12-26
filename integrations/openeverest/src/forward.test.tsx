@@ -18,6 +18,8 @@ import {
   forwardRunningText,
   forwardResultText,
   forwardSeeLineText,
+  forwardAnsweredText,
+  forwardResultOf,
 } from './api';
 import { DBTrailTab } from './dbtrail-tab';
 import { OwnLoginResultView } from './own-login';
@@ -227,8 +229,9 @@ describe('a press', () => {
   // What the port does is the line's to say, never a result's.
   it('has no result text that says what the port does', () => {
     const texts = Object.values(fixtures.answers).flatMap((c) => [c.message, c.shown, c.login]);
-    texts.push(forwardLostText, forwardUnreadableText, forwardSeeLineText, forwardResultText({ state: 'capture_account', message: '' }, ACCOUNT));
-    for (const s of texts) expect(s).not.toMatch(/may now forward|may forward|forwards/);
+    texts.push(forwardLostText, forwardUnreadableText, forwardSeeLineText, forwardAnsweredText);
+    for (const state of ["capture_account", "forwarding_user", "off"]) texts.push(forwardResultText({ state, message: "" }, ACCOUNT), forwardResultText({ state, message: "" }, ACCOUNT, PRESSED));
+    for (const s of texts) expect(s).not.toMatch(/may now forward|may forward|forwards|does not forward|\bnow\b/);
   });
 
   it('is sent once for two clicks, and says it is running', async () => {
@@ -254,7 +257,7 @@ describe('a press', () => {
     // The status read after the press says what is now, and the button goes.
     expect(t.line()).toBe(forwardingLineText('capture_account', ACCOUNT));
     expect(t.button(forwardButtonLabel(ACCOUNT))).toBeUndefined();
-    expect(banner(t)).toBeNull();
+    expect(banner(t)).toMatch(/^At .+ DBTrail answered. /);
   });
 
   it("shows the plugin's refusal with its reason and the time", async () => {
@@ -351,6 +354,32 @@ describe('a press', () => {
     await t.refetch();
     expect(banner(t)).toBeNull();
   });
+
+  // A press DBTrail answered says so in the past, also when nothing else is
+  // on screen: the status read after it failed, or could not read the list.
+  const answered = async (name: keyof typeof fixtures.answers, later: StatusResponse | 'fail') => {
+    const c = fixtures.answers[name];
+    const t = await open([pg('not_asked'), later], [{ status: 200, body: resultOf(c) }]);
+    await press(t);
+    return { t, want: c.shown.replace('{time}', when) };
+  };
+  it('says DBTrail answered off when the status read after it fails', async () => {
+    const { t, want } = await answered('off, the source address', 'fail');
+    expect(t.line()).toBeNull();
+    expect(banner(t)).toBe(want);
+  });
+  it("says DBTrail answered forwarding_user when the status read after it cannot read DBTrail's list", async () => {
+    const { t, want } = await answered('forwarding user', unread);
+    expect(t.line()).toBeNull();
+    expect(banner(t)).toBe(want);
+  });
+  it('keeps the answer beside the line once the status says what the port does', async () => {
+    const { t, want } = await answered('capture account', pg('capture_account'));
+    expect(t.line()).toBe(forwardingLineText('capture_account', ACCOUNT));
+    expect(banner(t)).toBe(want);
+    await t.refetch();
+    expect(banner(t)).toBe(want);
+  });
 });
 
 describe('an own-login answer with forwarding', () => {
@@ -375,6 +404,18 @@ describe('an own-login answer with forwarding', () => {
     const pluginFetch = async () => json(200, { ...fx.pgApplied, forwarding: { state: 'capture_account', message: '' } });
     const got = await applyOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, 'h');
     expect(got.forwarding).toEqual({ state: 'capture_account', message: '', warning: undefined });
+  });
+
+  // Only an answer of DBTrail's may come without a sentence: any other state
+  // without one is not a result, and reads as one that cannot be read.
+  it('without a sentence is a result only when DBTrail answered', async () => {
+    for (const state of ['capture_account', 'forwarding_user', 'off']) expect(forwardResultOf({ state, message: '' })).toEqual({ state, message: '', warning: undefined });
+    for (const state of ['refused', 'unknown', 'not_asked', 'old_dbtrail', 'new']) expect(forwardResultOf({ state, message: '' })).toBeUndefined();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const pluginFetch = async () => json(200, { ...fx.pgApplied, forwarding: { state: 'refused', message: '' } });
+    const got = await applyOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, 'h');
+    expect(got.forwarding).toEqual({ state: 'unknown', message: forwardUnreadableText });
+    expect(logged).toHaveBeenCalledWith("DBTrail's own login: the answer about DBTrail's port is not one.", { state: 'refused', message: '' });
   });
 });
 
