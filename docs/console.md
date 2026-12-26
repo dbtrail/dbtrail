@@ -2978,12 +2978,18 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   answer: `capture_account`, `forwarding_user` (an account of the
   server's own, used instead) or `off`, with `forwarding_note` saying why.
   It does not say that a port is listening. A MySQL or MariaDB server is
-  `off`: the answer is saved, as it is for a person, and the MySQL port
-  forwards only with a forwarding user of its own. When DBTrail has a
-  warning about the capture account, the answer carries one fixed sentence
-  in `capture_account_warning`; the warning itself, which names the
-  account, is shown to a person who saves the setting. The access token
-  and a session keep every body this route takes.
+  refused with `400` and the code `registration_not_postgres`, and nothing
+  is saved: the MySQL port forwards only with a forwarding user of its
+  own, so the answer would change nothing there. It is checked after the
+  source's address, and again when the answer is saved. On the request
+  that turns the setting on, DBTrail checks the capture account, and when
+  it has a warning about it the answer carries one fixed sentence in
+  `capture_account_warning`; the warning itself, which names the account,
+  is shown to a person who saves the setting. A repeat of the request, on
+  a server where the setting is already on, is answered without that
+  check, which connects to the source, and without the sentence. The
+  access token and a session keep every body this route takes, on every
+  kind of server, and the check on every save.
 - Codes. Every refusal of `PUT` and `DELETE /api/servers/{id}/route` carries a `code`
   beside the sentence, for any caller: `boot_server` (`409`),
   `unknown_server` (`404`), `no_source` and `source_unreadable` (`400`),
@@ -3030,7 +3036,8 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   or of a change of forwarding is also a warning in the log with a fixed
   reason (`registration_fields`, `registration_no_source`,
   `registration_needs_watch`, `registration_source_refused`,
-  `registration_source_tls`), the server's name or id and the caller's
+  `registration_source_tls`, `registration_not_postgres`), the server's
+  name or id and the caller's
   address, never the host or a password. On `PUT /api/servers/{id}/route`
   every refusal of a request with this token is such a warning, with the
   code above as its reason. A server added, a capture started, a login

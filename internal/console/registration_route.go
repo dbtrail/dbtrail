@@ -39,17 +39,12 @@ const registrationSaveFailedMessage = "the answer could not be saved; the reason
 // short view of a server keeps from this token.
 const registrationCaptureWarning = "DBTrail could not confirm that the account it captures with is limited to what the copy needs; a person with full access sees why when saving this setting in the web interface"
 
-// registrationForwarding says, from the saved entry, what the ports do with
+// registrationForwarding says, from the saved entry of a PostgreSQL server
+// (the token's yes is refused on any other, #3832), what the port does with
 // it after the answer yes, in words that name no account and no address:
 // "capture_account", "forwarding_user" (an account of its own is used
 // instead) or "off", with why when off.
 func registrationForwarding(e ServerEntry) (state, note string) {
-	if !e.IsPostgres() {
-		if e.RouteDSN != "" {
-			return "forwarding_user", "the port forwards with this server's own forwarding user"
-		}
-		return "off", "the MySQL port does not forward with the capture account; it forwards only with a forwarding user of the server's own"
-	}
 	t := pgForwardTargetOf(e)
 	switch {
 	case t.CaptureAccount:
