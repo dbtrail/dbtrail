@@ -205,14 +205,9 @@ func TestStatusPGDBTrailDown(t *testing.T) {
 			if strings.Contains(body, "CREATE PUBLICATION") || strings.Contains(body, `"missing"`) {
 				t.Errorf("%q %s: advice judged in another database: %s", published, name, body)
 			}
-			t.Logf("%q %s: %s", published, name, mustJSON(got))
+			t.Logf("%q %s: %s", published, name, mustJSON(t, got))
 		}
 	}
-}
-
-func mustJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }
 
 // What does not change: a published name is checked as before with DBTrail
