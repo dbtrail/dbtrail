@@ -103,9 +103,17 @@ type captureView struct {
 	Database   string `json:"database,omitempty"`
 	// DatabaseAssumed: OpenEverest publishes no database name, so the
 	// PostgreSQL checks used postgres.
-	DatabaseAssumed bool    `json:"database_assumed,omitempty"`
-	Ready           bool    `json:"ready"`
-	Checks          []check `json:"checks"`
+	DatabaseAssumed bool `json:"database_assumed,omitempty"`
+	// DatabaseUnknown: OpenEverest publishes no database name and DBTrail's
+	// list of servers could not be read, so the database DBTrail records is
+	// not known. The settings of the whole server were checked; the checks
+	// that live in one database say they were not (pgDatabaseUnknown).
+	DatabaseUnknown bool `json:"database_unknown,omitempty"`
+	Ready           bool `json:"ready"`
+	// Incomplete: not Ready only because of checks that were not judged
+	// (onlyUnchecked), with no judged one failing.
+	Incomplete bool    `json:"incomplete,omitempty"`
+	Checks     []check `json:"checks"`
 }
 
 type serverView struct {
@@ -179,6 +187,9 @@ type dbtrailView struct {
 	// shown only beside the states showPortLine allows.
 	Copy     *copyView `json:"copy,omitempty"`
 	PortLine string    `json:"port_line,omitempty"`
+	// PortPasswordCommand, beside PortLine, prints the port's password from
+	// DBTrail's Secret (portPasswordCommand). The plugin never reads it.
+	PortPasswordCommand string `json:"port_password_command,omitempty"`
 	// Reports is what is left before DBTrail's PostgreSQL port serves that
 	// server, and whether the tab offers the Allow forwarding button for it
 	// (reports.go); left out when there is nothing to do or to say.
@@ -189,6 +200,10 @@ type dbtrailView struct {
 
 	// sourceDatabase is Server's PostgreSQL database (checksConn).
 	sourceDatabase string
+	// serversUnread: DBTrail's list of servers could not be read (no answer,
+	// or an error), as opposed to a list in which no server records the
+	// instance (checksConn).
+	serversUnread bool
 }
 
 type statusResponse struct {
@@ -299,7 +314,8 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	resp.DBTrail = s.dbtrailState(ctx, ref, resp.Family, conn, primary, poolerUnknown)
 	switch {
 	case err == nil:
-		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, checksConn(resp.Family, conn, resp.DBTrail))
+		c, unknown := checksConn(resp.Family, conn, resp.DBTrail)
+		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, c, unknown)
 	case isStatus(err, http.StatusForbidden):
 		// The one reason that is not a problem: the user's own permissions.
 		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
@@ -477,18 +493,29 @@ func isStatus(err error, status int) bool {
 // checksConn is the connection the settings checks use: conn, but on
 // PostgreSQL with no published database name and one server that records
 // the instance, that server's database (the one Turn on DBTrail added), as
-// the own-login button does. postgres is assumed only when none is known.
-func checksConn(family string, conn *connection, d dbtrailView) *connection {
-	if conn == nil || family != familyPostgres || publishedDatabase(conn) != "" || d.Server == nil || d.sourceDatabase == "" {
-		return conn
+// the own-login button does. postgres is assumed when DBTrail's list says no
+// one server records the instance. When the list could not be read, which
+// database DBTrail records is not known: unknown is true, and the checks
+// that live in one database are not judged (pgDatabaseUnknown).
+func checksConn(family string, conn *connection, d dbtrailView) (c *connection, unknown bool) {
+	if conn == nil || family != familyPostgres || publishedDatabase(conn) != "" {
+		return conn, false
 	}
-	c := *conn
-	c.Database = d.sourceDatabase
-	return &c
+	if d.serversUnread {
+		return conn, true
+	}
+	if d.Server == nil || d.sourceDatabase == "" {
+		return conn, false
+	}
+	cc := *conn
+	cc.Database = d.sourceDatabase
+	return &cc, false
 }
 
-// capture runs the read-only checks of the instance's settings.
-func (s *server) capture(ctx context.Context, ref instanceRef, family, provider string, conn *connection) captureView {
+// capture runs the read-only checks of the instance's settings. With
+// databaseUnknown (checksConn), on PostgreSQL only the settings of the whole
+// server are judged.
+func (s *server) capture(ctx context.Context, ref instanceRef, family, provider string, conn *connection, databaseUnknown bool) captureView {
 	v := captureView{Checks: []check{}}
 	if conn.Host == "" {
 		v.Reason = "the database publishes no host to connect to"
@@ -508,10 +535,20 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 			v.Checks = evalMySQL(vars, provider)
 		}
 	case familyPostgres:
-		v.Database, v.DatabaseAssumed = pgDatabase(conn), publishedDatabase(conn) == ""
+		if databaseUnknown {
+			// The server's settings are read in postgres, the same in every
+			// database; no database is named as the one checked.
+			v.DatabaseUnknown = true
+		} else {
+			v.Database, v.DatabaseAssumed = pgDatabase(conn), publishedDatabase(conn) == ""
+		}
 		var p pgProbe
 		if p, err = s.probePostgres(ctx, conn, s.publication, encrypt); err == nil {
-			v.Checks = evalPostgres(p, s.publication)
+			if databaseUnknown {
+				v.Checks = pgDatabaseUnknown(p, s.publication)
+			} else {
+				v.Checks = evalPostgres(p, s.publication)
+			}
 		}
 	}
 	if err != nil {
@@ -524,6 +561,7 @@ func (s *server) capture(ctx context.Context, ref instanceRef, family, provider 
 	}
 	v.Checked = true
 	v.Ready = ready(v.Checks)
+	v.Incomplete = !v.Ready && onlyUnchecked(v.Checks)
 	return v
 }
 
@@ -561,6 +599,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	if err != nil {
 		log.Printf("dbtrail servers: %v", err)
 		v.Error = err.Error()
+		v.serversUnread = true
 		return v
 	}
 	m := s.matchInstance(servers, ref, family, conn, primaryHost)
@@ -652,6 +691,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	if showPortLine(cp) {
 		v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
+		v.PortPasswordCommand = portPasswordCommand(s.namespace, s.release)
 	}
 	return v
 }

@@ -1,0 +1,62 @@
+{
+  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). port: the connection line and the command that prints its password, per family. capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail's list of servers could not be read, with the server's settings good (database_unknown) and with wal_level wrong (database_unknown_failing). Both tests read this file, so the backend and the tab cannot drift apart.",
+  "port": {
+    "postgres": {
+      "dbtrail": {
+        "port_line": "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
+        "port_password_command": "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"
+      },
+      "text": [
+        "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
+        "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter."
+      ]
+    },
+    "mysql": {
+      "dbtrail": {
+        "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
+        "port_password_command": "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"
+      },
+      "text": [
+        "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
+        "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter."
+      ]
+    }
+  },
+  "capture": {
+    "database_unknown": {
+      "capture": {
+        "checked": true,
+        "database_unknown": true,
+        "ready": false,
+        "incomplete": true,
+        "checks": [
+          {"name": "wal_level", "have": "logical", "want": "logical", "level": "required", "ok": true, "fix": "wal_level = logical"},
+          {"name": "max_replication_slots", "have": "10", "want": "1 or more", "level": "required", "ok": true, "fix": "max_replication_slots = 10"},
+          {"name": "max_wal_senders", "have": "10", "want": "1 or more", "level": "required", "ok": true, "fix": "max_wal_senders = 10"},
+          {"name": "max_slot_wal_keep_size", "have": "10240", "want": "a limit, not -1", "level": "recommended", "ok": true, "fix": "max_slot_wal_keep_size = 10GB"},
+          {"name": "publication bintrail_pub", "have": "not checked", "want": "exists, with the tables to record", "level": "required", "ok": false, "unchecked": true},
+          {"name": "REPLICA IDENTITY FULL", "have": "not checked", "want": "every table in bintrail_pub", "level": "required", "ok": false, "unchecked": true}
+        ]
+      },
+      "chips": ["Not fully checked", "OK", "OK", "OK", "OK", "Not checked", "Not checked"],
+      "text": "OpenEverest publishes no database name for this instance, and DBTrail's list of servers could not be read (the DBTrail card says why), so the plugin does not know which database DBTrail records. The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. The settings of the whole server were."
+    },
+    "database_unknown_failing": {
+      "capture": {
+        "checked": true,
+        "database_unknown": true,
+        "ready": false,
+        "checks": [
+          {"name": "wal_level", "have": "replica", "want": "logical", "level": "required", "ok": false, "fix": "wal_level = logical"},
+          {"name": "max_replication_slots", "have": "10", "want": "1 or more", "level": "required", "ok": true, "fix": "max_replication_slots = 10"},
+          {"name": "max_wal_senders", "have": "10", "want": "1 or more", "level": "required", "ok": true, "fix": "max_wal_senders = 10"},
+          {"name": "max_slot_wal_keep_size", "have": "10240", "want": "a limit, not -1", "level": "recommended", "ok": true, "fix": "max_slot_wal_keep_size = 10GB"},
+          {"name": "publication bintrail_pub", "have": "not checked", "want": "exists, with the tables to record", "level": "required", "ok": false, "unchecked": true},
+          {"name": "REPLICA IDENTITY FULL", "have": "not checked", "want": "every table in bintrail_pub", "level": "required", "ok": false, "unchecked": true}
+        ]
+      },
+      "chips": ["Not yet", "Needed", "OK", "OK", "OK", "Not checked", "Not checked"],
+      "text": "OpenEverest publishes no database name for this instance, and DBTrail's list of servers could not be read (the DBTrail card says why), so the plugin does not know which database DBTrail records. The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. The settings of the whole server were."
+    }
+  }
+}

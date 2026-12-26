@@ -9,6 +9,8 @@ export interface Check {
   fix?: string;
   // The setting does not exist on this server's version.
   na?: boolean;
+  // Not judged: the database it lives in is not known.
+  unchecked?: boolean;
 }
 
 export interface ServerState {
@@ -46,7 +48,12 @@ export interface StatusResponse {
     database?: string;
     // OpenEverest publishes no database name: the checks used postgres.
     database_assumed?: boolean;
+    // OpenEverest publishes no database name and DBTrail's list of servers
+    // could not be read: the checks that live in one database were not judged.
+    database_unknown?: boolean;
     ready: boolean;
+    // Not ready only because of checks that were not judged.
+    incomplete?: boolean;
     checks: Check[];
   };
   // The History view's setting: the plugin has a history token, or why the
@@ -80,6 +87,9 @@ export interface StatusResponse {
     // its state is not known, as before the plugin read it).
     copy?: CopyState;
     port_line?: string;
+    // Beside port_line: the command that prints the port's password from
+    // DBTrail's Secret.
+    port_password_command?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
     // What is left before DBTrail's PostgreSQL port serves that server, and

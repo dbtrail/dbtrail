@@ -45,6 +45,10 @@ type check struct {
 	// NA: the setting does not exist on this server's version, so there is
 	// nothing to change (OK, so ready() is not held back by it).
 	NA bool `json:"na,omitempty"`
+	// Unchecked: the check was not judged, because the database it lives in
+	// is not known (pgDatabaseUnknown). Not OK, so ready() is held back, and
+	// with no Fix.
+	Unchecked bool `json:"unchecked,omitempty"`
 }
 
 // notAvailableHave is what a check says of a setting its server's version
@@ -65,6 +69,21 @@ func ready(checks []check) bool {
 		}
 	}
 	return true
+}
+
+// onlyUnchecked says whether every required check that is not OK is one that
+// was not judged: nothing judged failed, but the checks are not all done.
+func onlyUnchecked(checks []check) bool {
+	some := false
+	for _, c := range checks {
+		if c.Level == levelRequired && !c.OK {
+			if !c.Unchecked {
+				return false
+			}
+			some = true
+		}
+	}
+	return some
 }
 
 const notReported = "(not reported)"
@@ -167,7 +186,26 @@ type pgProbe struct {
 // capture reads, and the tables in it whose REPLICA IDENTITY is not FULL
 // (without it an UPDATE or DELETE carries no full before image).
 func evalPostgres(p pgProbe, publication string) []check {
-	vars := p.vars
+	return append(pgServerChecks(p.vars), pgDatabaseChecks(p, publication)...)
+}
+
+// pgDatabaseUnknown is evalPostgres when the database DBTrail records is not
+// known: the settings of the whole server are judged, and the publication and
+// the REPLICA IDENTITY of its tables, which live in one database, are not.
+// Judged in another database they would say the publication is missing, and
+// advise creating it there.
+func pgDatabaseUnknown(p pgProbe, publication string) []check {
+	unchecked := func(name, want string) check {
+		return check{Name: name, Have: "not checked", Want: want, Level: levelRequired, Unchecked: true}
+	}
+	return append(pgServerChecks(p.vars),
+		unchecked("publication "+publication, "exists, with the tables to record"),
+		unchecked("REPLICA IDENTITY FULL", "every table in "+publication))
+}
+
+// pgServerChecks judges the settings of the whole PostgreSQL server, the
+// same in every database.
+func pgServerChecks(vars map[string]string) []check {
 	checks := []check{
 		setting(vars, "wal_level", "logical", levelRequired),
 		atLeastOne(vars, "max_replication_slots", levelRequired),
@@ -190,8 +228,13 @@ func evalPostgres(p pgProbe, publication string) []check {
 	if ver, err := strconv.Atoi(strings.TrimSpace(vars["server_version_num"])); !ok && err == nil && ver < 130000 {
 		keep = notAvailable(keep)
 	}
-	checks = append(checks, keep)
+	return append(checks, keep)
+}
 
+// pgDatabaseChecks judges the publication and the REPLICA IDENTITY of its
+// tables, in the database the probe read.
+func pgDatabaseChecks(p pgProbe, publication string) []check {
+	var checks []check
 	pub := check{
 		Name:  "publication " + publication,
 		Want:  "exists, with the tables to record",

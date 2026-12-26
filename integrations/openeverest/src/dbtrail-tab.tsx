@@ -66,6 +66,8 @@ const CheckRow = ({ c }: { c: Check }) => (
     <TableCell>
       {c.na ? (
         <Chip size="small" label="Not available" />
+      ) : c.unchecked ? (
+        <Chip size="small" label="Not checked" />
       ) : c.ok ? (
         <Chip size="small" color="success" label="OK" />
       ) : (
@@ -94,11 +96,16 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
         <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
           <Typography variant="h6">Can DBTrail record this database?</Typography>
           {capture.checked ? (
-            <Chip
-              size="small"
-              color={capture.ready ? 'success' : 'error'}
-              label={capture.ready ? 'Ready' : 'Not yet'}
-            />
+            capture.incomplete ? (
+              // Nothing judged failed; some checks could not be judged.
+              <Chip size="small" label="Not fully checked" />
+            ) : (
+              <Chip
+                size="small"
+                color={capture.ready ? 'success' : 'error'}
+                label={capture.ready ? 'Ready' : 'Not yet'}
+              />
+            )
           ) : null}
         </Stack>
         {!capture.checked ? (
@@ -131,6 +138,14 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
                 {capture.database}. The publication DBTrail reads may live in another database.
               </Alert>
             ) : null}
+            {capture.database_unknown ? (
+              <Alert severity="info" sx={{ mb: 1 }} data-testid="database-unknown">
+                OpenEverest publishes no database name for this instance, and DBTrail's list of servers could not
+                be read (the DBTrail card says why), so the plugin does not know which database DBTrail records.
+                The publication and the REPLICA IDENTITY of its tables live in one database, so they were not
+                checked. The settings of the whole server were.
+              </Alert>
+            ) : null}
             <Table size="small">
               <TableHead>
                 <TableRow>
@@ -154,7 +169,8 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
   );
 };
 
-export const PortLine = ({ line }: { line: string }) => {
+// CopyLine is one command with a Copy button.
+const CopyLine = ({ line }: { line: string }) => {
   const [copied, setCopied] = useState<'no' | 'yes' | 'failed'>('no');
   const copy = async () => {
     try {
@@ -167,10 +183,7 @@ export const PortLine = ({ line }: { line: string }) => {
     }
   };
   return (
-    <Box sx={{ mt: 1 }}>
-      <Typography variant="body2" sx={{ mb: 0.5 }}>
-        Reports read the copy through DBTrail's port. From a pod of the cluster:
-      </Typography>
+    <Box>
       <Stack direction="row" spacing={1} alignItems="flex-start">
         <Box
           component="pre"
@@ -196,6 +209,36 @@ export const PortLine = ({ line }: { line: string }) => {
     </Box>
   );
 };
+
+// passwordNote is DBTrail's own note under a client pod's line (dbtrail port
+// status prints it too): the client asks before kubectl is attached to the
+// terminal, so the question may not show.
+export const passwordNote =
+  'The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.';
+
+// PortLine is the line that reaches DBTrail's port and, when the backend
+// sends the command for it, where that line's password comes from. The tab
+// never has the password itself.
+export const PortLine = ({ line, passwordCommand }: { line: string; passwordCommand?: string }) => (
+  <Box sx={{ mt: 1 }}>
+    <Typography variant="body2" sx={{ mb: 0.5 }}>
+      Reports read the copy through DBTrail's port. From a pod of the cluster:
+    </Typography>
+    <CopyLine line={line} />
+    {passwordCommand ? (
+      <>
+        <Typography variant="body2" sx={{ mt: 1, mb: 0.5 }} data-testid="port-password-text">
+          On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after
+          DBTrail's release unless its chart sets existingSecret. To print it:
+        </Typography>
+        <CopyLine line={passwordCommand} />
+        <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-password-text">
+          {passwordNote}
+        </Typography>
+      </>
+    ) : null}
+  </Box>
+);
 
 // ReportsRow says whether the copy reports read is ready. portRefused:
 // DBTrail's PostgreSQL port does not serve this server.
@@ -289,7 +332,7 @@ export const DBTrailCard = ({ status, action, forward }: { status: StatusRespons
           </Alert>
         ) : null}
         {d.copy ? <ReportsRow copy={d.copy} portRefused={!!d.port_refused} /> : null}
-        {d.port_line ? <PortLine line={d.port_line} /> : null}
+        {d.port_line ? <PortLine line={d.port_line} passwordCommand={d.port_password_command} /> : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}

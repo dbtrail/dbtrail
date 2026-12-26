@@ -130,14 +130,26 @@ func monitoringToken(value string) (string, error) {
 // readTokenCommand is the command that prints DBTrail's monitoring token,
 // with placeholders for what the plugin does not know.
 func (c *dbtrailClient) readTokenCommand() string {
-	ns, rel := c.namespace, c.release
-	if ns == "" {
-		ns = "<namespace>"
+	return secretKeyCommand(c.namespace, c.release, "monitoring-token")
+}
+
+// secretKeyCommand is the command that prints key of DBTrail's Secret, which
+// DBTrail's charts name after the release unless existingSecret names one,
+// with placeholders for what the plugin does not know.
+func secretKeyCommand(namespace, release, key string) string {
+	if namespace == "" {
+		namespace = "<namespace>"
 	}
-	if rel == "" {
-		rel = "<release>"
+	if release == "" {
+		release = "<release>"
 	}
-	return fmt.Sprintf("kubectl -n %s get secret %s -o jsonpath='{.data.monitoring-token}' | base64 -d", shellWord(ns), shellWord(rel))
+	return fmt.Sprintf("kubectl -n %s get secret %s -o jsonpath='{.data.%s}' | base64 -d", shellWord(namespace), shellWord(release), key)
+}
+
+// portPasswordCommand prints the password of DBTrail's port on its charts,
+// the key port-password, and a line break after it.
+func portPasswordCommand(namespace, release string) string {
+	return secretKeyCommand(namespace, release, "port-password") + "; echo"
 }
 
 // tokenRefused is the 401 message. A wrong token and a DBTrail too old to

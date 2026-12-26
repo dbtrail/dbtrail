@@ -3,7 +3,8 @@ import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HistoryState, StatusResponse } from './api';
-import { CaptureCard, DBTrailCard, DBTrailTab, PortLine } from './dbtrail-tab';
+import { CaptureCard, DBTrailCard, DBTrailTab, passwordNote, PortLine } from './dbtrail-tab';
+import hints from './testdata/tab-hints.json';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -315,4 +316,80 @@ describe('DBTrailTab, History', () => {
     expect(el.textContent).toContain('The History view is not set up');
     expect(asked.some((p) => p.startsWith('/api/history'))).toBe(false);
   });
+});
+
+// The same file the backend's tabhints_test.go checks its answers against.
+describe('Tab hints from real answers', () => {
+  const fx = hints as unknown as {
+    port: Record<'postgres' | 'mysql', { dbtrail: { port_line: string; port_password_command: string }; text: string[] }>;
+    capture: Record<string, { capture: StatusResponse['capture']; chips: string[]; text: string }>;
+  };
+
+  const showCard = async (family: 'postgres' | 'mysql', dbtrail: Partial<StatusResponse['dbtrail']>) => {
+    const status: StatusResponse = {
+      provider: family === 'postgres' ? 'provider-percona-postgresql' : 'percona-xtradb-cluster',
+      family,
+      supported: true,
+      capture: { checked: true, ready: true, checks: [] },
+      dbtrail: {
+        configured: true,
+        registered: true,
+        server: { id: '1', name: 'shop', state: 'running' },
+        copy: { state: 'ready' },
+        ...dbtrail,
+      },
+    };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<DBTrailCard status={status} />));
+    return host;
+  };
+
+  for (const family of ['postgres', 'mysql'] as const) {
+    it(`says where the password of the ${family} line comes from`, async () => {
+      const c = fx.port[family];
+      const el = await showCard(family, c.dbtrail);
+      const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
+      expect(text).toEqual(c.text);
+      expect(text[1]).toBe(passwordNote);
+      // Both commands can be copied: the line, then the password's.
+      const lines = Array.from(el.querySelectorAll('pre')).map((p) => p.textContent);
+      expect(lines).toEqual([c.dbtrail.port_line, c.dbtrail.port_password_command]);
+      expect(Array.from(el.querySelectorAll('button')).filter((b) => b.textContent === 'Copy').length).toBe(2);
+      if (family === 'postgres') expect(el.textContent).not.toContain('MySQL');
+    });
+  }
+
+  it('says nothing of a password when an older backend sends no command', async () => {
+    const el = await showCard('postgres', { port_line: fx.port.postgres.dbtrail.port_line });
+    expect(el.querySelectorAll('[data-testid="port-password-text"]').length).toBe(0);
+    expect(el.querySelectorAll('pre').length).toBe(1);
+  });
+
+  for (const name of ['database_unknown', 'database_unknown_failing']) {
+    it(`draws the checks DBTrail's database is needed for as not checked (${name})`, async () => {
+      const c = fx.capture[name];
+      const status: StatusResponse = {
+        provider: 'provider-percona-postgresql',
+        family: 'postgres',
+        supported: true,
+        capture: c.capture,
+        dbtrail: { configured: true, registered: false, error: 'DBTrail did not answer' },
+      };
+      host = document.createElement('div');
+      document.body.appendChild(host);
+      root = createRoot(host);
+      await act(async () => root?.render(<CaptureCard status={status} />));
+      const chips = Array.from(host.querySelectorAll('.MuiChip-label')).map((x) => x.textContent);
+      expect(chips).toEqual(c.chips);
+      expect(host.querySelector('[data-testid="database-unknown"]')?.textContent).toBe(c.text);
+      expect(host.textContent).not.toContain('CREATE PUBLICATION');
+      expect(host.textContent).not.toContain('the checks used the database');
+      expect(host.textContent).not.toContain('MySQL');
+      // Not checked is not a failure: no red chip for those rows.
+      const red = host.querySelectorAll('.MuiChip-colorError').length;
+      expect(red).toBe(name === 'database_unknown' ? 0 : 2);
+    });
+  }
 });
