@@ -346,6 +346,15 @@ During a snapshot refresh that writes table deltas, finds the changed rows throu
 - Environment variable: `BINTRAIL_KEY_INDEX`
 - Read by: watch, bintrail baseline refresh.
 
+### `baseline-table-workers`
+
+How many goroutines parse the text of a mydumper .sql dump while it is converted to Parquet, shared by all the tables of the run. A large table is parsed on all of them and written by one. 1 converts each table on one goroutine, which uses less memory and one CPU per table.
+
+- Default: one per CPU.
+- Example: `baseline-table-workers = 1`
+- Environment variable: `BINTRAIL_BASELINE_TABLE_WORKERS`
+- Read by: watch, bintrail baseline.
+
 ### `pg-table-deltas`
 
 For PostgreSQL servers only: when a snapshot is updated, a changed table keeps its previous file and gets small files with its changes beside it, instead of being written again in full. Everything that reads the copy on this machine reads those files with the table's file. 0, false, no or off turns it off: every changed table is written in full at every update.
