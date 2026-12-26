@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
@@ -120,8 +121,11 @@ type eventDecoder struct {
 	// What only the snapshot capture stamped on a change says about the
 	// table (#3817), by {the epoch of the change's time, that snapshot}.
 	// See capturedOnly.
-	captured  map[[2]int]*capturedCols
-	resolvers map[int]*metadata.Resolver
+	captured map[[2]int]*capturedCols
+	// The same, less the columns a later statement may have changed, by
+	// those two and the number of such statements (#3838).
+	capturedLess map[[3]int]*capturedCols
+	resolvers    map[int]*metadata.Resolver
 	// The statements the index recorded for the table, and how each snapshot
 	// describes the whole table (#3837). See stampedSnapshot.
 	ddls       []tableDDL
@@ -150,11 +154,16 @@ type binMemo struct {
 type capturedCols struct {
 	bin   binMemo
 	enums *metadata.EnumLabelMapper
+	// The columns themselves, for capturedOnly to leave some out (#3838).
+	cols []metadata.ColumnMeta
+	// Columns left out because the snapshot's type for them may not be the
+	// one the change was stored under: their values stay as stored.
+	left []string
 }
 
 func newEventDecoder(db *sql.DB, schema, table string, latest *metadata.Resolver) *eventDecoder {
 	d := &eventDecoder{db: db, schema: schema, table: table, binMemo: map[int]binMemo{}, typed: true,
-		captured: map[[2]int]*capturedCols{}, resolvers: map[int]*metadata.Resolver{}, whole: map[int]*capturedCols{}}
+		captured: map[[2]int]*capturedCols{}, capturedLess: map[[3]int]*capturedCols{}, resolvers: map[int]*metadata.Resolver{}, whole: map[int]*capturedCols{}}
 	if db == nil {
 		d.typed = false
 		return d
@@ -195,15 +204,102 @@ func newEventDecoder(db *sql.DB, schema, table string, latest *metadata.Resolver
 // value decoded as base64 under the wrong type is destroyed, and the stamped
 // snapshot is the wrong one for a change indexed from binlog files with a
 // snapshot taken after a later statement.
-func (d *eventDecoder) capturedOnly(t time.Time, version uint32) *capturedCols {
+//
+// A column that a statement after the change may have changed before the
+// stamped snapshot was taken is left out too (#3838, ranBeforeStamp): its
+// values stay as the index stores them, and are reported as not typed.
+func (d *eventDecoder) capturedOnly(ev *query.ResultRow) *capturedCols {
+	version := ev.SchemaVersion
 	if version == 0 {
 		return nil
 	}
-	id, ok := metadata.EpochAt(d.epochs, t)
+	id, ok := metadata.EpochAt(d.epochs, ev.EventTimestamp)
 	if !ok || id == int(version) {
 		return nil
 	}
-	key := [2]int{id, int(version)}
+	c := d.capturedOnlyOf(id, int(version))
+	if c == nil {
+		return nil
+	}
+	later := d.ranBeforeStamp(ev, int(version))
+	if len(later) == 0 {
+		return c
+	}
+	key := [3]int{id, int(version), len(later)}
+	if c, seen := d.capturedLess[key]; seen {
+		return c
+	}
+	less := &metadata.TableMeta{Schema: d.schema, Table: d.table}
+	out := &capturedCols{}
+	for _, col := range c.cols {
+		if namedIn(later, col.Name) {
+			out.left = append(out.left, col.Name)
+			continue
+		}
+		less.Columns = append(less.Columns, col)
+	}
+	out.cols = less.Columns
+	out.bin = binMemo{cols: binaryColsFromTableMeta(less), fixed: mariaDBFixedColsFromTableMeta(less), ok: true}
+	out.enums = metadata.NewEnumLabelMapper(less)
+	d.capturedLess[key] = out
+	return out
+}
+
+// ranBeforeStamp returns the text of each statement on the table that
+// follows the change in the binlog and had run on the source when the
+// snapshot stamped on the change was taken (#3838). A snapshot shows the
+// source as it is when capture takes it, so with capture behind it already
+// holds those statements: a column one of them changed has there a type the
+// change was not stored under. The statements of one stamped snapshot come
+// in binlog order, so their number says which they are.
+func (d *eventDecoder) ranBeforeStamp(ev *query.ResultRow, stamped int) []string {
+	if ev.BinlogFile == "" {
+		return nil
+	}
+	takenAt, ok := d.takenAt(stamped)
+	if !ok {
+		return nil
+	}
+	var later []string
+	for _, r := range d.tableDDLs() {
+		// A snapshot's time is rounded to the second: a statement of that
+		// second counts as run before it.
+		if c, ok := compareBinlogPos(r.file, r.pos, ev.BinlogFile, ev.StartPos); ok && c > 0 && !r.at.After(takenAt) {
+			later = append(later, r.text)
+		}
+	}
+	return later
+}
+
+// namedIn reports whether one of the statements may have changed the column:
+// its text holds the column's name, or is not the whole statement (cut to
+// what schema_changes holds, or the pointer a statement on several tables
+// leaves on the rows after its first). A name inside another word counts:
+// leaving a value as stored loses nothing, decoding it by a wrong type does.
+func namedIn(statements []string, column string) bool {
+	name := strings.ToLower(column)
+	for _, text := range statements {
+		if strings.HasSuffix(text, event.QueryTextTruncationMarker) || strings.HasPrefix(text, "(same ") ||
+			strings.HasPrefix(text, event.InferredDDLPrefix) || strings.Contains(strings.ToLower(text), name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *eventDecoder) takenAt(snapshot int) (time.Time, bool) {
+	for _, e := range d.epochs {
+		if e.ID == snapshot {
+			return e.At, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// capturedOnlyOf is capturedOnly's answer for a pair of snapshots, before a
+// later statement is looked for.
+func (d *eventDecoder) capturedOnlyOf(id, version int) *capturedCols {
+	key := [2]int{id, version}
 	if c, seen := d.captured[key]; seen {
 		return c
 	}
@@ -214,7 +310,7 @@ func (d *eventDecoder) capturedOnly(t time.Time, version uint32) *capturedCols {
 		// it describes is not known.
 		return nil
 	}
-	stamped, err := d.resolver(int(version))
+	stamped, err := d.resolver(version)
 	if err != nil {
 		return nil
 	}
@@ -240,6 +336,7 @@ func (d *eventDecoder) capturedOnly(t time.Time, version uint32) *capturedCols {
 	c := &capturedCols{
 		bin:   binMemo{cols: binaryColsFromTableMeta(only), fixed: mariaDBFixedColsFromTableMeta(only), ok: true},
 		enums: metadata.NewEnumLabelMapper(only),
+		cols:  only.Columns,
 	}
 	d.captured[key] = c
 	return c
@@ -251,6 +348,7 @@ type tableDDL struct {
 	file     string
 	pos      uint64
 	snapshot sql.NullInt64 // the snapshot capture took for it
+	text     string
 }
 
 // stampedSnapshot returns how the snapshot capture stamped on a change
@@ -294,14 +392,7 @@ func (d *eventDecoder) stampedSnapshot(ev *query.ResultRow) *capturedCols {
 	if !ok || at == stamped {
 		return nil
 	}
-	var takenAt time.Time
-	found := false
-	for _, e := range d.epochs {
-		if e.ID == stamped {
-			takenAt, found = e.At, true
-			break
-		}
-	}
+	takenAt, found := d.takenAt(stamped)
 	if !found {
 		return nil
 	}
@@ -362,7 +453,7 @@ func (d *eventDecoder) tableDDLs() []tableDDL {
 		return d.ddls
 	}
 	d.ddlsLoaded = true
-	rows, err := d.db.Query(`SELECT detected_at, binlog_file, binlog_pos, snapshot_id FROM schema_changes
+	rows, err := d.db.Query(`SELECT detected_at, binlog_file, binlog_pos, snapshot_id, ddl_query FROM schema_changes
 		WHERE schema_name = ? AND table_name = ?`, d.schema, d.table)
 	if err != nil {
 		slog.Debug("schema_changes lookup failed; typing every change by the snapshot of its time",
@@ -373,7 +464,7 @@ func (d *eventDecoder) tableDDLs() []tableDDL {
 	var out []tableDDL
 	for rows.Next() {
 		var r tableDDL
-		if err := rows.Scan(&r.at, &r.file, &r.pos, &r.snapshot); err != nil {
+		if err := rows.Scan(&r.at, &r.file, &r.pos, &r.snapshot, &r.text); err != nil {
 			return nil
 		}
 		out = append(out, r)
@@ -446,7 +537,7 @@ func (d *eventDecoder) mapEnums(events []query.ResultRow) {
 		m := d.enum.MapperAt(d.schema, d.table, events[i].EventTimestamp)
 		m.MapImage(events[i].RowBefore)
 		m.MapImage(events[i].RowAfter)
-		if c := d.capturedOnly(events[i].EventTimestamp, events[i].SchemaVersion); c != nil {
+		if c := d.capturedOnly(&events[i]); c != nil {
 			c.enums.MapImage(events[i].RowBefore)
 			c.enums.MapImage(events[i].RowAfter)
 		}
@@ -466,8 +557,11 @@ func (d *eventDecoder) decodeBinaries(events []query.ResultRow) {
 		c := d.stampedSnapshot(&events[i])
 		var m binMemo
 		if c == nil {
-			c = d.capturedOnly(events[i].EventTimestamp, events[i].SchemaVersion)
+			c = d.capturedOnly(&events[i])
 			m = d.binColsAt(events[i].EventTimestamp, c != nil)
+			if c != nil && (holdsAny(events[i].RowBefore, c.left) || holdsAny(events[i].RowAfter, c.left)) {
+				d.typed = false
+			}
 		}
 		for _, m := range []binMemo{m, capturedBin(c)} {
 			decodeImageBinaries(events[i].RowBefore, m.cols)
@@ -513,6 +607,16 @@ func (d *eventDecoder) binColsAt(t time.Time, described bool) binMemo {
 		d.typed = false
 	}
 	return m
+}
+
+// holdsAny reports whether the image has a value for one of the columns.
+func holdsAny(image map[string]any, columns []string) bool {
+	for _, c := range columns {
+		if v, ok := image[c]; ok && v != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func capturedBin(c *capturedCols) binMemo {

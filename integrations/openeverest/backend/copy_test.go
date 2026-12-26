@@ -67,6 +67,22 @@ const firstRunRunning = `{"complete":false,"steps":[` + firstRunCaptureSteps + `
 const firstRunFailed = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"failed","detail":"` + failedText + `",` +
 	`"fix":"Try again on the Snapshots page.","snapshot_failed":true,"failure":{"summary":"` + failedText + `","server":"shop"}}]}`
 
+// The snapshot step of a DBTrail that says whether its folders hold a copy
+// (snapshot_exists, #3801), while a read runs and after one failed.
+const firstRunRunningOverACopy = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"running","snapshot_exists":true}]}`
+
+const firstRunRunningNoCopy = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"running","snapshot_exists":false}]}`
+
+const firstRunFailedOverACopy = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"failed","detail":"` + failedText + `",` +
+	`"fix":"Try again on the Snapshots page.","snapshot_failed":true,"failure":{"summary":"` + failedText + `","server":"shop"},"snapshot_exists":true}]}`
+
+const firstRunFailedNoCopy = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"failed","detail":"` + failedText + `",` +
+	`"fix":"Try again on the Snapshots page.","snapshot_failed":true,"failure":{"summary":"` + failedText + `","server":"shop"},"snapshot_exists":false}]}`
+
+// A read runs and DBTrail could not read its folders: the field is left out.
+const firstRunRunningCouldNotCheck = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"running",` +
+	`"detail":"Could not check for an existing snapshot: s3://bucket/shop: AccessDenied"}]}`
+
 // Creating full reads from the web interface is off: the step waits with
 // its reason, and no copy exists.
 const firstRunBlocked = `{"complete":false,"steps":[` + firstRunCaptureSteps + `,{"name":"Take the first full DB snapshot","state":"waiting",` +
@@ -169,31 +185,31 @@ var copyCases = []copyCase{
 	{name: "succeeded, not published", baseline: `{"baseline":{"state":"succeeded","tables":3}}`},
 	{name: "published, then the upload failed", baseline: baselinePublishedUploadFailed},
 	{name: "ready with tables left out", baseline: baselineLeftOut},
-	{name: "reading, first read", baseline: baselineRunning, jobs: copyJobsNonePublished, wantJobs: true},
-	{name: "reading, no progress yet", baseline: baselineRunningNoProgress, wantJobs: true},
+	{name: "reading, first read", baseline: baselineRunning, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
+	{name: "reading, no progress yet", baseline: baselineRunningNoProgress, wantFirstRun: true, wantJobs: true},
 	// A full read DBTrail runs again (by hand, or the schedule's) over a copy
 	// an earlier run left: reports keep reading that one.
-	{name: "reading again over an earlier copy", baseline: baselineRunning, jobs: copyJobsPublished, wantJobs: true},
-	{name: "reading, history refused", baseline: baselineRunning, jobsSt: 403, wantJobs: true},
-	{name: "reading, history {}", baseline: baselineRunning, jobs: `{}`, wantJobs: true},
-	{name: "reading, history jobs null", baseline: baselineRunning, jobs: `{"jobs":null,"cap":40}`, wantJobs: true},
-	{name: "reading, history HTML", baseline: baselineRunning, jobs: `<html><body>a proxy</body></html>`, wantJobs: true},
-	{name: "reading, history 404", baseline: baselineRunning, jobsSt: 404, wantJobs: true},
-	{name: "reading, history 401", baseline: baselineRunning, jobsSt: 401, wantJobs: true},
+	{name: "reading again over an earlier copy", baseline: baselineRunning, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
+	{name: "reading, history refused", baseline: baselineRunning, jobsSt: 403, wantFirstRun: true, wantJobs: true},
+	{name: "reading, history {}", baseline: baselineRunning, jobs: `{}`, wantFirstRun: true, wantJobs: true},
+	{name: "reading, history jobs null", baseline: baselineRunning, jobs: `{"jobs":null,"cap":40}`, wantFirstRun: true, wantJobs: true},
+	{name: "reading, history HTML", baseline: baselineRunning, jobs: `<html><body>a proxy</body></html>`, wantFirstRun: true, wantJobs: true},
+	{name: "reading, history 404", baseline: baselineRunning, jobsSt: 404, wantFirstRun: true, wantJobs: true},
+	{name: "reading, history 401", baseline: baselineRunning, jobsSt: 401, wantFirstRun: true, wantJobs: true},
 	{name: "ready, port refused", baseline: baselineSucceeded},
-	{name: "reading, port refused", baseline: baselineRunningNoProgress, wantJobs: true},
-	{name: "reading over an earlier copy, port refused", baseline: baselineRunningNoProgress, jobs: copyJobsPublished, wantJobs: true},
-	{name: "failed over an earlier copy, port refused", baseline: baselineFailed, jobs: copyJobsPublished, wantJobs: true},
-	{name: "failed for disk over an earlier copy", baseline: baselineFailedDisk, jobs: copyJobsPublished, wantJobs: true},
-	{name: "failed, any cause", baseline: baselineFailed, jobs: copyJobsNonePublished, wantJobs: true},
-	{name: "a scheduled read failed over an earlier copy", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantJobs: true},
-	{name: "failed, history unreadable", baseline: baselineFailed, jobsSt: 500, wantJobs: true},
-	{name: "failed for a permission", baseline: baselineFailedPermission, wantJobs: true},
-	{name: "failed, a grant that is not one", baseline: baselineNotAGrant, wantJobs: true},
-	{name: "failed, a grant too long to show whole", wantJobs: true,
+	{name: "reading, port refused", baseline: baselineRunningNoProgress, wantFirstRun: true, wantJobs: true},
+	{name: "reading over an earlier copy, port refused", baseline: baselineRunningNoProgress, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
+	{name: "failed over an earlier copy, port refused", baseline: baselineFailed, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
+	{name: "failed for disk over an earlier copy", baseline: baselineFailedDisk, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
+	{name: "failed, any cause", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
+	{name: "a scheduled read failed over an earlier copy", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
+	{name: "failed, history unreadable", baseline: baselineFailed, jobsSt: 500, wantFirstRun: true, wantJobs: true},
+	{name: "failed for a permission", baseline: baselineFailedPermission, wantFirstRun: true, wantJobs: true},
+	{name: "failed, a grant that is not one", baseline: baselineNotAGrant, wantFirstRun: true, wantJobs: true},
+	{name: "failed, a grant too long to show whole", wantFirstRun: true, wantJobs: true,
 		baseline: `{"baseline":{"state":"failed","failure":{"kind":"missing_permission","grant":"GRANT RELOAD ON *.* TO '` + strings.Repeat("a", 300) + `'@'%';"}}}`},
-	{name: "failed for mydumper", baseline: baselineFailedMydumper, wantJobs: true},
-	{name: "failed for disk", baseline: baselineFailedDisk, wantJobs: true},
+	{name: "failed for mydumper", baseline: baselineFailedMydumper, wantFirstRun: true, wantJobs: true},
+	{name: "failed for disk", baseline: baselineFailedDisk, wantFirstRun: true, wantJobs: true},
 	// DBTrail restarted: its memory says idle, its folders hold a copy.
 	{name: "restart with a copy", baseline: baselineIdle, firstRun: firstRunDone, wantFirstRun: true},
 	{name: "no copy", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
@@ -219,6 +235,24 @@ var copyCases = []copyCase{
 	{name: "404 on both", baselineStatus: 404, firstRunStatus: 404, wantFirstRun: true},
 	{name: "both fail", baselineStatus: 500, firstRunStatus: 502, wantFirstRun: true},
 	{name: "401 on both", baselineStatus: 401, firstRunStatus: 401, wantFirstRun: true},
+	// snapshot_exists on the first-run list's snapshot step (#3801): DBTrail
+	// read its snapshot folders, so the history is not asked.
+	{name: "reading, a copy in the folder", baseline: baselineRunning, firstRun: firstRunRunningOverACopy, wantFirstRun: true},
+	{name: "reading, no copy in the folder", baseline: baselineRunning, firstRun: firstRunRunningNoCopy, wantFirstRun: true},
+	{name: "reading, a copy in the folder, port refused", baseline: baselineRunningNoProgress, firstRun: firstRunRunningOverACopy, wantFirstRun: true},
+	{name: "failed, a copy in the folder", baseline: baselineFailed, firstRun: firstRunFailedOverACopy, wantFirstRun: true},
+	{name: "failed, no copy in the folder", baseline: baselineFailed, firstRun: firstRunFailedNoCopy, wantFirstRun: true},
+	// The two cases the history got wrong: it names a copy the folder no
+	// longer holds, and it names none where the folder holds one (made from
+	// the command line).
+	{name: "failed, the history names a copy the folder lost", baseline: baselineFailed, firstRun: firstRunFailedNoCopy, jobs: copyJobsPublished, wantFirstRun: true},
+	{name: "reading, a copy the history does not name", baseline: baselineRunning, firstRun: firstRunRunningOverACopy, jobs: copyJobsNonePublished, wantFirstRun: true},
+	// After a restart of DBTrail mid-list: the step itself says both.
+	{name: "first-run failed, a copy in the folder", baseline: baselineIdle, firstRun: firstRunFailedOverACopy, wantFirstRun: true},
+	// The step does not say: DBTrail could not read its folders, or the list
+	// could not be read. The history is asked, as with an older DBTrail.
+	{name: "reading, folders unreadable, history names a copy", baseline: baselineRunning, firstRun: firstRunRunningCouldNotCheck, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
+	{name: "reading, first-run 500, history names a copy", baseline: baselineRunning, firstRunStatus: 500, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
 }
 
 // copyHangCase and copyJobsHangCase are the fixture cases of the budget

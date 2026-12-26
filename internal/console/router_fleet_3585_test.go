@@ -168,6 +168,20 @@ type fakeRouter struct {
 	auth       atomic.Value
 }
 
+// downRouterURL is the address of a router that does not answer: a server
+// started and closed at once. Call it AFTER every other server of the test
+// is started. A server started later can be given the port this one freed,
+// and the address then answers: in CI the ready router of
+// TestRouterFleetPanelSaysRefused got it, and the list showed 3 routers
+// where it holds 4 (#3847).
+func downRouterURL(t *testing.T) string {
+	t.Helper()
+	down := httptest.NewServer(http.NotFoundHandler())
+	url := down.URL
+	down.Close()
+	return url
+}
+
 func (f *fakeRouter) server(t *testing.T) *httptest.Server {
 	t.Helper()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -242,11 +256,10 @@ func TestRouterFleetView(t *testing.T) {
 	})}
 	slow := &fakeRouter{readyCode: 200, delay: 10 * time.Second, doc: routerDoc(t, "2026-12-10T10:00:00Z", map[string]RouterServerNumbers{})}
 	other := &fakeRouter{readyCode: 200, doc: `{"hello":"world"}`}
-	down := httptest.NewServer(http.NotFoundHandler())
-	downURL := down.URL
-	down.Close()
+	answering := []string{ready.server(t).URL, notReady.server(t).URL, old.server(t).URL, slow.server(t).URL, other.server(t).URL}
+	downURL := downRouterURL(t)
 
-	list := strings.Join([]string{ready.server(t).URL, notReady.server(t).URL, old.server(t).URL, slow.server(t).URL, other.server(t).URL, downURL}, ",")
+	list := strings.Join(append(answering, downURL), ",")
 	resolved, err := ParseRouterURLs(list)
 	if err != nil {
 		t.Fatal(err)

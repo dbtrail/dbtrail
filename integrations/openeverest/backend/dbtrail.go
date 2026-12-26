@@ -323,6 +323,11 @@ type firstRunStep struct {
 	Detail  string       `json:"detail"`
 	Note    string       `json:"note"`
 	Failure *copyFailure `json:"failure"`
+	// SnapshotExists is on the snapshot step alone: whether DBTrail's
+	// snapshot folders hold a copy now, whatever the step's state. Nil when
+	// DBTrail could not read them, and from a DBTrail that does not send it
+	// (0.175.0 and earlier).
+	SnapshotExists *bool `json:"snapshot_exists"`
 }
 
 func (c *dbtrailClient) baseline(ctx context.Context, id string) (baselineState, error) {
@@ -363,7 +368,10 @@ func (c *dbtrailClient) firstRun(ctx context.Context, id string) (firstRunReport
 
 // earlierCopy says whether DBTrail's copy-job history for the server (GET
 // /api/servers/{id}/copy-jobs, copyJobDTO in internal/console/copy_jobs_api.go)
-// names a run that once left a copy. Any run that published counts, whatever its
+// names a run that once left a copy. It is read only when the first-run
+// list's snapshot step does not say whether a copy exists (readCopy): from a
+// DBTrail that does not send snapshot_exists, or one that could not read its
+// snapshot folders. Any run that published counts, whatever its
 // kind: a full read, an update of the copy, a restore. DBTrail keeps
 // the history in a file that outlives a restart, and keeps in it the newest
 // full read that worked whatever its cap (capRecords,
