@@ -51,7 +51,7 @@ import (
 //
 // Not done: CHANGE COLUMN (it can rename as well), a MODIFY that moves the
 // column (FIRST, AFTER), a window that also adds, drops or renames a
-// column, MariaDB, a system-versioned table.
+// column, a system-versioned table.
 
 // widenedColumn is one column given a new definition inside the window.
 type widenedColumn struct {
@@ -139,13 +139,11 @@ func planWidenedColumns(ctx context.Context, in addedColumnsInput) (*widenedColu
 		return nil, why
 	}
 	switch st.flavor {
-	case "mysql":
+	case "mysql", "mariadb":
 	case "postgres":
 		return nil, ""
-	case "mariadb":
-		return nil, "the source is MariaDB, where this is not done"
 	default:
-		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL", st.flavor)
+		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL or MariaDB", st.flavor)
 	}
 	if in.SystemVersioned {
 		return nil, "the table is system-versioned"

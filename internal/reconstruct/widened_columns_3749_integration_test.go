@@ -254,9 +254,6 @@ func TestFold_widenedColumnStillRefused_3749(t *testing.T) {
 		{"capture dropped changes of the table", modify(widenFlag3749, flagBigint3749, func(t *testing.T, f *fold3520) {
 			f.captureState(t, "mysql", 100000, `{"column_count_mismatch":{"count":1,"last_at":"2026-01-01T00:00:00Z","last_file":"binlog.000001","last_pos":300,"tables":["shop.orders"]}}`)
 		}), "capture dropped row changes"},
-		{"a MariaDB source", modify(widenFlag3749, flagBigint3749, func(t *testing.T, f *fold3520) {
-			f.captureState(t, "mariadb", 100000, "{}")
-		}), "MariaDB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFold3749(t, orders3749Create)

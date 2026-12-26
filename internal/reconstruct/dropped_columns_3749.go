@@ -31,7 +31,7 @@ import (
 //   - the columns left are the schema snapshot's, in its order.
 //
 // Not done: a dropped column of the primary key (the key changes), a window
-// that also adds a column, MariaDB, a system-versioned table. The rows need
+// that also adds a column, a system-versioned table. The rows need
 // no work: the writer writes the columns of the new CREATE TABLE and leaves
 // every other key of a row out, the file's values and the images from before
 // the DROP alike.
@@ -115,13 +115,11 @@ func planDroppedColumns(ctx context.Context, in addedColumnsInput) (*droppedColu
 		return nil, why
 	}
 	switch st.flavor {
-	case "mysql":
+	case "mysql", "mariadb":
 	case "postgres":
 		return nil, ""
-	case "mariadb":
-		return nil, "the source is MariaDB, where this is not done"
 	default:
-		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL", st.flavor)
+		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL or MariaDB", st.flavor)
 	}
 	if in.SystemVersioned {
 		return nil, "the table is system-versioned"

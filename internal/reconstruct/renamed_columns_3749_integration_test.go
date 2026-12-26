@@ -214,10 +214,6 @@ func TestFold_renamedColumnStillRefused_3749(t *testing.T) {
 			seedRename3749(t, f)
 			f.captureState(t, "mysql", 300, "{}")
 		}, "capture has saved its position up to"},
-		{"a MariaDB source", orders3749Create, func(t *testing.T, f *fold3520) {
-			seedRename3749(t, f)
-			f.captureState(t, "mariadb", 100000, "{}")
-		}, "MariaDB"},
 		{"a row changed after the rename still has the old name", orders3749Create, func(t *testing.T, f *fold3520) {
 			seedRename3749(t, f)
 			f.event(t, 18*time.Minute, 700, 2, "1", `{"id":1,"flag":11,"state":11,"status":"a-both"}`)

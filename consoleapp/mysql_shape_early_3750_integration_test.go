@@ -225,7 +225,7 @@ func (r *rereadRig) savedPast(t *testing.T) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("capture did not save a position past the ALTER TABLE at %s:%d", ddl.File, ddl.Pos)
+			t.Fatalf("capture did not save a position past the ALTER TABLE at %s:%d: it is at %s:%d", ddl.File, ddl.Pos, at.File, at.Pos)
 		}
 	}
 }

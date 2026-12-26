@@ -403,10 +403,6 @@ func TestFold_addedColumnStillRefused_3520(t *testing.T) {
 			seedWindow3520(t, f)
 			testutil.MustExec(t, f.db, "DELETE FROM stream_state")
 		}, "no live capture is on record"},
-		{"the source is MariaDB", func(t *testing.T, f *fold3520) {
-			seedWindow3520(t, f)
-			f.captureState(t, "mariadb", 100000, "{}")
-		}, "MariaDB"},
 		{"an unknown flavor", func(t *testing.T, f *fold3520) {
 			seedWindow3520(t, f)
 			f.captureState(t, "oracle", 100000, "{}")

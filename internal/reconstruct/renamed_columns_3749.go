@@ -51,8 +51,7 @@ import (
 //     statement can carry one name and be read with the snapshot that has
 //     the other. Its value would then reach the copy as it is stored, not as
 //     the column's value;
-//   - a window that also adds or drops a column, MariaDB, a system-versioned
-//     table.
+//   - a window that also adds or drops a column, a system-versioned table.
 //
 // The CREATE TABLE is the backup's with the name changed on the column's own
 // line. That is the whole of it only when no other line names the column:
@@ -205,13 +204,11 @@ func planRenamedColumns(ctx context.Context, in addedColumnsInput) (*renamedColu
 		return nil, why
 	}
 	switch st.flavor {
-	case "mysql":
+	case "mysql", "mariadb":
 	case "postgres":
 		return nil, ""
-	case "mariadb":
-		return nil, "the source is MariaDB, where this is not done"
 	default:
-		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL", st.flavor)
+		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL or MariaDB", st.flavor)
 	}
 	if in.SystemVersioned {
 		return nil, "the table is system-versioned"

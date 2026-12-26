@@ -2058,6 +2058,7 @@ func streamLoop(
 	// the DDL, then its rows, then an XID). A resume will NOT read that
 	// transaction again, so a stop inside it must keep its rows, not discard
 	// them. Cleared at the next transaction start or end.
+	// An ALTER TABLE never claims: its transaction is the statement alone.
 	ddlClaimed := false
 
 	// checkpoint commits the rows of complete transactions, then persists the
@@ -2324,7 +2325,12 @@ func streamLoop(
 					return err
 				}
 				advanceGTID(ev.GTID)
-				ddlClaimed = state.accGTID != nil && ev.GTID != ""
+				// Not an ALTER TABLE: no row follows it under its GTID, so
+				// its end is a position to save like any other. Held back,
+				// the position of an ALTER TABLE with nothing after it was
+				// never saved, and the update that waits for capture to be
+				// past the statement read the table again instead (#3749).
+				ddlClaimed = state.accGTID != nil && ev.GTID != "" && ev.DDLType != parser.DDLAlterTable
 				continue
 			}
 

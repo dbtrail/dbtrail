@@ -46,13 +46,46 @@ var rereadRigTables = []string{"orders", "items", "plain"}
 
 func newRereadRig(t *testing.T) *rereadRig {
 	t.Helper()
+	return newRereadRigOn(t, "")
+}
+
+// newRereadRigOn is newRereadRig with the source on another server: "mariadb"
+// for the MariaDB one, "gtid" for the MySQL that runs with gtid_mode=ON
+// (the test skips without one). The index stays on the main MySQL server.
+func newRereadRigOn(t *testing.T, server string) *rereadRig {
+	t.Helper()
 	testutil.SkipIfNoMySQL(t)
 	if _, err := exec.LookPath("mydumper"); err != nil {
 		t.Skip("no mydumper on PATH: this test runs the real one")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	src, srcName := testutil.CreateTestDB(t)
+	var src *sql.DB
+	var srcName, sourceDSN string
+	switch server {
+	case "":
+		src, srcName = testutil.CreateTestDB(t)
+		sourceDSN = testutil.BaseDSN() + "/"
+	case "mariadb":
+		src, srcName = testutil.CreateTestMariaDB(t)
+		sourceDSN = testutil.MariaDBBaseDSN() + "/"
+	case "gtid":
+		base := testutil.SkipIfNoGTIDSource(t)
+		srcName = fmt.Sprintf("reread_rig_%d", time.Now().UnixNano())
+		root, err := sql.Open("mysql", base+"/?parseTime=true")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = root.Exec("DROP DATABASE IF EXISTS `" + srcName + "`"); root.Close() })
+		testutil.MustExec(t, root, "CREATE DATABASE `"+srcName+"`")
+		if src, err = sql.Open("mysql", base+"/"+srcName+"?parseTime=true"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { src.Close() })
+		sourceDSN = base + "/"
+	default:
+		t.Fatalf("newRereadRigOn: no server %q", server)
+	}
 	for _, table := range rereadRigTables {
 		testutil.MustExec(t, src, "CREATE TABLE "+table+" (id BIGINT PRIMARY KEY, val VARCHAR(40) NOT NULL, n INT NOT NULL)")
 		for i := 1; i <= 50; i++ {
@@ -79,7 +112,7 @@ func newRereadRig(t *testing.T) *rereadRig {
 	}
 	local := t.TempDir()
 	indexDSN := testutil.IntegrationDSN(indexName)
-	ent, err := reg.Add(console.ServerEntry{Name: "reread-fold", DSN: indexDSN, SourceDSN: testutil.BaseDSN() + "/",
+	ent, err := reg.Add(console.ServerEntry{Name: "reread-fold", DSN: indexDSN, SourceDSN: sourceDSN,
 		Schemas: srcName, BaselineDir: local})
 	if err != nil {
 		t.Fatal(err)

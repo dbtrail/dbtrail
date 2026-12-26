@@ -55,8 +55,8 @@ import (
 // copy, never read from the source: with table deltas on it is rewritten,
 // because a delta keeps the base file and its CREATE TABLE as they are.
 //
-// PostgreSQL never reaches this (its baselines carry no CREATE TABLE), and a
-// MariaDB source keeps the refusal.
+// PostgreSQL never reaches this (its baselines carry no CREATE TABLE). A
+// MariaDB source is filled in like a MySQL one (#3749).
 
 // addedColumn is one column a recorded ALTER TABLE adds inside the window.
 type addedColumn struct {
@@ -190,13 +190,11 @@ func planAddedColumns(ctx context.Context, in addedColumnsInput) (*addedColumnsP
 		return nil, why
 	}
 	switch st.flavor {
-	case "mysql":
+	case "mysql", "mariadb":
 	case "postgres":
 		return nil, ""
-	case "mariadb":
-		return nil, "the source is MariaDB, where this is not done"
 	default:
-		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL", st.flavor)
+		return nil, fmt.Sprintf("the source's flavor is %q, not MySQL or MariaDB", st.flavor)
 	}
 	if in.SystemVersioned {
 		return nil, "the table is system-versioned"
