@@ -499,7 +499,7 @@ func TestOwnLoginForwards(t *testing.T) {
 			t.Errorf("status: %s", body)
 		}
 	}
-	if code, _, body := h.forward(t); code != http.StatusOK || !strings.Contains(body, "Nothing was asked again") {
+	if code, res, body := h.forward(t); code != http.StatusOK || res.State != forwardCapture || res.Message != "" {
 		t.Errorf("pressed after: %d %s", code, body)
 	}
 	for _, want := range []string{
