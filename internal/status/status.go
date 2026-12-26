@@ -203,12 +203,24 @@ type CaptureSkipStat struct {
 	Tables          []string `json:"tables,omitempty"`
 	TablesTruncated bool     `json:"tables_truncated,omitempty"`
 	LastDetail      string   `json:"last_detail,omitempty"`
+	// TableLast / UnnamedLast mirror parser.SkipStat (#3851): where the
+	// newest skip of each table in Tables happened, and the newest one
+	// Tables does not name. Absent on a ledger written before them.
+	TableLast   map[string]CaptureSkipWhere `json:"table_last,omitempty"`
+	UnnamedLast *CaptureSkipWhere           `json:"unnamed_last,omitempty"`
 	// TablesWithheld counts the names ScopeCaptureSkips removed from Tables
 	// because the reader's data scope may not see them (#1452). It is a
 	// rendering fact, never a persisted one: json:"-" so no ledger, however
 	// written, can ever set it — the count is only ever what THIS rendering
 	// withheld, and the sentence built from it says "outside your access".
 	TablesWithheld int `json:"-"`
+}
+
+// CaptureSkipWhere mirrors parser.SkipWhere.
+type CaptureSkipWhere struct {
+	At   time.Time `json:"at"`
+	File string    `json:"file,omitempty"`
+	Pos  uint64    `json:"pos,omitempty"`
 }
 
 // CaptureSkipReasonStatementFormatDML mirrors parser.SkipStatementFormatDML —

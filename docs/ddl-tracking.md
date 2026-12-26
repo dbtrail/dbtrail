@@ -34,6 +34,23 @@ So before it takes the snapshot, DBTrail runs `SHOW CREATE TABLE` on the table t
 - `DROP TABLE` is not waited for: no rows follow for a table that is gone.
 - If the server refuses `SHOW CREATE TABLE` (a missing privilege), the log says so and the snapshot is taken without the wait.
 
+### A statement read late
+
+The snapshot shows the source as it is when capture takes it. When capture is behind, the source may already have run a later `ALTER TABLE`, of the same table or of any other, and the rows written before that later statement do not have the columns the snapshot shows. Capture used to drop every such row change (`column count mismatch — skipping`) and count it in `stream_state.capture_skips`; it never reached the index ([#3851](https://github.com/dbtrail/dbtrail/issues/3851)). Any statement capture takes a snapshot for was enough to start it, a `CREATE TABLE` of another table included.
+
+A statement changes only the tables it names, so capture now corrects the snapshot before it uses it:
+
+- a table the statement does not name, whose columns are no longer the ones capture was reading it with, is stored as capture was reading it. The later statement that changed it gets its own snapshot when capture reads it;
+- the table an `ALTER TABLE` names is stored with the columns it had before plus what the statement does, when the statement only adds columns, only drops them, or only modifies them without moving them.
+
+The log says `capture is reading this statement late` and names the tables. The corrected snapshot is what `schema_changes.snapshot_id` points at, so it shows each table as that statement left it.
+
+A column the statement adds and a later statement dropped again has no definition left to read. The row changes written while it existed are captured without that column's value.
+
+What capture cannot work out stays as before, and its row changes are dropped and counted: an `ALTER TABLE` with `CHANGE`, `RENAME`, a `MODIFY ... FIRST` or `AFTER`, a dropped primary key column, or several kinds of clause in one statement; a `CREATE TABLE` of a table a later statement changed; a statement that cannot be read; and a capture that restarts between an `ADD COLUMN` and the `DROP COLUMN` of the same column. A snapshot taken by hand (`bintrail snapshot`) while capture is behind is not corrected either. `bintrail index` (file mode) is unchanged.
+
+**A snapshot update never passes over such a drop.** An update of a MySQL or MariaDB table for which capture recorded a `column_count_mismatch` drop after the previous copy refuses the table as a change of its columns, and the schedule reads that table alone from the source. Before, when the later statement undid the first (`ADD COLUMN c`, then `DROP COLUMN c`), the update succeeded and the copy kept the row as it was before the dropped change. For this, capture now saves its record of drops before it writes the rows that follow them, not only at its next checkpoint, and records where each table's newest drop was (`table_last` in `stream_state.capture_skips`). A copy an earlier version already updated over such a drop is not found by this: the drop is before that copy's position.
+
 ### Error handling
 
 A snapshot (or resolver-reload) failure **aborts the stream**. The DDL is still recorded in `schema_changes` before the abort, but without a `snapshot_id`.

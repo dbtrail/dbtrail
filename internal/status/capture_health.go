@@ -326,6 +326,16 @@ func ScopeCaptureSkips(skips map[string]CaptureSkipStat, visible func(schema, ta
 		}
 		st.TablesWithheld = len(st.Tables) - len(kept)
 		st.Tables = kept
+		// The per-table places are keyed by the same names (#3851).
+		if st.TableLast != nil {
+			last := make(map[string]CaptureSkipWhere, len(kept))
+			for _, name := range kept {
+				if w, ok := st.TableLast[name]; ok {
+					last[name] = w
+				}
+			}
+			st.TableLast = last
+		}
 		out[reason] = st
 	}
 	return out

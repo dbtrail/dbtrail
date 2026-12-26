@@ -104,6 +104,9 @@ type streamState struct {
 	// state, the gap auto-advance stamp) persists NULL, which the upsert's
 	// COALESCE turns into "preserve whatever is already there".
 	skips *parser.SkipCounters
+	// skipsSaved is skips.Recorded() as of the last save of the tally, by a
+	// checkpoint or by saveSkipsAhead.
+	skipsSaved uint64
 	// lastSaveErr is the error of the most recent checkpoint save, nil when
 	// it succeeded. One restarts itself after a cut transaction only when the
 	// final save succeeded: an older checkpoint may not bound the cleanup.
@@ -284,6 +287,7 @@ func saveCheckpoint(db *sql.DB, state *streamState) error {
 		return err
 	}
 	var captureSkips any
+	skipsRecorded := state.skips.Recorded()
 	if state.skips != nil {
 		snap, err := state.skips.Snapshot()
 		if err != nil {
@@ -367,8 +371,53 @@ func saveCheckpoint(db *sql.DB, state *streamState) error {
 	}
 	if err == nil {
 		state.clearCaughtUp = false
+		// Read before the document was: a skip recorded in between is in the
+		// document and saved again by the next save, never left out.
+		state.skipsSaved = skipsRecorded
 	}
 	return err
+}
+
+// saveSkipsAhead saves the capture-skip tally when it changed since its last
+// save, and is called before every write of rows to the index (#3851).
+//
+// The parser records a dropped event before it sends the events that follow
+// it, so with this save first, a reader that sees a row in the index also
+// sees every drop that came before that row in the binlog. A checkpoint
+// alone saves the tally after the rows: a snapshot update that ran in
+// between read a tally without the drop, folded the rows past it, and
+// published a table that lacks the dropped change as up to date.
+//
+// A stream_state with no row yet is left alone: the first checkpoint writes
+// it, tally included.
+func saveSkipsAhead(db *sql.DB, state *streamState) error {
+	if state.skips == nil {
+		return nil
+	}
+	recorded := state.skips.Recorded()
+	if recorded == state.skipsSaved {
+		return nil
+	}
+	snap, err := state.skips.Snapshot()
+	if err != nil {
+		return fmt.Errorf("serialize capture-skip counters: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), indexer.WriteTimeout)
+	defer cancel()
+	const stmt = `UPDATE stream_state SET capture_skips = ? WHERE id = 1`
+	if state.owner != "" {
+		err = withOwner(ctx, db, state.owner, "save the record of dropped changes", func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, stmt, snap)
+			return err
+		})
+	} else {
+		_, err = db.ExecContext(ctx, stmt, snap)
+	}
+	if err != nil {
+		return fmt.Errorf("save the record of dropped changes before the rows that follow them: %w", err)
+	}
+	state.skipsSaved = recorded
+	return nil
 }
 
 // loadCaptureSkips reads the persisted capture-skip counters (#1034) so a
@@ -2023,7 +2072,8 @@ func streamLoop(
 			if stopWithoutFlush(ctx) {
 				return ErrStopWithoutFlush
 			}
-			return nil
+			// The drops before these rows, saved before them (#3851).
+			return saveSkipsAhead(db, state)
 		},
 		Statement: func(rows int) {
 			m.BatchSize.Observe(float64(rows))
@@ -3723,6 +3773,10 @@ func oneRun(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("load resolver after DDL snapshot on %s.%s: %w", ev.Schema, ev.Table, resolverErr)
 		}
 
+		// The snapshot shows the source as it is now; the rows that follow
+		// this statement were written with the tables as they were at it
+		// (#3851).
+		newResolver = shapesAtStatement(indexDB, sp.Resolver(), newResolver, ev)
 		sp.SwapResolver(newResolver)
 		slog.Info("auto-snapshot taken; resolver updated",
 			"snapshot_id", stats.SnapshotID,

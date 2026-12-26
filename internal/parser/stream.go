@@ -110,6 +110,12 @@ func (sp *StreamParser) SwapResolver(r *metadata.Resolver) {
 	sp.resolver.Store(r)
 }
 
+// Resolver returns the resolver rows are being decoded with: the one given
+// at construction, or the last one SwapResolver put in its place.
+func (sp *StreamParser) Resolver() *metadata.Resolver {
+	return sp.resolver.Load()
+}
+
 // SetFlavor sets the source flavor ("mysql" or "mariadb", matching
 // gomysql.MySQLFlavor/MariaDBFlavor) used to word the position-wraparound
 // error (see Run) flavor-appropriately. Must be called before the goroutine
