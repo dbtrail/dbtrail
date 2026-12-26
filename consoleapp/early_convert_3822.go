@@ -46,18 +46,21 @@ var earlyConvertFloor = mydumperlock.Version{Major: 1, Minor: 0, Patch: 3}
 // on a 2.1 GB dump, it did not change how long the dump takes.
 const earlyChunkFileMB = 64
 
+// earlyConvertEnv names the setting that turns the early conversion off.
+const earlyConvertEnv = "BINTRAIL_CONSOLE_BASELINE_EARLY_CONVERT"
+
 // baselineEarlyConvertFromEnv reads BINTRAIL_CONSOLE_BASELINE_EARLY_CONVERT:
 // unset is on, a value strconv.ParseBool takes sets it. Any other value is
 // said in the log and leaves it on; both ways make the same snapshot.
 func baselineEarlyConvertFromEnv() bool {
-	v := strings.TrimSpace(os.Getenv("BINTRAIL_CONSOLE_BASELINE_EARLY_CONVERT"))
+	v := strings.TrimSpace(os.Getenv(earlyConvertEnv))
 	if v == "" {
 		return true
 	}
 	on, err := strconv.ParseBool(v)
 	if err != nil {
-		slog.Warn("console: BINTRAIL_CONSOLE_BASELINE_EARLY_CONVERT is not 1, true, 0 or false; a full read writes its copy while the dump runs",
-			"value", v)
+		slog.Warn("console: the setting is not 1, true, 0 or false; a full read writes its copy while the dump runs",
+			"setting", earlyConvertEnv, "value", v)
 		return true
 	}
 	return on
