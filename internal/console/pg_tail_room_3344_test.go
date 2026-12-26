@@ -14,7 +14,7 @@ import (
 // from tails no statement asked for in roomIdle, least recently asked first
 // and only as many as it needs, before it is refused or frozen. A tail read
 // within roomIdle keeps its room, none is forgotten when all the idle ones
-// would not make enough, and with roomIdle 0 (every other keeper) the budget
+// would not make enough, and with roomIdle 0 (a keeper that does not set it) the budget
 // stays with whichever tails took it first.
 func TestTailKeeper_roomFromIdleTails(t *testing.T) {
 	ctx := context.Background()
@@ -299,7 +299,7 @@ func TestTailKeeper_roomFromIdleTails(t *testing.T) {
 	})
 
 	t.Run("with roomIdle 0 a followed table with no ask is still read", func(t *testing.T) {
-		// Every keeper but PostgreSQL's: nothing is forgotten to make room,
+		// A keeper that does not set it: nothing is forgotten to make room,
 		// so the asks do not filter what an update reads.
 		f := &fakeIndex{}
 		f.add("orders", "1")

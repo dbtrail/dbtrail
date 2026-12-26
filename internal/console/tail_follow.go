@@ -38,6 +38,25 @@ const (
 	// An update with no new events is one read of the index's newest event;
 	// the keeper forgets an unused tail on its own, longer clock (tailIdle).
 	tailFollowIdle = 15 * time.Minute
+	// tailFollowSlowEvery is the pause between updates once no statement has
+	// asked for a tail in tailFollowIdle, and tailFollowSlowIdle how long
+	// after the last statement the follower goes on at that pace (#3645).
+	//
+	// When the follower stopped at tailFollowIdle, the first statement after
+	// it brought the tail up to date on its own clock: every change written
+	// since the follower stopped, read from the index. Measured with one
+	// UPDATE of 300 rows a second and a report that takes 0.7 s: 1.6 s after
+	// 17 minutes with no statement, 3.3 s after 22 (past the statement's 2 s
+	// for it), and after 32 minutes, with the tail forgotten (tailIdle), 5.5
+	// s and the answer was MySQL's. At this pace the first statement has at
+	// most this pause of changes to read, and the cost while nobody asks is
+	// one update every ten seconds: with no change written, one read of the
+	// index's newest event.
+	//
+	// A day, not for ever: a server nobody queries any more keeps no tail
+	// (#2407), and a report run once a day finds its tail up to date.
+	tailFollowSlowEvery = 10 * time.Second
+	tailFollowSlowIdle  = 24 * time.Hour
 	// tailFollowTimeout bounds one update; one that runs out keeps what it
 	// folded (the cursor moves with every page) and publishes nothing.
 	tailFollowTimeout = 30 * time.Second
@@ -85,6 +104,14 @@ type tailPublish struct {
 	// (followOnce).
 	auto                  bool
 	every, idle, deadline time.Duration
+	// slowEvery and slowIdle: past idle with no statement, the follower
+	// goes on at slowEvery until slowIdle has passed since the last one
+	// (#3645); slowIdle 0, or not over idle, stops it at idle. slow says
+	// the last update found no statement within idle, so the next pause is
+	// slowEvery; the first statement to read while it is set clears it,
+	// wakes the follower and brings the tails up to date itself (latest).
+	slowEvery, slowIdle time.Duration
+	slow                bool
 	// building are, by tailKey, the tables the last update said have no
 	// view only because their tail is being built over their cut
 	// (refreshWithinBuilding); nil when the last update failed.
@@ -327,6 +354,15 @@ func (p *tailPublish) markPublishedLocked() {
 // waits. The follower is started if it is not running.
 func (k *tailKeeper) latest(ctx context.Context, d time.Duration, read []views.BaselineTable) map[string]tailView {
 	out, wake := k.published(read)
+	if len(read) > 0 && k.endLongPause() {
+		// The follower was in its long pause (#3645), so the version
+		// published can be that pause old: the statement brings the tails
+		// up to date itself, as for a table the follower does not have, and
+		// the follower's next update starts now, at the usual pace again,
+		// for the statements after this one.
+		k.wakeFollower()
+		wake = true
+	}
 	if !wake {
 		return out
 	}
@@ -342,6 +378,18 @@ func (k *tailKeeper) latest(ctx context.Context, d time.Duration, read []views.B
 	k.follow(ctx, d, true)
 	out, _ = k.published(read)
 	return out
+}
+
+// endLongPause says whether the follower was in its long pause
+// (tailPublish.slow), and ends it: one statement brings the tails up to date
+// for it, not every statement until the follower's next update.
+func (k *tailKeeper) endLongPause() bool {
+	p := &k.pub
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	was := p.slow
+	p.slow = false
+	return was
 }
 
 // lockUnlessUpdating takes the keeper's lock for a statement's own update,
@@ -521,21 +569,32 @@ func (k *tailKeeper) toFollow() ([]views.BaselineTable, map[string]string, uint6
 	p := &k.pub
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	cutoff := k.now().Add(-p.idle)
+	now := k.now()
+	recent := now.Add(-p.idle)
+	cutoff := recent
+	if p.slowIdle > p.idle && p.slowEvery > 0 {
+		cutoff = now.Add(-p.slowIdle)
+	}
 	var tables []views.BaselineTable
 	cuts := map[string]string{}
+	// slow: no statement asked for any table within idle.
+	slow := true
 	for key, a := range p.asked {
 		if a.at.Before(cutoff) {
 			delete(p.asked, key)
 			continue
 		}
+		if !a.at.Before(recent) {
+			slow = false
+		}
 		tables = append(tables, a.table)
 		cuts[key] = tailCutOf(a.table)
 	}
 	if len(tables) == 0 {
-		p.views, p.cuts, p.running = nil, nil, false
+		p.views, p.cuts, p.running, p.slow = nil, nil, false, false
 		return nil, nil, 0
 	}
+	p.slow = slow
 	p.gen++
 	p.updating, p.stuck, p.started = true, false, k.now()
 	return tables, cuts, p.gen
@@ -554,7 +613,7 @@ func (k *tailKeeper) runFollower() {
 	p := &k.pub
 	stopped := func() {
 		p.mu.Lock()
-		p.views, p.cuts, p.running = nil, nil, false
+		p.views, p.cuts, p.running, p.slow = nil, nil, false, false
 		p.markPublishedLocked()
 		p.mu.Unlock()
 	}
@@ -564,7 +623,7 @@ func (k *tailKeeper) runFollower() {
 			return
 		}
 		p.mu.Lock()
-		p.views, p.cuts, p.running, p.updating = nil, nil, false, false
+		p.views, p.cuts, p.running, p.updating, p.slow = nil, nil, false, false, false
 		p.markPublishedLocked()
 		p.panics++
 		wait := k.retryWait(p.panics)
@@ -593,12 +652,16 @@ func (k *tailKeeper) runFollower() {
 		if p.pubGen > 0 && p.views != nil {
 			p.panics = 0
 		}
+		pause := p.every
+		if p.slow {
+			pause = p.slowEvery
+		}
 		p.mu.Unlock()
 		select {
 		case <-k.life.Done():
 			stopped()
 			return
-		case <-time.After(p.every):
+		case <-time.After(pause):
 		case <-p.wake:
 		}
 	}

@@ -185,6 +185,17 @@ func (s *Server) tailKeeperFor(id string, b *bundle) *tailKeeper {
 	src.capturesKey = capturesKey
 	k := newTailKeeper(src, os.TempDir(), tailBudgetFromEnv(), tailKeepOld, tailIdle)
 	k.pub.auto, k.pub.prevOn = true, true
+	// Past tailFollowIdle with no statement the follower goes on, slower
+	// (#3645). The MySQL keeper only: the PostgreSQL one stops at idle, as
+	// before.
+	k.pub.slowEvery, k.pub.slowIdle = tailFollowSlowEvery, tailFollowSlowIdle
+	// A tail followed that long holds its part of the bytes budget that
+	// long, where it was forgotten tailIdle after the follower stopped. So
+	// a table that needs the room takes it from the tails no statement
+	// asked for in tailFollowIdle, the ones only the long pause keeps
+	// (#3344, #3392, as the PostgreSQL keeper does): one workload's tables
+	// do not hold the budget against the next one's for a day.
+	k.roomIdle, k.roomRetry = tailFollowIdle, tailRetryMin
 	k.setRelist(s.tailRelister(b))
 	if s.tails.by == nil {
 		s.tails.by = map[string]*tailKeeper{}
