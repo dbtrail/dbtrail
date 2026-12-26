@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,10 +146,13 @@ func TestTailFollowerLongPause_3645(t *testing.T) {
 		k.pub.slowEvery, k.pub.slowIdle = time.Hour, 24*time.Hour
 		defer k.close()
 		s.statementTails(ctx, k, read, read)
-		k.settle()
-		waitFor(t, "the follower to reach its long pause", func() bool {
-			_, slow, running, _ := state(k)
-			return slow && running
+		// Not settle: the follower, which runs here, starts builds while
+		// settle would wait for them, and the two may not overlap.
+		waitFor(t, "the follower to publish orders and reach its long pause", func() bool {
+			k.pub.mu.Lock()
+			defer k.pub.mu.Unlock()
+			_, has := k.pub.views[ko]
+			return has && k.pub.slow && k.pub.running
 		})
 		// Let it go to sleep, then write.
 		time.Sleep(20 * time.Millisecond)
@@ -267,5 +271,118 @@ func TestTailFollowerLongPauseGivesItsRoom_3645(t *testing.T) {
 	follow()
 	if held("orders") || !held("customers") {
 		t.Fatalf("after another update: orders held %v, customers held %v; want customers alone", held("orders"), held("customers"))
+	}
+}
+
+// heldIndex is an index whose newest event, once read, is not handed back
+// until free is closed, by an update that began the long pause: an update
+// that takes its time.
+type heldIndex struct {
+	*fakeIndex
+	k    **tailKeeper
+	free chan struct{}
+	// held counts the updates waiting for free.
+	held *atomic.Int32
+}
+
+func (h heldIndex) Newest(ctx context.Context) (tailMark, error) {
+	m, err := h.fakeIndex.Newest(ctx)
+	p := &(*h.k).pub
+	p.mu.Lock()
+	slow := p.slow
+	p.mu.Unlock()
+	if slow {
+		h.held.Add(1)
+		<-h.free
+	}
+	return m, err
+}
+
+// #3873: a statement that arrives while the update that began the long pause
+// still runs does not answer with the version published before that update.
+// It cannot bring the tails up to date itself (an update runs), and what is
+// published can be the long pause old, so it waits, within its own time, for
+// an update that began after it; the follower, which it woke, runs one at
+// once.
+func TestTailFollowerLongPauseStatementDuringItsUpdate_3873(t *testing.T) {
+	ctx := context.Background()
+	s := &Server{}
+	read := []views.BaselineTable{keeperTable("orders")}
+	f := &fakeIndex{}
+	f.add("orders", "1")
+	var k *tailKeeper
+	var held atomic.Int32
+	var release sync.Once
+	released := make(chan struct{})
+	free := func() { release.Do(func() { close(released) }) }
+	k = newTailKeeper(heldIndex{f, &k, released, &held}, t.TempDir(), tailBudget{Keys: 3}, time.Minute, time.Hour)
+	k.pub.auto, k.pub.every, k.pub.idle = true, 5*time.Millisecond, 50*time.Millisecond
+	k.pub.slowEvery, k.pub.slowIdle = time.Hour, 24*time.Hour
+	defer k.close()
+	defer free()
+	s.statementTails(ctx, k, read, read)
+	waitFor(t, "the update that begins the long pause to have read the index", func() bool {
+		k.pub.mu.Lock()
+		defer k.pub.mu.Unlock()
+		_, has := k.pub.views[tailKey("shop", "orders")]
+		return held.Load() == 1 && has
+	})
+	// That update has read the index's newest event. This one is after it.
+	f.add("orders", "2")
+	type answer struct {
+		through time.Time
+		ok      bool
+	}
+	done := make(chan answer, 1)
+	go func() {
+		_, through, ok := s.statementTails(ctx, k, read, read)
+		done <- answer{through, ok}
+	}()
+	select {
+	case a := <-done:
+		t.Fatalf("the statement answered while the update ran: tails %v through %v, want it to wait for %v", a.ok, a.through, f.at(2))
+	case <-time.After(100 * time.Millisecond):
+	}
+	free()
+	select {
+	case a := <-done:
+		if !a.ok || !a.through.Equal(f.at(2)) {
+			t.Fatalf("the statement during the update: tails %v through %v, want %v", a.ok, a.through, f.at(2))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the statement did not answer after the update ended")
+	}
+}
+
+// #3873: that wait is the statement's own time and no more. An update that
+// does not end leaves it the version published, as before.
+func TestTailFollowerLongPauseStatementDoesNotWaitPastItsTime_3873(t *testing.T) {
+	ctx := context.Background()
+	read := []views.BaselineTable{keeperTable("orders")}
+	f := &fakeIndex{}
+	f.add("orders", "1")
+	var k *tailKeeper
+	var held atomic.Int32
+	released := make(chan struct{})
+	k = newTailKeeper(heldIndex{f, &k, released, &held}, t.TempDir(), tailBudget{Keys: 3}, time.Minute, time.Hour)
+	k.pub.auto, k.pub.every, k.pub.idle = true, 5*time.Millisecond, 50*time.Millisecond
+	k.pub.slowEvery, k.pub.slowIdle = time.Hour, 24*time.Hour
+	defer k.close()
+	defer close(released)
+	k.latest(ctx, time.Second, read)
+	waitFor(t, "the update that begins the long pause to have read the index", func() bool {
+		k.pub.mu.Lock()
+		defer k.pub.mu.Unlock()
+		_, has := k.pub.views[tailKey("shop", "orders")]
+		return held.Load() == 1 && has
+	})
+	f.add("orders", "2")
+	start := time.Now()
+	got := k.latest(ctx, 200*time.Millisecond, read)
+	if took := time.Since(start); took < 150*time.Millisecond || took > 5*time.Second {
+		t.Errorf("the statement took %s with 200ms of its own: want it to wait that and no more", took)
+	}
+	if v, ok := got[tailKey("shop", "orders")]; !ok || !v.Through.Equal(f.at(1)) {
+		t.Errorf("past its time the statement read %v %v, want the version published, through %v", ok, v.Through, f.at(1))
 	}
 }
