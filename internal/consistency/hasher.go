@@ -34,15 +34,7 @@ func NewHasher() *Hasher { return &Hasher{rh: newRowHasher()} }
 // equals ordinal order (ConsistentTableChecksum SELECTs by ORDINAL_POSITION) —
 // normally true, since mydumper dumps columns in table order.
 func (h *Hasher) AddStrings(values []string, nulls []bool) {
-	row := make([][]byte, len(values))
-	for i := range values {
-		if i >= len(nulls) || nulls[i] {
-			row[i] = nil
-			continue
-		}
-		row[i] = []byte(values[i])
-	}
-	h.rh.add(row)
+	h.rh.addStrings(values, nulls)
 }
 
 // AddBytes folds one row given its column values already rendered to bytes, in

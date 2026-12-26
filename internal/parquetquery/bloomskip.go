@@ -345,7 +345,10 @@ func probeRowGroup(ctx context.Context, read func(context.Context, int64, int64)
 	if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(br)).Decode(&h); err != nil {
 		return false, fmt.Errorf("decode bloom filter header: %w", err)
 	}
-	if h.Algorithm.Block == nil || h.Hash.XxHash == nil || h.Compression.Uncompressed == nil {
+	_, block := h.Algorithm.Value.(*format.SplitBlockAlgorithm)
+	_, xx := h.Hash.Value.(*format.XxHash)
+	_, plain := h.Compression.Value.(*format.BloomFilterUncompressed)
+	if !block || !xx || !plain {
 		return false, errors.New("bloom filter is not an uncompressed split-block xxHash filter")
 	}
 	hdr := int64(len(hdrBuf) - br.Len())
@@ -384,9 +387,9 @@ func guessBloomLayout(regionLen int64) (hdr, n int64, ok bool) {
 		}
 		b, err := thrift.Marshal(&thrift.CompactProtocol{}, &format.BloomFilterHeader{
 			NumBytes:    int32(n),
-			Algorithm:   format.BloomFilterAlgorithm{Block: &format.SplitBlockAlgorithm{}},
-			Hash:        format.BloomFilterHash{XxHash: &format.XxHash{}},
-			Compression: format.BloomFilterCompression{Uncompressed: &format.BloomFilterUncompressed{}},
+			Algorithm:   format.BloomFilterAlgorithm{Value: &format.SplitBlockAlgorithm{}},
+			Hash:        format.BloomFilterHash{Value: &format.XxHash{}},
+			Compression: format.BloomFilterCompression{Value: &format.BloomFilterUncompressed{}},
 		})
 		if err == nil && int64(len(b)) == l {
 			return l, n, true
