@@ -566,6 +566,11 @@ func (s *baselineSupervisor) maybeRewrite(req refreshRequest) {
 	launched = true
 	go func() {
 		defer s.postRefresh.Done()
+		// The refresh's own cleanup after its publish ran while this run's
+		// read was registered, so it removed nothing and left the folder
+		// over its count until the periodic cleanup (#3874). Applied here,
+		// once the read below has ended.
+		defer s.pruneAfterPublish(req.BaselineDir)
 		defer endRead()
 		defer func() {
 			s.mu.Lock()
