@@ -117,6 +117,25 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 		}
 	}
 
+	// A copy that may hold a value as the index stores it (#3836) says so
+	// beside whatever else the detail says, on a table written or not.
+	stored := make(map[string]string, len(reports))
+	for _, r := range reports {
+		if r != nil && r.StoredValues != "" {
+			stored[r.Schema+"."+r.Table] = r.StoredValues
+		}
+	}
+	withStored := func(t, detail string) string {
+		switch s := stored[t]; {
+		case s == "":
+			return detail
+		case detail == "":
+			return s
+		default:
+			return detail + "; " + s
+		}
+	}
+
 	out := make([]RefreshOutcome, 0, len(tables))
 	for _, t := range tables {
 		switch err, bad := failed[t]; {
@@ -137,9 +156,9 @@ func RefreshOutcomes(tables []string, reports []*TableReport, failures []TableFa
 		case done[t] && notCovered[t] != "":
 			out = append(out, RefreshOutcome{t, RefreshVerdictNotCovered, "published as the last update left it, not brought up to date: " + notCovered[t]})
 		case done[t] && unchanged[t]:
-			out = append(out, RefreshOutcome{t, RefreshVerdictUnchanged, "no events in the window; the previous file was published as-is"})
+			out = append(out, RefreshOutcome{t, RefreshVerdictUnchanged, withStored(t, "no events in the window; the previous file was published as-is")})
 		case done[t]:
-			out = append(out, RefreshOutcome{t, RefreshVerdictRefreshed, deltaDetail[t]})
+			out = append(out, RefreshOutcome{t, RefreshVerdictRefreshed, withStored(t, deltaDetail[t])})
 		default:
 			// Requested, neither reported nor failed: the run was cancelled
 			// before this table started. Not "fine", so say so.

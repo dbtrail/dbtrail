@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -475,7 +476,7 @@ func TestCountReuse_carriesTheFoldCost(t *testing.T) {
 	// Reports that carry no duration (every table carried forward, or a fake
 	// fold) leave the cost zero, so the reuse-only equality checks elsewhere
 	// keep meaning what they say.
-	if z := countReuse([]*reconstruct.TableReport{{CarriedForward: true, CarriedByLink: true}, {CarriedForward: true, CarriedByLink: true}}); z != (reuseTally{reused: 2}) {
+	if z := countReuse([]*reconstruct.TableReport{{CarriedForward: true, CarriedByLink: true}, {CarriedForward: true, CarriedByLink: true}}); !reflect.DeepEqual(z, reuseTally{reused: 2}) {
 		t.Errorf("zero-duration reports produced a cost: %+v", z)
 	}
 }

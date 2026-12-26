@@ -154,6 +154,9 @@ type backupScheduleRunDTO struct {
 	// LeftOutTables / LeftOutTablesOmitted: see BaselineStatus (#2006).
 	LeftOutTables        []RefusedTable `json:"left_out_tables,omitempty"`
 	LeftOutTablesOmitted int            `json:"left_out_tables_omitted,omitempty"`
+	// StoredValueTables / StoredValueTablesOmitted: see BaselineStatus (#3836).
+	StoredValueTables        []RefusedTable `json:"stored_value_tables,omitempty"`
+	StoredValueTablesOmitted int            `json:"stored_value_tables_omitted,omitempty"`
 	// NewTables / NewTablesOmitted / NewTablesUnchecked: see BaselineStatus.
 	NewTables             []string `json:"new_tables,omitempty"`
 	NewTablesOmitted      int      `json:"new_tables_omitted,omitempty"`
@@ -456,6 +459,7 @@ func scheduleRunFromRecord(run *BaselineRunRecord) *backupScheduleRunDTO {
 		Refused:       run.Refused,
 		RefusedTables: run.RefusedTables, RefusedTablesOmitted: run.RefusedTablesOmitted,
 		LeftOutTables: run.LeftOutTables, LeftOutTablesOmitted: run.LeftOutTablesOmitted,
+		StoredValueTables: run.StoredValueTables, StoredValueTablesOmitted: run.StoredValueTablesOmitted,
 		DiskCheck: run.DiskCheck, DiskNote: run.DiskNote, TransportNote: run.TransportNote,
 		NewTables: run.NewTables, NewTablesOmitted: run.NewTablesOmitted, NewTablesUnchecked: run.NewTablesUnchecked,
 		NewTablesAction: run.NewTablesAction, NewTablesActionReason: run.NewTablesActionReason,
@@ -500,6 +504,7 @@ func scheduleRunFromStatus(st BackupScheduleState) *backupScheduleRunDTO {
 		Refused:       cur.Refused,
 		RefusedTables: cur.RefusedTables, RefusedTablesOmitted: cur.RefusedTablesOmitted,
 		LeftOutTables: cur.LeftOutTables, LeftOutTablesOmitted: cur.LeftOutTablesOmitted,
+		StoredValueTables: cur.StoredValueTables, StoredValueTablesOmitted: cur.StoredValueTablesOmitted,
 		DiskCheck: cur.DiskCheck, DiskNote: cur.DiskNote, TransportNote: cur.TransportNote,
 		NewTables: cur.NewTables, NewTablesOmitted: cur.NewTablesOmitted, NewTablesUnchecked: cur.NewTablesUnchecked,
 		NewTablesAction: cur.NewTablesAction, NewTablesActionReason: cur.NewTablesActionReason,

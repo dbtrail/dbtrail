@@ -258,6 +258,14 @@ type BaselineStatus struct {
 	// session with a data profile.
 	LeftOutTables        []RefusedTable `json:"left_out_tables,omitempty"`
 	LeftOutTablesOmitted int            `json:"left_out_tables_omitted,omitempty"`
+	// StoredValueTables names the tables an update published whose copy may
+	// hold a value of an added column as the index stores it, written by an
+	// earlier version (#3836), each with what the update found, up to
+	// RefusedTablesCap. StoredValueTablesOmitted counts the rest, and every
+	// name withheld from a session with a data profile. The update went
+	// through: reading such a table again is the operator's to ask for.
+	StoredValueTables        []RefusedTable `json:"stored_value_tables,omitempty"`
+	StoredValueTablesOmitted int            `json:"stored_value_tables_omitted,omitempty"`
 	// Carried counts tables published by reusing the previous snapshot's file
 	// rather than folding them again (refresh and restore only). It is the
 	// ONLY confirmation the operator gets that the reuse setting did anything:

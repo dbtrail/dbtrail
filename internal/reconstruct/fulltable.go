@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -199,6 +200,13 @@ type FullTableConfig struct {
 	// carried from the snapshot of a table folded the usual way, and a run
 	// with none publishes without that record.
 	BaselineOverride map[string]string
+
+	// RereadStoredValues names the tables, "schema.table" as in Tables, that
+	// the run refuses (ErrSchemaChanged) when their copy may hold a value of
+	// an added column as the index stores it (#3836), so that the caller
+	// reads them again from the source. A table not named is updated and the
+	// finding is said (TableReport.StoredValues). OutputFormatParquet only.
+	RereadStoredValues []string
 
 	// snapshotDir and cut are per-run state ReconstructTables resolves once and
 	// hands to each ReconstructTable goroutine. Unexported because they are
@@ -563,6 +571,10 @@ type TableReport struct {
 	// the window's changes were on disk (#2126); zero for a pair written from
 	// memory, and for a rewrite.
 	DeltaSpillPasses int
+	// StoredValues says the copy of this table may hold a value of an added
+	// column as the index stores it, written by an earlier version (#3836,
+	// addedValuesChecked). The table was updated all the same.
+	StoredValues string
 	// PGTypedFallback, on a PostgreSQL table, says why it was written with
 	// every column as text when a snapshot of it stores some typed (#3315,
 	// #3383): writing it typed failed for a reason that is not one of its
@@ -2079,6 +2091,24 @@ func ReconstructTable(
 		return nil, err
 	}
 	afterDestructiveDDLCheck()
+	// ── 3b-bis. A copy an earlier update wrote stored values into (#3836) ──
+	// Said, or refused for a table the operator named. A table found clean
+	// is asked once: a file written after it says so.
+	valuesChecked := false
+	if cfg.OutputFormat == OutputFormatParquet {
+		var tip *baseline.DumpMetadata
+		if prevDelta != nil {
+			tip = &prevDelta.Meta
+		}
+		valuesChecked, rep.StoredValues, err = addedValuesChecked(ctx, db, schema, table, bmeta, tip, AnchorOf(anchorMeta),
+			slices.Contains(cfg.RereadStoredValues, schema+"."+table))
+		if err != nil {
+			return nil, err
+		}
+		if rep.StoredValues != "" {
+			slog.Warn("snapshot update: "+rep.StoredValues, "schema", schema, "table", table)
+		}
+	}
 	// An ALTER that narrowed a column's character set (#2735) changed values
 	// with no row events only where a value held a character the new set
 	// cannot: the merge checks each value it carries from before it
@@ -2428,6 +2458,7 @@ func ReconstructTable(
 			widened:       widened,
 			recorded:      recorded,
 			stagedAdopted: res.staged,
+			valuesChecked: valuesChecked,
 		}, rep)
 		if err != nil {
 			return nil, err
@@ -2524,6 +2555,7 @@ func ReconstructTable(
 		// With deltas off the fold resumes from the base's own anchor, a chain
 		// beside it or not, so the base alone is what it folds.
 		in.FoldedFrom = baseline.SourceReadOf(bmeta)
+		in.AddedValuesChecked = valuesChecked
 		if err := mergeBaselineIntoParquet(ctx, in, rep); err != nil {
 			return nil, err
 		}
@@ -2952,6 +2984,10 @@ type mergeInput struct {
 	// stamps nothing, which reads back as not on record: a caller that forgets
 	// it makes the chain unknown, never fresher than it is.
 	FoldedFrom baseline.SourceRead
+	// AddedValuesChecked says the state this run folds holds no value of an
+	// added column as the index stores it (#3836, addedValuesChecked), so
+	// the file is stamped baseline.MetaKeyAddedValuesChecked.
+	AddedValuesChecked bool
 	// CaptureGap is the permanent-loss finding this run OVERRODE under
 	// AllowGaps, or nil when the window was verifiably clean. Non-nil means the
 	// emitted snapshot is knowingly incomplete and must say so in its metadata.

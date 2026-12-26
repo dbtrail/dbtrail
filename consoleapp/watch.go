@@ -109,6 +109,7 @@ var (
 	upBaselineTableDeltas   bool
 	upBaselineRewriteJob    bool
 	upBaselineRereadRefused bool
+	upBaselineRereadStored  string
 	upConsoleServersFile    string
 	upConsoleAuthFile       string
 	upConsoleMCPTokenFile   string
@@ -329,6 +330,11 @@ func init() {
 			"line at which a refresh writes it again in full is written again in the background instead, between refreshes, and the next "+
 			"refresh takes that file as the table's base, so the refresh does not stop for the rewrite. It needs free disk beside the "+
 			"snapshots of about twice the largest table, and does nothing with table deltas off.")
+	watchCmd.Flags().StringVar(&upBaselineRereadStored, reconstruct.RereadStoredValuesOption, "",
+		"Comma-separated tables (schema.table) that a scheduled snapshot update may read again from the source, each alone, when their copy "+
+			"may hold a value of an added column as the index stores it (base64 text for TEXT and BLOB, a number for ENUM and SET), written by "+
+			"an update of version 0.169.0 to 0.175.0. Empty by default: such a table is updated as usual and the update's report and the log name it "+
+			"and say what to put here. Needs --baseline-reread-refused-tables on, which it is by default. Take the table out once it was read.")
 	watchCmd.Flags().BoolVar(&upBaselineRereadRefused, "baseline-reread-refused-tables", true,
 		"On by default (=false, or the environment variable set to false, turns it off). When a scheduled "+
 			"snapshot update is refused for tables changed by a statement that leaves no row changes to apply (a TRUNCATE, a table dropped and "+
@@ -1306,6 +1312,7 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 		slog.Warn(line)
 	}
 	sup.rereadRefused = upBaselineRereadRefused
+	sup.rereadStoredValues = tableNameList(upBaselineRereadStored)
 	// The key index switch (BINTRAIL_KEY_INDEX, #2496) says its state once
 	// per process, the first time it is read. Read here, because every
 	// daemon that refreshes builds this supervisor, whether the refresh is
@@ -1422,6 +1429,11 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	}
 	if !cmd.Flags().Changed("baseline-reread-refused-tables") {
 		upBaselineRereadRefused = envBoolOr("BINTRAIL_BASELINE_REREAD_REFUSED_TABLES", upBaselineRereadRefused)
+	}
+	if !cmd.Flags().Changed(reconstruct.RereadStoredValuesOption) {
+		if v := os.Getenv(reconstruct.RereadStoredValuesEnv); v != "" {
+			upBaselineRereadStored = v
+		}
 	}
 	if !cmd.Flags().Changed("baseline-carry-forward-unchanged") {
 		upBaselineCarryForward = envBoolOr("BINTRAIL_BASELINE_CARRY_FORWARD_UNCHANGED", upBaselineCarryForward)
@@ -3382,4 +3394,16 @@ func (r *resendRound) lastCleanupRefused() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cleanupRefused
+}
+
+// tableNameList splits a comma-separated list of "schema.table" names,
+// dropping the empty ones and the spaces around each.
+func tableNameList(raw string) []string {
+	var out []string
+	for _, t := range strings.Split(raw, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }

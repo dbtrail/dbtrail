@@ -447,6 +447,9 @@ func snapshotFileMetadata(in mergeInput) map[string]string {
 		md[baseline.MetaKeyLockMode] = stamp
 	}
 	in.FoldedFrom.Next().Stamp(md)
+	if in.AddedValuesChecked && !in.PG && stampsAddedValuesChecked {
+		md[baseline.MetaKeyAddedValuesChecked] = "1"
+	}
 	if in.PG {
 		return pgSnapshotFileMetadata(in, md)
 	}

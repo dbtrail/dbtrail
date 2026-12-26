@@ -234,6 +234,8 @@ type DumpMetadata struct {
 	// the answer for a dump written before the keys existed.
 	LastDumpAt     time.Time
 	FoldGeneration int
+	// AddedValuesChecked is MetaKeyAddedValuesChecked (#3836).
+	AddedValuesChecked bool
 	// CaptureGap is MetaKeyCaptureGap: non-empty means this snapshot is KNOWINGLY
 	// incomplete — it was folded across a permanent capture gap under
 	// --allow-gaps, or inherited that state from the snapshot it was derived
@@ -587,6 +589,9 @@ func ReadParquetMetadata(path string) (DumpMetadata, error) {
 	if v, ok := pf.Lookup(MetaKeyFoldCut); ok {
 		m.FoldCut = v
 	}
+	if v, ok := pf.Lookup(MetaKeyAddedValuesChecked); ok {
+		m.AddedValuesChecked = v == "1"
+	}
 	if v, ok := pf.Lookup(MetaKeyLastEventID); ok {
 		m.LastEventID = parseLastEventID(path, v)
 	}
@@ -761,6 +766,8 @@ func applyS3FooterKV(m *DumpMetadata, path, key, val string) (corrupt bool) {
 		m.EventMark = val
 	case MetaKeyFoldCut:
 		m.FoldCut = val
+	case MetaKeyAddedValuesChecked:
+		m.AddedValuesChecked = val == "1"
 	case MetaKeyLastEventID:
 		m.LastEventID = parseLastEventID(path, val)
 	case MetaKeyCutEventID:

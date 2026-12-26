@@ -31,6 +31,12 @@ const (
 	// base under a chain is carried forward unchanged while every pair is
 	// one more fold (see ChainSourceRead).
 	MetaKeyFoldGeneration = "bintrail.fold_generation"
+	// MetaKeyAddedValuesChecked is "1" on a file an update of the copy wrote
+	// after checking that no value of an added column reached the state it
+	// folded as the index stores it (#3836; see the check in package
+	// reconstruct). Absent on a read of the source, which holds the source's
+	// own values, and on every file written before the check existed.
+	MetaKeyAddedValuesChecked = "bintrail.added_values_checked"
 )
 
 // SourceRead is the answer for one table: when its rows last came from a real

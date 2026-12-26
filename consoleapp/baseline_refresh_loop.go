@@ -39,6 +39,8 @@ type refreshRequest struct {
 	// run without it). Not resolved per server and not read by a
 	// restore: it changes how a REFRESH stores a table, nothing else.
 	TableDeltas bool
+	// RereadStoredValues is --baseline-reread-stored-values (#3836).
+	RereadStoredValues []string
 	// Trigger is stamped onto the history record: BaselineRunTriggerScheduled
 	// when the per-server backup schedule started this fold, empty for the
 	// daemon-wide interval loop.
@@ -174,6 +176,7 @@ func (s *baselineSupervisor) TriggerRefresh(req refreshRequest, interval time.Du
 	// staging directory on every cycle and the compaction job (#1723)
 	// returned before looking at a chain, in every daemon.
 	req.TableDeltas = s.tableDeltas
+	req.RereadStoredValues = s.rereadStoredValues
 	s.mu.Lock()
 	if s.busyLocked(req.ServerID) {
 		s.mu.Unlock()
@@ -1848,6 +1851,7 @@ func foldRunCounts(rec console.BaselineRunRecord, tables, refused int, reuse reu
 	rec.Tables, rec.Refused = tables, refused
 	rec.Carried, rec.CarriedCopied = reuse.reused, reuse.copied
 	rec.ChainFaults = reuse.chainFaults
+	rec.StoredValueTables, rec.StoredValueTablesOmitted = console.StoredValueTablesOf(reuse.storedValues)
 	return rec
 }
 
@@ -1915,6 +1919,9 @@ func applyFoldStatus(st *console.BaselineStatus, tables, refused int, reuse reus
 	st.CarriedCopied = reuse.copied
 	st.ChainFaults = reuse.chainFaults
 	st.StagedRewrites = reuse.stagedAdopted
+	// On both branches too: a list left from the run before would name
+	// tables this run did not find.
+	st.StoredValueTables, st.StoredValueTablesOmitted = console.StoredValueTablesOf(reuse.storedValues)
 	// Set on BOTH branches, never left from a previous run: this is what the
 	// scheduled watcher reads to decide whether a full backup is still owed,
 	// and a stale true there is a skipped backup.
@@ -1989,6 +1996,7 @@ func (s *baselineSupervisor) executeRefresh(req refreshRequest, at time.Time) (p
 	// that changed with no write after it refuses in the fold.
 	req.pgSourceShapes = gap.pgShapes
 	req.TableDeltas = s.tableDeltas
+	req.RereadStoredValues = s.rereadStoredValues
 	tables, refused, reuse, err = s.foldSnapshot(req, at, tableList)
 	if err != nil {
 		// The fold's own refusals (a capture gap, a schema change, the touched
@@ -2117,6 +2125,7 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 		RemediationHint:         daemonFoldRemediation,
 		SpaceCheck:              newDiskSpaceCheck(),
 		BaselineOverride:        req.baselineOverride,
+		RereadStoredValues:      req.RereadStoredValues,
 		// AllowGaps stays FALSE. An unattended job must never publish a
 		// knowingly-incomplete baseline: accepting a permanent capture loss is a
 		// decision with consequences for every future reconstruct, and nobody is
@@ -2131,6 +2140,10 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 // was saved for those, and a surface that renders "reused" as a disk saving
 // must subtract them or it confirms a saving the daemon log denies.
 type reuseTally struct {
+	// storedValues is, per table whose copy may hold a value of an added
+	// column as the index stores it (#3836), its name and what was found.
+	storedValues [][2]string
+
 	reused int
 	copied int
 	// chainFaults counts the tables written row by row because the delta
@@ -2180,6 +2193,9 @@ func countReuse(reports []*reconstruct.TableReport) (tally reuseTally) {
 			continue
 		}
 		tally.pg = tally.pg || rep.PG
+		if rep.StoredValues != "" {
+			tally.storedValues = append(tally.storedValues, [2]string{rep.Schema + "." + rep.Table, rep.StoredValues})
+		}
 		if rep.PGChainFault != "" {
 			tally.chainFaults++
 		}
