@@ -706,6 +706,13 @@ var docs = map[string]Doc{
 		Example: "lock-all",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_CONSOLE_BASELINE_EARLY_CONVERT": {
+		Group:   "console",
+		Text:    "A full read of a MySQL or MariaDB server writes its copy while mydumper is still dumping: each dump file is converted and emptied once mydumper has closed it, so the read ends sooner and the working folder holds less of the dump at once. While mydumper runs, only the processors its four threads leave free are used, and none on a machine with fewer than 8. 0 or false turns it off: the whole dump is written first and converted after, as before. Any other value is logged and leaves it on. Needs mydumper 1.0.3 or newer; with an older one the read runs as before. No effect on PostgreSQL.",
+		Default: "on",
+		Example: "false",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_CONSOLE_BASELINE_COMPRESS": {
 		Group:   "console",
 		Text:    "Set to 1 or true to have the MySQL or MariaDB source compress what a snapshot reads. Off by default: the source compresses on its own processors, which slows your application while the snapshot reads, and the read takes longer. Turn it on only for a slow link between DBTrail and the source, where the 2 to 3 times more bytes sent without it matter more. Any other value is logged and leaves it off. No effect on PostgreSQL.",
