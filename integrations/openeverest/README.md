@@ -128,7 +128,11 @@ DBTrail installed with `deploy/helm/dbtrail-postgres`. The tab checks
 `wal_level`, `max_replication_slots`, `max_wal_senders`,
 `max_slot_wal_keep_size`, the publication (`dbtrail.publication`, default
 `bintrail_pub`) and the `REPLICA IDENTITY` of its tables, in the database the
-instance publishes (else `postgres`).
+instance publishes. When it publishes none, they are checked in the database of
+the one DBTrail server that records the instance, else in `postgres`. When
+DBTrail's list of servers cannot be read, the plugin does not know that
+database: the settings of the whole server are still checked, and the
+publication and `REPLICA IDENTITY` rows say they were not.
 
 ```bash
 helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
@@ -461,7 +465,10 @@ with the command, in place of the connection line.
 
 DBTrail turns its port on when the plugin adds the first database DBTrail
 has, unless someone turned the port on or off before; the password is the
-key `port-password` of DBTrail's Secret, and the plugin never gets it. With
+key `port-password` of DBTrail's Secret, and the plugin never gets it. Beside
+the connection line the tab shows the `kubectl` command that prints that key,
+for DBTrail's namespace and release, and says to type the password even when
+the client shows no question. With
 DBTrail 0.175.0 and earlier the port stays off after **Turn on**, and the
 connection line is refused until someone runs `dbtrail port on` in the
 DBTrail pod. Upgrading does not change that for a DBTrail that already has
