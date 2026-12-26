@@ -351,9 +351,15 @@ func (p *tailPublish) markPublishedLocked() {
 // snapshot), so a client that asks less often than the follower lives still
 // reads tails; unless an update is running, which publishes them for the
 // statements after. Every other statement reads nothing of the index and never
-// waits. The follower is started if it is not running.
+// waits, but the one that ends the follower's long pause while an update
+// runs, which waits within d for the follower's next (#3873). The follower is
+// started if it is not running.
 func (k *tailKeeper) latest(ctx context.Context, d time.Duration, read []views.BaselineTable) map[string]tailView {
+	// Before the look at what is published: an update that began at or
+	// after it read the index no earlier than this statement arrived.
+	since := k.now()
 	out, wake := k.published(read)
+	paused := false
 	if len(read) > 0 && k.endLongPause() {
 		// The follower was in its long pause (#3645), so the version
 		// published can be that pause old: the statement brings the tails
@@ -361,7 +367,7 @@ func (k *tailKeeper) latest(ctx context.Context, d time.Duration, read []views.B
 		// the follower's next update starts now, at the usual pace again,
 		// for the statements after this one.
 		k.wakeFollower()
-		wake = true
+		wake, paused = true, true
 	}
 	if !wake {
 		return out
@@ -373,6 +379,19 @@ func (k *tailKeeper) latest(ctx context.Context, d time.Duration, read []views.B
 		// Not behind it: the update that runs publishes them, and the
 		// statement does not wait out a read the follower may take its whole
 		// deadline over.
+		if !paused {
+			return out
+		}
+		// Out of the long pause it is another matter (#3873): the update
+		// that runs may be the one that began the pause, which read the
+		// index before this statement arrived, and what is published is
+		// then the long pause old, not the usual one. The follower, woken
+		// above, starts an update as soon as that one ends: the statement
+		// waits for it, within d, and reads the version published as
+		// before when d runs out first.
+		if k.waitPublishedSince(ctx, since) {
+			out, _ = k.published(read)
+		}
 		return out
 	}
 	k.follow(ctx, d, true)
