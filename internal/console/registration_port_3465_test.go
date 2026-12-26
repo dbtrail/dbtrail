@@ -367,7 +367,7 @@ func TestRegistrationPort_aRefusedAddOpensNothing_3465(t *testing.T) {
 }
 
 // A person's add on POST /api/servers leaves the port as it was, and its
-// answer has no port in it, as before.
+// answer is the full server view, as before.
 func TestRegistrationPort_aPersonsCreateLeavesThePortAsItWas_3465(t *testing.T) {
 	srv, fc, path := newRegistrationPortServer(t, &stubMonitorCtrl{})
 	rec := regDo(t, srv, "POST", "/api/servers", monTestAccess, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop","baseline_dir":"`+t.TempDir()+`"}`)
@@ -378,8 +378,15 @@ func TestRegistrationPort_aPersonsCreateLeavesThePortAsItWas_3465(t *testing.T) 
 	if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := top["port"]; ok {
-		t.Fatalf("a person's create answer has a port: %s", rec.Body)
+	// Its "port" is the index's port, a string, as before: not the port for
+	// SQL clients the token is told about.
+	if string(top["port"]) != `"3306"` {
+		t.Fatalf("a person's create answer has another port: %s", rec.Body)
+	}
+	for _, k := range []string{"enabled", "turned_on", "not_turned_on"} {
+		if _, ok := top[k]; ok {
+			t.Fatalf("a person's create answer has %q: %s", k, rec.Body)
+		}
 	}
 	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
 		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)
