@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/cliutil"
+	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/pgbaseline"
 )
@@ -111,6 +112,9 @@ type readTracker struct {
 	sizes      map[string]int64 // PostgreSQL: each table's size, by pgbaseline.CopySizeKey
 	tablesDone int
 	bytesDone  int64 // "copy": the estimated size of the tables copied
+	// early is the conversion running beside the dump (#3822), nil without
+	// one. What it has read is no longer in the dump folder.
+	early *baseline.EarlyConversion
 
 	cancel   context.CancelFunc
 	done     chan struct{}
@@ -214,6 +218,16 @@ func (t *readTracker) beginStep(step, dir string) {
 	t.tablesDone, t.bytesDone = 0, 0
 }
 
+// setEarly names the conversion that runs beside this dump, nil for none.
+func (t *readTracker) setEarly(e *baseline.EarlyConversion) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.early = e
+}
+
 // tableWritten counts a table whose file is written and closed.
 func (t *readTracker) tableWritten(schema, table string) {
 	if t == nil {
@@ -229,7 +243,7 @@ func (t *readTracker) tableWritten(schema, table string) {
 func (t *readTracker) publish() {
 	t.mu.Lock()
 	p := progressSample{step: t.step, tables: t.tables, bytes: t.bytes, tablesDone: t.tablesDone, elapsed: readProgressNow().Sub(t.since)}
-	dir, start, copied := t.dir, t.startBytes, t.bytesDone
+	dir, start, copied, early := t.dir, t.startBytes, t.bytesDone, t.early
 	if t.step == console.ReadStepCopy && len(t.sizes) == 0 {
 		p.bytes = 0 // tables alone: no size of each to add up
 	}
@@ -242,7 +256,9 @@ func (t *readTracker) publish() {
 		if err != nil {
 			return
 		}
-		p.bytesDone = n
+		// What the conversion beside the dump has read is emptied (#3822):
+		// it was dumped all the same.
+		p.bytesDone = n + early.BytesConverted()
 	case console.ReadStepWrite:
 		n, err := dumpFolderBytes(dir)
 		if err != nil {

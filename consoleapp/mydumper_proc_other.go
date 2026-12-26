@@ -9,3 +9,5 @@ import "os/exec"
 func prepareMydumperCmd(*exec.Cmd) {}
 
 func runMydumperCmd(cmd *exec.Cmd) ([]byte, error) { return cmd.CombinedOutput() }
+
+func runMydumperCmdTo(cmd *exec.Cmd) error { return cmd.Run() }

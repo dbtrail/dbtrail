@@ -1,6 +1,7 @@
 package consoleapp
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -1156,11 +1157,16 @@ func (s *baselineSupervisor) execute(req console.BaselineRequest) (dumpOutcome, 
 	// alone (a same-second CLI run), and a kill must never make it
 	// reclaimable.
 	name := reconstruct.SnapshotDirName(dumpStartedAt)
-	if vacant, verr := reconstruct.SnapshotDirVacant(filepath.Join(outputDir, name)); verr == nil && vacant {
+	if att.early != nil {
+		// Started, journaled and found vacant before the dump (#3822).
+		ownSnapshot = att.ownSnapshot
+	} else if vacant, verr := reconstruct.SnapshotDirVacant(filepath.Join(outputDir, name)); verr == nil && vacant {
 		journalDir(req, outputDir, name)
 		ownSnapshot = name
 	}
 	cfg := s.dumpBaselineConfig(req, dumpDir, outputDir, dumpStartedAt, ddlMark, eventMark)
+	// What was converted while the dump ran; Run finishes it, or discards it.
+	cfg.Early = att.early
 	// The copy is written from the dump now: each table counts once its file
 	// is closed (#3442).
 	tr := s.readTrackerFor(req.ServerID)
@@ -1248,6 +1254,7 @@ func (s *baselineSupervisor) dumpAnchored(req console.BaselineRequest, lockMode 
 	// timestamps. Metadata that cannot be read at all is refused the same way,
 	// where baseline.Run only logs at Info: this daemon is unattended.
 	if err := baseline.RequireDumpPosition(att.dir); err != nil {
+		att.early.Abort()
 		if rmErr := os.RemoveAll(att.dir); rmErr != nil {
 			slog.Warn("console snapshot: could not remove the folder of a dump that was refused", "path", att.dir, "error", rmErr)
 		}
@@ -1337,6 +1344,11 @@ type dumpAttempt struct {
 	startedAt time.Time
 	ddlMark   string
 	eventMark string
+	// early is the conversion that ran beside the dump (#3822), nil when
+	// this read has none; ownSnapshot is the snapshot folder it started,
+	// which is then this read's alone.
+	early       *baseline.EarlyConversion
+	ownSnapshot string
 }
 
 func (s *baselineSupervisor) dumpAttempt(req console.BaselineRequest, lockMode baseline.LockMode, src lockModeSource) (dumpAttempt, error) {
@@ -1386,14 +1398,38 @@ func (s *baselineSupervisor) dumpAttemptOf(req console.BaselineRequest, lockMode
 		// mydumper starts writing now (#3442): a retry starts from nothing. A
 		// read of some tables alone runs inside an update, never beside a
 		// full read (one job per server), so it finds no tracker.
-		s.readTrackerFor(req.ServerID).beginStep(console.ReadStepDump, dir)
+		tr := s.readTrackerFor(req.ServerID)
+		tr.beginStep(console.ReadStepDump, dir)
+		// After the stamps above: the snapshot folder is named by the
+		// instant, and the copy starts being written into it now (#3822).
+		// Only for a full read: a read of some tables is staged elsewhere.
+		if len(tables) == 0 {
+			a.early, a.ownSnapshot = s.startEarlyConversion(req, dir, a.startedAt)
+			tr.setEarly(a.early)
+		}
 		return nil
 	})
-	if err := runMydumperFunc(ctx, req.SourceDSN, req.SourceSSL, req.Schemas, dir, lockMode, src); err != nil {
+	if len(tables) == 0 && upConsoleBaselineEarlyConvert {
+		// a.early is set by the step above, which runs before mydumper
+		// starts; a read that got none drops the names.
+		ctx = withDumpFiles(ctx, func(name string) { a.early.FileWritten(name) })
+	}
+	dumpStart := time.Now()
+	err = runMydumperFunc(ctx, req.SourceDSN, req.SourceSSL, req.Schemas, dir, lockMode, src)
+	// mydumper has ended, one way or the other: no more files are named.
+	// Measuring only (#3822): how long the dump step took and how much of
+	// the dump was already converted when it ended.
+	slog.Info("measure 3822: dump step ended", "server", req.ServerID,
+		"dump_seconds", time.Since(dumpStart).Seconds(), "early", a.early != nil,
+		"dump_workers", earlyDumpWorkers(), "converted_during_dump_bytes", a.early.BytesConverted(), "failed", err != nil)
+	a.early.DumpEnded()
+	if err != nil {
 		// Read BEFORE the removal (#1938): once the partial dump is gone the
 		// folder has room again, and a disk that filled would read as one
 		// that did not.
 		free, filled := s.dumpFilledWorkingFolder(err)
+		// What was converted of a dump that failed is removed with it.
+		a.early.Abort()
 		rmErr := os.RemoveAll(dir)
 		if rmErr != nil {
 			slog.Warn("console snapshot: could not remove the folder of a failed dump", "path", dir, "error", rmErr)
@@ -2129,6 +2165,12 @@ func runMydumper(ctx context.Context, sourceDSN string, ssl config.SSL, schemas 
 		// list at commas, so stageReread refuses a name that holds one.
 		args = consoleMydumperArgs(host, port, user, []string{"--tables-list", strings.Join(tables, ",")}, dumpDir, lockMode, plan.sendLockFlags, tlsArgs)
 	}
+	// #3822: mydumper names each file it finishes, for the copy to be
+	// written from it while the dump goes on.
+	fileWritten := dumpFilesFrom(ctx, plan)
+	if fileWritten != nil {
+		args = withFileNames(args)
+	}
 	// plan.path, not the bare name: the dump must run the very binary whose
 	// version was just read.
 	if err := runBeforeMydumper(ctx); err != nil {
@@ -2141,7 +2183,16 @@ func runMydumper(ctx context.Context, sourceDSN string, ssl config.SSL, schemas 
 	// child's /proc/<pid>/environ is mode 0400 (#811).
 	cmd.Env = mydumperEnv(os.Environ(), password)
 	prepareMydumperCmd(cmd)
-	out, err := runMydumperCmd(cmd)
+	var out []byte
+	if fileWritten != nil {
+		// Its standard output is the names; what it says is on the other.
+		var said bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &fileNameWriter{fn: fileWritten}, &said
+		err = runMydumperCmdTo(cmd)
+		out = said.Bytes()
+	} else {
+		out, err = runMydumperCmd(cmd)
+	}
 	if err != nil {
 		if msg := strings.TrimSpace(string(out)); msg != "" {
 			if hint := mydumperTLSHint(msg, tlsPlan); hint != "" {

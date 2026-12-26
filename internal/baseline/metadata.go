@@ -434,9 +434,43 @@ func ParseMetadata(inputDir string) (DumpMetadata, error) {
 		return DumpMetadata{}, fmt.Errorf("read metadata file: %w", err)
 	}
 	if m.StartedAt.IsZero() {
+		// A dump made with mydumper's --stream (#3822) keeps this line in
+		// metadata.header and leaves it out of metadata.
+		if t, ok := startedAtFromHeader(inputDir); ok {
+			m.StartedAt = t
+		}
+	}
+	if m.StartedAt.IsZero() {
 		return DumpMetadata{}, fmt.Errorf("metadata file missing 'Started dump at:' line")
 	}
 	return m, nil
+}
+
+// MetadataHeaderFile is where mydumper, run with --stream, writes the head
+// of its metadata (the "Started dump at" line and its [config] section),
+// which a dump without --stream has at the top of the metadata file itself.
+const MetadataHeaderFile = "metadata.header"
+
+// startedAtFromHeader reads the "Started dump at" line of MetadataHeaderFile.
+func startedAtFromHeader(inputDir string) (time.Time, bool) {
+	f, err := os.Open(filepath.Join(inputDir, MetadataHeaderFile))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		after, ok := strings.CutPrefix(strings.TrimPrefix(sc.Text(), "# "), "Started dump at: ")
+		if !ok {
+			continue
+		}
+		t, err := time.ParseInLocation("2006-01-02 15:04:05", strings.TrimSpace(after), time.UTC)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return t, true
+	}
+	return time.Time{}, false
 }
 
 // RefusedDumpMarkerFile is written into a dump directory `bintrail dump`
