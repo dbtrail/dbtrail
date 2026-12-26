@@ -13,7 +13,7 @@ metadata:
     It shows whether reports are ready and how to connect to DBTrail's port;
     the first full read is still a command. With DBTrail's tokens it also
     lists changes, writes the SQL that undoes them, turns DBTrail on and
-    creates DBTrail's own login. Prototype for OpenEverest 2.0.0-alpha.1.
+    creates DBTrail's own login. Prototype for OpenEverest 2.0.0-alpha.
   categories:
     - database
   keywords:

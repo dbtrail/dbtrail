@@ -31,8 +31,10 @@ token and a user's request. Its pod
 holds no Kubernetes credentials. The undo SQL is generated text; nothing in
 the plugin can run it.
 
-**Status:** a prototype for OpenEverest **2.0.0-alpha.1**, whose plugin API can
-still change before GA. See [#3465](https://github.com/dbtrail/dbtrail/issues/3465).
+**Status:** a prototype for OpenEverest **2.0.0-alpha.1** and
+**2.0.0-alpha.2**, whose plugin API can still change before GA (see
+[OpenEverest versions](#openeverest-versions) and
+[#3815](https://github.com/dbtrail/dbtrail/issues/3815)).
 
 ## How it works
 
@@ -79,7 +81,7 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
 
 ## Install
 
-You need OpenEverest 2.0.0-alpha.1 and, for the DBTrail half, DBTrail installed
+You need OpenEverest 2.0.0-alpha.1 or 2.0.0-alpha.2 and, for the DBTrail half, DBTrail installed
 with its Helm chart from this repository. The chart and the image must both
 come from the DBTrail release that adds the web interface's monitoring token
 to the chart (dbtrail/dbtrail#3685): that chart makes the token in its Secret
@@ -468,10 +470,17 @@ token is not used: the tab says why, and everything else keeps working.
 
 **Who may press it.** A user who may read the database's connection details
 (`read-connection`) and update it (`update`) in OpenEverest. The plugin asks
-OpenEverest for the user's own permissions (`GET /v1/permissions`, with their
-token) before it calls DBTrail to add or start anything, and refuses when the
-answer does not come or cannot be read. Without `update` the tab says so and
+OpenEverest, with the user's token, before it calls DBTrail to add or start
+anything, and refuses when the answer does not come or cannot be read:
+whether the user may update the instance (`POST /v1/self-access-reviews`,
+operation `updateInstance`) on 2.0.0-alpha.2, and for the user's own
+permissions (`GET /v1/permissions`) on 2.0.0-alpha.1, which has no such
+route. Without `update` the tab says so and
 shows no button. OpenEverest running without RBAC lets every user do both.
+On 2.0.0-alpha.2 OpenEverest answers that question only to a plugin whose
+Plugin object declares `update` on instances, so the chart declares it when
+it is given a registration token, and only then (see
+[OpenEverest versions](#openeverest-versions)).
 Each click is in the plugin's log: the user the token names, the
 database, how it ended, and the failed checks and warnings.
 
@@ -665,6 +674,39 @@ To do it by hand instead, as DBTrail's Kubernetes docs show:
 - A database recorded under another host name (an IP address, another cluster
   domain, a single node) is not found; the tab says to check DBTrail's server
   list before adding it.
+
+## OpenEverest versions
+
+The plugin API changed between the two alphas, and one chart and one image
+serve both.
+
+- **What the plugin may ask OpenEverest for.** On 2.0.0-alpha.2 the backend
+  gets a token for the user that is narrowed to what the Plugin object
+  declares under `spec.access.delegated.permissions`; 2.0.0-alpha.1 reads
+  `spec.permissions`. The chart writes both, and each version drops the field
+  it does not know. A plugin installed on 2.0.0-alpha.2 from a chart before
+  this one declares nothing there, and its tab cannot read any database
+  ("the OpenEverest API does not let you read the instance").
+- **`update` on instances.** The lists are `read` and `read-connection` on
+  instances. With a registration token the 2.0.0-alpha.2 list also has
+  `update`, because OpenEverest tells only a plugin that declares it whether
+  the user may update an instance, which is what Turn on DBTrail, DBTrail's
+  own login and Allow forwarding require of the user. The plugin asks that
+  question and sends OpenEverest no request that changes an instance. Without
+  the declaration those buttons refuse and say that the Plugin object does
+  not declare it.
+- **Who may open the tab.** On 2.0.0-alpha.2, with RBAC on, a user needs
+  `use` on the plugin as well (`p, <user>, plugins, use, main/plugin-dbtrail`
+  in OpenEverest's policy), or OpenEverest answers 403 before the plugin is
+  reached.
+
+Run on 2.0.0-alpha.2 (2026-12-26, one-node k3s, `provider-percona-postgresql`
+0.8.0, one PostgreSQL 18 instance with pgBouncer, DBTrail 0.175.0, RBAC on):
+the Status tab in the OpenEverest UI, the settings check, History, Turn on
+DBTrail, DBTrail's own login, and the refusals of a user without `update` and
+of a Plugin object that does not declare it. Not run there: MySQL, XtraDB
+Cluster, MariaDB and CloudNativePG instances, and Allow forwarding to its
+end (DBTrail 0.175.0 does not have the route it calls).
 
 ## Limits of the prototype
 

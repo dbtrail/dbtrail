@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -157,13 +158,26 @@ func (c *everestClient) instancePath(ref instanceRef) string {
 // get calls the Everest API as the user, so the user's own permissions
 // decide what the plugin may read. step names what is read, for the error.
 func (c *everestClient) get(parent context.Context, token, apiURL, step string, out any) error {
+	return c.do(parent, http.MethodGet, token, apiURL, step, nil, out)
+}
+
+// do is get with a method and, when body is not nil, a JSON body. A POST
+// here asks a question and changes nothing in OpenEverest.
+func (c *everestClient) do(parent context.Context, method, token, apiURL, step string, body []byte, out any) error {
 	ctx, cancel := context.WithTimeout(parent, everestRequestTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	var sent io.Reader
+	if body != nil {
+		sent = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, apiURL, sent)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// The token travels in a header, never in the URL this error names.
