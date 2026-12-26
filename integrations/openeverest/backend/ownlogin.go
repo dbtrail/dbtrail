@@ -937,17 +937,20 @@ func (s *server) applyOwnLogin(ctx context.Context, ref instanceRef, conn *conne
 }
 
 // ownForwardText says, after DBTrail took its own login, how letting its
-// PostgreSQL port forward as that login went (allowForward).
+// PostgreSQL port forward as that login went (allowForward). It says what
+// happened at the click, never what the port does now: the tab keeps the
+// result, under the time of the click, while the card above it is read
+// again and says that.
 func ownForwardText(account string, r ownLoginResult) string {
 	switch r.Forward {
 	case reportsOn:
 		text := fmt.Sprintf(" The plugin also let DBTrail's PostgreSQL port send to the database, as %s, what the copy does not answer: reads only, and only of tables of the copy.", account)
 		if r.ForwardWarning != "" {
-			text += " DBTrail warns about that role: " + strings.TrimSuffix(r.ForwardWarning, ".") + "."
+			text += " DBTrail warned about that role: " + strings.TrimSuffix(r.ForwardWarning, ".") + "."
 		}
 		return text
 	case reportsOldDBTrail:
-		return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: this DBTrail does not let the plugin allow it, so it is older than this plugin. "+
+		return fmt.Sprintf(" DBTrail did not let the plugin allow its PostgreSQL port to forward as %s, which reports through the port need, so this DBTrail is older than this plugin. "+
 			"Upgrade DBTrail and its chart, then press Allow forwarding on this tab.", account)
 	case reportsMaybe:
 		return fmt.Sprintf(" The plugin asked DBTrail to let its PostgreSQL port forward as %s, which reports through the port need, and DBTrail's answer did not arrive. "+
@@ -957,7 +960,7 @@ func ownForwardText(account string, r ownLoginResult) string {
 	if r.ForwardNote != "" {
 		why = ": " + strings.TrimSuffix(r.ForwardNote, ".")
 	}
-	return fmt.Sprintf(" DBTrail's PostgreSQL port does not forward as %s yet, which reports through the port need: DBTrail refused it%s. Press Allow forwarding on this tab to try again.", account, why)
+	return fmt.Sprintf(" DBTrail refused to let its PostgreSQL port forward as %s, which reports through the port need%s. Press Allow forwarding on this tab to try again.", account, why)
 }
 
 // ownExecError words a failure of the SQL that creates or changes the

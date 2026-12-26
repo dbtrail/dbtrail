@@ -334,19 +334,31 @@ func TestOwnLoginNoForwarding(t *testing.T) {
 	}
 }
 
-// The words of a forwarding that did not go through, each whole.
+// The words of how the forwarding went, each whole. Each says what happened
+// at the click, never what the port does now: the tab keeps the result while
+// the card above it moves on.
 func TestOwnForwardText(t *testing.T) {
 	for _, tc := range []struct {
 		r    ownLoginResult
 		want string
 	}{
-		{ownLoginResult{Forward: reportsOn, ForwardWarning: "it is a superuser."}, " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warns about that role: it is a superuser."},
-		{ownLoginResult{Forward: reportsRefused, ForwardNote: "DBTrail refused it (HTTP 403): no."}, " DBTrail's PostgreSQL port does not forward as dbtrail_db yet, which reports through the port need: DBTrail refused it: DBTrail refused it (HTTP 403): no. Press Allow forwarding on this tab to try again."},
+		{ownLoginResult{Forward: reportsOn}, " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy."},
+		{ownLoginResult{Forward: reportsOn, ForwardWarning: "it is a superuser."}, " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warned about that role: it is a superuser."},
+		{ownLoginResult{Forward: reportsRefused, ForwardNote: "DBTrail refused it (HTTP 403): no."}, " DBTrail refused to let its PostgreSQL port forward as dbtrail_db, which reports through the port need: DBTrail refused it (HTTP 403): no. Press Allow forwarding on this tab to try again."},
+		{ownLoginResult{Forward: reportsRefused}, " DBTrail refused to let its PostgreSQL port forward as dbtrail_db, which reports through the port need. Press Allow forwarding on this tab to try again."},
+		{ownLoginResult{Forward: reportsOldDBTrail}, " DBTrail did not let the plugin allow its PostgreSQL port to forward as dbtrail_db, which reports through the port need, so this DBTrail is older than this plugin. Upgrade DBTrail and its chart, then press Allow forwarding on this tab."},
 		{ownLoginResult{Forward: reportsMaybe}, " The plugin asked DBTrail to let its PostgreSQL port forward as dbtrail_db, which reports through the port need, and DBTrail's answer did not arrive. The tab shows whether the port serves this server, and offers Allow forwarding when it does not."},
 	} {
-		if got := ownForwardText("dbtrail_db", tc.r); got != tc.want {
+		got := ownForwardText("dbtrail_db", tc.r)
+		if got != tc.want {
 			t.Errorf("%+v:\n got %q\nwant %q", tc.r, got, tc.want)
 		}
+		for _, now := range []string{"does not forward as", " yet,", "warns about"} {
+			if strings.Contains(got, now) {
+				t.Errorf("%+v: says the present (%q): %q", tc.r, now, got)
+			}
+		}
+		t.Logf("%s:%s", tc.r.Forward, got)
 	}
 }
 
