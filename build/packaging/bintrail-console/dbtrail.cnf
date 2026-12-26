@@ -365,6 +365,14 @@
 # Read by: watch, bintrail baseline refresh.
 #key-index = off
 
+# How many goroutines parse the text of a mydumper .sql dump while it is
+# converted to Parquet, shared by all the tables of the run. A large table is
+# parsed on all of them and written by one. 1 converts each table on one
+# goroutine, which uses less memory and one CPU per table.
+# Default: one per CPU.
+# Read by: watch, bintrail baseline.
+#baseline-table-workers = 1
+
 # For PostgreSQL servers only: when a snapshot is updated, a changed table
 # keeps its previous file and gets small files with its changes beside it,
 # instead of being written again in full. Everything that reads the copy on

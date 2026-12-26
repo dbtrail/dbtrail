@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/parquet-go/parquet-go"
@@ -106,6 +107,7 @@ type Writer struct {
 	// zero-date sentinel, so a legacy table with DEFAULT '0000-00-00' (the
 	// sentinel in every row) emits one warning per column, not per row.
 	zeroDateWarned map[int]bool
+	zeroDateMu     sync.Mutex
 
 	// With WriterConfig.TextDictionary and a candidate column, the file
 	// opens (pw set) once the sample (dictSample) is over: until then the
@@ -220,6 +222,16 @@ func (w *Writer) open() error {
 // WriteRow converts a row of string values (in MySQL column order) into a
 // Parquet row and writes it to the file.
 func (w *Writer) WriteRow(values []string, nulls []bool) error {
+	row, err := w.convertRow(values, nulls)
+	if err != nil {
+		return err
+	}
+	return w.writeConverted([]parquet.Row{row})
+}
+
+// convertRow converts a row of string values (in MySQL column order) into a
+// Parquet row. It may be called from several goroutines at once.
+func (w *Writer) convertRow(values []string, nulls []bool) (parquet.Row, error) {
 	// #503 item 4 (value/column-count desync): every WriteRow caller must supply
 	// exactly len(cols) values. That invariant is enforced UPSTREAM — the mydumper
 	// path fails loud on a strict len(values) != len(cols) at baseline.go (issue
@@ -247,8 +259,11 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 				// per column — visible, not a silent drop. Aborting here would
 				// kill the baseline of any legacy table carrying DEFAULT
 				// '0000-00-00 00:00:00' (issue #506 review carve-out).
-				if !w.zeroDateWarned[parquetIdx] {
-					w.zeroDateWarned[parquetIdx] = true
+				w.zeroDateMu.Lock()
+				warned := w.zeroDateWarned[parquetIdx]
+				w.zeroDateWarned[parquetIdx] = true
+				w.zeroDateMu.Unlock()
+				if !warned {
 					slog.Warn("baseline: zero date mapped to NULL",
 						"column", col.Name, "type", col.MySQLType, "value", raw)
 				}
@@ -263,7 +278,7 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 				// int column, an out-of-range literal — still aborts; only the
 				// zero-date pseudo-NULL above does not. In-range UNSIGNED values
 				// no longer reach here: they are widened by convertValue.)
-				return fmt.Errorf("baseline: column %q (%s) value %q: %w",
+				return nil, fmt.Errorf("baseline: column %q (%s) value %q: %w",
 					col.Name, col.MySQLType, raw, err)
 			default:
 				v = converted.Level(0, 1, parquetIdx)
@@ -271,16 +286,25 @@ func (w *Writer) WriteRow(values []string, nulls []bool) error {
 		}
 		row[parquetIdx] = v
 	}
-	if w.pw == nil {
-		if !w.add(row) {
-			return nil
+	return row, nil
+}
+
+// writeConverted writes rows convertRow made, in order. One goroutine at a
+// time.
+func (w *Writer) writeConverted(rows []parquet.Row) error {
+	for w.pw == nil && len(rows) > 0 {
+		full := w.add(rows[0])
+		rows = rows[1:]
+		if full {
+			if err := w.open(); err != nil {
+				return fmt.Errorf("write parquet rows: %w", err)
+			}
 		}
-		if err := w.open(); err != nil {
-			return fmt.Errorf("write parquet rows: %w", err)
-		}
+	}
+	if len(rows) == 0 {
 		return nil
 	}
-	_, err := w.pw.WriteRows([]parquet.Row{row})
+	_, err := w.pw.WriteRows(rows)
 	return err
 }
 

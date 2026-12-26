@@ -2,6 +2,7 @@ package baseline
 
 import (
 	"log/slog"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -20,6 +21,11 @@ type textCheck struct {
 	charsets  map[string]string
 	isText    []bool
 	warned    []bool
+	// Set on a copy one goroutine of a parallel conversion works with
+	// (#3852): shared is the table's check, whose warned says a column was
+	// already reported, and mu guards it.
+	shared *textCheck
+	mu     *sync.Mutex
 }
 
 func newTextCheck(tf TableFiles, createSQL string, cols []Column) *textCheck {
@@ -58,6 +64,15 @@ func (c *textCheck) row(values []string, nulls []bool) {
 			continue
 		}
 		c.warned[i] = true
+		if c.shared != nil {
+			c.mu.Lock()
+			already := c.shared.warned[i]
+			c.shared.warned[i] = true
+			c.mu.Unlock()
+			if already {
+				continue
+			}
+		}
 		slog.Warn("baseline: a text value is not valid UTF-8, so this table's Parquet file cannot be read back "+
 			"(the copy and reconstruct will refuse it); the conversion decodes only latin1, and this column's "+
 			"character set reached the dump as stored bytes",
