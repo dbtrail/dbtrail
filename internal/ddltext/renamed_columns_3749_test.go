@@ -20,6 +20,9 @@ func TestRenamedColumns_3749(t *testing.T) {
 		{"ALTER TABLE t RENAME COLUMN `to` TO `column`", "to>column"},
 		{"ALTER TABLE t RENAME COLUMN `a b` TO `c d`", "a b>c d"},
 		{"ALTER TABLE t RENAME COLUMN a TO Total", "a>Total"},
+		{"ALTER TABLE t CHANGE COLUMN a b INT", "a>b=INT"},
+		{"ALTER TABLE t CHANGE `a` `b` VARCHAR(8) NOT NULL DEFAULT 'x', RENAME COLUMN c TO d", "a>b=VARCHAR(8) NOT NULL DEFAULT 'x',c>d"},
+		{"ALTER TABLE t CHANGE COLUMN `column` c INT, ALGORITHM=COPY", "column>c=INT"},
 
 		{"ALTER TABLE t RENAME a TO b", ""},
 		{"ALTER TABLE t RENAME TO u", ""},
@@ -27,8 +30,14 @@ func TestRenamedColumns_3749(t *testing.T) {
 		{"ALTER TABLE t RENAME u", ""},
 		{"ALTER TABLE t RENAME INDEX a TO b", ""},
 		{"ALTER TABLE t RENAME KEY a TO b", ""},
-		{"ALTER TABLE t CHANGE COLUMN a b INT", ""},
-		{"ALTER TABLE t CHANGE a b INT", ""},
+		{"ALTER TABLE t CHANGE a a INT", ""},
+		{"ALTER TABLE t CHANGE a A INT", ""},
+		{"ALTER TABLE t CHANGE a b", ""},
+		{"ALTER TABLE t CHANGE a INT", ""},
+		{"ALTER TABLE t CHANGE COLUMN IF EXISTS a b INT", ""},
+		{"ALTER TABLE t CHANGE a b INT PRIMARY KEY", ""},
+		{"ALTER TABLE t CHANGE a b INT, CHANGE b c INT", ""},
+		{"ALTER TABLE t CHANGE a b INT, MODIFY c INT", ""},
 		{"ALTER TABLE t RENAME COLUMN a TO b, RENAME COLUMN b TO a", ""},
 		{"ALTER TABLE t RENAME COLUMN a TO b, RENAME COLUMN b TO c", ""},
 		{"ALTER TABLE t RENAME COLUMN a TO b, RENAME COLUMN c TO B", ""},
@@ -60,7 +69,11 @@ func TestRenamedColumns_3749(t *testing.T) {
 		tbl, renames, ok := RenamedColumns(c.q, "shop")
 		var parts []string
 		for _, r := range renames {
-			parts = append(parts, r.From+">"+r.To)
+			part := r.From + ">" + r.To
+			if r.Definition != "" {
+				part += "=" + r.Definition
+			}
+			parts = append(parts, part)
 		}
 		got := strings.Join(parts, ",")
 		if ok != (c.want != "") || got != c.want {

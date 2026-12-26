@@ -10,6 +10,10 @@ import (
 // written.
 type RenamedColumn struct {
 	From, To string
+	// Definition is what CHANGE [COLUMN] old new definition wrote after the
+	// new name, "" for RENAME COLUMN. Whether it is the definition the
+	// column had is the caller's to prove.
+	Definition string
 }
 
 // RenamedColumns reads an ALTER TABLE that does nothing but rename columns
@@ -19,10 +23,12 @@ type RenamedColumn struct {
 // account for, because the caller takes the answer as the whole of what the
 // statement did. Not read, on purpose:
 //
-//   - any clause that is not RENAME COLUMN old TO new, except ALGORITHM and
-//     LOCK. CHANGE [COLUMN] old new definition renames too, and writes the
-//     column's definition again: whether that changed it the text does not
-//     say. RENAME [TO|AS] name and RENAME INDEX|KEY rename something else;
+//   - any clause that is not RENAME COLUMN old TO new or CHANGE [COLUMN]
+//     old new definition, except ALGORITHM and LOCK. CHANGE writes the
+//     column's definition again, which is returned with the rename: whether
+//     that changed the column the text alone does not say. CHANGE COLUMN IF
+//     EXISTS (MariaDB) is not read. RENAME [TO|AS] name and RENAME INDEX|KEY
+//     rename something else;
 //   - a name that the statement uses twice, on either side: MySQL reads
 //     RENAME COLUMN a TO b, RENAME COLUMN b TO a as a swap, and what the
 //     caller does with a row keyed by a name needs each name to have one
@@ -43,16 +49,33 @@ func RenamedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, renames
 			}
 			continue
 		}
-		if !c.Keyword("RENAME") || !c.Keyword("COLUMN") {
-			return none, nil, false
-		}
-		from, ok := c.Ident()
-		if !ok || !c.Keyword("TO") {
-			return none, nil, false
-		}
-		to, ok := c.Ident()
-		if !ok || strings.TrimSpace(c.S[c.I:]) != "" {
-			return none, nil, false
+		var from, to, definition string
+		if c.Keyword("CHANGE") {
+			c.Keyword("COLUMN")
+			c.Space()
+			quoted := c.I < len(c.S) && (c.S[c.I] == '`' || c.S[c.I] == '"')
+			if from, ok = c.Ident(); !ok || !quoted && (strings.EqualFold(from, "IF") || strings.EqualFold(from, "COLUMN")) {
+				return none, nil, false
+			}
+			// The same name, in any case, is no rename: ModifiedColumns
+			// reads the one spelled the same.
+			if to, ok = c.Ident(); !ok || strings.EqualFold(from, to) {
+				return none, nil, false
+			}
+			if !addedColumnDefinition(c.S[c.I:]) {
+				return none, nil, false
+			}
+			definition = strings.TrimSpace(c.S[c.I:])
+		} else {
+			if !c.Keyword("RENAME") || !c.Keyword("COLUMN") {
+				return none, nil, false
+			}
+			if from, ok = c.Ident(); !ok || !c.Keyword("TO") {
+				return none, nil, false
+			}
+			if to, ok = c.Ident(); !ok || strings.TrimSpace(c.S[c.I:]) != "" {
+				return none, nil, false
+			}
 		}
 		// MySQL compares column names without case.
 		for _, name := range []string{from, to} {
@@ -62,7 +85,7 @@ func RenamedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, renames
 			}
 			seen[key] = true
 		}
-		renames = append(renames, RenamedColumn{From: from, To: to})
+		renames = append(renames, RenamedColumn{From: from, To: to, Definition: definition})
 	}
 	if len(renames) == 0 {
 		return none, nil, false

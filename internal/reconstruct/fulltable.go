@@ -1914,7 +1914,7 @@ func ReconstructTable(
 				}
 			}
 			if wid == nil && wwhy != "" {
-				return nil, explainWidenedColumns(explainUnplacedColumns(err, unplaced), wwhy)
+				return nil, explainWindowStatements(ctx, db, explainWidenedColumns(explainUnplacedColumns(err, unplaced), wwhy), schema, table, ddlWin)
 			}
 			var ren *renamedColumnsPlan
 			rwhy := ""
@@ -1927,7 +1927,7 @@ func ReconstructTable(
 				}
 			}
 			if ren == nil && rwhy != "" {
-				return nil, explainRenamedColumns(explainUnplacedColumns(err, unplaced), rwhy)
+				return nil, explainWindowStatements(ctx, db, explainRenamedColumns(explainUnplacedColumns(err, unplaced), rwhy), schema, table, ddlWin)
 			}
 			// Columns added inside the window are filled in, not read from
 			// the source again, when the index proves what they hold (#3520).
@@ -1957,11 +1957,11 @@ func ReconstructTable(
 					}
 				}
 				if drop == nil {
-					return nil, explainDroppedColumns(explainUnplacedColumns(err, unplaced), dwhy)
+					return nil, explainWindowStatements(ctx, db, explainDroppedColumns(explainUnplacedColumns(err, unplaced), dwhy), schema, table, ddlWin)
 				}
 				createSQL, dropped = drop.CreateTableSQL, drop
 			} else if plan == nil {
-				return nil, explainAddedColumns(explainUnplacedColumns(err, unplaced), why)
+				return nil, explainWindowStatements(ctx, db, explainAddedColumns(explainUnplacedColumns(err, unplaced), why), schema, table, ddlWin)
 			} else {
 				createSQL, added = plan.CreateTableSQL, plan
 			}
@@ -2014,13 +2014,13 @@ func ReconstructTable(
 		// statement less its line is not the table's definition, and only
 		// the one capture recorded is (#3749).
 		if dropped != nil && dropped.NeedsRecorded != "" && recorded.Text == "" && noRecorded != "" {
-			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
-				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded, noRecorded)
+			return nil, explainWindowStatements(ctx, db, fmt.Errorf("%w: %s.%s: column(s) %s were dropped since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
+				ErrSchemaChanged, schema, table, dropped.names(), dropped.NeedsRecorded, noRecorded), schema, table, ddlWin)
 		}
 		// The same for a renamed column: MySQL renamed it in that line too.
 		if renamed != nil && renamed.NeedsRecorded != "" && recorded.Text == "" && noRecorded != "" {
-			return nil, fmt.Errorf("%w: %s.%s: column(s) %s were renamed since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
-				ErrSchemaChanged, schema, table, renamed.names(), renamed.NeedsRecorded, noRecorded)
+			return nil, explainWindowStatements(ctx, db, fmt.Errorf("%w: %s.%s: column(s) %s were renamed since the backup, %s, and capture recorded no definition of the table after the ALTER TABLE that this update can use: %s",
+				ErrSchemaChanged, schema, table, renamed.names(), renamed.NeedsRecorded, noRecorded), schema, table, ddlWin)
 		}
 		// A DDL on this table that ran between the CREATE TABLE and the target
 		// but was recorded after the target (capture behind, #1667) is not in

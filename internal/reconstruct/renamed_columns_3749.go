@@ -287,8 +287,10 @@ func buildRenamedColumnsPlan(createSQL string, names *metadata.TableMeta, steps 
 		return nil, "the backup's CREATE TABLE cannot be read: " + err.Error()
 	}
 	spelled := make(map[string]string, len(cols))
+	was := make(map[string]baseline.Column, len(cols))
 	for _, c := range cols {
 		spelled[strings.ToLower(c.Name)] = c.Name
+		was[strings.ToLower(c.Name)] = c
 	}
 	snap := map[string]metadata.ColumnMeta{}
 	var want []string
@@ -319,6 +321,17 @@ func buildRenamedColumnsPlan(createSQL string, names *metadata.TableMeta, steps 
 			}
 			if why := namedByItsNameType(now); why != "" {
 				return nil, why
+			}
+			if r.Definition != "" {
+				if why := changeKeepsDefinition(was[from], r.Definition); why != "" {
+					return nil, fmt.Sprintf("%s is renamed to %s by CHANGE COLUMN (ALTER TABLE at %s), and %s", r.From, r.To, s.at, why)
+				}
+				// CHANGE wrote the whole definition again: a default, a
+				// comment or a character set may differ from the backup's
+				// line, and only the definition capture recorded says.
+				if plan.NeedsRecorded == "" {
+					plan.NeedsRecorded = fmt.Sprintf("%s was renamed by CHANGE COLUMN, which writes the column's definition again", r.From)
+				}
 			}
 			placed[from] = true
 			plan.from[as], plan.to[now.Name] = true, true
@@ -389,6 +402,29 @@ func buildRenamedColumnsPlan(createSQL string, names *metadata.TableMeta, steps 
 		}
 	}
 	return plan, ""
+}
+
+// changeKeepsDefinition says why the definition a CHANGE COLUMN wrote is not
+// known to leave the column's values as they were, "" when it is: the same
+// type and the same NULL-ness as the backup's column c, read by the rules
+// of an added column's definition, and no move. The rest of the definition
+// (a default, a comment, the character set a definition that names none
+// takes from the table) is the recorded definition's to show.
+func changeKeepsDefinition(c baseline.Column, definition string) string {
+	d, why := parseColumnDefinition(definition)
+	if why != "" {
+		return why
+	}
+	if d.first || d.after != "" {
+		return "the statement also moves the column (FIRST or AFTER)"
+	}
+	if from, to := baseline.ComparableColumnType(c.DeclaredType), baseline.ComparableColumnType(d.declared); from != to {
+		return fmt.Sprintf("the statement also changes its type (%s to %s)", from, to)
+	}
+	if c.NotNull != d.notNull {
+		return "the statement also changes whether it can be NULL"
+	}
+	return ""
 }
 
 // withRenamedColumnLines returns createSQL with each renamed column's line
