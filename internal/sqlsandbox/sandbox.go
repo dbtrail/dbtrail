@@ -2842,6 +2842,13 @@ func allowedDirs(dirs []string) []string {
 		add(d)
 		if real, err := filepath.EvalSymlinks(d); err == nil {
 			add(real)
+			// EXPERIMENT for #3747: carried files live under .store beside
+			// the snapshots and DuckDB checks the path a link resolves to.
+			for _, up := range []string{filepath.Dir(real), filepath.Dir(filepath.Dir(real))} {
+				if st := filepath.Join(up, ".store"); dirExists3747(st) {
+					add(st)
+				}
+			}
 		}
 	}
 	return out
@@ -2964,4 +2971,9 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func dirExists3747(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
 }

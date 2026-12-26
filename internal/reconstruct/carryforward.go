@@ -121,7 +121,7 @@ import (
 // published a snapshot MISSING the table's Parquet file and passed both tiers.
 // A missing file is not caught until a later reconstruct, verify or drill trips
 // over it, which is a long way from here.
-var linkFile = os.Link
+var linkFile = linkOrPoint
 
 // carryForward reports HOW it published as well as whether it did: linked is
 // true only when the destination shares the source's inode, which is the only
