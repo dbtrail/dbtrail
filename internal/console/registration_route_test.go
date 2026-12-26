@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dbtrail/dbtrail/ext"
@@ -24,8 +25,10 @@ import (
 // an empty or non-JSON body, a second JSON value, other letter case, a key
 // given twice), the size limit at 4096 and 4097 bytes; an outside MySQL and
 // PostgreSQL source, an edited one, one with no source; what the ports do
-// after the yes (capture account, a forwarding user of its own, MySQL); the
-// warning about the capture role kept to a fixed sentence; a save that fails;
+// after the yes (capture account, a forwarding user of its own); a MySQL or
+// MariaDB server, refused (#3832); the warning about the capture role kept
+// to a fixed sentence, and the role checked once, not on every repeat
+// (#3831); a save that fails;
 // the access token, a scoped session, and the monitoring and history tokens
 // unchanged or kept off; the neighbours that need the same permission, and
 // POST /api/servers/{id}/baseline, kept off.
@@ -231,36 +234,228 @@ func TestRegistrationTokenAllowsForwardingWithTheCaptureAccount(t *testing.T) {
 	}
 }
 
-// What the ports do after the yes, said without an account or an address.
+// What the port does after the yes, said without an account or an address.
 func TestRegistrationTokenRouteSaysWhatForwards(t *testing.T) {
-	pg, _ := newRegistrationRouteServer(t)
-	own := addRouteServer(t, pg, ServerEntry{Name: "own", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
+	srv, _ := newRegistrationRouteServer(t)
+	own := addRouteServer(t, srv, ServerEntry{Name: "own", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
 		RouteDSN: "postgres://fwdself:" + monTestRouteSecret + "@pg.shop.svc:5432/app?sslmode=require"})
-	my, _ := newRegistrationRouteServer(t)
-	mysql := addRouteServer(t, my, ServerEntry{Name: "shop", SourceDSN: regTestSource})
-	for _, c := range []struct {
-		srv        *Server
-		id, state  string
-		noteSubstr string
-	}{
-		{pg, own.ID, "forwarding_user", "own forwarding user"},
-		{my, mysql.ID, "off", "MySQL port does not forward with the capture account"},
-	} {
-		rec := regDo(t, c.srv, "PUT", "/api/servers/"+c.id+"/route", regTestToken, `{"capture_account":true}`)
-		var out registrationCaptureAnswerDTO
-		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Forwarding != c.state || !strings.Contains(out.ForwardingNote, c.noteSubstr) {
-			t.Errorf("%s: %d %s, want forwarding %q with %q", c.id, rec.Code, rec.Body, c.state, c.noteSubstr)
-		}
-		for _, leak := range []string{"fwdself", monTestRouteSecret, monTestSourceSecret, "repl"} {
-			if strings.Contains(rec.Body.String(), leak) {
-				t.Errorf("%s: the answer holds %q", c.id, leak)
-			}
+	rec := regDo(t, srv, "PUT", "/api/servers/"+own.ID+"/route", regTestToken, `{"capture_account":true}`)
+	var out registrationCaptureAnswerDTO
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Forwarding != "forwarding_user" || !strings.Contains(out.ForwardingNote, "own forwarding user") {
+		t.Errorf("%d %s, want forwarding_user with its note", rec.Code, rec.Body)
+	}
+	for _, leak := range []string{"fwdself", monTestRouteSecret, monTestSourceSecret, "repl"} {
+		if strings.Contains(rec.Body.String(), leak) {
+			t.Errorf("the answer holds %q", leak)
 		}
 	}
-	// The MySQL yes is saved, as for a person (capture_forward.go).
-	got, _ := my.cm.reg.Get(mysql.ID)
-	if !got.ForwardWithCaptureAccount || got.ForwardWithCaptureAccountFor != "repl@db.shop.svc:3306" {
-		t.Errorf("MySQL saved %v for %q, want yes for repl@db.shop.svc:3306", got.ForwardWithCaptureAccount, got.ForwardWithCaptureAccountFor)
+}
+
+// The token's yes on a MySQL or MariaDB server inside the cluster is refused
+// and nothing is stored (#3832): the MySQL port never forwards with the
+// capture account, so the yes would only change that port's refusal
+// sentence. Edge cases: MySQL, MariaDB, an entry with no flavor (MySQL), one
+// with a forwarding user of its own, one that already holds a yes a person
+// gave (kept, not taken back), a PostgreSQL edited to MySQL between the
+// first check and the save; the access token and a session unchanged.
+func TestRegistrationTokenRefusesAServerThatIsNotPostgres(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	sink := installFakeSink(t)
+	ctrl := &countingWarnerCtrl{}
+	srv, _ := newRegistrationRouteServerWith(t, ctrl)
+	const mariaSource = "repl:" + monTestSourceSecret + "@tcp(maria.shop.svc:3306)/"
+	plain := addRouteServer(t, srv, ServerEntry{Name: "shop", SourceDSN: regTestSource})
+	explicit := addRouteServer(t, srv, ServerEntry{Name: "explicit", SourceDSN: "repl:" + monTestSourceSecret + "@tcp(db2.shop.svc:3306)/", Flavor: FlavorMySQL})
+	maria := addRouteServer(t, srv, ServerEntry{Name: "maria", SourceDSN: mariaSource, Flavor: FlavorMariaDB})
+	own := addRouteServer(t, srv, ServerEntry{Name: "own", SourceDSN: "repl:" + monTestSourceSecret + "@tcp(db3.shop.svc:3306)/",
+		RouteDSN: "app_ro:" + monTestRouteSecret + "@tcp(db3.shop.svc:3306)/"})
+	for _, e := range []ServerEntry{plain, explicit, maria, own} {
+		before, _ := srv.cm.reg.Get(e.ID)
+		_, refusedBefore := srv.flashbackForwardDSN(e.ID)
+		buf.Reset()
+		rec := regDo(t, srv, "PUT", "/api/servers/"+e.ID+"/route", regTestToken, `{"capture_account":true}`)
+		msg, code := errorOf(t, rec.Body)
+		if rec.Code != http.StatusBadRequest || code != "registration_not_postgres" || !strings.Contains(msg, "PostgreSQL server only") || !strings.Contains(msg, "nothing was saved") {
+			t.Errorf("%s: %d %s, want 400 registration_not_postgres", e.Name, rec.Code, rec.Body)
+		}
+		for _, leak := range []string{monTestSourceSecret, monTestRouteSecret, "repl", "app_ro", ".shop.svc"} {
+			if strings.Contains(rec.Body.String(), leak) {
+				t.Errorf("%s: the answer holds %q", e.Name, leak)
+			}
+		}
+		after, _ := srv.cm.reg.Get(e.ID)
+		if a, b := entryJSON(t, after), entryJSON(t, before); a != b {
+			t.Errorf("%s: a refused request changed the server:\n got %s\nwant %s", e.Name, a, b)
+		}
+		// What the MySQL port says when it refuses to forward is what it
+		// said before.
+		if _, refusedAfter := srv.flashbackForwardDSN(e.ID); refusedAfter != refusedBefore || strings.Contains(refusedAfter, "allows forwarding with the account DBTrail captures with") {
+			t.Errorf("%s: the port's refusal went from %q to %q", e.Name, refusedBefore, refusedAfter)
+		}
+		if log := buf.String(); !strings.Contains(log, "registration token refused") || !strings.Contains(log, "reason=registration_not_postgres") || !strings.Contains(log, "id="+e.ID) {
+			t.Errorf("%s: log = %q, want the refusal with its reason", e.Name, log)
+		}
+		if strings.Contains(buf.String(), "allowed with the registration token") {
+			t.Errorf("%s: the log says the change was allowed: %s", e.Name, buf.String())
+		}
+	}
+	if ctrl.calls.Load() != 0 {
+		t.Errorf("the capture role was checked %d times for refused requests, want 0", ctrl.calls.Load())
+	}
+	// Not a denial: the token may reach these servers, and nothing is audited.
+	if evs := sink.all(); len(evs) != 0 {
+		t.Errorf("audit events %+v, want none", evs)
+	}
+
+	// A yes a person gave is kept: the refusal stores nothing, in either way.
+	if rec := regDo(t, srv, "PUT", "/api/servers/"+plain.ID+"/route", monTestAccess, `{"capture_account":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("access token = %d %s, want 200", rec.Code, rec.Body)
+	}
+	held, _ := srv.cm.reg.Get(plain.ID)
+	if !held.ForwardWithCaptureAccount || held.ForwardWithCaptureAccountFor != "repl@db.shop.svc:3306" {
+		t.Fatalf("the access token's yes on MySQL: %v for %q, want it saved as before", held.ForwardWithCaptureAccount, held.ForwardWithCaptureAccountFor)
+	}
+	if rec := regDo(t, srv, "PUT", "/api/servers/"+plain.ID+"/route", regTestToken, `{"capture_account":true}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("token on a MySQL that holds a yes = %d %s, want 400", rec.Code, rec.Body)
+	}
+	if got, _ := srv.cm.reg.Get(plain.ID); entryJSON(t, got) != entryJSON(t, held) {
+		t.Errorf("the token changed a MySQL server that held a yes: %s", entryJSON(t, got))
+	}
+	// A session with full access keeps its answer too.
+	tok, _, err := srv.sessions.IssueWithPolicy("ops@example.com", &ext.AccessPolicy{Permissions: []ext.Permission{ext.PermServersRead, ext.PermServersWrite}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := regDo(t, srv, "PUT", "/api/servers/"+maria.ID+"/route", tok, `{"capture_account":true}`); rec.Code != http.StatusOK {
+		t.Errorf("session = %d %s, want 200", rec.Code, rec.Body)
+	}
+	if got, _ := srv.cm.reg.Get(maria.ID); !got.ForwardWithCaptureAccount {
+		t.Error("the session's yes on MariaDB was not saved")
+	}
+
+	// A PostgreSQL made a MySQL between the first check and the save: the
+	// check under the registry's lock refuses.
+	pgSrv, _ := newRegistrationRouteServer(t) // one installation per family
+	pg := addRouteServer(t, pgSrv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	registrationCaptureBeforeSave = func(id string) {
+		if err := pgSrv.cm.reg.UpdateWith(id, func(cur ServerEntry) (ServerEntry, bool) {
+			cur.Flavor, cur.SourceDSN, cur.SourceSlot, cur.SourcePublication = FlavorMySQL, "repl:"+monTestSourceSecret+"@tcp(db4.shop.svc:3306)/", "", ""
+			return cur, true
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { registrationCaptureBeforeSave = nil })
+	rec := regDo(t, pgSrv, "PUT", "/api/servers/"+pg.ID+"/route", regTestToken, `{"capture_account":true}`)
+	if _, code := errorOf(t, rec.Body); rec.Code != http.StatusBadRequest || code != "registration_not_postgres" {
+		t.Errorf("edited to MySQL before the save: %d %s, want 400 registration_not_postgres", rec.Code, rec.Body)
+	}
+	if got, _ := pgSrv.cm.reg.Get(pg.ID); got.IsPostgres() || got.ForwardWithCaptureAccount {
+		t.Error("edited to MySQL before the save: the answer was stored")
+	}
+}
+
+// countingWarnerCtrl counts the capture role checks and answers them with
+// its warning.
+type countingWarnerCtrl struct {
+	stubMonitorCtrl
+	calls   atomic.Int64
+	warning string
+}
+
+func (c *countingWarnerCtrl) CaptureRoleWarning(context.Context, ServerEntry) string {
+	c.calls.Add(1)
+	return c.warning
+}
+
+// The capture role check opens a connection to the source, and the token
+// gets a fixed sentence for whatever it finds: a repeat of the token's
+// request, which a controller sends on a timer, does not run it (#3831).
+// Edge cases: the first request (checked, sentence given), repeats (not
+// checked, no sentence), a yes a person gave first (the token's request
+// changes nothing: not checked), a yes given for another account (the
+// request turns forwarding on again: checked), a server with a forwarding
+// user of its own (never checked, by anybody), a person saving the setting
+// over and over (checked every time, real words every time).
+func TestRegistrationTokenRepeatDoesNotCheckTheCaptureRoleAgain(t *testing.T) {
+	const real = `The role "pgadmin_master" is a superuser`
+	ctrl := &countingWarnerCtrl{warning: real}
+	srv, _ := newRegistrationRouteServerWith(t, ctrl)
+	put := func(id, token string) (int, string) {
+		t.Helper()
+		rec := regDo(t, srv, "PUT", "/api/servers/"+id+"/route", token, `{"capture_account":true}`)
+		var out struct {
+			Forwarding string `json:"forwarding"`
+			Warning    string `json:"capture_account_warning"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("PUT = %d %s, want 200", rec.Code, rec.Body)
+		}
+		if token == regTestToken && out.Forwarding != "capture_account" && out.Forwarding != "forwarding_user" {
+			t.Fatalf("forwarding %q: %s", out.Forwarding, rec.Body)
+		}
+		return int(ctrl.calls.Load()), out.Warning
+	}
+	e := addRouteServer(t, srv, ServerEntry{Name: "pg", SourceDSN: regPGInCluster, Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	if n, w := put(e.ID, regTestToken); n != 1 || w != registrationCaptureWarning {
+		t.Fatalf("the request that turns it on: %d checks, warning %q, want 1 and the fixed sentence", n, w)
+	}
+	for i := range 3 {
+		if n, w := put(e.ID, regTestToken); n != 1 || w != "" {
+			t.Fatalf("repeat %d: %d checks, warning %q, want still 1 and no sentence", i+1, n, w)
+		}
+	}
+	// The setting is still on after the repeats.
+	if got, _ := srv.cm.reg.Get(e.ID); !got.ForwardWithCaptureAccount || !pgForwardTargetOf(got).CaptureAccount {
+		t.Fatalf("after the repeats the server does not forward with the capture account: %+v", got)
+	}
+	// A person keeps the check and its words on every save.
+	for i := range 2 {
+		if n, w := put(e.ID, monTestAccess); n != 2+i || w != real {
+			t.Fatalf("access token, save %d: %d checks, warning %q, want %d and the real warning", i+1, n, w, 2+i)
+		}
+	}
+	base := int(ctrl.calls.Load())
+
+	// A yes a person gave first: the token's request changes nothing.
+	byPerson := addRouteServer(t, srv, ServerEntry{Name: "byperson", SourceDSN: "postgres://repl:" + monTestSourceSecret + "@pg2.shop.svc:5432/app?sslmode=require", Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p"})
+	if n, _ := put(byPerson.ID, monTestAccess); n != base+1 {
+		t.Fatalf("a person's first yes: %d checks, want %d", n, base+1)
+	}
+	if n, w := put(byPerson.ID, regTestToken); n != base+1 || w != "" {
+		t.Errorf("the token after a person's yes: %d checks, warning %q, want no new check and no sentence", n, w)
+	}
+
+	// The yes was given for the account before: the source's user changed,
+	// so the port stopped forwarding. The token's request turns it on again,
+	// and that one is checked.
+	if err := srv.cm.reg.UpdateWith(byPerson.ID, func(cur ServerEntry) (ServerEntry, bool) {
+		cur.SourceDSN = "postgres://other:" + monTestSourceSecret + "@pg2.shop.svc:5432/app?sslmode=require"
+		return cur, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := srv.cm.reg.Get(byPerson.ID); pgForwardTargetOf(got).CaptureAccount {
+		t.Fatal("the yes still holds after the source's user changed; this case needs it not to")
+	}
+	if n, w := put(byPerson.ID, regTestToken); n != base+2 || w != registrationCaptureWarning {
+		t.Errorf("the token after the source's user changed: %d checks, warning %q, want one more and the fixed sentence", n, w)
+	}
+	if n, w := put(byPerson.ID, regTestToken); n != base+2 || w != "" {
+		t.Errorf("its repeat: %d checks, warning %q, want no new check", n, w)
+	}
+
+	// A forwarding user of its own: the capture account is not used, so
+	// nobody's request checks it.
+	own := addRouteServer(t, srv, ServerEntry{Name: "own", SourceDSN: "postgres://repl:" + monTestSourceSecret + "@pg3.shop.svc:5432/app?sslmode=require", Flavor: FlavorPostgres, SourceSlot: "s", SourcePublication: "p",
+		RouteDSN: "postgres://fwdself:" + monTestRouteSecret + "@pg3.shop.svc:5432/app?sslmode=require"})
+	for _, token := range []string{regTestToken, regTestToken, monTestAccess} {
+		if n, w := put(own.ID, token); n != base+2 || w != "" {
+			t.Errorf("a server with a forwarding user of its own: %d checks, warning %q, want none", n, w)
+		}
 	}
 }
 
@@ -562,6 +757,7 @@ func TestRegistrationCodesAreTheirWords(t *testing.T) {
 		reasonRegistrationTokenRoute:    "registration_token_route",
 		reasonRegistrationSourceRefused: "registration_source_refused",
 		reasonRegistrationFields:        "registration_fields",
+		reasonRegistrationNotPostgres:   "registration_not_postgres",
 	} {
 		if got != want {
 			t.Errorf("code %q, want %q", got, want)

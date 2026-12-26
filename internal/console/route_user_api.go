@@ -212,8 +212,9 @@ func (s *Server) saveCaptureAnswer(w http.ResponseWriter, r *http.Request, on bo
 // answer for server id and returns the entry saved and, for a yes, the
 // warning about the capture role. allow, when set, runs on the stored entry
 // under the registry's lock before the save (SetForwardWithCaptureAccountIf);
-// a *sourceRefusal from it is the registration token's 403. False: the
-// refusal is written, with a code.
+// a *sourceRefusal from it is the registration token's 403, and
+// errRegistrationNotPostgres its 400. False: the refusal is written, with a
+// code.
 func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id string, on bool, allow func(ServerEntry) error) (ServerEntry, string, bool) {
 	registration := authKindFrom(r.Context()) == authKindRegistration
 	name := ""
@@ -241,6 +242,11 @@ func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id s
 		recordConsoleDeny(r, "authz.denied", "", map[string]string{"reason": reasonRegistrationSourceRefused})
 		refuse(http.StatusForbidden, refused.Error(), reasonRegistrationSourceRefused)
 		return ServerEntry{}, "", false
+	case errors.Is(err, errRegistrationNotPostgres):
+		// Not a denial: the token may reach this server, and the setting
+		// means nothing on it (#3832).
+		refuse(http.StatusBadRequest, err.Error(), reasonRegistrationNotPostgres)
+		return ServerEntry{}, "", false
 	case errors.Is(err, errNoSourceToForward):
 		refuse(http.StatusBadRequest, err.Error(), codeNoSource)
 		return ServerEntry{}, "", false
@@ -257,11 +263,17 @@ func (s *Server) storeCaptureAnswer(w http.ResponseWriter, r *http.Request, id s
 		refuse(status, msg, code)
 		return ServerEntry{}, "", false
 	}
-	if forwardChanged(old, saved) {
+	changed := forwardChanged(old, saved)
+	if changed {
 		s.dropRoutedConns(id, "the account the port forwards with changed", forwardDSNOf(old), old.SourceSSL())
 	}
 	warning := ""
-	if on {
+	// The check opens a connection to the source. The registration token
+	// gets a fixed sentence for whatever it finds, and a controller repeats
+	// this request on a timer, so for that token it runs only on the request
+	// that changes what the port forwards as (#3831). A person gets the
+	// check, and its words, on every save.
+	if on && (!registration || changed) {
 		warning = s.captureRoleWarning(r.Context(), saved)
 	}
 	return saved, warning, true
@@ -320,6 +332,12 @@ func (s *Server) registrationCaptureAnswer(w http.ResponseWriter, r *http.Reques
 		if err := registrationSourceRefusal(e.SourceFlavor(), e.SourceDSN); err != nil {
 			return &sourceRefusal{err}
 		}
+		// Only the PostgreSQL port forwards with the capture account
+		// (capture_forward.go): on any other server the yes would sit stored
+		// and change nothing but the MySQL port's refusal sentence.
+		if !e.IsPostgres() {
+			return errRegistrationNotPostgres
+		}
 		return nil
 	}
 	if registrationCaptureBeforeSave != nil {
@@ -346,8 +364,8 @@ func (s *Server) registrationCaptureAnswer(w http.ResponseWriter, r *http.Reques
 // registrationCaptureAnswerDTO is the answer to registrationCaptureAnswer:
 // the short view; forwarding, what the ports do with the server now
 // (registrationForwarding), and why when it is "off"; and the fixed sentence
-// registrationCaptureWarning when DBTrail has a warning about the capture
-// role.
+// registrationCaptureWarning when the request turned the setting on and
+// DBTrail has a warning about the capture role.
 type registrationCaptureAnswerDTO struct {
 	scopedServerDTO
 	Forwarding            string `json:"forwarding"`
