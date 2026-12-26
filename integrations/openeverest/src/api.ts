@@ -1102,8 +1102,10 @@ export const ownLoginAccountText = (status: StatusResponse | undefined, stale = 
 // ownLoginClickTimeText says which click the notice under it is about, in
 // the browser's local time: the notice stays until another click ends or it
 // is dismissed, and the lines around it move on meanwhile.
-export const ownLoginClickTimeText = (at: number): string =>
-  `Result of the click at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+export const ownLoginClickTimeText = (at: number): string => `Result of the click at ${clockText(at)}`;
+
+// clockText is a time of the day, in the browser's local time.
+const clockText = (at: number): string => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 export const ownLoginDismissLabel = 'Dismiss this result';
 
@@ -1220,9 +1222,10 @@ export const ownLoginPlanErrorSeverity = (e: OwnLoginError): Severity =>
 // button or right after the own-login click: never while the tab reads the
 // status, since every such call makes DBTrail log in to the database.
 
-// ForwardResult is how a press ended, in the plugin's words. state is
-// capture_account, forwarding_user or off (DBTrail's answer), or the
-// plugin's not_asked, refused, old_dbtrail or unknown.
+// ForwardResult is how a press ended. state is capture_account,
+// forwarding_user or off (DBTrail's answer), or the plugin's not_asked,
+// refused, old_dbtrail or unknown. message is the plugin's sentence, empty
+// when DBTrail answered: the section's line says what the port does.
 export interface ForwardResult {
   state: string;
   message: string;
@@ -1233,13 +1236,15 @@ export interface ForwardResult {
 // forwardResultOf keeps a forwarding result only when it is one.
 export const forwardResultOf = (v: unknown): ForwardResult | undefined => {
   const r = v as Partial<ForwardResult> | null | undefined;
-  if (!r || typeof r.state !== 'string' || typeof r.message !== 'string' || !r.message) return undefined;
+  if (!r || typeof r.state !== 'string' || typeof r.message !== 'string') return undefined;
   return { state: r.state, message: r.message, warning: typeof r.warning === 'string' && r.warning ? r.warning : undefined };
 };
 
+// forwardSeeLineText ends a result that does not know how a press ended.
+export const forwardSeeLineText = "The line above says what DBTrail's port does once the tab has read DBTrail again.";
+
 export const forwardUnreadableText =
-  "The plugin's answer about DBTrail's port could not be read, so whether DBTrail's port forwards now is not known. " +
-  'This section says it once the tab reads DBTrail again.';
+  "The plugin's answer about DBTrail's port could not be read, so how this ended is not known. " + forwardSeeLineText;
 
 // forwardingOfLogin is the forwarding part of an own-login result: none when
 // the plugin did not send one, and a "could not be read" result when what it
@@ -1272,7 +1277,24 @@ export const forwardSeverity = (r: ForwardResult): Severity => {
 };
 
 // forwardWarningText is DBTrail's warning about the capture account.
-export const forwardWarningText = (warning: string): string => `DBTrail warns: ${warning}${/[.!?]$/.test(warning) ? '' : '.'}`;
+export const forwardWarningText = (warning: string): string => `DBTrail warned: ${warning}${/[.!?]$/.test(warning) ? '' : '.'}`;
+
+// The states in which DBTrail answered the press: the line says the rest.
+export const answeredStates = ['capture_account', 'forwarding_user', 'off'];
+
+// forwardResultText is what the tab says of a press, never what the port
+// does: the section's line, read from DBTrail's list, says that. at is the
+// press time, for the button; an own-login result has its own.
+export const forwardResultText = (r: ForwardResult, account: string, at?: number): string => {
+  const when = at === undefined ? '' : `At ${clockText(at)}`;
+  if (answeredStates.includes(r.state)) {
+    if (r.warning) return `${when ? `${when} ` : ''}${forwardWarningText(r.warning)}`;
+    return when
+      ? ''
+      : `DBTrail was asked to let its port forward with ${account}. The line for DBTrail's port in this section says what it does.`;
+  }
+  return when ? `${when}: ${r.message}` : r.message;
+};
 
 // forwardingLineText is what the section says of the port, from the status:
 // nothing when DBTrail does not capture with its own login, or the state is
@@ -1282,7 +1304,7 @@ export const forwardingLineText = (state: string | undefined, account: string, r
     case 'capture_account':
       return (
         `DBTrail's port may forward to this database, logged in as ${account}, the statements the copy cannot answer. ` +
-        `A warning DBTrail may have about ${account} is not shown here: DBTrail gives it only to a caller with full access.`
+        `A warning DBTrail may have about ${account} is not shown here: DBTrail gives it only to a caller that may change servers.`
       );
     case 'forwarding_user':
       return `DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with ${account}.`;
@@ -1332,7 +1354,7 @@ export const forwardOffText = (problem?: string): string =>
   problem?.trim() ? `The plugin cannot ask DBTrail for this: ${problem.trim()}${/[.!?]$/.test(problem.trim()) ? '' : '.'}` : forwardNoTokenText;
 
 export const forwardLostText =
-  "The answer did not arrive, so whether DBTrail's port forwards now is not known. This section says it once the tab reads DBTrail again.";
+  'The answer did not arrive, so how this ended is not known. ' + forwardSeeLineText;
 
 export const forwardDeniedText = (status: number): string =>
   `The request was refused (HTTP ${status}). Your OpenEverest session may have ended, or you may not have access.`;
@@ -1382,10 +1404,3 @@ export const postForward = async (pluginFetch: PluginFetch, ref: InstanceRef): P
 
 // forwardNotAskedText is the plugin's refusal of a press, with its reason.
 export const forwardNotAskedText = (why: string): string => `DBTrail was not asked: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
-
-// forwardNotSavedText replaces a "not known" result once a reading of the
-// status after the press still says DBTrail was not told. It says what the
-// list shows, not that DBTrail did not save: a reading can come before a save.
-export const forwardNotSavedText = (account: string): string =>
-  `DBTrail's list, read after this press, does not show the answer saved: it says DBTrail's port does not forward with ${account}. ` +
-  'You can press the button again.';

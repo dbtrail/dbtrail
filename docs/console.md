@@ -2982,7 +2982,7 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   forwards only with a forwarding user of its own. When DBTrail has a
   warning about the capture account, the answer carries one fixed sentence
   in `capture_account_warning`; the warning itself, which names the
-  account, goes only to a caller with full access, in its answer to
+  account, goes only to a caller that may change servers, in its answer to
   the same call. The web interface does not show it. The access token
   and a session keep every body this route takes.
 - Codes. Every refusal of `PUT` and `DELETE /api/servers/{id}/route` carries a `code`

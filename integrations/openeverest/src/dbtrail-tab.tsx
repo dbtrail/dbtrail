@@ -1,4 +1,4 @@
-import { ReactNode, useRef, useState } from 'react';
+import { ReactNode, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   Alert,
@@ -341,18 +341,13 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
     () => void query.refetch()
   );
 
-  // How many readings of the status have come: a "not known" press result
-  // is settled by one that comes after it.
-  const reads = useRef({ at: 0, n: 0 });
-  if (query.dataUpdatedAt !== reads.current.at) reads.current = { at: query.dataUpdatedAt, n: reads.current.n + 1 };
   // Held here too: its result stays through the History view. It asks only
   // when pressed.
   const forward = useForward(
     pluginFetch,
     { k8sCluster, namespace, instance: instanceName },
     () => void query.refetch(),
-    query.data?.dbtrail.capture_forwarding,
-    reads.current.n,
+    query.data?.dbtrail.capture_forwarding
   );
 
   if (query.isPending) {
@@ -398,7 +393,7 @@ const InstanceTab = ({ pluginFetch, k8sCluster, namespace, instanceName }: Props
           <OwnLogin
             login={ownLogin}
             account={ownLoginAccountText(query.data, query.isError)}
-            forwarding={<Forwarding status={query.data} stale={query.isError} forward={forward} reads={reads.current.n} />}
+            forwarding={<Forwarding status={query.data} stale={query.isError} forward={forward} />}
           />
         </Stack>
       ) : (

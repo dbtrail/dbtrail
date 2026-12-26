@@ -54,9 +54,11 @@ var (
 // forwardDoing is what the button's refusals say the user does.
 const forwardDoing = "let DBTrail's port forward with DBTrail's own login"
 
-// forwardResult is what the tab shows about forwarding after a press: the
-// state and the plugin's sentence about it. Warning is DBTrail's fixed
-// sentence about the capture account, "" for none.
+// forwardResult is how a press ended: the state, which the tab uses to choose
+// what it shows, and the plugin's sentence when the press did not end with
+// DBTrail's answer (empty when it did: the section's line, read from DBTrail's
+// list, says what the port does). Warning is DBTrail's fixed sentence about the
+// capture account, "" for none.
 type forwardResult struct {
 	State   string `json:"state"`
 	Message string `json:"message"`
@@ -66,7 +68,6 @@ type forwardResult struct {
 // forwardAnswer is DBTrail's 200 to the route (registrationCaptureAnswerDTO).
 type forwardAnswer struct {
 	Forwarding            string `json:"forwarding"`
-	ForwardingNote        string `json:"forwarding_note"`
 	CaptureAccountWarning string `json:"capture_account_warning"`
 }
 
@@ -201,7 +202,7 @@ func (s *server) askForwarding(ctx context.Context, a forwardAsk) forwardResult 
 		}
 		r = forwardRefusal(err, a.account, s.registration.base, clean)
 	} else {
-		r = forwardWords(ans, a.account, clean)
+		r = forwardWords(ans, clean)
 	}
 	httpText := "no HTTP answer"
 	if status != 0 {
@@ -211,24 +212,12 @@ func (s *server) askForwarding(ctx context.Context, a forwardAsk) forwardResult 
 	return r
 }
 
-// forwardWords says what DBTrail's 200 means, from its forwarding word.
-func forwardWords(ans forwardAnswer, account string, clean func(string) string) forwardResult {
+// forwardWords keeps DBTrail's forwarding word and its warning. It says
+// nothing of the port: the section's line, read from DBTrail's list, does.
+func forwardWords(ans forwardAnswer, clean func(string) string) forwardResult {
 	r := forwardResult{State: ans.Forwarding}
-	switch ans.Forwarding {
-	case forwardCapture:
-		r.Message = fmt.Sprintf("DBTrail's port may now forward to this database, logged in as %s, the statements the copy cannot answer. "+
-			"Such a statement can do only what %s may do on the database.", account, account)
-		if w := strings.TrimSpace(ans.CaptureAccountWarning); w != "" {
-			r.Warning = cutText(clean(w), turnOnMaxMessage)
-		}
-	case forwardUser:
-		r.Message = fmt.Sprintf("DBTrail saved the answer, and its port forwards this server's statements with the forwarding user saved for it in DBTrail, not with %s, while that user is set.", account)
-	default:
-		note := strings.TrimSuffix(strings.TrimSpace(cutText(clean(ans.ForwardingNote), turnOnMaxMessage)), ".")
-		if note == "" {
-			note = "its answer does not say why"
-		}
-		r.Message = fmt.Sprintf("DBTrail saved the answer, but its port does not forward this server's statements with %s: %s.", account, note)
+	if w := strings.TrimSpace(ans.CaptureAccountWarning); w != "" && ans.Forwarding == forwardCapture {
+		r.Warning = cutText(clean(w), turnOnMaxMessage)
 	}
 	return r
 }
@@ -239,10 +228,14 @@ const (
 	forwardOldText      = "This DBTrail cannot do this: it does not let the plugin allow its port to forward with DBTrail's own login, so nothing changed. Upgrade DBTrail to a release after 0.175.0."
 )
 
+// forwardSeeLine ends every result that does not know how a press ended: the
+// line above it, read from DBTrail's list, says what the port does.
+const forwardSeeLine = "The line above says what DBTrail's port does once the tab has read DBTrail again."
+
 // forwardWarningLost is said when the answer is not known: DBTrail's warning
 // about the account comes only in that answer.
 func forwardWarningLost(account string) string {
-	return fmt.Sprintf(" If DBTrail had a warning about %s, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller with full access.", account)
+	return fmt.Sprintf(" If DBTrail had a warning about %s, it did not arrive either. That warning is not shown here: DBTrail gives it only to a caller that may change servers.", account)
 }
 
 // forwardRefusal words an answer of DBTrail's that is not a 200, by its code
@@ -255,7 +248,7 @@ func forwardRefusal(err error, account, base string, clean func(string) string) 
 	}
 	if errors.Is(err, errMaybeDone) {
 		return unknown(fmt.Sprintf("The plugin asked DBTrail to let its port forward with %s, and DBTrail's answer did not arrive or cannot be read, "+
-			"so whether it does is not known. This section says it once the tab reads DBTrail again.", account))
+			"so whether it does is not known. "+forwardSeeLine, account))
 	}
 	var se *statusError
 	if !errors.As(err, &se) {
@@ -300,10 +293,10 @@ func forwardRefusal(err error, account, base string, clean func(string) string) 
 	if se.upstream >= 500 {
 		// Not one of the route's refusals: DBTrail may have saved the answer.
 		return unknown(fmt.Sprintf("The plugin asked DBTrail to let its port forward with %s, and DBTrail answered HTTP %d, "+
-			"which does not say whether it saved the answer. This section says it once the tab reads DBTrail again.", account, se.upstream))
+			"which does not say whether it saved the answer. "+forwardSeeLine, account, se.upstream))
 	}
 	said := strings.TrimSuffix(clean(se.message), ".")
-	const notKnown = " The plugin does not know this answer, so whether DBTrail saved it is not known: this section shows what DBTrail's port does once the tab reads DBTrail again."
+	const notKnown = " The plugin does not know this answer, so whether DBTrail saved it is not known. " + forwardSeeLine
 	word := ""
 	if se.code != "" {
 		// A code of a newer DBTrail: shown, as a word only.
@@ -421,23 +414,7 @@ func (s *server) forward(ctx context.Context, token string, ref instanceRef, use
 		where := fmt.Sprintf("%s/%s/%s by %q", ref.k8sCluster, ref.namespace, ref.name, *user)
 		return s.askForwarding(c, forwardAsk{where: where, id: saved.ID, account: account, passwords: []string{t.conn.Password}, hide: hide}), true, nil
 	}
-	// Told already: asking again would only make DBTrail log in once more.
-	reason := captureForwardingReason(*saved, account, t.conn.Username)
-	return forwardResult{State: state, Message: forwardStateText(state, account, reason)}, false, nil
-}
-
-// forwardStateText is forwardWords for a state read from DBTrail's list,
-// with nothing asked. reason is captureForwardingReason.
-func forwardStateText(state, account, reason string) string {
-	switch state {
-	case forwardCapture:
-		return fmt.Sprintf("DBTrail was told already that its port may forward to this database, logged in as %s, the statements the copy cannot answer. "+
-			"A warning DBTrail may have about %s is not shown here: DBTrail gives it only to a caller with full access. Nothing was asked again.", account, account)
-	case forwardUser:
-		return fmt.Sprintf("DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with %s, while that user is set. Nothing was asked.", account)
-	}
-	if reason == "" {
-		reason = "the server's settings in DBTrail's web interface say why"
-	}
-	return fmt.Sprintf("DBTrail's port does not forward this server's statements with %s: %s. Nothing was asked.", account, reason)
+	// Told already: asking again would only make DBTrail log in once more. The
+	// section's line says what the port does.
+	return forwardResult{State: state}, false, nil
 }

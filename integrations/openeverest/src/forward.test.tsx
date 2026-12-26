@@ -10,18 +10,17 @@ import {
   forwardLostText,
   forwardNoTokenText,
   forwardOffText,
-  forwardNotSavedText,
   forwardUnreadableText,
-  ownLoginClickTimeText,
   ownLoginForwardHeading,
   applyOwnLogin,
   forwardNotAllowedText,
   forwardNotAskedText,
   forwardRunningText,
-  forwardWarningText,
+  forwardResultText,
+  forwardSeeLineText,
 } from './api';
 import { DBTrailTab } from './dbtrail-tab';
-import { forwardNotSaved, OwnLoginResultView } from './own-login';
+import { OwnLoginResultView } from './own-login';
 import * as fx from './own-login.fixtures';
 import fixtures from './testdata/forwarding-answers.json';
 
@@ -193,34 +192,52 @@ describe('the line about DBTrail\'s port', () => {
 });
 
 describe('a press', () => {
+  // The press time, as the result says it.
+  const PRESSED = new Date(2026, 11, 25, 14, 7).getTime();
+  const when = `At ${new Date(PRESSED).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const banner = (t: Awaited<ReturnType<typeof open>>) =>
+    t.el.querySelector('[data-testid="forward-result"], [data-testid="forward-failure"]')?.textContent ?? null;
+  const press = async (t: Awaited<ReturnType<typeof open>>) => {
+    vi.spyOn(Date, 'now').mockReturnValue(PRESSED);
+    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
+    await settle();
+  };
+  // A status read that could not read DBTrail's list: no state, and the error.
+  const unread = pg(undefined, { error: "DBTrail's web interface does not answer at http://dbtrail:8080", registered: false, server: undefined, source_user: undefined });
+  const resultOf = (c: (typeof fixtures.answers)[keyof typeof fixtures.answers]): ForwardResult => ({
+    state: c.state,
+    message: c.message,
+    ...('warning' in c ? { warning: c.warning } : {}),
+  });
+
   // Each answer case of the fixture, as the backend's TestForwardAnswers
-  // produced it, shown as it came.
+  // produced it, shown as the fixture's shown says: nothing when DBTrail
+  // answered without a warning, since the line says what the port does.
   for (const [name, c] of Object.entries(fixtures.answers)) {
     it(name, async () => {
-      const result: ForwardResult = { state: c.state, message: c.message, ...('warning' in c ? { warning: c.warning } : {}) };
-      // The status read after the press carries no state (the plugin could not
-      // read DBTrail's list), so the result stays as it came.
-      const unread = pg(undefined, { error: "DBTrail's web interface does not answer at http://dbtrail:8080", registered: false, server: undefined, source_user: undefined });
-      const t = await open([pg('not_asked'), unread], [{ status: 200, body: result }]);
-      await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-      await settle();
+      const t = await open([pg('not_asked'), unread], [{ status: 200, body: resultOf(c) }]);
+      await press(t);
       expect(t.presses()).toEqual([{ path: '/api/forward?k8sCluster=main&namespace=ns&instance=db', method: 'POST' }]);
-      const shown = t.el.querySelector('[data-testid="forward-result"]');
-      expect(shown?.textContent).toBe(c.message + ('warning' in c && c.warning ? forwardWarningText(c.warning) : ''));
-      const sev = 'warning' in c && c.warning ? 'Warning' : severityOf[c.state];
-      expect(t.alert(sev)).toContain(shown?.textContent);
+      expect(banner(t)).toBe(c.shown ? c.shown.replace('{time}', when) : null);
+      if (c.shown) expect(t.alert('warning' in c && c.warning ? 'Warning' : severityOf[c.state])).toContain(banner(t));
       expect(t.text()).not.toMatch(/MySQL|MariaDB/);
     });
   }
 
+  // What the port does is the line's to say, never a result's.
+  it('has no result text that says what the port does', () => {
+    const texts = Object.values(fixtures.answers).flatMap((c) => [c.message, c.shown, c.login]);
+    texts.push(forwardLostText, forwardUnreadableText, forwardSeeLineText, forwardResultText({ state: 'capture_account', message: '' }, ACCOUNT));
+    for (const s of texts) expect(s).not.toMatch(/may now forward|may forward|forwards/);
+  });
+
   it('is sent once for two clicks, and says it is running', async () => {
     let release: () => void = () => undefined;
     const gate = new Promise<void>((r) => (release = r));
-    const body = { state: 'capture_account', message: fixtures.answers['capture account'].message };
     const t = await open([pg('not_asked'), pg('capture_account')], [
       async () => {
         await gate;
-        return json(200, body);
+        return json(200, { state: 'capture_account', message: '' });
       },
     ]);
     const b = t.button(forwardButtonLabel(ACCOUNT));
@@ -237,16 +254,15 @@ describe('a press', () => {
     // The status read after the press says what is now, and the button goes.
     expect(t.line()).toBe(forwardingLineText('capture_account', ACCOUNT));
     expect(t.button(forwardButtonLabel(ACCOUNT))).toBeUndefined();
-    expect(t.text()).toContain(body.message);
+    expect(banner(t)).toBeNull();
   });
 
-  it('shows the plugin\'s refusal with its reason', async () => {
-    const why = 'DBTrail connects to this database as postgres, not with its own login dbtrail_db, so the plugin does not let its port forward with that account. Create DBTrail\'s own login first, in this section';
+  it("shows the plugin's refusal with its reason and the time", async () => {
+    const why = "DBTrail connects to this database as postgres, not with its own login dbtrail_db, so the plugin does not let its port forward with that account. Create DBTrail's own login first, in this section";
     const t = await open([pg('not_asked')], [{ status: 409, body: { error: why } }]);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-    await settle();
-    expect(t.alert('Error')).toContain(forwardNotAskedText(why));
+    await press(t);
     expect(forwardNotAskedText(why)).toBe(`DBTrail was not asked: ${why}.`);
+    expect(t.alert('Error')).toEqual([`${when}: ${forwardNotAskedText(why)}`]);
   });
 
   it('says how it ended is not known when no answer arrives', async () => {
@@ -256,132 +272,84 @@ describe('a press', () => {
         throw new TypeError('Failed to fetch');
       },
     ]);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-    await settle();
-    expect(t.alert('Warning')).toContain(forwardLostText);
+    await press(t);
+    expect(t.alert('Warning')).toEqual([`${when}: ${forwardLostText}`]);
+    expect(forwardLostText).toBe(
+      "The answer did not arrive, so how this ended is not known. The line above says what DBTrail's port does once the tab has read DBTrail again."
+    );
     expect(t.presses()).toHaveLength(1);
   });
 
   it('says it was refused when something in front of the plugin refuses', async () => {
     const t = await open([pg('not_asked')], [() => new Response('no', { status: 403 })]);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-    await settle();
-    expect(t.alert('Error')).toContain(forwardDeniedText(403));
+    await press(t);
+    expect(t.alert('Error')).toEqual([`${when}: ${forwardDeniedText(403)}`]);
   });
 
   it('reads an answer that is not a result as not known', async () => {
     const t = await open([pg('not_asked')], [{ status: 200, body: { hello: 1 } }]);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-    await settle();
-    expect(t.alert('Warning')).toContain(forwardLostText);
-    expect(forwardLostText).toBe(
-      "The answer did not arrive, so whether DBTrail's port forwards now is not known. This section says it once the tab reads DBTrail again."
-    );
+    await press(t);
+    expect(t.alert('Warning')).toEqual([`${when}: ${forwardLostText}`]);
   });
 
-  it("says the press's time", async () => {
-    const pressed = new Date(2026, 11, 25, 14, 7).getTime();
-    const c = fixtures.answers['capture account'];
-    const t = await open([pg('not_asked'), pg('capture_account')], [{ status: 200, body: { state: c.state, message: c.message } }]);
-    vi.spyOn(Date, 'now').mockReturnValue(pressed);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-    await settle();
-    expect(t.el.querySelector('[data-testid="forward-time"]')?.textContent).toBe(ownLoginClickTimeText(pressed));
-    expect(t.text()).toContain(c.message);
-  });
-
-  // The result goes once a later reading of the status says something else,
-  // and stays while the status agrees with it.
-  const banner = (t: Awaited<ReturnType<typeof open>>) =>
-    t.el.querySelector('[data-testid="forward-result"], [data-testid="forward-failure"]')?.textContent ?? null;
-  for (const [name, answer, after, kept, gone] of [
-    ['DBTrail said it may forward', { status: 200, body: { state: 'capture_account', message: fixtures.answers['capture account'].message } }, 'capture_account', true, 'off'],
-    ['not known', { status: 200, body: { state: 'unknown', message: fixtures.answers['no answer in time'].message } }, 'not_asked', true, 'capture_account'],
-    ['not asked', { status: 409, body: { error: 'DBTrail does not record this database yet: press Turn on DBTrail first' } }, 'not_asked', true, 'capture_account'],
-  ] as const) {
-    it(`goes when the status says otherwise: ${name}`, async () => {
-      const t = await open([pg('not_asked'), pg(after), pg(gone || undefined)], [answer]);
-      await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-      await settle();
-      expect(banner(t) !== null).toBe(kept);
-      await t.refetch();
-      expect(banner(t)).toBeNull();
-      expect(t.el.querySelector('[data-testid="forward-time"]')).toBeNull();
-    });
-  }
-
-  // An empty state keeps the result only when the plugin could not read
-  // DBTrail's list. Without that error, it is a list that says something
-  // else, and the result goes.
-  const said = async (after: StatusResponse) => {
-    const c = fixtures.answers["capture account"];
-    const t = await open([pg("not_asked"), pg("capture_account"), after], [{ status: 200, body: { state: c.state, message: c.message } }]);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
-    await settle();
-    expect(banner(t)).toBe(c.message);
-    await t.refetch();
-    return banner(t);
-  };
-  it("keeps the result when the status could not read DBTrail's list", async () => {
-    expect(await said(pg(undefined, { error: "DBTrail's web interface does not answer at http://dbtrail:8080", registered: false, server: undefined, source_user: undefined }))).toBe(fixtures.answers["capture account"].message);
-  });
-  it("removes the result on an empty state without an error", async () => {
-    expect(await said(pg(undefined))).toBeNull();
-  });
-  it("removes the result when DBTrail captures this database with another account", async () => {
-    expect(await said(pg(undefined, { source_user: "postgres" }))).toBeNull();
-  });
-  it("removes the result when the server is no longer in DBTrail's list", async () => {
-    expect(await said(pg(undefined, { registered: false, server: undefined, source_user: undefined }))).toBeNull();
-  });
-  it("removes the result when two servers may record this database", async () => {
-    expect(await said(pg(undefined, { server: undefined, ambiguous: true, candidates: ["db.ns", "db2.ns"] }))).toBeNull();
-  });
-
-  // The answer was lost and DBTrail saved it: the first reading after the
-  // press says so, the "not known" result goes, and the line keeps what the
-  // lost answer would have carried about the warning.
-  it("keeps the warning sentence when a lost answer was saved", async () => {
-    const c = fixtures.answers["no answer in time"];
-    const t = await open([pg("not_asked"), pg("capture_account")], [{ status: 200, body: { state: c.state, message: c.message } }]);
+  it('clears the result on the next press', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const t = await open([pg('not_asked')], [
+      { status: 409, body: { error: 'DBTrail does not record this database yet: press Turn on DBTrail first' } },
+      async () => {
+        await gate;
+        return json(409, { error: 'the same reason' });
+      },
+    ]);
+    await press(t);
+    expect(banner(t)).not.toBeNull();
     await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
     await settle();
     expect(banner(t)).toBeNull();
-    expect(t.line()).toBe(fixtures.status.told.line);
-    expect(t.text()).toContain("A warning DBTrail may have about dbtrail_db is not shown here: DBTrail gives it only to a caller with full access.");
-  });
-
-  // The answer was lost and the first reading after the press still says
-  // DBTrail was not told: the result says so, with the button there.
-  it("says a lost answer was not saved once the status says so", async () => {
-    const c = fixtures.answers["no answer in time"];
-    const t = await open([pg("not_asked")], [{ status: 200, body: { state: c.state, message: c.message } }]);
-    await act(async () => t.button(forwardButtonLabel(ACCOUNT))?.click());
+    release();
     await settle();
-    expect(banner(t)).toBe(forwardNotSavedText(ACCOUNT));
-    expect(forwardNotSavedText(ACCOUNT)).toBe(
-      "DBTrail's list, read after this press, does not show the answer saved: it says DBTrail's port does not forward with dbtrail_db. You can press the button again."
-    );
-    expect(t.button(forwardButtonLabel(ACCOUNT))).toBeDefined();
+    expect(banner(t)).toBe(`${when}: ${forwardNotAskedText('the same reason')}`);
+    expect(t.presses()).toHaveLength(2);
   });
 
-  it("keeps a lost answer not known until a reading comes after it", () => {
-    const lost = { running: false, result: { state: "unknown", message: "x" }, at: 1, before: "not_asked", readsAt: 3 };
-    expect(forwardNotSaved(lost, pg("not_asked"), false, 3)).toBe(false);
-    expect(forwardNotSaved(lost, pg("not_asked"), false, 4)).toBe(true);
-    expect(forwardNotSaved(lost, pg("not_asked"), true, 4)).toBe(false);
+  // The text stays while the status says the state the press left, and goes
+  // when a later read says another.
+  const warned = fixtures.answers['capture account with a warning'];
+  const after = async (...later: StatusResponse[]) => {
+    const t = await open([pg('not_asked'), pg('capture_account'), ...later], [{ status: 200, body: resultOf(warned) }]);
+    await press(t);
+    expect(banner(t)).toBe(warned.shown.replace('{time}', when));
+    for (let i = 0; i < later.length; i++) await t.refetch();
+    return banner(t);
+  };
+  it('keeps the warning while the status says what DBTrail answered', async () => {
+    expect(await after(pg('capture_account'))).toBe(warned.shown.replace('{time}', when));
   });
-
-  // Each condition apart: with all the others met, it alone says no.
-  it("says not saved only of a result that is not known", () => {
-    const refused = { running: false, result: { state: "refused", message: "x" }, at: 1, before: "not_asked", readsAt: 3 };
-    expect(forwardNotSaved(refused, pg("not_asked"), false, 4)).toBe(false);
+  it('clears the result when the state changes', async () => {
+    expect(await after(pg('off'))).toBeNull();
   });
-  it("says not saved only when DBTrail was not told before the press", () => {
-    const lost = { running: false, result: { state: "unknown", message: "x" }, at: 1, readsAt: 3 };
-    expect(forwardNotSaved({ ...lost, before: "not_asked" }, pg("not_asked"), false, 4)).toBe(true);
-    expect(forwardNotSaved({ ...lost, before: undefined }, pg("not_asked"), false, 4)).toBe(false);
-    expect(forwardNotSaved({ ...lost, before: "off" }, pg("not_asked"), false, 4)).toBe(false);
+  it("keeps the result when the status could not read DBTrail's list", async () => {
+    expect(await after(unread)).toBe(warned.shown.replace('{time}', when));
+  });
+  it('clears the result on an empty state without an error', async () => {
+    expect(await after(pg(undefined))).toBeNull();
+  });
+  it('clears the result when DBTrail captures this database with another account', async () => {
+    expect(await after(pg(undefined, { source_user: 'postgres' }))).toBeNull();
+  });
+  it("clears the result when the server is no longer in DBTrail's list", async () => {
+    expect(await after(pg(undefined, { registered: false, server: undefined, source_user: undefined }))).toBeNull();
+  });
+  it('clears the result when two servers may record this database', async () => {
+    expect(await after(pg(undefined, { server: undefined, ambiguous: true, candidates: ['db.ns', 'db2.ns'] }))).toBeNull();
+  });
+  it('clears a refusal once the state changes from the one before the press', async () => {
+    const t = await open([pg('not_asked'), pg('not_asked'), pg('capture_account')], [{ status: 200, body: resultOf(fixtures.answers['save_failed']) }]);
+    await press(t);
+    expect(banner(t)).toBe(fixtures.answers['save_failed'].shown.replace('{time}', when));
+    await t.refetch();
+    expect(banner(t)).toBeNull();
   });
 });
 
@@ -393,7 +361,7 @@ describe('an own-login answer with forwarding', () => {
     expect(got.forwarding).toEqual({ state: 'unknown', message: forwardUnreadableText });
     expect(logged).toHaveBeenCalledWith("DBTrail's own login: the answer about DBTrail's port is not one.", { state: 7 });
     expect(forwardUnreadableText).toBe(
-      "The plugin's answer about DBTrail's port could not be read, so whether DBTrail's port forwards now is not known. This section says it once the tab reads DBTrail again."
+      "The plugin's answer about DBTrail's port could not be read, so how this ended is not known. The line above says what DBTrail's port does once the tab has read DBTrail again."
     );
   });
 
@@ -402,30 +370,36 @@ describe('an own-login answer with forwarding', () => {
     const got = await applyOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, 'h');
     expect(got.forwarding).toBeUndefined();
   });
+
+  it('with an empty sentence from DBTrail is a result', async () => {
+    const pluginFetch = async () => json(200, { ...fx.pgApplied, forwarding: { state: 'capture_account', message: '' } });
+    const got = await applyOwnLogin(pluginFetch, { k8sCluster: 'main', namespace: 'ns', instance: 'db' }, 'h');
+    expect(got.forwarding).toEqual({ state: 'capture_account', message: '', warning: undefined });
+  });
 });
 
 describe('the own-login click', () => {
-  it('shows forwarding apart from the login', async () => {
-    const c = fixtures.answers['capture account'];
-    const result: OwnLoginResult = { ...fx.pgApplied, forwarding: { state: c.state, message: c.message } };
+  const render = async (result: OwnLoginResult) => {
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
     await act(async () => root?.render(<OwnLoginResultView result={result} />));
-    const text = host.textContent ?? '';
-    expect(ownLoginForwardHeading).toBe("DBTrail's port, after this login:");
-    expect(text).toBe(fx.pgApplied.message + ownLoginForwardHeading + c.message);
-    expect(host.querySelector('.MuiAlert-standardSuccess[data-testid="forward-result"]')?.textContent).toBe(c.message);
-  });
+    return host;
+  };
+  // Each answer case of the fixture, as the fixture's login says it.
+  for (const [name, c] of Object.entries(fixtures.answers)) {
+    it(name, async () => {
+      const el = await render({ ...fx.pgApplied, account: ACCOUNT, forwarding: { state: c.state, message: c.message, warning: 'warning' in c ? c.warning : undefined } });
+      expect(el.querySelector('[data-testid="forward-result"]')?.textContent).toBe(c.login);
+      expect(el.textContent).toBe(fx.pgApplied.message + ownLoginForwardHeading + c.login);
+    });
+  }
 
   it('keeps the login a success when asking failed', async () => {
     const c = fixtures.answers['save_failed'];
-    const result: OwnLoginResult = { ...fx.pgApplied, forwarding: { state: c.state, message: c.message } };
-    host = document.createElement('div');
-    document.body.appendChild(host);
-    root = createRoot(host);
-    await act(async () => root?.render(<OwnLoginResultView result={result} />));
-    const alerts = [...host.querySelectorAll('.MuiAlert-root')];
+    const el = await render({ ...fx.pgApplied, forwarding: { state: c.state, message: c.message } });
+    const alerts = [...el.querySelectorAll('.MuiAlert-root')];
+    expect(ownLoginForwardHeading).toBe("DBTrail's port, after this login:");
     expect(alerts[0].classList.contains('MuiAlert-standardSuccess')).toBe(true);
     expect(alerts[0].textContent).toBe(fx.pgApplied.message);
     expect(alerts[1].classList.contains('MuiAlert-standardError')).toBe(true);

@@ -384,22 +384,17 @@ func TestForwardRefusedBefore(t *testing.T) {
 	}
 }
 
-// Told already: the answer comes from DBTrail's list, nothing is asked.
+// Told already: the answer comes from DBTrail's list, nothing is asked, and
+// the result has no sentence: the section's line says what the port does.
 func TestForwardToldAlready(t *testing.T) {
 	for _, c := range []struct {
 		server map[string]any
 		state  string
-		says   string
 	}{
-		{map[string]any{"forward_with_capture_account": true}, forwardCapture,
-			"DBTrail was told already that its port may forward to this database, logged in as dbtrail_db, the statements the copy cannot answer. " +
-				"A warning DBTrail may have about dbtrail_db is not shown here: DBTrail gives it only to a caller with full access. Nothing was asked again."},
-		{map[string]any{"has_route": true}, forwardUser,
-			"DBTrail's port forwards this server's statements with the forwarding user saved for it in DBTrail, not with dbtrail_db, while that user is set. Nothing was asked."},
-		{map[string]any{"forward_with_capture_account": true, "capture_account_refused": "postgres://u:S3creta@host"}, forwardOff,
-			"DBTrail's port does not forward this server's statements with dbtrail_db: the source address is not one the port can forward with as the capture account. Nothing was asked."},
-		{map[string]any{"has_route": true, "route_unreadable": true}, forwardOff,
-			"DBTrail's port does not forward this server's statements with dbtrail_db: the forwarding account saved on the server cannot be read. Nothing was asked."},
+		{map[string]any{"forward_with_capture_account": true}, forwardCapture},
+		{map[string]any{"has_route": true}, forwardUser},
+		{map[string]any{"forward_with_capture_account": true, "capture_account_refused": "postgres://u:S3creta@host"}, forwardOff},
+		{map[string]any{"has_route": true, "route_unreadable": true}, forwardOff},
 	} {
 		logged := captureLog(t)
 		h, oc := forwardHarness(t)
@@ -407,8 +402,8 @@ func TestForwardToldAlready(t *testing.T) {
 			oc.registrationCore.servers[0][k] = v
 		}
 		code, res, body := h.forward(t)
-		if code != http.StatusOK || res.State != c.state || res.Message != c.says {
-			t.Errorf("%s: %d %s\nwant %q", c.state, code, body, c.says)
+		if code != http.StatusOK || res.State != c.state || res.Message != "" || res.Warning != "" {
+			t.Errorf("%s: %d %s", c.state, code, body)
 		}
 		if oc.routeCalls() != 0 {
 			t.Errorf("%s: the route was called", c.state)
@@ -626,7 +621,9 @@ func TestForwardTextsSayNoMySQL(t *testing.T) {
 	same := func(v string) string { return v }
 	var texts []string
 	for _, w := range []string{forwardCapture, forwardUser, forwardOff} {
-		texts = append(texts, forwardWords(forwardAnswer{Forwarding: w}, "dbtrail_db", same).Message, forwardStateText(w, "dbtrail_db", ""))
+		if r := forwardWords(forwardAnswer{Forwarding: w, CaptureAccountWarning: "w"}, same); r.Message != "" {
+			t.Errorf("%s: %q", w, r.Message)
+		}
 	}
 	for _, code := range []string{"", "registration_fields", "invalid_body", "body_too_large", "body_unreadable", "registration_token_route",
 		"registration_source_refused", "no_source", "source_unreadable", "unknown_server", "boot_server", "registry_read_only", "save_failed", "new"} {
@@ -729,9 +726,10 @@ func TestForwardHidesThePublishedPasswordFirst(t *testing.T) {
 }
 
 // DBTrail's web interface never shows its warning about the capture account,
-// so no sentence of the plugin may send a reader there to see it.
+// so no sentence of the plugin may send a reader there to see it. And it
+// goes to any caller that may change servers, not only one with full access.
 func TestForwardWarningPointsNowhereFalse(t *testing.T) {
-	stale := regexp.MustCompile(`(?i)saves? (this|the) setting|saving (this|the) setting|sees (it|why) when|shows to a person`)
+	stale := regexp.MustCompile(`(?i)saves? (this|the) setting|saving (this|the) setting|sees (it|why) when|shows to a person|caller with full access`)
 	files, _ := filepath.Glob("*.go")
 	for _, p := range []string{"../README.md", "../src/*.ts", "../src/*.tsx", "../src/testdata/*.json"} {
 		m, _ := filepath.Glob(p)

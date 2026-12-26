@@ -1,18 +1,18 @@
 import { ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, Card, CardContent, Stack, Typography } from '@mui/material';
 import {
+  answeredStates,
   applyOwnLogin,
   forwardButtonLabel,
   ForwardError,
   forwardingLineText,
   forwardOffText,
-  forwardNotSavedText,
   forwardNotAllowedText,
   forwardOffered,
   ForwardResult,
   forwardRunningText,
   forwardSeverity,
-  forwardWarningText,
+  forwardResultText,
   postForward,
   StatusResponse,
   getOwnLoginPlan,
@@ -240,7 +240,7 @@ export const OwnLoginResultView = ({ result }: { result: OwnLoginResult }) => {
       {result.forwarding ? (
         <>
           <Typography variant="body2">{ownLoginForwardHeading}</Typography>
-          <ForwardResultView result={result.forwarding} />
+          <ForwardResultView result={result.forwarding} account={result.account} />
         </>
       ) : null}
     </Stack>
@@ -368,8 +368,6 @@ interface ForwardState {
   // When it was pressed, and what the status said of the port then.
   at?: number;
   before?: string;
-  // How many readings of the status the tab had when the answer came.
-  readsAt?: number;
 }
 
 export interface ForwardHandle extends ForwardState {
@@ -380,21 +378,12 @@ export interface ForwardHandle extends ForwardState {
 // only when ask is called, once per press: never on a timer or a reading of
 // the status, since every call makes DBTrail log in to the database. current
 // is what the status says of the port now (capture_forwarding).
-// reads counts the tab's readings of the status.
-export const useForward = (
-  pluginFetch: PluginFetch,
-  ref: InstanceRef,
-  onDone: () => void,
-  current?: string,
-  reads = 0,
-): ForwardHandle => {
+export const useForward = (pluginFetch: PluginFetch, ref: InstanceRef, onDone: () => void, current?: string): ForwardHandle => {
   const [state, setState] = useState<ForwardState>({ running: false });
   // One press at a time, also for two clicks before the button is disabled.
   const busy = useRef(false);
   const now = useRef(current);
   now.current = current;
-  const readCount = useRef(reads);
-  readCount.current = reads;
   const { k8sCluster, namespace, instance } = ref;
   const ask = () => {
     if (busy.current) return;
@@ -405,7 +394,7 @@ export const useForward = (
     void (async () => {
       try {
         const result = await postForward(pluginFetch, { k8sCluster, namespace, instance });
-        setState({ running: false, result, at, before, readsAt: readCount.current });
+        setState({ running: false, result, at, before });
       } catch (e) {
         const err = e instanceof ForwardError ? e : new ForwardError(String(e), undefined, true);
         setState({ running: false, failure: { text: err.message, severity: err.lost ? 'warning' : 'error' }, at, before });
@@ -418,62 +407,32 @@ export const useForward = (
   return { ...state, ask };
 };
 
-// ForwardResultView is how asking DBTrail ended, in the plugin's words.
-export const ForwardResultView = ({ result }: { result: ForwardResult }) => (
-  <Alert severity={forwardSeverity(result)} sx={pre} data-testid="forward-result">
-    <Said text={result.message} bare />
-    {result.warning ? (
-      <Typography variant="body2" sx={{ mt: 0.5 }}>
-        {forwardWarningText(result.warning)}
-      </Typography>
-    ) : null}
-  </Alert>
-);
+// ForwardResultView is how asking DBTrail ended (forwardResultText): nothing
+// when there is nothing to say.
+export const ForwardResultView = ({ result, account, at }: { result: ForwardResult; account: string; at?: number }) => {
+  const text = forwardResultText(result, account, at);
+  return text ? (
+    <Alert severity={forwardSeverity(result)} sx={pre} data-testid="forward-result">
+      <Said text={text} bare />
+    </Alert>
+  ) : null;
+};
 
-// The states a press's result says the port is in. Any other result (not
-// asked, refused, not known) says only that nothing is known to have changed.
-const claimedStates = ['capture_account', 'forwarding_user', 'off'];
-
-// forwardOutdated says whether a later reading of the status contradicts the
-// press's result: the status changed since the press, to a state the result
-// does not claim. The status line then says what is.
+// forwardOutdated says whether a later reading of the status says the port
+// is in another state than the press left it in, so the press's text goes: the
+// state DBTrail answered, else the one before the press. An empty state is
+// another one, unless the plugin could not read DBTrail's list.
 export const forwardOutdated = (forward: ForwardState, status: StatusResponse | undefined, stale: boolean): boolean => {
   if (stale || !status || forward.at === undefined) return false;
-  // No state and an error: the plugin could not read DBTrail's list, which
-  // contradicts nothing. No state without one is a list that says something
-  // else: the database is not in it, two servers may record it, or DBTrail no
-  // longer captures with its own login.
-  if (status.dbtrail.capture_forwarding === undefined) return !status.dbtrail.error;
   const now = status.dbtrail.capture_forwarding;
-  if (now === (forward.before ?? '')) return false;
-  const claim = forward.result && claimedStates.includes(forward.result.state) ? forward.result.state : undefined;
-  return claim === undefined || now !== claim;
+  const left = forward.result && answeredStates.includes(forward.result.state) ? forward.result.state : forward.before;
+  return (now !== undefined || !status.dbtrail.error) && (now ?? '') !== (left ?? '');
 };
 
 // Forwarding is the part of the section about DBTrail's port, shown while
 // DBTrail captures a PostgreSQL database with its own login. The button
 // shows only when DBTrail was not told yet, and the user may ask.
-// notSaved says whether a "not known" result has its answer: a reading of the
-// status after it still says DBTrail was not told.
-export const forwardNotSaved = (forward: ForwardState, status: StatusResponse | undefined, stale: boolean, reads: number): boolean =>
-  forward.result?.state === 'unknown' &&
-  forward.readsAt !== undefined &&
-  reads > forward.readsAt &&
-  !stale &&
-  forward.before === 'not_asked' &&
-  status?.dbtrail.capture_forwarding === 'not_asked';
-
-export const Forwarding = ({
-  status,
-  stale,
-  forward,
-  reads = 0,
-}: {
-  status: StatusResponse | undefined;
-  stale: boolean;
-  forward: ForwardHandle;
-  reads?: number;
-}) => {
+export const Forwarding = ({ status, stale, forward }: { status: StatusResponse | undefined; stale: boolean; forward: ForwardHandle }) => {
   const offered = !stale && forwardOffered(status);
   const shown = (forward.result || forward.failure) && !forwardOutdated(forward, status, stale);
   if (!offered && !shown && !forward.running) return null;
@@ -481,10 +440,6 @@ export const Forwarding = ({
   const state = offered ? status?.dbtrail.capture_forwarding : undefined;
   const t = status?.turn_on;
   const why = !t?.configured ? forwardOffText(t?.problem) : t.not_allowed ? forwardNotAllowedText(t.not_allowed) : '';
-  const result =
-    forward.result && forwardNotSaved(forward, status, stale, reads)
-      ? { state: 'not_asked', message: forwardNotSavedText(account) }
-      : forward.result;
   return (
     <Stack spacing={1} alignItems="stretch" role="group" aria-label="Forwarding through DBTrail's port">
       {state ? (
@@ -507,15 +462,10 @@ export const Forwarding = ({
       <Typography variant="body2" role="status" aria-live="polite">
         {forward.running ? forwardRunningText : ''}
       </Typography>
-      {shown && forward.at !== undefined ? (
-        <Typography variant="caption" color="text.secondary" component="p" data-testid="forward-time">
-          {ownLoginClickTimeText(forward.at)}
-        </Typography>
-      ) : null}
-      {shown && result ? <ForwardResultView result={result} /> : null}
-      {shown && forward.failure ? (
+      {shown && forward.result ? <ForwardResultView result={forward.result} account={account} at={forward.at} /> : null}
+      {shown && forward.failure && forward.at !== undefined ? (
         <Alert severity={forward.failure.severity} sx={pre} data-testid="forward-failure">
-          <Said text={forward.failure.text} bare />
+          <Said text={forwardResultText({ state: 'refused', message: forward.failure.text }, account, forward.at)} bare />
         </Alert>
       ) : null}
     </Stack>

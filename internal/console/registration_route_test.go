@@ -287,7 +287,7 @@ func TestRegistrationTokenCaptureWarningIsFixed(t *testing.T) {
 	}
 	// The web interface does not show the warning (app.js never reads
 	// capture_account_warning): the sentence must not send anyone there.
-	const want = "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller with full access"
+	const want = "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers"
 	if out.CaptureAccountWarning != want {
 		t.Errorf("the fixed warning = %q, want %q", out.CaptureAccountWarning, want)
 	}

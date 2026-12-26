@@ -37,7 +37,7 @@ const registrationSaveFailedMessage = "the answer could not be saved; the reason
 // token, for any warning DBTrail has about the capture account: the warning
 // itself names the role and can carry the driver's error text, which the
 // short view of a server keeps from this token.
-const registrationCaptureWarning = "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller with full access"
+const registrationCaptureWarning = "DBTrail could not confirm that the account it captures with is limited to what the copy needs; DBTrail gives the reason only to a caller that may change servers"
 
 // registrationForwarding says, from the saved entry, what the ports do with
 // it after the answer yes, in words that name no account and no address:
