@@ -66,6 +66,22 @@ func NewEnumLabelMapper(tm *TableMeta) *EnumLabelMapper {
 	return m
 }
 
+// Columns is the names of the ENUM and SET columns the mapper rewrites, in
+// no particular order.
+func (m *EnumLabelMapper) Columns() []string {
+	if m == nil {
+		return nil
+	}
+	out := make([]string, 0, len(m.enums)+len(m.sets))
+	for c := range m.enums {
+		out = append(out, c)
+	}
+	for c := range m.sets {
+		out = append(out, c)
+	}
+	return out
+}
+
 // MapImage rewrites the ENUM/SET ordinals in a single row image, in
 // place. The image must be request-owned (a map decoded from the index's
 // JSON columns or built by a reconstruction merge) — never pass a

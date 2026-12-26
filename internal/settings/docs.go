@@ -300,6 +300,13 @@ var docs = map[string]Doc{
 		Example: "false",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_BASELINE_REREAD_STORED_VALUES": {
+		Group:   "archives",
+		Text:    "Tables (schema.table, comma-separated) that a scheduled snapshot update may read again from the source, each alone, when their copy may hold a value of an added column as the index stores it: base64 text for TEXT and BLOB, a number for ENUM and SET, written by an update of version 0.169.0 to 0.175.0. Without it such a table is updated as usual, and the update's report and the log name the table and say what to put here. Needs BINTRAIL_BASELINE_REREAD_REFUSED_TABLES on. Take the table out once it was read.",
+		Default: "empty",
+		Example: "shop.orders",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_KEY_INDEX": {
 		Group:   "archives",
 		Text:    "During a snapshot refresh that writes table deltas, finds the changed rows through a small key index file kept beside each table (<table>.keyidx), building it when missing, instead of scanning the whole table file. 0, false, no or off turns it off: every refresh scans the file and no key index is built.",

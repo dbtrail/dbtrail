@@ -132,6 +132,28 @@ func LeftOutTablesOf(left []LeftOut, secrets ...string) (kept []RefusedTable, om
 	return kept, omitted
 }
 
+// VerdictStoredValues is the RefusedTable verdict of a table whose copy may
+// hold a value of an added column as the index stores it (#3836). The table
+// was updated; the verdict only names what the list is.
+const VerdictStoredValues = "stored-values"
+
+// StoredValueTablesOf keeps such tables, each a {name, finding} pair, as
+// RefusedTables, with the same bounds as RefusedTablesOf.
+func StoredValueTablesOf(found [][2]string) (kept []RefusedTable, omitted int) {
+	for _, f := range found {
+		if len(kept) >= RefusedTablesCap {
+			omitted++
+			continue
+		}
+		kept = append(kept, RefusedTable{
+			Name:    clipRunes(oneLine(f[0]), refusedNameCap),
+			Verdict: VerdictStoredValues,
+			Reason:  clipRunes(oneLine(f[1]), refusedReasonCap),
+		})
+	}
+	return kept, omitted
+}
+
 // withholdLeftOut drops the left-out tables' names from a session with a data
 // profile and keeps their count.
 func withholdLeftOut(r *http.Request, list *[]RefusedTable, omitted *int) {
@@ -183,6 +205,7 @@ func withholdRefusedTables(r *http.Request, st BaselineStatus) BaselineStatus {
 		st.RefusedTables, st.RefusedTablesOmitted = nil, 0
 	}
 	withholdLeftOut(r, &st.LeftOutTables, &st.LeftOutTablesOmitted)
+	withholdLeftOut(r, &st.StoredValueTables, &st.StoredValueTablesOmitted)
 	return st
 }
 
@@ -199,6 +222,7 @@ func withholdScheduleTables(r *http.Request, dto *backupScheduleDTO) *backupSche
 		dto.LastRun.NewTables, dto.LastRun.NewTablesOmitted = nil, dto.LastRun.NewTablesOmitted+len(dto.LastRun.NewTables)
 		dto.LastRun.NewTablesUnchecked = withheldUnchecked(dto.LastRun.NewTablesUnchecked)
 		withholdLeftOut(r, &dto.LastRun.LeftOutTables, &dto.LastRun.LeftOutTablesOmitted)
+		withholdLeftOut(r, &dto.LastRun.StoredValueTables, &dto.LastRun.StoredValueTablesOmitted)
 	}
 	if dto.LastFallback != nil {
 		dto.LastFallback.RefusedTables, dto.LastFallback.RefusedTablesOmitted = nil, 0

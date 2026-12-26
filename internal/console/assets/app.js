@@ -10574,6 +10574,47 @@ function leftOutWords(run) {
   };
 }
 
+// storedValueWords (#3836): the tables of an update whose copy may hold a
+// value of an added column as the index stores it (base64 text, or a
+// number), written by version 0.169.0 to 0.175.0, as words. The update went
+// through; reading a table again is asked for with an option. A session whose
+// data profile hides table names gets the count only. null when there is none.
+function storedValueWords(run) {
+  const list = run && Array.isArray(run.stored_value_tables) ? run.stored_value_tables : [];
+  const more = Math.max(0, Math.floor(Number(run && run.stored_value_tables_omitted)) || 0);
+  const n = list.length + more;
+  if (!n) return null;
+  const clip = (v, k) => {
+    const c = Array.from(String(v == null ? "" : v).replace(/\s+/g, " ").trim());
+    return c.length > k ? c.slice(0, k - 3).join("") + "..." : c.join("");
+  };
+  const names = list.map((t) => clip(t && t.name, 130)).filter((s) => s);
+  return {
+    head: (n === 1 ? "1 table" : n + " tables") + " of this copy may hold wrong values in a column added by ALTER TABLE: " +
+      "base64 text instead of the text, or a number instead of an ENUM or SET value. A DBTrail version from 0.169.0 to 0.175.0 wrote them. " +
+      "This update did not read " + (n === 1 ? "the table" : "them") + " again. To have the next scheduled update read " +
+      (n === 1 ? "it" : "them") + " again from your database, set baseline-reread-stored-values" +
+      (names.length ? " = " + names.join(",") : " to the tables DBTrail's log names") + " and restart DBTrail.",
+    rows: list.map((t) => ({ name: clip(t && t.name, 130) || "(no name)", reason: clip(String((t && t.reason) || ""), 300) })),
+    more: list.length && more ? more + " more not listed." : "",
+  };
+}
+
+// storedValueTablesBlock draws storedValueWords, every value as text.
+function storedValueTablesBlock(run) {
+  const d = storedValueWords(run);
+  if (!d) return null;
+  const list = el("ul", { class: "refused-list" });
+  for (const r of d.rows) {
+    list.append(el("li", null, el("code", { text: r.name }), el("span", { class: "refused-what", text: "may hold wrong values" }),
+      r.reason ? el("span", { class: "refused-why", text: r.reason }) : null));
+  }
+  return el("div", { class: "refused-tables" },
+    el("p", { class: "form-msg err", text: d.head }),
+    d.rows.length ? list : null,
+    d.more ? el("p", { class: "form-hint", text: d.more }) : null);
+}
+
 // leftOutTablesBlock draws leftOutWords, every value as text.
 function leftOutTablesBlock(run) {
   const d = leftOutWords(run);
@@ -13021,6 +13062,10 @@ function backupScheduleCard(cur, b) {
       // Tables a full read left out of its snapshot (#2006), in red.
       const leftOut = leftOutTablesBlock(run);
       if (leftOut) { alarm = true; noteAt(run.finished_at || run.started_at || "", "A table is not in the last snapshot."); body.append(leftOut); }
+      // Tables whose copy may hold values an earlier version wrote wrong
+      // (#3836), in red: the update went through and did not read them again.
+      const storedValues = storedValueTablesBlock(run);
+      if (storedValues) { alarm = true; noteAt(run.finished_at || run.started_at || "", "A table of the copy may hold wrong values."); body.append(storedValues); }
       // Tables the update left out (#1993): said on a published update, the
       // one whose snapshot lacks them.
       if (run.method === "refresh") {

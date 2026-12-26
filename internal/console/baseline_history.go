@@ -71,6 +71,9 @@ type BaselineRunRecord struct {
 	// run: the new-tables check reads them to know these tables are not new.
 	LeftOutTables        []RefusedTable `json:"left_out_tables,omitempty"`
 	LeftOutTablesOmitted int            `json:"left_out_tables_omitted,omitempty"`
+	// StoredValueTables / StoredValueTablesOmitted: see BaselineStatus (#3836).
+	StoredValueTables        []RefusedTable `json:"stored_value_tables,omitempty"`
+	StoredValueTablesOmitted int            `json:"stored_value_tables_omitted,omitempty"`
 	// LeftOutKeys is every left-out table as the source names it (see
 	// LeftOutKeys), uncapped: what the new-tables check leaves alone.
 	LeftOutKeys []string `json:"left_out_keys,omitempty"`

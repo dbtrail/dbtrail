@@ -122,3 +122,11 @@ func SetAfterAdoptionHookForTest(fn func(schema, table string)) (restore func())
 	afterAdoptionHook = fn
 	return func() { afterAdoptionHook = prev }
 }
+
+// ShortStoredValuesWalkForTest makes the walk of #3836 read page changes per
+// query and end after strangers changes read with another snapshot.
+func ShortStoredValuesWalkForTest(page, strangers int) (restore func()) {
+	p, s := storedWalkPage, storedWalkStrangers
+	storedWalkPage, storedWalkStrangers = page, strangers
+	return func() { storedWalkPage, storedWalkStrangers = p, s }
+}

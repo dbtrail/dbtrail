@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -591,7 +592,7 @@ func TestCountReuse(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := countReuse(tc.reports); got != tc.want {
+			if got := countReuse(tc.reports); !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("countReuse = %+v, want %+v", got, tc.want)
 			}
 		})
@@ -703,7 +704,7 @@ func TestFoldOutcome(t *testing.T) {
 		if err != nil {
 			t.Fatalf("err = %v, want nil", err)
 		}
-		if gotT != 3 || gotR != 0 || reuse != (reuseTally{reused: 2, copied: 1}) {
+		if gotT != 3 || gotR != 0 || !reflect.DeepEqual(reuse, reuseTally{reused: 2, copied: 1}) {
 			t.Errorf("tables=%d refused=%d reuse=%+v, want 3/0/{reused:2 copied:1}", gotT, gotR, reuse)
 		}
 	})
@@ -711,7 +712,7 @@ func TestFoldOutcome(t *testing.T) {
 	t.Run("a clean run that reused nothing reports zero, not the total", func(t *testing.T) {
 		_, _, reuse, _ := foldOutcome(tables,
 			[]*reconstruct.TableReport{rep(false, false), rep(false, false), rep(false, false)}, nil, nil)
-		if reuse != (reuseTally{}) {
+		if !reflect.DeepEqual(reuse, reuseTally{}) {
 			t.Errorf("reuse=%+v, want zero: every table was rewritten", reuse)
 		}
 	})
@@ -726,7 +727,7 @@ func TestFoldOutcome(t *testing.T) {
 		}
 		// Publication is all-or-nothing, so nothing was published; the counts
 		// still describe the attempt, and refused comes from the failures.
-		if gotT != 3 || gotR != 2 || reuse != (reuseTally{reused: 1}) {
+		if gotT != 3 || gotR != 2 || !reflect.DeepEqual(reuse, reuseTally{reused: 1}) {
 			t.Errorf("tables=%d refused=%d reuse=%+v, want 3/2/{reused:1}", gotT, gotR, reuse)
 		}
 	})
