@@ -3325,10 +3325,17 @@ type TableTail struct {
 // published state, built with no REPLACE, with the tail over it, the casts
 // and the column order applied over both (ordered).
 func tailStateBody(t BaselineTable) string {
+	return tailStateBodyOver(t, func(published string) string { return published })
+}
+
+// tailStateBodyOver is tailStateBody with the published state passed through
+// over first (TailParts reads the tail's rows alone through it).
+func tailStateBodyOver(t BaselineTable, over func(published string) string) string {
 	published := "SELECT * FROM read_parquet(" + sqlString(fileGlob(t.Path)) + ")"
 	if t.Delta {
 		published = deltaStateStar(t, t.Path, sqlString, true, "")
 	}
+	published = over(published)
 	return ordered(t, func(replace string) string {
 		// Through globLiteral like every file a view names (#2235): a table
 		// named "a*b" has a tail file with that name in it.

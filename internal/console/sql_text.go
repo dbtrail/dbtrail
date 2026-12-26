@@ -228,6 +228,16 @@ func sqlTextCheck(narrowed views.Input, refs sqlsandbox.Refs) (string, []sqlText
 // label is the table's name as the check's text gives it.
 type sqlTextViewCheck struct {
 	view, label, cond, what string
+	// where is cond's condition on one row, for a read of the view's rows
+	// in parts (sqlTextMemo.plan, #3856); stateWhat is what for a value
+	// found in the table's snapshot, which the view may not return.
+	where, stateWhat string
+}
+
+// over is the check's condition over rows, a query with the view's columns,
+// in place of the view.
+func (c sqlTextViewCheck) over(rows string) string {
+	return "EXISTS (SELECT 1 FROM (" + rows + ") AS bintrail_part WHERE " + c.where + ")"
 }
 
 func (c sqlTextViewCheck) sql() string { return sqlsandbox.DeclineSQL(c.cond, c.what) }
@@ -266,7 +276,11 @@ func sqlTextChecks(guards []sqlTextGuard) []sqlTextViewCheck {
 		}
 		what := fmt.Sprintf("a value in %s (%s) that the copy compares another way than MySQL (%s)",
 			byView[view][0].label, strings.Join(cols, ", "), strings.Join(kinds, "; "))
-		out = append(out, sqlTextViewCheck{view: view, label: byView[view][0].label, cond: "EXISTS (SELECT 1 FROM " + view + " WHERE " + strings.Join(conds, " OR ") + ")", what: what})
+		where := strings.Join(conds, " OR ")
+		stateWhat := fmt.Sprintf("a value in the snapshot of %s (%s) that the copy compares another way than MySQL (%s)",
+			byView[view][0].label, strings.Join(cols, ", "), strings.Join(kinds, "; "))
+		out = append(out, sqlTextViewCheck{view: view, label: byView[view][0].label, cond: "EXISTS (SELECT 1 FROM " + view + " WHERE " + where + ")", what: what,
+			where: where, stateWhat: stateWhat})
 	}
 	return out
 }
