@@ -18254,6 +18254,14 @@ async function switchServer(id) {
 
 // modal -----------------------------------------------------------------------
 
+// serversMonitorDB is the database the Servers dialog says this process can
+// monitor: PostgreSQL on an installation that serves PostgreSQL (#2815),
+// MySQL otherwise, as before. refreshServersList sets it again once GET
+// /api/servers has said which family the installation serves.
+function serversMonitorDB(family) {
+  return family === "postgres" ? "PostgreSQL" : "MySQL";
+}
+
 function buildServersModal() {
   const scrim = el("div", { class: "modal-scrim show" });
   const modal = el("div", { class: "modal", role: "dialog", "aria-label": "Servers" });
@@ -18264,7 +18272,8 @@ function buildServersModal() {
     "The servers you're monitoring with DBTrail, saved in a file on this machine. ");
   desc.append(el("span", { "data-capability": "monitor" },
     "This process can also ", el("b", { text: "monitor" }),
-    " a new MySQL database for you: add one below and DBTrail checks it's ready, sets up its index, and starts capturing changes; no terminal needed."));
+    " a new ", el("span", { id: "servers-monitor-db", text: serversMonitorDB(installFamily.family) }),
+    " database for you: add one below and DBTrail checks it's ready, sets up its index, and starts capturing changes; no terminal needed."));
   head.append(desc);
   head.append(el("button", { class: "btn btn-icon btn-ghost modal-x", type: "button", text: "✕", onclick: closeServersModal }));
   modal.append(head);
@@ -18460,6 +18469,8 @@ async function refreshServersList() {
   let servers;
   try { servers = await loadServers(); }
   catch (err) { renderError(list, err); return; }
+  const monitorDB = document.getElementById("servers-monitor-db");
+  if (monitorDB) monitorDB.textContent = serversMonitorDB(installFamily.family);
   clear(list);
   if (!servers.length) {
     // The .empty component with a small drawing (#1950), the same words.

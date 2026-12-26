@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { Alert, Box, Button, Stack, Typography } from "@mui/material";
 import {
+  clickTimeText,
   ForwardOffer,
   forwardOfferText,
   ForwardResult,
@@ -12,7 +13,9 @@ import { Said } from "./history-view";
 
 const pre = { whiteSpace: "pre-wrap", wordBreak: "break-word" } as const;
 
-// ForwardResultView is how the last click of Allow forwarding ended.
+// ForwardResultView is how the last click of Allow forwarding ended, as
+// what happened then: green only for a yes DBTrail saved with no warning,
+// or nothing to do.
 export const ForwardResultView = ({ result }: { result: ForwardResult }) => (
   <Alert
     severity={forwardResultGood(result) ? "success" : "warning"}
@@ -101,6 +104,14 @@ export const AllowForwarding = ({ offer, click, reading }: Props) => {
       alignItems="stretch"
       data-testid="allow-forwarding"
     >
+      {/* Which click this is about, in the time it was pressed: it stays
+          while the card above, read again every 30 seconds, says what the
+          port does now. */}
+      {(click.isError || click.isSuccess) && click.submittedAt ? (
+        <Typography variant="caption" color="text.secondary" component="p" data-testid="forward-time">
+          {clickTimeText(click.submittedAt)}
+        </Typography>
+      ) : null}
       {click.isError ? (
         <Alert severity="error" sx={pre}>
           <Said text={click.error.message} bare />

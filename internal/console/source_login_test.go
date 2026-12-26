@@ -472,21 +472,35 @@ func TestSourceLoginCaptureStillStarting(t *testing.T) {
 // The way back after a refusal has a time of its own, so it runs even when the
 // first restart used all of the change's.
 func TestSourceLoginWaitCut(t *testing.T) {
-	short := func(t *testing.T) {
+	// The change's time starts before the login is saved. On a slow machine the
+	// save alone can use a short time up, and then the restart is never asked
+	// for: that is the second case here, not the other two (#3864). So those
+	// two run again, with four times the time, when a run did not get to the
+	// restart.
+	budgets := []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 1600 * time.Millisecond, 6400 * time.Millisecond}
+	last := budgets[len(budgets)-1]
+	keep := func(t *testing.T) {
 		prev := sourceLoginApplyTimeout
-		sourceLoginApplyTimeout = 100 * time.Millisecond
 		t.Cleanup(func() { sourceLoginApplyTimeout = prev })
 	}
 	t.Run("waiting", func(t *testing.T) {
-		ctrl := &stubMonitorCtrl{}
-		srv, id := newLoginServer(t, ctrl, true)
-		short(t)
-		sourceLoginSettle = 10 * time.Second
-		ctrl.restart = func(string) error { ctrl.status = MonitorStatus{State: "pending"}; return nil }
-		start := time.Now()
-		_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
-		if out.Login != "new" || out.ErrorCode != sourceLoginErrWaitCut || !strings.Contains(out.Error, "/monitor") || len(ctrl.restarted) != 1 || time.Since(start) > 5*time.Second {
-			t.Errorf("answer = %+v, restarts %v, in %s", out, ctrl.restarted, time.Since(start))
+		keep(t)
+		for _, budget := range budgets {
+			ctrl := &stubMonitorCtrl{}
+			srv, id := newLoginServer(t, ctrl, true)
+			sourceLoginApplyTimeout = budget
+			sourceLoginSettle = 4 * budget
+			ctrl.restart = func(string) error { ctrl.status = MonitorStatus{State: "pending"}; return nil }
+			start := time.Now()
+			_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
+			if len(ctrl.restarted) == 0 && out.ErrorCode == sourceLoginErrWaitCut && budget < last {
+				t.Logf("the save used up the %s of the change before the restart; again with more", budget)
+				continue
+			}
+			if out.Login != "new" || out.ErrorCode != sourceLoginErrWaitCut || !strings.Contains(out.Error, "/monitor") || len(ctrl.restarted) != 1 || time.Since(start) > budget+5*time.Second {
+				t.Errorf("answer = %+v, restarts %v, in %s (time of the change %s)", out, ctrl.restarted, time.Since(start), budget)
+			}
+			return
 		}
 	})
 	t.Run("out of time before the restart", func(t *testing.T) {
@@ -501,19 +515,28 @@ func TestSourceLoginWaitCut(t *testing.T) {
 		}
 	})
 	t.Run("way back after the time ran out", func(t *testing.T) {
-		ctrl := &stubMonitorCtrl{}
-		srv, id := newLoginServer(t, ctrl, true)
-		short(t)
-		refuse := refusedBySource(t, ctrl, srv, false)
-		ctrl.restart = func(id string) error {
-			if len(ctrl.restarted) == 1 {
-				time.Sleep(200 * time.Millisecond) // past the change's time
+		keep(t)
+		for _, budget := range budgets {
+			ctrl := &stubMonitorCtrl{}
+			srv, id := newLoginServer(t, ctrl, true)
+			sourceLoginApplyTimeout = budget
+			refuse := refusedBySource(t, ctrl, srv, false)
+			ctrl.restart = func(id string) error {
+				if len(ctrl.restarted) == 1 {
+					time.Sleep(2 * budget) // past the change's time
+				}
+				return refuse(id)
 			}
-			return refuse(id)
-		}
-		_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
-		if out.Login != "old" || out.ErrorCode != sourceLoginErrRolledBack || !out.Capturing || len(ctrl.restarted) != 2 {
-			t.Errorf("answer = %+v, restarts %v", out, ctrl.restarted)
+			_, out := postLogin(t, srv, id, regTestToken, loginTestBody)
+			// The way back saves too, in a time of the same length.
+			if len(ctrl.restarted) < 2 && strings.Contains(out.Error, "ran out of time") && budget < last {
+				t.Logf("a save used up the %s of the change before its restart; again with more", budget)
+				continue
+			}
+			if out.Login != "old" || out.ErrorCode != sourceLoginErrRolledBack || !out.Capturing || len(ctrl.restarted) != 2 {
+				t.Errorf("answer = %+v, restarts %v (time of the change %s)", out, ctrl.restarted, budget)
+			}
+			return
 		}
 	})
 }

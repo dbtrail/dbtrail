@@ -914,34 +914,36 @@ export interface ForwardResult {
 const asSentence = (s: string): string =>
   /[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`;
 
-// forwardResultText says how the click went. A word this tab does not know
-// is a newer plugin's, and is said as not known.
+// forwardResultText says how the click went, as what happened then: it
+// stays on screen, under the time of the click, while the card above it says
+// what the port does now. A word this tab does not know is a newer plugin's,
+// and is said as not known.
 export const forwardResultText = (r: ForwardResult): string => {
   const note = r.forward_note ? ` ${asSentence(r.forward_note)}` : "";
   switch (r.forward) {
     case "on":
       return (
-        "DBTrail's PostgreSQL port may now send to the database, as DBTrail's own login, what the copy does not answer: " +
+        "DBTrail saved that its PostgreSQL port may send to the database, as DBTrail's own login, what the copy does not answer: " +
         "reads only, and only of tables of the copy." +
-        (r.forward_warning
-          ? ` DBTrail warns about that login: ${asSentence(r.forward_warning)}`
+        (r.forward_warning?.trim()
+          ? ` DBTrail warned about that login: ${asSentence(r.forward_warning)}`
           : "")
       );
     case "nothing":
-      return "There was nothing to allow: DBTrail's port already answers for this database, or forwards with an account of the server's own.";
+      return "There was nothing to allow: DBTrail's port answered for this database already, or forwarded with an account of the server's own.";
     case "needs_own_login":
       return (
-        "DBTrail connects with the account OpenEverest publishes, which can do everything, so the plugin does not let the port use it. " +
+        "DBTrail connected with the account OpenEverest publishes, which can do everything, so the plugin did not let the port use it. " +
         "Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer."
       );
     case "old_dbtrail":
       return (
-        "DBTrail's PostgreSQL port does not answer for this database yet: this DBTrail does not let the plugin allow it to forward, " +
-        "so it is older than this plugin. Upgrade DBTrail and its chart."
+        "DBTrail did not let the plugin allow its PostgreSQL port to forward for this database, " +
+        "so this DBTrail is older than this plugin. Upgrade DBTrail and its chart."
       );
     case "maybe":
       return (
-        `DBTrail's answer about its PostgreSQL port did not arrive, so the port may or may not forward now.${note} ` +
+        `DBTrail's answer about its PostgreSQL port did not arrive, so DBTrail may or may not have saved the permission.${note} ` +
         "The card above shows whether the port answers for this database."
       );
     case "refused":
@@ -950,9 +952,11 @@ export const forwardResultText = (r: ForwardResult): string => {
   return "The plugin answered about DBTrail's PostgreSQL port with a word this tab does not know. Reload the tab.";
 };
 
-// forwardResultGood: the port forwards, or there was nothing to do.
+// forwardResultGood: DBTrail saved the yes and warned about nothing, or
+// there was nothing to do. A yes with DBTrail's warning (it could not check
+// what the login may do) was saved unchecked, so it is a warning.
 export const forwardResultGood = (r: ForwardResult): boolean =>
-  r.forward === "on" || r.forward === "nothing";
+  (r.forward === "on" && !r.forward_warning?.trim()) || r.forward === "nothing";
 
 // forwardOfferText is what the button's confirmation says a click does.
 export const forwardOfferText =
@@ -1055,6 +1059,15 @@ export interface OwnLoginResult {
   checks?: FailedCheck[];
   warnings?: FailedCheck[];
   forwarding_off?: boolean;
+  // On PostgreSQL, once DBTrail uses the new login, how letting its port
+  // forward as it went: on, refused, old_dbtrail or maybe (a ForwardResult
+  // word). Left out when the plugin did not ask.
+  forward?: string;
+  // Why DBTrail refused it, in the plugin's words (also in message).
+  forward_note?: string;
+  // DBTrail's warning when it saved the yes for its port without checking
+  // what the login may do (PostgreSQL).
+  forward_warning?: string;
 }
 
 // OwnLoginError is a request that did not end in a plan or a result. status
@@ -1223,10 +1236,11 @@ export const ownLoginAccountText = (status: StatusResponse | undefined, stale = 
   return !stale && typeof user === 'string' && user.trim() ? `DBTrail connects to this database as ${user}.` : '';
 };
 
-// ownLoginClickTimeText says which click the notice under it is about, in
-// the browser's local time: the notice stays until another click ends or it
-// is dismissed, and the lines around it move on meanwhile.
-export const ownLoginClickTimeText = (at: number): string =>
+// clickTimeText says which click the notice under it is about, in
+// the browser's local time, from the time it was pressed. Both clicks that keep
+// their result use it (DBTrail's own login, Allow forwarding): the result stays
+// while the lines around it move on.
+export const clickTimeText = (at: number): string =>
   `Result of the click at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 
 export const ownLoginDismissLabel = 'Dismiss this result';
@@ -1317,11 +1331,14 @@ export const textBlocks = (text: string): TextBlock[] => {
 // own fields: success when DBTrail uses the new login, its capture runs and
 // no check failed. A warning of DBTrail's checks does not make it less of a
 // success (#3773): the click did what it was asked, and the warnings are
-// listed under it. Some providers always carry one.
+// listed under it. Some providers always carry one. DBTrail's warning about
+// its port is not one of them: it saved the yes for the port without checking
+// what the login may do. A port DBTrail did not let forward as the new login
+// (refused, older DBTrail, no answer) is a warning too.
 export const ownLoginSeverity = (r: OwnLoginResult): Severity => {
   if (r.login === 'old') return 'error';
   if (r.login !== 'new') return 'warning';
-  if (r.error_code || !r.capturing || r.forwarding_off || r.checks?.length) return 'warning';
+  if (r.error_code || !r.capturing || r.forwarding_off || (r.forward && r.forward !== 'on') || r.forward_warning?.trim() || r.checks?.length) return 'warning';
   return 'success';
 };
 
