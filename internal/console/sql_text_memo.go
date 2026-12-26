@@ -34,9 +34,21 @@ import (
 // is not local (S3, a following view, a chain read through a glob), is not
 // remembered: its check runs every time, as before.
 //
-// Fresh mode: a table's tail is one more file of its view, so a new tail is a
-// new key. The memo saves little there and never answers for rows that came
-// after it.
+// Fresh mode: a table's tail is one more file of its view, and the follower
+// writes a new one about every second while changes arrive, so a key made of
+// every file is new at almost every statement, and the check read the whole
+// table again each time (#3856: 270 to 460 ms of a 0.75 s report over 5
+// million rows). There the view is read in two parts (views.Input.TailParts):
+// the table as its snapshot published it, remembered by the snapshot's files
+// alone (sqlTextPlanned.stateKey), and the rows the tail gives the view, a few
+// small files read at every new tail. The view returns the snapshot's rows
+// the tail does not replace and every row of the tail, so a value in neither
+// part is not in the view, and a value in the tail's rows is: that half is
+// exact. A value in the snapshot's rows may be in a row the tail replaced,
+// which the view does not return. So it is the statement that finds one
+// that is declined (its text says the snapshot, sqlTextViewCheck.stateWhat),
+// and from then until the snapshot's files change the check reads the view,
+// as before. Nothing is ever answered for rows no check read.
 //
 // Both answers are remembered: no value found (the check is left out of the
 // script) and a value found, which the copy then declines without reading
@@ -88,7 +100,19 @@ type sqlTextPlanned struct {
 	// Its files are looked at again after the run (record): the statement
 	// read them, and nothing checked what it read if they changed.
 	skipped bool
+	// stateKey is the key of the view's snapshot part, its files without the
+	// tail's (#3856), and part is which parts the script reads in place of
+	// the view: sqlTextTail when the snapshot part is remembered as holding
+	// no value, sqlTextBoth when nothing is remembered of it. "" reads the
+	// view.
+	stateKey string
+	part     string
 }
+
+const (
+	sqlTextTail = "tail"
+	sqlTextBoth = "both"
+)
 
 // sqlTextPlan is the checks a statement's script holds, in its order, with
 // the ones left out of it as remembered (sqlTextPlanned.skipped).
@@ -158,9 +182,62 @@ func (m *sqlTextMemo) plan(in views.Input, script string, guards []sqlTextGuard,
 			return p, b.String()
 		}
 		m.scans.Add(1)
-		b.WriteString(c.sql())
+		if pc.key != "" {
+			// A key was made, so the view's table is known.
+			if state, tail, stateFiles, split := sqlTextParts(in, tables[c.view], pc.files); split {
+				pc.stateKey = sqlTextKey(sqlTextPartDigest(state, postgresRules), c, stateFiles, pc.ids[:len(stateFiles)])
+				switch declined, known := m.lookup(pc.stateKey); {
+				case !known:
+					pc.part = sqlTextBoth
+					b.WriteString(sqlsandbox.DeclineSQL(c.over(state), c.stateWhat))
+					b.WriteString(sqlsandbox.DeclineSQL(c.over(tail), c.what))
+				case !declined:
+					pc.part = sqlTextTail
+					b.WriteString(sqlsandbox.DeclineSQL(c.over(tail), c.what))
+				}
+				p.checks[len(p.checks)-1] = pc
+			}
+		}
+		if pc.part == "" {
+			b.WriteString(c.sql())
+		}
 	}
 	return p, b.String()
+}
+
+// sqlTextParts is the view of t as its two parts (views.Input.TailParts) and
+// the files of the snapshot part, which are the first of files, the view's
+// (views.Input.StateFiles lists the tail's last). split is false for a table
+// with no tail, or one whose view is not read in parts.
+func sqlTextParts(in views.Input, t views.BaselineTable, files []string) (state, tail string, stateFiles []string, split bool) {
+	if t.Tail == nil {
+		return "", "", nil, false
+	}
+	state, tail, ok := in.TailParts(t)
+	if !ok {
+		return "", "", nil, false
+	}
+	published := t
+	published.Tail = nil
+	stateFiles, ok = in.StateFiles(published)
+	if !ok || len(stateFiles) > len(files) || !slices.Equal(stateFiles, files[:len(stateFiles)]) {
+		return "", "", nil, false
+	}
+	return state, tail, stateFiles, true
+}
+
+// sqlTextPartDigest stands where the script's digest does in the key of a
+// view's snapshot part: the part's own query, which names every file it
+// reads and every cast it makes, with the session's rules. Not the script,
+// which names the tail's files and so changes with every tail.
+func sqlTextPartDigest(state string, postgresRules bool) string {
+	h := sha256.New()
+	h.Write([]byte("snapshot part\x00"))
+	h.Write([]byte(state))
+	if postgresRules {
+		h.Write([]byte("\x00postgres rules"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // record remembers what the checks of p found, from err, the statement's end:
@@ -181,11 +258,16 @@ func (m *sqlTextMemo) record(p *sqlTextPlan, err error) error {
 		return err
 	}
 	declined := -1
+	// inState: the decline is of the snapshot part of the check declined.
+	inState := false
 	if err != nil {
 		found := 0
 		for i, pc := range p.checks {
 			if !pc.skipped && sqlsandbox.DeclinedBy(err, pc.check.what) {
 				declined, found = i, found+1
+			}
+			if pc.part == sqlTextBoth && sqlsandbox.DeclinedBy(err, pc.check.stateWhat) {
+				declined, found, inState = i, found+1, true
 			}
 		}
 		if found != 1 {
@@ -237,6 +319,17 @@ func (m *sqlTextMemo) record(p *sqlTextPlan, err error) error {
 		if !slices.Equal(sqlTextFileIDs(pc.files), pc.ids) {
 			slog.Debug("console: a text check's answer is not remembered: its files changed during the statement", "view", pc.check.view)
 			continue
+		}
+		switch {
+		case pc.part == sqlTextBoth && i == declined && inState:
+			// A value in the snapshot's rows, which the view may not
+			// return: the next statements read the view. Nothing is known
+			// of the view over this tail, which was not read.
+			m.store(pc.stateKey, true)
+			continue
+		case pc.part == sqlTextBoth:
+			// The snapshot part was read to its end and held no value.
+			m.store(pc.stateKey, false)
 		}
 		m.store(pc.key, i == declined)
 	}
