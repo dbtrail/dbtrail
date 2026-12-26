@@ -34,6 +34,11 @@ import (
 // by a NULL and must still fail loud.
 var errZeroDate = errors.New("zero date sentinel (mydumper pseudo-NULL)")
 
+// ParallelGroupsAfter is how many row groups a writer with GroupSlots writes
+// on its own goroutine before the rest are encoded apart (#3852): about a
+// million rows at DefaultRowGroupSize.
+const ParallelGroupsAfter = 8
+
 // DefaultRowGroupSize is the rows per row group of the Parquet files written
 // for a MySQL or MariaDB server when nothing else asks for a size: the
 // baseline (`bintrail baseline --row-group-size` and the daemon's full
@@ -89,6 +94,23 @@ type WriterConfig struct {
 	// on. The event archive, the BYOS and buffer files, a refresh's pairs
 	// and every PostgreSQL writer leave it off.
 	TextDictionary bool
+	// GroupSlots, when not nil, has a large table's row groups encoded and
+	// compressed on goroutines of their own and written to the file in
+	// order (#3852). The channel is shared by every writer of a run: one
+	// value in it is one group being encoded, so its capacity is how many
+	// are encoded at once in the whole run. A group that finds no free slot
+	// is encoded by the writer's own goroutine, as without GroupSlots. A
+	// writer holds at most cap(GroupSlots) groups not yet in the file.
+	//
+	// The writer starts as one without GroupSlots and changes over at a
+	// group's end once it has written ParallelGroupsAfter groups: a table
+	// with fewer keeps to its own goroutine, where it holds less memory,
+	// and nothing has to know a table's size before it is read.
+	GroupSlots chan struct{}
+	// GroupGate, when set, is asked as well before a group is given a
+	// goroutine (#3822): a read that converts while mydumper still dumps
+	// keeps its CPUs for mydumper with it. Never waited on.
+	GroupGate *slotGate
 }
 
 // DefaultBloomBitsPerValue is the bloom filter size per value when a
@@ -116,6 +138,25 @@ type Writer struct {
 	opts  []parquet.WriterOption
 	dict  []bool
 	dictSample
+
+	// Parallel row groups (#3852 step 2): rows wait in groupBuf until
+	// there is a whole group of them; inflight are the groups being encoded,
+	// oldest first; free are row group writers to use again.
+	groupRows  int
+	groupSlots chan struct{}
+	groupGate  *slotGate
+	// serialRows counts the rows written before the change to groups of
+	// their own, at groupsFrom rows; groupsOn says it is done.
+	serialRows, groupsFrom int
+	groupsOn               bool
+	groupBuf               []parquet.Row
+	inflight               []pendingGroup
+	free                   []*parquet.ConcurrentRowGroupWriter
+}
+
+type pendingGroup struct {
+	rg   *parquet.ConcurrentRowGroupWriter
+	done chan error
 }
 
 // NewWriter creates a new Parquet writer for the given table.
@@ -178,6 +219,10 @@ func NewWriter(path string, cols []Column, cfg WriterConfig) (*Writer, error) {
 		group:          group,
 		opts:           opts,
 	}
+	if cap(cfg.GroupSlots) > 1 && cfg.RowGroupSize > 0 {
+		w.groupSlots, w.groupRows, w.groupGate = cfg.GroupSlots, cfg.RowGroupSize, cfg.GroupGate
+		w.groupsFrom = ParallelGroupsAfter * cfg.RowGroupSize
+	}
 	if cfg.TextDictionary {
 		dict := make([]bool, len(parquetCols))
 		distinct := make([]map[string]struct{}, len(parquetCols))
@@ -216,6 +261,9 @@ func (w *Writer) open() error {
 		}
 	}
 	w.pw = parquet.NewWriter(w.file, append([]parquet.WriterOption{parquet.NewSchema("row", w.group)}, w.opts...)...)
+	// The sample's rows are written before any other: they count toward
+	// the group the writer changes over at.
+	w.serialRows = len(w.held)
 	return w.release(w.pw)
 }
 
@@ -304,7 +352,128 @@ func (w *Writer) writeConverted(rows []parquet.Row) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	_, err := w.pw.WriteRows(rows)
+	return w.writeOpen(rows)
+}
+
+// writeOpen writes rows to the open file: through the writer's own row
+// groups, or, from the group at which a table with GroupSlots changes over,
+// through groups encoded apart.
+func (w *Writer) writeOpen(rows []parquet.Row) error {
+	if w.groupsOn {
+		return w.addToGroups(rows)
+	}
+	if w.groupSlots == nil {
+		_, err := w.pw.WriteRows(rows)
+		return err
+	}
+	// Up to the end of the last group written the old way, then the rest.
+	// A sample larger than that ends at the next group's end.
+	from := max(w.groupsFrom, (w.serialRows+w.groupRows-1)/w.groupRows*w.groupRows)
+	n := min(len(rows), from-w.serialRows)
+	if _, err := w.pw.WriteRows(rows[:n]); err != nil {
+		return err
+	}
+	w.serialRows += n
+	if w.serialRows < from {
+		return nil
+	}
+	if err := w.pw.Flush(); err != nil {
+		return err
+	}
+	w.groupsOn = true
+	return w.addToGroups(rows[n:])
+}
+
+// addToGroups queues rows and starts the encoding of every whole group.
+func (w *Writer) addToGroups(rows []parquet.Row) error {
+	for len(rows) > 0 {
+		n := min(len(rows), w.groupRows-len(w.groupBuf))
+		w.groupBuf = append(w.groupBuf, rows[:n]...)
+		rows = rows[n:]
+		if len(w.groupBuf) == w.groupRows {
+			if err := w.startGroup(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// startGroup has groupBuf encoded as one row group, on a goroutine of its own
+// when the run has a free slot, after writing the oldest group when the
+// writer already holds as many as it may.
+func (w *Writer) startGroup() error {
+	if len(w.groupBuf) == 0 {
+		return nil
+	}
+	if len(w.inflight) >= cap(w.groupSlots) {
+		if err := w.commitOldest(); err != nil {
+			return err
+		}
+	}
+	var rg *parquet.ConcurrentRowGroupWriter
+	if n := len(w.free); n > 0 {
+		rg, w.free = w.free[n-1], w.free[:n-1]
+	} else {
+		rg = w.pw.BeginRowGroup()
+	}
+	rows := w.groupBuf
+	w.groupBuf = make([]parquet.Row, 0, w.groupRows)
+	g := pendingGroup{rg: rg, done: make(chan error, 1)}
+	encode := func() {
+		_, err := rg.WriteRows(rows)
+		if err == nil {
+			err = rg.Flush()
+		}
+		g.done <- err
+	}
+	select {
+	case w.groupSlots <- struct{}{}:
+		if w.groupGate != nil && !w.groupGate.tryTake() {
+			<-w.groupSlots
+			encode()
+			break
+		}
+		go func() {
+			defer func() {
+				if w.groupGate != nil {
+					w.groupGate.free()
+				}
+				<-w.groupSlots
+			}()
+			encode()
+		}()
+	default:
+		// Every slot of the run is taken: this table's goroutine encodes
+		// the group itself, which is what it does without slots.
+		encode()
+	}
+	w.inflight = append(w.inflight, g)
+	return nil
+}
+
+// commitOldest waits for the oldest group and writes it to the file.
+func (w *Writer) commitOldest() error {
+	g := w.inflight[0]
+	w.inflight = w.inflight[1:]
+	if err := <-g.done; err != nil {
+		return err
+	}
+	if _, err := g.rg.Commit(); err != nil {
+		return err
+	}
+	w.free = append(w.free, g.rg)
+	return nil
+}
+
+// finishGroups encodes what is left and writes every group, in order.
+func (w *Writer) finishGroups() error {
+	err := w.startGroup()
+	for len(w.inflight) > 0 {
+		if cerr := w.commitOldest(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
 	return err
 }
 
@@ -325,6 +494,12 @@ func (w *Writer) SetMetadata(key, value string) {
 func (w *Writer) Close() error {
 	if w.pw == nil {
 		if err := w.open(); err != nil {
+			w.file.Close()
+			return fmt.Errorf("write parquet rows: %w", err)
+		}
+	}
+	if w.groupsOn {
+		if err := w.finishGroups(); err != nil {
 			w.file.Close()
 			return fmt.Errorf("write parquet rows: %w", err)
 		}
@@ -516,6 +691,9 @@ func isZeroDate(raw string) bool {
 // since Unix epoch (UTC).
 func parseDatetimeToMicros(s string) (int64, error) {
 	s = strings.TrimSpace(s)
+	if micros, ok := plainDatetimeMicros(s); ok {
+		return micros, nil
+	}
 	// MySQL formats: "2006-01-02 15:04:05" or "2006-01-02 15:04:05.000000"
 	var t time.Time
 	var err error
@@ -528,6 +706,39 @@ func parseDatetimeToMicros(s string) (int64, error) {
 		return 0, fmt.Errorf("parse datetime %q: %w", s, err)
 	}
 	return t.UnixMicro(), nil
+}
+
+// plainDatetimeMicros reads "YYYY-MM-DD HH:MM:SS", the form nearly every
+// DATETIME and TIMESTAMP of a dump has, without the general parser: a
+// conversion spends several percent of its CPU there. ok is false for any
+// other text, a fraction included, and for a date or time the calendar does
+// not have; the caller then parses it as before, so what is accepted and
+// what is refused does not change.
+func plainDatetimeMicros(s string) (micros int64, ok bool) {
+	if len(s) != 19 || s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':' || s[16] != ':' {
+		return 0, false
+	}
+	num := func(from, to int) int {
+		n := 0
+		for _, c := range []byte(s[from:to]) {
+			if c < '0' || c > '9' {
+				return -1
+			}
+			n = n*10 + int(c-'0')
+		}
+		return n
+	}
+	year, month, day := num(0, 4), num(5, 7), num(8, 10)
+	hour, minute, sec := num(11, 13), num(14, 16), num(17, 19)
+	if year < 0 || month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || sec < 0 || sec > 59 {
+		return 0, false
+	}
+	t := time.Date(year, time.Month(month), day, hour, minute, sec, 0, time.UTC)
+	// A day the month does not have rolls into the next month.
+	if t.Day() != day {
+		return 0, false
+	}
+	return t.UnixMicro(), true
 }
 
 // parseDateToDays parses a MySQL DATE string to days since Unix epoch.

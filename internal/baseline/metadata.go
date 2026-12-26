@@ -904,7 +904,7 @@ func BinaryColumnsStoredAsText(path string, cols []Column) ([]string, error) {
 	}
 	stringLeaf := map[string]bool{}
 	for _, fld := range pf.Schema().Fields() {
-		if lt := fld.Type().LogicalType(); lt != nil && lt.UTF8 != nil {
+		if lt := fld.Type().LogicalType(); lt != nil && isStringLogicalType(lt) {
 			stringLeaf[strings.ToLower(fld.Name())] = true
 		}
 	}

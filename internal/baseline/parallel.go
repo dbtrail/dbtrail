@@ -156,6 +156,17 @@ func (g *slotGate) take() {
 	g.mu.Unlock()
 }
 
+// tryTake takes a place if one is free, and never waits.
+func (g *slotGate) tryTake() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy >= g.limit {
+		return false
+	}
+	g.busy++
+	return true
+}
+
 func (g *slotGate) free() {
 	g.mu.Lock()
 	g.busy--

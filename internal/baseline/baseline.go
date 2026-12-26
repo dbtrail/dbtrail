@@ -328,6 +328,15 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		defer pool.close()
 	}
 
+	// The row groups being encoded off their table's goroutine, in the whole
+	// run (#3852): as many as the parse workers.
+	var groupSlots chan struct{}
+	if cfg.Early != nil {
+		groupSlots = cfg.Early.groupSlots
+	} else if pool != nil {
+		groupSlots = make(chan struct{}, tableWorkers())
+	}
+
 	var (
 		mu   sync.Mutex
 		errs []error
@@ -446,6 +455,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				// dictionary (#3656).
 				TextDictionary: true,
 			}
+			// A table of many row groups has them encoded on the run's
+			// free CPUs (#3852); see WriterConfig.GroupSlots.
+			writerCfg.GroupSlots = groupSlots
 
 			var (
 				n   int64

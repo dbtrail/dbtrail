@@ -69,10 +69,14 @@ type EarlyConversion struct {
 	cancel context.CancelFunc
 	// The read's workers, Run's too. While the dump runs gate lets
 	// DumpWorkers of them parse; once it has ended, all.
-	pool      *parsePool
-	gate      *slotGate
-	workers   int
-	poolClose sync.Once
+	pool *parsePool
+	gate *slotGate
+	// groupSlots are the read's row groups being encoded off their table's
+	// goroutine (#3852), Run's too. A group takes a place of gate as well,
+	// so while the dump runs parsing and encoding share DumpWorkers CPUs.
+	groupSlots chan struct{}
+	workers    int
+	poolClose  sync.Once
 
 	mu      sync.Mutex
 	schemas map[string]string      // "<db>.<table>" as in file names → schema file
@@ -128,6 +132,9 @@ func StartEarlyConversion(ctx context.Context, cfg EarlyConfig) (*EarlyConversio
 	e := &EarlyConversion{cfg: cfg, workers: n, gate: newSlotGate(cfg.DumpWorkers), pool: newParsePool(n),
 		schemas: make(map[string]string), tables: make(map[string]*earlyTable)}
 	e.pool.gate = e.gate
+	if n > 1 {
+		e.groupSlots = make(chan struct{}, n)
+	}
 	e.ctx, e.cancel = context.WithCancel(ctx)
 	return e, nil
 }
@@ -240,7 +247,8 @@ func (e *EarlyConversion) run(t *earlyTable, schemaFile string) {
 	// The metadata of the file is set by Run, which knows it once the dump
 	// has ended.
 	conv, err := beginTable(tf, filepath.Join(e.cfg.SnapDir, EarlyDir, t.key+".parquet"),
-		WriterConfig{Compression: e.cfg.Compression, RowGroupSize: e.cfg.RowGroupSize, TextDictionary: true})
+		WriterConfig{Compression: e.cfg.Compression, RowGroupSize: e.cfg.RowGroupSize, TextDictionary: true,
+			GroupSlots: e.groupSlots, GroupGate: e.gate})
 	if err != nil {
 		t.err = err
 		return

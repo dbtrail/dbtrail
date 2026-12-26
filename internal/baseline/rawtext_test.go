@@ -67,7 +67,7 @@ func TestWriter_RawTextRoundTrip(t *testing.T) {
 		if !field.Optional() {
 			t.Errorf("column %q is not optional", field.Name())
 		}
-		if lt := field.Type().LogicalType(); lt == nil || lt.UTF8 == nil {
+		if lt := field.Type().LogicalType(); lt == nil || !isStringLogicalType(lt) {
 			t.Errorf("column %q is not a UTF8 string (logical type %v)", field.Name(), lt)
 		}
 	}

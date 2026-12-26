@@ -3,6 +3,7 @@ package archive
 import (
 	"context"
 	"database/sql"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,8 +158,9 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	reader := parquet.NewReader(pf)
 	defer reader.Close()
 	parquetRows := make([]parquet.Row, 3)
-	if n, err := reader.ReadRows(parquetRows); err != nil || n != 3 {
-		t.Fatalf("ReadRows returned (%d, %v), want (3, nil)", n, err)
+	// A read that reaches the end of the file may say so with its rows.
+	if n, err := reader.ReadRows(parquetRows); (err != nil && err != io.EOF) || n != 3 {
+		t.Fatalf("ReadRows returned (%d, %v), want 3 rows", n, err)
 	}
 	if parquetRows[0][binlogFileIdx].IsNull() {
 		t.Errorf("row 0 binlog_file: got NULL, want \"binlog.000001\"")

@@ -10,6 +10,7 @@ import (
 	"sort"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 // The reader (#2496, slice 3). Open ties the index beside a base to THAT
@@ -126,10 +127,11 @@ func baseKeyTypes(pf *parquet.File, names []string) ([]string, error) {
 		var iw *int8
 		var signed bool
 		if lt != nil {
-			if lt.Integer == nil {
+			it, isInt := lt.Value.(*format.IntType)
+			if !isInt {
 				return nil, fmt.Errorf("column %q is %s in the base file, not an integer type", name, typ)
 			}
-			iw, signed = &lt.Integer.BitWidth, lt.Integer.IsSigned
+			iw, signed = &it.BitWidth, it.IsSigned
 		}
 		switch typ.Kind() {
 		case parquet.Int32:
