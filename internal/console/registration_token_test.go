@@ -853,8 +853,18 @@ func TestRegistrationAndHistoryTokensReadAReducedServerList(t *testing.T) {
 		t.Fatalf("create = %d %s (%v)", rec.Code, rec.Body, err)
 	}
 	for k := range created {
-		if !slices.Contains(allowed, k) {
+		if !slices.Contains(allowed, k) && k != "port" {
 			t.Errorf("key %q in the create answer to the registration token", k)
+		}
+	}
+	// Plus the port for SQL clients, on or off and nothing more (#3465).
+	var port map[string]json.RawMessage
+	if err := json.Unmarshal(created["port"], &port); err != nil || port == nil {
+		t.Fatalf("the create answer's port = %s (%v)", created["port"], err)
+	}
+	for k := range port {
+		if k != "enabled" && k != "turned_on" && k != "not_turned_on" {
+			t.Errorf("key %q in the create answer's port", k)
 		}
 	}
 }

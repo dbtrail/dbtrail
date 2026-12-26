@@ -481,11 +481,22 @@ type newServerPortDTO struct {
 // (the port reads every server without that session's redaction,
 // flashbackRefuseRestricted). One without settings:read, which GET
 // /api/flashback asks for, is told whether the port is on and nothing more.
+//
+// The registration token (registration_token.go) is the one exception to
+// the settings:write rule, and only that rule: a program that adds the first
+// database of a cluster's DBTrail turns the port on as a person's first
+// server does, so the connection line its users are shown answers. It is
+// never given the password. It holds no settings:read, so it is told whether
+// the port is on and whether this request turned it on, nothing more; a
+// password made here is in the settings file and shown to nobody, and the
+// log line says so and what an operator does next. The data access policy
+// gate still stands for it (its policy has none).
 func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortDTO {
 	fb := &s.flashback
 	fb.mutate.Lock()
 	defer fb.mutate.Unlock()
 	pol := policyFrom(r.Context())
+	registration := authKindFrom(r.Context()) == authKindRegistration
 	// answer is the port as it is now, with why it was not turned on.
 	answer := func(why string) *newServerPortDTO {
 		st := s.flashbackStatus()
@@ -512,8 +523,9 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 	// data access policy. Adding a server needs servers:write only, so the
 	// same two gates stand here, before anything is saved, opened or made:
 	// without them this would hand the port's password, which reads every
-	// server, to a session that may not change the port.
-	if !pol.Allows(ext.PermSettingsWrite) {
+	// server, to a session that may not change the port. The registration
+	// token passes the first gate and is never handed the password (below).
+	if !registration && !pol.Allows(ext.PermSettingsWrite) {
 		return answer("this session may add servers and may not change settings, which turning the port on needs. Someone who may turns it on")
 	}
 	if pol.DataRestricted() {
@@ -544,6 +556,17 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 	fb.mu.Lock()
 	fb.saved, fb.listen, fb.lastErr = next, control.Listening(), ""
 	fb.mu.Unlock()
+	if registration {
+		// The token is told that the port is on and that this turned it on.
+		// The password, made here or ahead, is never in its answer.
+		attrs := append(s.sqlPortWhereAttrs(next.Listen), "routing", next.Routing, "password_created", created != "", "actor", registrationTokenActor)
+		if created != "" {
+			slog.Info("console: "+s.sqlPortName()+" was turned on as the registration token added the first server. The password made for it was shown to nobody: on the Helm charts, connect with the Secret's port-password, which the port takes too; otherwise `dbtrail port new-password` replaces it and prints the new one", attrs...)
+		} else {
+			slog.Info("console: "+s.sqlPortName()+" was turned on as the registration token added the first server, with the password made before it", attrs...)
+		}
+		return &newServerPortDTO{flashbackStatusDTO: flashbackStatusDTO{Enabled: s.flashbackStatus().Enabled}, TurnedOn: true}
+	}
 	slog.Info("console: "+s.sqlPortName()+" was turned on as the first server was added",
 		append(s.sqlPortWhereAttrs(next.Listen), "routing", next.Routing, "password_created", created != "")...)
 	return &newServerPortDTO{flashbackStatusDTO: s.flashbackStatus(), TurnedOn: true, Password: created}

@@ -1,0 +1,387 @@
+package console
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/dbtrail/dbtrail/ext"
+	"github.com/dbtrail/dbtrail/internal/readableschemas"
+)
+
+// #3465: the registration token's first server turns the port for SQL
+// clients on, as a person's first server does, and the token is never given
+// the password. Edge cases, one test each: nothing saved (on, routing on, no
+// password answered, one saved); a password made ahead (kept, none made); a
+// port turned off (stays off); not the first server (stays off, with the
+// reason); a port this process does not manage (the reason); a session of
+// another kind with the token's very permissions (still refused: the
+// exception is the token, not its policy); a token request carrying a data
+// access policy (still refused); a token add and a person's add at once
+// (one password, never in the token's answer); and the real route, POST
+// /api/servers through tokenMiddleware, for MySQL and PostgreSQL, with a
+// person's add on that route left as it was.
+
+// registrationPortRequest is a request as tokenMiddleware lets the
+// registration token in: its auth kind and its fixed policy.
+func registrationPortRequest() *http.Request {
+	req := newServerRequest()
+	ctx := context.WithValue(req.Context(), authKindCtxKey{}, authKindRegistration)
+	ctx = context.WithValue(ctx, policyCtxKey{}, &ext.AccessPolicy{Permissions: slices.Clone(registrationPermissions)})
+	return req.WithContext(ctx)
+}
+
+// onlyEnabled is the whole answer the token may get: whether the port is
+// on, whether this request turned it on, and why it was left off.
+func onlyEnabled(t *testing.T, got *newServerPortDTO, on, turnedOn bool) {
+	t.Helper()
+	want := flashbackStatusDTO{Enabled: on}
+	if got.flashbackStatusDTO != want || got.TurnedOn != turnedOn || got.Password != "" {
+		t.Fatalf("answer to the token: %+v, want enabled %v turned_on %v and nothing more", got, on, turnedOn)
+	}
+}
+
+func TestRegistrationPort_firstServerTurnsItOnWithoutAnsweringThePassword_3465(t *testing.T) {
+	s, ctl, path := newManagedFlashback(t, Config{})
+	logs := captureSlog(t)
+	got := s.portOnForNewServer(registrationPortRequest(), true)
+	onlyEnabled(t, got, true, true)
+	if got.NotTurnedOn != "" {
+		t.Fatalf("turned on with a reason: %+v", got)
+	}
+	f, err := LoadFlashbackFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.Enabled || !f.Routing || f.Listen == "" || !strings.HasPrefix(f.Password, flashbackPasswordPrefix) || f.PortNotChosen {
+		t.Fatalf("the file: %+v", f)
+	}
+	if len(ctl.calls) != 1 || ctl.calls[0] != f.Listen {
+		t.Fatalf("the port was asked to open %v, want once at %q", ctl.calls, f.Listen)
+	}
+	if st := s.flashbackStatus(); !st.Enabled || !st.HasPassword {
+		t.Fatalf("status after: %+v", st)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "was turned on as the registration token added the first server") ||
+		!strings.Contains(out, "shown to nobody") || !strings.Contains(out, "port-password") ||
+		!strings.Contains(out, "dbtrail port new-password") || !strings.Contains(out, "actor="+registrationTokenActor) {
+		t.Errorf("log: %s", out)
+	}
+	if strings.Contains(out, f.Password) {
+		t.Fatalf("the log carries the password: %s", out)
+	}
+	// The next server, by the token or a person: the port is on and nothing
+	// is turned on or answered again.
+	if again := s.portOnForNewServer(newServerRequest(), true); again.TurnedOn || again.Password != "" || !again.Enabled {
+		t.Fatalf("a person's add after it: %+v", again)
+	}
+}
+
+func TestRegistrationPort_aPasswordMadeAheadIsKept_3465(t *testing.T) {
+	s, _, path := newManagedFlashback(t, Config{})
+	code, made, raw := doFlashback(t, s, "POST", "/api/flashback/password", "")
+	if code != 200 || made["password"] == nil {
+		t.Fatalf("password ahead = %d %s", code, raw)
+	}
+	logs := captureSlog(t)
+	got := s.portOnForNewServer(registrationPortRequest(), true)
+	onlyEnabled(t, got, true, true)
+	f, err := LoadFlashbackFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.Enabled || f.Password != made["password"] {
+		t.Fatalf("the file: enabled %v, password kept %v", f.Enabled, f.Password == made["password"])
+	}
+	if out := logs.String(); !strings.Contains(out, "with the password made before it") || !strings.Contains(out, "password_created=false") {
+		t.Errorf("log: %s", out)
+	}
+}
+
+func TestRegistrationPort_aPortTurnedOffStaysOff_3465(t *testing.T) {
+	s, ctl, path := newManagedFlashback(t, Config{})
+	if code, _, raw := doFlashback(t, s, "PUT", "/api/flashback", `{"enabled":false}`); code != 200 {
+		t.Fatalf("seed = %d %s", code, raw)
+	}
+	before, _ := os.ReadFile(path)
+	calls := len(ctl.calls)
+	got := s.portOnForNewServer(registrationPortRequest(), true)
+	onlyEnabled(t, got, false, false)
+	if after, _ := os.ReadFile(path); string(after) != string(before) || len(ctl.calls) != calls {
+		t.Fatalf("the saved setting changed or the port was asked to open:\n%s\nwas\n%s", after, before)
+	}
+}
+
+func TestRegistrationPort_notTheFirstServerTurnsNothingOn_3465(t *testing.T) {
+	s, ctl, path := newManagedFlashback(t, Config{})
+	got := s.portOnForNewServer(registrationPortRequest(), false)
+	onlyEnabled(t, got, false, false)
+	if !strings.Contains(got.NotTurnedOn, "already had servers") {
+		t.Fatalf("reason: %+v", got)
+	}
+	if _, err := os.Stat(path); err == nil || len(ctl.calls) != 0 {
+		t.Fatalf("something was saved or opened: stat err %v, calls %v", err, ctl.calls)
+	}
+}
+
+func TestRegistrationPort_whereThePortIsNotManagedHere_3465(t *testing.T) {
+	s, err := New(Config{Listen: "127.0.0.1:8090", Token: fbTok})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.portOnForNewServer(registrationPortRequest(), true)
+	onlyEnabled(t, got, false, false)
+	if got.NotTurnedOn == "" {
+		t.Fatalf("no reason: %+v", got)
+	}
+}
+
+// The exception is the registration token's auth kind, not its policy: any
+// other credential holding exactly servers:read and servers:write is still
+// refused, and so is one with servers:write and settings:read.
+func TestRegistrationPort_otherSessionsWithoutSettingsWriteAreStillRefused_3465(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  authKind
+		perms []ext.Permission
+	}{
+		{"session with the token's permissions", authKindSession, registrationPermissions},
+		{"history token kind with the token's permissions", authKindHistory, registrationPermissions},
+		{"no kind with the token's permissions", authKindNone, registrationPermissions},
+		{"session with servers:write and settings:read", authKindSession, []ext.Permission{ext.PermServersWrite, ext.PermSettingsRead}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctl, path := newManagedFlashback(t, Config{})
+			req := newServerRequest()
+			ctx := context.WithValue(req.Context(), authKindCtxKey{}, tc.kind)
+			ctx = context.WithValue(ctx, policyCtxKey{}, &ext.AccessPolicy{Permissions: slices.Clone(tc.perms)})
+			got := s.portOnForNewServer(req.WithContext(ctx), true)
+			if got.TurnedOn || got.Enabled || got.Password != "" || !strings.Contains(got.NotTurnedOn, "may not change settings") {
+				t.Fatalf("refused session: %+v", got)
+			}
+			if _, err := os.Stat(path); err == nil || len(ctl.calls) != 0 {
+				t.Fatalf("something was saved or opened: stat err %v, calls %v", err, ctl.calls)
+			}
+		})
+	}
+}
+
+// The data access policy gate stands for the token too. Its real policy has
+// none; this one does, and nothing is turned on.
+func TestRegistrationPort_aDataPolicyStillRefuses_3465(t *testing.T) {
+	s, ctl, path := newManagedFlashback(t, Config{})
+	req := newServerRequest()
+	ctx := context.WithValue(req.Context(), authKindCtxKey{}, authKindRegistration)
+	ctx = context.WithValue(ctx, policyCtxKey{}, &ext.AccessPolicy{Profile: "analyst", Permissions: slices.Clone(registrationPermissions)})
+	got := s.portOnForNewServer(req.WithContext(ctx), true)
+	onlyEnabled(t, got, false, false)
+	if !strings.Contains(got.NotTurnedOn, "data access policy") {
+		t.Fatalf("reason: %+v", got)
+	}
+	if _, err := os.Stat(path); err == nil || len(ctl.calls) != 0 {
+		t.Fatalf("something was saved or opened: stat err %v, calls %v", err, ctl.calls)
+	}
+}
+
+// A first server added by the token and one added by a person at the same
+// moment: one password is made, the token never gets it, and a person gets
+// it only when the person's add was the one that turned the port on.
+func TestRegistrationPort_tokenAndPersonAtOnceMakeOnePassword_3465(t *testing.T) {
+	for range 20 {
+		s, _, path := newManagedFlashback(t, Config{})
+		var tok, person *newServerPortDTO
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); tok = s.portOnForNewServer(registrationPortRequest(), true) }()
+		go func() { defer wg.Done(); person = s.portOnForNewServer(newServerRequest(), true) }()
+		wg.Wait()
+		f, err := LoadFlashbackFile(path)
+		if err != nil || !f.Enabled || f.Password == "" {
+			t.Fatalf("file %+v (%v)", f, err)
+		}
+		if tok.Password != "" || !tok.Enabled {
+			t.Fatalf("the token's answer: %+v", tok)
+		}
+		if tok.TurnedOn == person.TurnedOn {
+			t.Fatalf("both or neither turned it on: token %+v, person %+v", tok, person)
+		}
+		if person.TurnedOn != (person.Password != "") || (person.Password != "" && person.Password != f.Password) {
+			t.Fatalf("the person's answer: %+v, saved password matches %v", person, person.Password == f.Password)
+		}
+	}
+}
+
+// newRegistrationPortServer is newEmptyRegistrationServer with this process
+// managing the port for SQL clients.
+func newRegistrationPortServer(t *testing.T, ctrl MonitorController) (*Server, *fakeFlashbackControl, string) {
+	t.Helper()
+	clearStores(t)
+	reg, err := LoadRegistry(filepath.Join(t.TempDir(), "console-servers.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state", FlashbackFileName)
+	srv, err := New(Config{Listen: regTestHost, Token: monTestAccess, RegistrationToken: regTestToken, Registry: reg,
+		MonitorCtrl: ctrl, FlashbackPath: path, AuthPath: filepath.Join(t.TempDir(), "auth.yaml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeFlashbackControl{fail: map[string]error{}}
+	srv.ManageFlashback(fc)
+	return srv, fc, path
+}
+
+// regPortAnswer decodes the create answer's port and checks it holds the
+// three keys the token may get and no other.
+func regPortAnswer(t *testing.T, body []byte) map[string]json.RawMessage {
+	t.Helper()
+	var top struct {
+		Port map[string]json.RawMessage `json:"port"`
+	}
+	if err := json.Unmarshal(body, &top); err != nil || top.Port == nil {
+		t.Fatalf("no port in the answer (%v): %s", err, body)
+	}
+	for k := range top.Port {
+		if k != "enabled" && k != "turned_on" && k != "not_turned_on" {
+			t.Errorf("key %q in the token's port answer: %s", k, body)
+		}
+	}
+	return top.Port
+}
+
+func TestRegistrationPort_theCreateRouteTurnsThePortOn_3465(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, logged, notLogged string
+		ctrl                          MonitorController
+	}{
+		{"mysql", `{"name":"shop","source_host":"db.shop.svc","source_port":"3306","source_user":"repl","source_password":"pw"}`,
+			"the MySQL port was turned on as the registration token added the first server", "PostgreSQL",
+			&finderCtrl{res: readableschemas.Result{Schemas: []string{"shop"}}}},
+		{"postgres", `{"flavor":"postgres","source_host":"pg.shop.svc","source_user":"repl","source_password":"pw","source_database":"app","source_slot":"s","source_publication":"p"}`,
+			"the PostgreSQL port was turned on as the registration token added the first server", "MySQL",
+			&stubMonitorCtrl{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, fc, path := newRegistrationPortServer(t, tc.ctrl)
+			logs := captureSlog(t)
+			rec := regDo(t, srv, "POST", "/api/servers", regTestToken, tc.body)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("code=%d %s", rec.Code, rec.Body)
+			}
+			body := rec.Body.Bytes()
+			port := regPortAnswer(t, body)
+			if string(port["enabled"]) != "true" || string(port["turned_on"]) != "true" {
+				t.Fatalf("port answer: %s", body)
+			}
+			if _, ok := port["not_turned_on"]; ok {
+				t.Fatalf("a reason on a port turned on: %s", body)
+			}
+			f, err := LoadFlashbackFile(path)
+			if err != nil || !f.Enabled || f.Password == "" {
+				t.Fatalf("the file %+v (%v)", f, err)
+			}
+			if strings.Contains(string(body), f.Password) || strings.Contains(string(body), `"password"`) {
+				t.Fatalf("the token's answer carries the password: %s", body)
+			}
+			if len(fc.calls) != 1 {
+				t.Fatalf("port opened %v", fc.calls)
+			}
+			out := logs.String()
+			if !strings.Contains(out, tc.logged) || strings.Contains(out, f.Password) {
+				t.Errorf("log: %s", out)
+			}
+			if line := lineWith(out, "registration token added the first server"); strings.Contains(line, tc.notLogged) {
+				t.Errorf("the line names the other family: %s", line)
+			}
+		})
+	}
+}
+
+// lineWith is the first line of out holding sub.
+func lineWith(out, sub string) string {
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.Contains(line, sub) {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestRegistrationPort_theCreateRouteSecondServerTurnsNothingOn_3465(t *testing.T) {
+	srv, fc, _ := newRegistrationPortServer(t, &stubMonitorCtrl{})
+	first := `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	if rec := regDo(t, srv, "POST", "/api/servers", regTestToken, first); rec.Code != http.StatusCreated {
+		t.Fatalf("first = %d %s", rec.Code, rec.Body)
+	}
+	second := `{"source_host":"db2.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, second)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("second = %d %s", rec.Code, rec.Body)
+	}
+	port := regPortAnswer(t, rec.Body.Bytes())
+	if string(port["enabled"]) != "true" || string(port["turned_on"]) != "false" {
+		t.Fatalf("second add: %s", rec.Body)
+	}
+	if len(fc.calls) != 1 {
+		t.Fatalf("port opened %v, want once", fc.calls)
+	}
+}
+
+func TestRegistrationPort_theCreateRouteWithServersAlreadyKeepsItOff_3465(t *testing.T) {
+	srv, fc, path := newRegistrationPortServer(t, &stubMonitorCtrl{})
+	if _, err := srv.cm.reg.Add(ServerEntry{Name: "old", DSN: "u:p@tcp(h:3306)/old"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("code=%d %s", rec.Code, rec.Body)
+	}
+	port := regPortAnswer(t, rec.Body.Bytes())
+	var why string
+	_ = json.Unmarshal(port["not_turned_on"], &why)
+	if string(port["enabled"]) != "false" || string(port["turned_on"]) != "false" || !strings.Contains(why, "already had servers") {
+		t.Fatalf("answer: %s", rec.Body)
+	}
+	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
+		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)
+	}
+}
+
+// A refused add opens nothing.
+func TestRegistrationPort_aRefusedAddOpensNothing_3465(t *testing.T) {
+	srv, fc, path := newRegistrationPortServer(t, &stubMonitorCtrl{})
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.example.com","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code=%d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
+		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)
+	}
+}
+
+// A person's add on POST /api/servers leaves the port as it was, and its
+// answer has no port in it, as before.
+func TestRegistrationPort_aPersonsCreateLeavesThePortAsItWas_3465(t *testing.T) {
+	srv, fc, path := newRegistrationPortServer(t, &stubMonitorCtrl{})
+	rec := regDo(t, srv, "POST", "/api/servers", monTestAccess, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop","baseline_dir":"`+t.TempDir()+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("code=%d %s", rec.Code, rec.Body)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := top["port"]; ok {
+		t.Fatalf("a person's create answer has a port: %s", rec.Body)
+	}
+	if _, err := os.Stat(path); err == nil || len(fc.calls) != 0 {
+		t.Fatalf("the port was saved or opened: stat %v, calls %v", err, fc.calls)
+	}
+}

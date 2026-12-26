@@ -293,8 +293,10 @@ and changes the user it is captured with, on `GET /api/servers`,
 named by its service, `<service>.<namespace>.svc` or
 `<service>.<namespace>.svc.cluster.local`; an IP address or a name outside
 the cluster is refused. The check is on the name only: a Service of type
-`ExternalName` can still point outside the cluster. It reads no rows. To
-read it:
+`ExternalName` can still point outside the cluster. It reads no rows. The
+first database it adds turns the PostgreSQL port on, as a first server added
+any other way does, and its answer never carries the port's password: clients
+connect with the key `port-password`. To read the token:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d | grep . || { echo 'no registration-token read: the Secret has no such key (the token is off), or kubectl failed above' >&2; false; }
