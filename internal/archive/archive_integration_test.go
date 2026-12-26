@@ -4,6 +4,7 @@ package archive
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,7 +74,8 @@ func TestArchivePartition_nullBinlogFile(t *testing.T) {
 	reader := parquet.NewReader(pf)
 	defer reader.Close()
 	parquetRows := make([]parquet.Row, 2)
-	if rn, err := reader.ReadRows(parquetRows); err != nil || rn != 2 {
+	// A read that reaches the end of the file may say so with its rows.
+	if rn, err := reader.ReadRows(parquetRows); (err != nil && err != io.EOF) || rn != 2 {
 		t.Fatalf("ReadRows returned (%d, %v), want (2, nil)", rn, err)
 	}
 	if parquetRows[0][binlogFileIdx].IsNull() {
@@ -189,7 +191,7 @@ func TestArchivePartition_queryTextRoundTrip(t *testing.T) {
 	// Row 0 (lower event_id, ORDER BY event_id) carries the exact values;
 	// row 1 must be real Parquet NULLs.
 	row := make([]parquet.Row, 1)
-	if _, err := reader.ReadRows(row); err != nil {
+	if n, err := reader.ReadRows(row); n != 1 || (err != nil && err != io.EOF) {
 		t.Fatalf("ReadRows row 0: %v", err)
 	}
 	if got := row[0][textIdx].String(); got != stmt {
@@ -198,7 +200,7 @@ func TestArchivePartition_queryTextRoundTrip(t *testing.T) {
 	if got := row[0][hashIdx].String(); got != hash {
 		t.Errorf("row 0 query_hash = %q, want %q", got, hash)
 	}
-	if _, err := reader.ReadRows(row); err != nil {
+	if n, err := reader.ReadRows(row); n != 1 || (err != nil && err != io.EOF) {
 		t.Fatalf("ReadRows row 1: %v", err)
 	}
 	if !row[0][textIdx].IsNull() || !row[0][hashIdx].IsNull() {
@@ -255,13 +257,13 @@ func TestArchivePartition_commitTsRoundTrip(t *testing.T) {
 	defer reader.Close()
 
 	row := make([]parquet.Row, 1)
-	if _, err := reader.ReadRows(row); err != nil {
+	if n, err := reader.ReadRows(row); n != 1 || (err != nil && err != io.EOF) {
 		t.Fatalf("ReadRows row 0: %v", err)
 	}
 	if got := row[0][idx].Int64(); uint64(got) != stamped {
 		t.Errorf("row 0 commit_ts_us = %d, want %d", got, stamped)
 	}
-	if _, err := reader.ReadRows(row); err != nil {
+	if n, err := reader.ReadRows(row); n != 1 || (err != nil && err != io.EOF) {
 		t.Fatalf("ReadRows row 1: %v", err)
 	}
 	if !row[0][idx].IsNull() {
