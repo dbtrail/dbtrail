@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,16 +13,60 @@ import (
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 )
 
-// freeAddr returns a loopback address nothing listens on right now.
+// freeAddrGiven holds every address freeAddr returned in this test binary.
+var freeAddrGiven sync.Map
+
+// freeAddr returns a loopback address nothing listens on right now, and one
+// it has not returned before. The system gives a port that was just closed
+// again now and then (about once in 9,000 pairs of calls, measured), so two
+// calls in a row could return one address: a test that started a router with
+// one for its port and the other for its status then waited on a status
+// nobody served (TestPGRouter_startsWithTheMemoryGate_3446, #3857). An
+// address met a second time is kept open until another one is found, so the
+// system cannot give it again meanwhile.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var again []net.Listener
+	defer func() {
+		for _, ln := range again {
+			ln.Close()
+		}
+	}()
+	for {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		if _, given := freeAddrGiven.LoadOrStore(addr, true); !given {
+			ln.Close()
+			return addr
+		}
+		if again = append(again, ln); len(again) > 64 {
+			t.Fatalf("no loopback address this test binary has not used: the last was %s", addr)
+		}
 	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return addr
+}
+
+// TestFreeAddr_neverTheSameTwice (#3857): 2,000 addresses, each one new.
+// With the helper as it was this fails every time (5 runs of 5): the system
+// has under 30,000 ports to give, so among 2,000 some come twice. The
+// addresses are given back at the end, so the tests after this one do not
+// run short of new ones.
+func TestFreeAddr_neverTheSameTwice(t *testing.T) {
+	seen := map[string]bool{}
+	t.Cleanup(func() {
+		for addr := range seen {
+			freeAddrGiven.Delete(addr)
+		}
+	})
+	for range 2000 {
+		addr := freeAddr(t)
+		if seen[addr] {
+			t.Fatalf("%s was returned twice", addr)
+		}
+		seen[addr] = true
+	}
 }
 
 func accepts(addr string) bool {

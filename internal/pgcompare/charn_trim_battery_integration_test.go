@@ -774,14 +774,36 @@ func (s *cnStack) setHidden(t *testing.T, ctx context.Context, tables []string) 
 	call(http.MethodPut, "/api/servers/"+id+"/hidden", body)
 }
 
+// cnFreeAddrGiven holds every address cnFreeAddr returned in this test binary.
+var cnFreeAddrGiven sync.Map
+
+// cnFreeAddr returns a loopback address nothing listens on right now, and
+// one it has not returned before: the system gives a port that was just
+// closed again now and then, and two processes of one test were then told to
+// listen on one address (#3857, where consoleapp's helper did that). An
+// address met a second time is kept open until another one is found.
 func cnFreeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var again []net.Listener
+	defer func() {
+		for _, l := range again {
+			l.Close()
+		}
+	}()
+	for {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		if _, given := cnFreeAddrGiven.LoadOrStore(addr, true); !given {
+			l.Close()
+			return addr
+		}
+		if again = append(again, l); len(again) > 64 {
+			t.Fatalf("no loopback address this test binary has not used: the last was %s", addr)
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 // cli runs one command of the real binary against the running daemon.
