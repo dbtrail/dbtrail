@@ -309,14 +309,16 @@ type tailKeeper struct {
 	// roomIdle, when not 0, lets a tail that needs room in the bytes budget
 	// take it from the tails no statement asked for in that long, least
 	// recently asked first, before it is refused or frozen (#3344). The
-	// PostgreSQL keeper sets it (pg_tail_wire.go); 0 leaves the budget to
-	// whichever tails took it first, until idle forgets them.
+	// PostgreSQL keeper sets it (pg_tail_wire.go), and the MySQL one since
+	// its follower goes on past its idle (tail_wire.go, #3645); 0 leaves
+	// the budget to whichever tails took it first, until idle forgets them.
 	roomIdle time.Duration
 	// roomRetry, when not 0, lets a table refused for want of room in the
 	// bytes budget try again, at most once in that long, when a statement
 	// asks for it over the same cut and the idle tails could now make the
 	// room (#3392); 0 keeps the refusal until the table's next cut. The
-	// PostgreSQL keeper sets it (pg_tail_wire.go).
+	// PostgreSQL keeper sets it (pg_tail_wire.go), and the MySQL one
+	// (tail_wire.go).
 	roomRetry time.Duration
 	now       func() time.Time
 
