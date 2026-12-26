@@ -369,7 +369,10 @@ times in the same test and 90 of 162 reports failed; 2000M with `SQL_MEMORY`
   snapshot's share of the container: medium then finished the same first copy
   in 741 s (PostgreSQL) and 1,298 s (MySQL). Small still did not: its
   PostgreSQL console was stopped for memory twice, a minute into the largest
-  table's key index. Plan small for sources up to about 5 GB.
+  table's key index. Plan small for sources up to about 5 GB. These runs are from
+  before #3871: until then the key index build also held every record of the
+  table in memory, outside that share, about 32 MB per million rows. They were
+  not repeated after it.
 - **At 50 GB, large answered** 13.0 / 11.7 heavy reports a minute on
   PostgreSQL and 4.1 / 4.0 on MySQL (50 / 1,000 rows a second), all from the
   copy, with no restart.
