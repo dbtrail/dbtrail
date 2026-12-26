@@ -442,6 +442,11 @@ func (s *Server) handleFlashbackPut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, flashbackChangeDTO{flashbackStatusDTO: s.flashbackStatus(), Password: created})
 }
 
+// registrationPortFailedMessage is why the port was left off, as the
+// registration token is told it when the reason carries an error's text
+// (portOnForNewServer); the reason itself is in the log.
+const registrationPortFailedMessage = "DBTrail could not turn it on from here; the reason is in the DBTrail service's log"
+
 // newServerPortDTO is what adding a server says about the MySQL port
 // (#2686): its state, whether this request turned it on, and, only then,
 // the password that was made for it. NotTurnedOn is why a port with nothing
@@ -509,9 +514,22 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 		}
 		return out
 	}
+	// failed is answer for a reason that can carry an error's own text, with
+	// a path of this machine in it. The registration token is given a fixed
+	// sentence and the reason goes to the log, as with its other failures
+	// (registrationSaveFailedMessage).
+	failed := func(why string) *newServerPortDTO {
+		if !registration {
+			return answer(why)
+		}
+		if first {
+			slog.Warn("console: "+s.sqlPortName()+" was not turned on as the registration token added the first server", "reason", why, "actor", registrationTokenActor)
+		}
+		return answer(registrationPortFailedMessage)
+	}
 	path, control, saved, _, refusal := s.flashbackManageable()
 	if refusal != "" {
-		return answer(refusal)
+		return failed(refusal)
 	}
 	if saved.portChosen() {
 		return answer("")
@@ -544,13 +562,13 @@ func (s *Server) portOnForNewServer(r *http.Request, first bool) *newServerPortD
 	if next.Password == "" {
 		pw, err := newFlashbackPassword()
 		if err != nil {
-			return answer("its password could not be made: " + err.Error())
+			return failed("its password could not be made: " + err.Error())
 		}
 		created = pw
 		next.Password, next.PasswordCreatedAt = pw, time.Now().UTC().Format(time.RFC3339)
 	}
 	if err := saveFlashbackFile(path, &next); err != nil {
-		return answer("its setting could not be saved: " + err.Error())
+		return failed("its setting could not be saved: " + err.Error())
 	}
 	_ = control.Apply(next.Listen)
 	fb.mu.Lock()

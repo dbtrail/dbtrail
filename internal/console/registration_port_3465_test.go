@@ -136,10 +136,76 @@ func TestRegistrationPort_whereThePortIsNotManagedHere_3465(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	logs := captureSlog(t)
 	got := s.portOnForNewServer(registrationPortRequest(), true)
 	onlyEnabled(t, got, false, false)
-	if got.NotTurnedOn == "" {
-		t.Fatalf("no reason: %+v", got)
+	if got.NotTurnedOn != registrationPortFailedMessage {
+		t.Fatalf("reason: %+v, want the fixed sentence", got)
+	}
+	if out := logs.String(); !strings.Contains(out, "was not turned on as the registration token added the first server") || !strings.Contains(out, "does not run") {
+		t.Errorf("log: %s", out)
+	}
+	// A person is told the reason itself, as before.
+	if p := s.portOnForNewServer(newServerRequest(), true); !strings.Contains(p.NotTurnedOn, "does not run") {
+		t.Fatalf("a person's reason: %+v", p)
+	}
+}
+
+// A setting that cannot be saved: the error names the settings file's path,
+// so the token is told the fixed sentence and the log has the error.
+func TestRegistrationPort_aSettingThatCannotBeSavedIsAFixedSentence_3465(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only folder")
+	}
+	s, ctl, path := newManagedFlashback(t, Config{})
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	logs := captureSlog(t)
+	got := s.portOnForNewServer(registrationPortRequest(), true)
+	onlyEnabled(t, got, false, false)
+	if got.NotTurnedOn != registrationPortFailedMessage || strings.Contains(got.NotTurnedOn, dir) {
+		t.Fatalf("reason: %+v, want the fixed sentence", got)
+	}
+	if out := logs.String(); !strings.Contains(out, "could not be saved") || !strings.Contains(out, dir) {
+		t.Errorf("log: %s, want the error with its path", out)
+	}
+	if len(ctl.calls) != 0 {
+		t.Fatalf("the port was opened with nothing saved: %v", ctl.calls)
+	}
+}
+
+// The same through POST /api/servers: the body never holds the folder.
+func TestRegistrationPort_theCreateRouteHidesASaveError_3465(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only folder")
+	}
+	srv, fc, path := newRegistrationPortServer(t, &stubMonitorCtrl{})
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, `{"source_host":"db.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("code=%d %s", rec.Code, rec.Body)
+	}
+	port := regPortAnswer(t, rec.Body.Bytes())
+	var why string
+	_ = json.Unmarshal(port["not_turned_on"], &why)
+	if why != registrationPortFailedMessage || strings.Contains(rec.Body.String(), dir) {
+		t.Fatalf("answer: %s", rec.Body)
+	}
+	if len(fc.calls) != 0 {
+		t.Fatalf("port opened %v", fc.calls)
 	}
 }
 

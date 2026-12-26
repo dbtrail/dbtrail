@@ -3020,13 +3020,16 @@ $ curl -s -X POST -H "Authorization: Bearer $BINTRAIL_CONSOLE_REGISTRATION_TOKEN
   [From the terminal](#from-the-terminal)). The answer carries
   `port`: `enabled` (whether the port is on), `turned_on` (whether this
   request turned it on) and, when a port nobody chose for was left off,
-  `not_turned_on` with why. Nothing else about the port, and never its
-  password: the password made then is saved and shown to nobody. On the
+  `not_turned_on` with why (a fixed sentence when the reason is an error of
+  this machine, such as a settings file that could not be saved; the error
+  itself is in the service's log). Nothing else about the port, and never
+  its password: the password made then is saved and shown to nobody. On the
   Helm charts, clients connect with the Secret's key `port-password`, which
   the port takes too. Elsewhere, `dbtrail port new-password` replaces it
-  and prints the new one. This is the one setting the token changes: the
-  port's own routes (`/api/flashback`) stay closed to it, and a person who
-  adds a server with `POST /api/servers` still leaves the port as it is.
+  and prints the new one. This is the one setting of the whole installation
+  the token changes: the port's own routes (`/api/flashback`) stay closed
+  to it, and a person who adds a server with `POST /api/servers` still
+  leaves the port as it is.
 - Set it with `BINTRAIL_CONSOLE_REGISTRATION_TOKEN`, or with
   `BINTRAIL_CONSOLE_REGISTRATION_TOKEN_FILE` naming a file that holds it.
   There is no flag. It is read once, at start, with the same value rules and
