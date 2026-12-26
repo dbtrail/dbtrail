@@ -1,12 +1,13 @@
 import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ForwardResult, StatusResponse } from './api';
 import {
   allowForwarding,
   allowForwardingDeniedText,
   allowForwardingLostText,
+  clickTimeText,
   forwardOfferText,
   forwardPortText,
   forwardResultGood,
@@ -24,6 +25,8 @@ afterEach(async () => {
   host?.remove();
   root = null;
   host = null;
+  vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 const settle = async () => {
@@ -36,6 +39,11 @@ const settle = async () => {
 
 const portRefused =
   'the PostgreSQL port does not serve server "db.ns": it has no forwarding user, and forwarding as the account DBTrail captures with is turned off for it.';
+
+// DBTrail's fixed warning to the registration token when it saved the yes
+// without checking the login (registrationCaptureWarning in internal/console).
+const captureWarning =
+  'DBTrail could not confirm that the account it captures with is limited to what the copy needs; a person with full access sees why when saving this setting in the web interface';
 
 // recorded is a database DBTrail records, with what the status says about
 // its copy and about its port.
@@ -52,18 +60,27 @@ const recorded = (family: 'mysql' | 'postgres', d: Partial<StatusResponse['dbtra
 type Answer = ForwardResult | Error;
 
 // open renders the tab on a backend that answers the statuses in order (the
-// last one from then on) and every click with answer.
-const open = async (statuses: StatusResponse[], answer?: Answer) => {
+// last one from then on; an Error is a read that fails with a 500) and the
+// clicks with answers in order (the last one from then on), each after
+// onAnswer.
+const open = async (statuses: (StatusResponse | Error)[], answer?: Answer | Answer[], onAnswer?: () => void | Promise<void>) => {
   const calls: { path: string; method: string; body: unknown }[] = [];
+  const answers = Array.isArray(answer) ? answer : [answer];
   let asked = 0;
+  let clicked = 0;
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   const pluginFetch = async (path: string, init?: RequestInit): Promise<Response> => {
     calls.push({ path, method: init?.method ?? 'GET', body: init?.body });
-    if (path.startsWith('/api/status')) return json(200, statuses[Math.min(asked++, statuses.length - 1)]);
+    if (path.startsWith('/api/status')) {
+      const s = statuses[Math.min(asked++, statuses.length - 1)];
+      return s instanceof Error ? json(500, { error: s.message }) : json(200, s);
+    }
     if (path.startsWith('/api/own-login')) return json(503, { error: 'not part of this test' });
-    if (answer instanceof Error) return json(409, { error: answer.message });
-    return json(200, answer);
+    const a = answers[Math.min(clicked++, answers.length - 1)];
+    await onAnswer?.();
+    if (a instanceof Error) return json(409, { error: a.message });
+    return json(200, a);
   };
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -86,7 +103,16 @@ const open = async (statuses: StatusResponse[], answer?: Answer) => {
     await settle();
   };
   const posts = (prefix: string) => calls.filter((c) => c.path.startsWith(prefix));
-  return { el, button, click, calls, posts };
+  const result = () => el.querySelector('[data-testid="forward-result"]');
+  const time = () => el.querySelector('[data-testid="forward-time"]')?.textContent;
+  // The next status read, 30 seconds later (fake timers only).
+  const later = async () => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    await settle();
+  };
+  return { el, button, click, calls, posts, result, time, later };
 };
 
 const waiting = recorded('postgres', {
@@ -96,42 +122,62 @@ const waiting = recorded('postgres', {
   reports: { button: true, forward: true },
 });
 
+// served: the port answers for the database now.
+const served = recorded('postgres', { copy: { state: 'ready' }, port_line: 'kubectl run psql', source_user: 'dbtrail_db' });
+
+const BLUE = "Reports cannot read the copy through DBTrail's port yet:";
+
 describe('forwardResultText', () => {
+  // Every text says what happened at the click, never what the port does
+  // now: it stays on screen while the card above is read again.
   const cases: [string, ForwardResult, string, boolean][] = [
     [
       'allowed',
       { server: 'db.ns', forward: 'on' },
-      "DBTrail's PostgreSQL port may now send to the database, as DBTrail's own login, what the copy does not answer: reads only, and only of tables of the copy.",
+      "DBTrail saved that its PostgreSQL port may send to the database, as DBTrail's own login, what the copy does not answer: reads only, and only of tables of the copy.",
       true,
     ],
     [
       'allowed, with a warning',
       { server: 'db.ns', forward: 'on', forward_warning: 'the role is a superuser' },
-      "DBTrail's PostgreSQL port may now send to the database, as DBTrail's own login, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warns about that login: the role is a superuser.",
+      "DBTrail saved that its PostgreSQL port may send to the database, as DBTrail's own login, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warned about that login: the role is a superuser.",
+      false,
+    ],
+    [
+      "allowed, with DBTrail's warning that it could not check the login",
+      { server: 'db.ns', forward: 'on', forward_warning: captureWarning },
+      "DBTrail saved that its PostgreSQL port may send to the database, as DBTrail's own login, what the copy does not answer: reads only, and only of tables of the copy. " +
+        `DBTrail warned about that login: ${captureWarning}.`,
+      false,
+    ],
+    [
+      'allowed, with an empty warning',
+      { server: 'db.ns', forward: 'on', forward_warning: '  ' },
+      "DBTrail saved that its PostgreSQL port may send to the database, as DBTrail's own login, what the copy does not answer: reads only, and only of tables of the copy.",
       true,
     ],
     [
       'nothing to allow',
       { server: 'db.ns', forward: 'nothing' },
-      "There was nothing to allow: DBTrail's port already answers for this database, or forwards with an account of the server's own.",
+      "There was nothing to allow: DBTrail's port answered for this database already, or forwarded with an account of the server's own.",
       true,
     ],
     [
       'the published account',
       { server: 'db.ns', forward: 'needs_own_login' },
-      "DBTrail connects with the account OpenEverest publishes, which can do everything, so the plugin does not let the port use it. Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer.",
+      "DBTrail connected with the account OpenEverest publishes, which can do everything, so the plugin did not let the port use it. Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer.",
       false,
     ],
     [
       'an older DBTrail',
       { server: 'db.ns', forward: 'old_dbtrail' },
-      "DBTrail's PostgreSQL port does not answer for this database yet: this DBTrail does not let the plugin allow it to forward, so it is older than this plugin. Upgrade DBTrail and its chart.",
+      'DBTrail did not let the plugin allow its PostgreSQL port to forward for this database, so this DBTrail is older than this plugin. Upgrade DBTrail and its chart.',
       false,
     ],
     [
       'no answer',
       { server: 'db.ns', forward: 'maybe', forward_note: 'DBTrail did not answer (HTTP 502)' },
-      "DBTrail's answer about its PostgreSQL port did not arrive, so the port may or may not forward now. DBTrail did not answer (HTTP 502). The card above shows whether the port answers for this database.",
+      "DBTrail's answer about its PostgreSQL port did not arrive, so DBTrail may or may not have saved the permission. DBTrail did not answer (HTTP 502). The card above shows whether the port answers for this database.",
       false,
     ],
     [
@@ -189,7 +235,7 @@ describe('the Allow forwarding button', () => {
       { path: '/api/allow-forwarding?k8sCluster=main&namespace=ns&instance=db', method: 'POST', body: undefined },
     ]);
     expect(t.el.querySelector('[data-testid="forward-result"]')?.textContent).toContain(
-      "DBTrail's PostgreSQL port may now send to the database"
+      "DBTrail saved that its PostgreSQL port may send to the database"
     );
     expect(t.calls.filter((c) => c.path.startsWith('/api/status')).length).toBe(2);
     // The port answers now: the button is gone, the result and the line stay.
@@ -243,6 +289,182 @@ describe('the Allow forwarding button', () => {
     const result = t.el.querySelector('[data-testid="forward-result"]');
     expect(result?.textContent).toContain('the source is not a service name inside the cluster');
     expect(result?.className).toContain('Warning');
+  });
+});
+
+describe("a click's result does not outlive the state it reported", () => {
+  // Two presses with different minutes, in the browser's own time zone, and
+  // the other minutes the clock moves to: when an answer arrives, and when
+  // the status is read again later.
+  const pressed = new Date(2026, 11, 22, 14, 5, 40).getTime();
+  const pressedAgain = new Date(2026, 11, 22, 14, 9, 10).getTime();
+  const answered = new Date(2026, 11, 22, 14, 7, 20).getTime();
+  const readLater = new Date(2026, 11, 22, 14, 12, 0).getTime();
+  const PREFIX = 'Result of the click at ';
+
+  // start opens the tab with the status read again every 30 seconds by fake
+  // timers, and a clock the test sets when it presses. Each answer moves the
+  // clock to answered, after hold if one is given; each later read to
+  // readLater. The time on screen must stay the press's.
+  const start = async (statuses: (StatusResponse | Error)[], answer: Answer | Answer[], hold?: Promise<void>) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const now = vi.spyOn(Date, 'now');
+    const t = await open(statuses, answer, async () => {
+      now.mockReturnValue(answered);
+      await hold;
+    });
+    const press = async (at: number) => {
+      now.mockReturnValue(at);
+      await t.click('Allow forwarding');
+      await t.click('Confirm and allow');
+    };
+    const later = async () => {
+      now.mockReturnValue(readLater);
+      await t.later();
+    };
+    const section = () => t.el.querySelector('[data-testid="allow-forwarding"]')?.textContent ?? '';
+    const blue = () => [...t.el.querySelectorAll('.MuiAlert-root')].map((a) => a.textContent ?? '').find((s) => s.startsWith(BLUE));
+    return { ...t, now, press, later, section, blue };
+  };
+
+  it('the time is the press, not the answer nor a later read', () => {
+    for (const other of [answered, readLater, pressedAgain]) expect(clickTimeText(other)).not.toBe(clickTimeText(pressed));
+  });
+
+  it('a yes, then the forwarding turned off on DBTrail: the result stays as what happened at the click, and only the card says the port waits', async () => {
+    const t = await start([waiting, served, waiting], { server: 'db.ns', forward: 'on' });
+    await t.press(pressed);
+    const said = forwardResultText({ server: 'db.ns', forward: 'on' });
+    expect(t.result()?.textContent).toBe(said);
+    expect(t.result()?.className).toContain('Success');
+    expect(t.time()).toBe(clickTimeText(pressed));
+    expect(t.blue()).toBeUndefined();
+    expect(t.button('Allow forwarding')).toBeUndefined();
+    console.log(`yes, read after it: ${t.section()}`);
+
+    await t.later();
+    // The card says the port waits again and offers the button: the result
+    // says what happened at 14:05, under that time.
+    expect(t.blue()).toContain(portRefused);
+    expect(t.button('Allow forwarding')).toBeTruthy();
+    expect(t.result()?.textContent).toBe(said);
+    expect(t.time()).toBe(clickTimeText(pressed));
+    expect(t.el.textContent?.split(PREFIX).length).toBe(2);
+    console.log(`yes, then turned off: ${t.blue()} | ${t.section()}`);
+  });
+
+  it("a yes DBTrail saved with its warning is a warning that says it was saved", async () => {
+    const t = await start([waiting, served], { server: 'db.ns', forward: 'on', forward_warning: captureWarning });
+    await t.press(pressed);
+    const r = t.result();
+    expect(r?.className).toContain('Warning');
+    expect(r?.className).not.toContain('Success');
+    expect(r?.textContent).toBe(forwardResultText({ server: 'db.ns', forward: 'on', forward_warning: captureWarning }));
+    expect(r?.textContent).toContain('DBTrail saved that');
+    expect(r?.textContent).toContain(captureWarning);
+    expect(t.time()).toBe(clickTimeText(pressed));
+    console.log(`yes with a warning: ${t.section()}`);
+  });
+
+  it('an answered click stays on screen, with its time, when the next status read fails', async () => {
+    const t = await start([waiting, new Error('the plugin could not reach DBTrail')], { server: 'db.ns', forward: 'on' });
+    await t.press(pressed);
+    expect(t.el.textContent).toContain('The state could not be read again, so what is below may be old: the plugin could not reach DBTrail');
+    expect(t.result()?.textContent).toBe(forwardResultText({ server: 'db.ns', forward: 'on' }));
+    expect(t.time()).toBe(clickTimeText(pressed));
+    await t.later();
+    expect(t.result()?.textContent).toBe(forwardResultText({ server: 'db.ns', forward: 'on' }));
+    expect(t.time()).toBe(clickTimeText(pressed));
+    console.log(`yes, read after it failed: ${t.section()}`);
+  });
+
+  it("the plugin's refusal is drawn as it came, under the time of its click", async () => {
+    const refusal = "DBTrail's port is being allowed to forward for this database. Wait for that to end: the tab then shows whether the port answers for it";
+    const t = await start([waiting], new Error(refusal));
+    await t.press(pressed);
+    expect(t.result()).toBeNull();
+    const alerts = [...t.el.querySelectorAll('[data-testid="allow-forwarding"] .MuiAlert-root')];
+    expect(alerts.map((a) => a.textContent)).toEqual([refusal]);
+    expect(alerts[0].className).toContain('Error');
+    expect(t.time()).toBe(clickTimeText(pressed));
+    expect(t.button('Allow forwarding')).toBeTruthy();
+    console.log(`refused by the plugin: ${t.section()}`);
+  });
+
+  it('two clicks in a row: only the last one is on screen, with its own time', async () => {
+    const refused: ForwardResult = { server: 'db.ns', forward: 'refused', forward_note: 'the source is not a service name inside the cluster' };
+    const t = await start([waiting, waiting, served], [refused, { server: 'db.ns', forward: 'on' }]);
+    await t.press(pressed);
+    expect(t.result()?.textContent).toBe(forwardResultText(refused));
+    expect(t.result()?.className).toContain('Warning');
+    expect(t.time()).toBe(clickTimeText(pressed));
+    console.log(`first click refused: ${t.section()}`);
+    t.now.mockReturnValue(pressedAgain);
+    // Pressing the button again puts the last result away before the
+    // confirmation.
+    await t.click('Allow forwarding');
+    expect(t.result()).toBeNull();
+    expect(t.time()).toBeUndefined();
+    await t.click('Confirm and allow');
+    expect(t.posts('/api/allow-forwarding').length).toBe(2);
+    expect(t.el.querySelectorAll('[data-testid="forward-result"]').length).toBe(1);
+    expect(t.result()?.textContent).toBe(forwardResultText({ server: 'db.ns', forward: 'on' }));
+    expect(t.time()).toBe(clickTimeText(pressedAgain));
+    expect(t.el.textContent).not.toContain(clickTimeText(pressed));
+    console.log(`second click: ${t.section()}`);
+  });
+
+  it('no time line while DBTrail is being asked: it comes with the answer', async () => {
+    let release = () => {};
+    const hold = new Promise<void>((r) => (release = r));
+    const t = await start([waiting, served], { server: 'db.ns', forward: 'on' }, hold);
+    await t.press(pressed);
+    expect(t.el.textContent).toContain('DBTrail is being asked. This takes a few seconds.');
+    expect(t.el.textContent).not.toContain(PREFIX);
+    expect(t.time()).toBeUndefined();
+    expect(t.result()).toBeNull();
+    await act(async () => release());
+    await settle();
+    expect(t.time()).toBe(clickTimeText(pressed));
+    expect(t.result()?.textContent).toBe(forwardResultText({ server: 'db.ns', forward: 'on' }));
+  });
+
+  it('the result stays when the next status finds DBTrail not answering, and once when it answers again', async () => {
+    const dbtrailDown: StatusResponse = {
+      ...served,
+      dbtrail: { configured: true, registered: false, error: 'DBTrail did not answer: dial tcp 10.0.0.7:8080: connect: connection refused' },
+    };
+    const t = await start([waiting, dbtrailDown, served], { server: 'db.ns', forward: 'on' });
+    await t.press(pressed);
+    const said = forwardResultText({ server: 'db.ns', forward: 'on' });
+    expect(t.el.textContent).toContain('DBTrail did not answer: dial tcp 10.0.0.7:8080: connect: connection refused');
+    expect(t.result()?.textContent).toBe(said);
+    expect(t.time()).toBe(clickTimeText(pressed));
+    expect(t.button('Allow forwarding')).toBeUndefined();
+    const card = () => [...t.el.querySelectorAll('.MuiCard-root')].find((c) => c.textContent?.startsWith('DBTrail'))?.textContent;
+    console.log(`yes, then DBTrail not answering: ${card()}`);
+    await t.later();
+    expect(t.el.textContent).not.toContain('DBTrail did not answer');
+    expect(t.el.querySelectorAll('[data-testid="forward-result"]').length).toBe(1);
+    expect(t.result()?.textContent).toBe(said);
+    expect(t.time()).toBe(clickTimeText(pressed));
+    console.log(`yes, then DBTrail answering again: ${card()}`);
+  });
+
+  it('the status turns off and then on again: the result stays the same, once', async () => {
+    const t = await start([waiting, served, waiting, served], { server: 'db.ns', forward: 'on' });
+    await t.press(pressed);
+    const said = t.section();
+    await t.later();
+    expect(t.blue()).toContain(portRefused);
+    expect(t.section()).toContain(t.result()?.textContent ?? 'no result');
+    await t.later();
+    expect(t.blue()).toBeUndefined();
+    expect(t.button('Allow forwarding')).toBeUndefined();
+    expect(t.section()).toBe(said);
+    expect(t.el.querySelectorAll('[data-testid="forward-result"]').length).toBe(1);
+    expect(t.time()).toBe(clickTimeText(pressed));
+    expect(t.posts('/api/allow-forwarding').length).toBe(1);
   });
 });
 
