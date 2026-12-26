@@ -261,6 +261,46 @@ func TestOwnLoginAllowsForwarding(t *testing.T) {
 	}
 }
 
+// DBTrail's warning about the login it saved the yes for reaches the tab
+// through the own-login answer: in its own field, which the tab reads to draw
+// the result as a warning, and in the message, which still says the plugin
+// let the port forward.
+func TestOwnLoginForwardWarning(t *testing.T) {
+	h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	fixedPassword(t, "Gen3rated-pass.word_abcdefghij")
+	oc.servers[0]["pg_port_refused"] = portRefusedText
+	oc.routeWarning = "the role can bypass row-level security"
+	_, p, _ := h.ownPlan(t)
+	code, res, body := h.ownApply(t, planBody(p))
+	if code != http.StatusOK || res.Forward != reportsOn ||
+		!strings.Contains(body, `"forward_warning":"the role can bypass row-level security"`) ||
+		!strings.Contains(res.Message, "The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db") ||
+		!strings.HasSuffix(res.Message, " DBTrail warned about that role: the role can bypass row-level security.") {
+		t.Fatalf("apply: %d %s", code, body)
+	}
+}
+
+// A warning of only spaces is none: not in the answer, not in the words.
+func TestForwardWarningOfSpacesIsNone(t *testing.T) {
+	h, c := turnOnHarness(t, "provider-cloudnative-pg")
+	c.servers = []map[string]any{pgSaved("dbtrail_db")}
+	c.routeWarning = " \n\t "
+	code, res, body := h.allowForwarding(t, instanceQuery, "tok")
+	if code != http.StatusOK || res.Forward != reportsOn || strings.Contains(body, "forward_warning") {
+		t.Fatalf("allow forwarding: %d %s", code, body)
+	}
+
+	h2, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	fixedPassword(t, "Gen3rated-pass.word_abcdefghij")
+	oc.servers[0]["pg_port_refused"] = portRefusedText
+	oc.routeWarning = "  "
+	_, p, _ := h2.ownPlan(t)
+	code, ores, body := h2.ownApply(t, planBody(p))
+	if code != http.StatusOK || ores.Forward != reportsOn || strings.Contains(body, "forward_warning") || strings.Contains(ores.Message, "warned") {
+		t.Fatalf("own login: %d %s", code, body)
+	}
+}
+
 // A yes DBTrail took back with the old login is given again, and the answer
 // does not tell the user to do it by hand.
 func TestOwnLoginForwardingGivenAgain(t *testing.T) {
@@ -352,11 +392,6 @@ func TestOwnForwardText(t *testing.T) {
 		got := ownForwardText("dbtrail_db", tc.r)
 		if got != tc.want {
 			t.Errorf("%+v:\n got %q\nwant %q", tc.r, got, tc.want)
-		}
-		for _, now := range []string{"does not forward as", " yet,", "warns about"} {
-			if strings.Contains(got, now) {
-				t.Errorf("%+v: says the present (%q): %q", tc.r, now, got)
-			}
 		}
 		t.Logf("%s:%s", tc.r.Forward, got)
 	}

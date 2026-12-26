@@ -1059,6 +1059,10 @@ export interface OwnLoginResult {
   checks?: FailedCheck[];
   warnings?: FailedCheck[];
   forwarding_off?: boolean;
+  // On PostgreSQL, once DBTrail uses the new login, how letting its port
+  // forward as it went: on, refused, old_dbtrail or maybe (a ForwardResult
+  // word). Left out when the plugin did not ask.
+  forward?: string;
   // DBTrail's warning when it saved the yes for its port without checking
   // what the login may do (PostgreSQL).
   forward_warning?: string;
@@ -1327,11 +1331,12 @@ export const textBlocks = (text: string): TextBlock[] => {
 // success (#3773): the click did what it was asked, and the warnings are
 // listed under it. Some providers always carry one. DBTrail's warning about
 // its port is not one of them: it saved the yes for the port without checking
-// what the login may do.
+// what the login may do. A port DBTrail did not let forward as the new login
+// (refused, older DBTrail, no answer) is a warning too.
 export const ownLoginSeverity = (r: OwnLoginResult): Severity => {
   if (r.login === 'old') return 'error';
   if (r.login !== 'new') return 'warning';
-  if (r.error_code || !r.capturing || r.forwarding_off || r.forward_warning?.trim() || r.checks?.length) return 'warning';
+  if (r.error_code || !r.capturing || r.forwarding_off || (r.forward && r.forward !== 'on') || r.forward_warning?.trim() || r.checks?.length) return 'warning';
   return 'success';
 };
 

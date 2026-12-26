@@ -753,12 +753,63 @@ describe("DBTrail's own login", () => {
     // DBTrail saved the yes for its port without checking what the login may do.
     ['the new login, its port allowed with a warning', { forward_warning: 'DBTrail could not confirm that the account it captures with is limited to what the copy needs' }, 'warning'],
     ['the new login, an empty port warning', { forward_warning: '  ' }, 'success'],
+    // How letting the port forward as the new login went (PostgreSQL): only a
+    // yes, or no question (left out), is not a warning.
+    ['the new login, its port allowed', { forward: 'on' }, 'success'],
+    ['the new login, its port refused', { forward: 'refused', forward_note: 'DBTrail refused it (HTTP 403)' }, 'warning'],
+    ['the new login, its port refused by an older DBTrail', { forward: 'old_dbtrail' }, 'warning'],
+    ['the new login, no answer about its port', { forward: 'maybe' }, 'warning'],
     ['the old login', { login: 'old', error_code: 'checks_failed', capturing: false }, 'error'],
     ['the old login, still capturing', { login: 'old', error_code: 'rolled_back', capturing: true }, 'error'],
     ["somebody else's login", { login: 'other', capturing: true }, 'warning'],
     ['a login this tab does not know', { login: 'later', capturing: true }, 'warning'],
   ])('severity from what DBTrail answered: %s', (_, change, want) => {
     expect(ownLoginSeverity({ ...fx.mysqlApplied, ...change })).toBe(want);
+  });
+
+  // The forwarding sentences are ownForwardText's (backend/ownlogin.go),
+  // after the real PostgreSQL result's message.
+  it.each<[string, Partial<OwnLoginResult>, 'Success' | 'Warning']>([
+    [
+      'refused',
+      {
+        forward: 'refused',
+        forward_note: 'DBTrail refused it (HTTP 403)',
+        message:
+          fx.pgApplied.message +
+          " DBTrail refused to let its PostgreSQL port forward as dbtrail_db, which reports through the port need: DBTrail refused it (HTTP 403). Press Allow forwarding on this tab to try again.",
+      },
+      'Warning',
+    ],
+    [
+      'allowed with a warning',
+      {
+        forward: 'on',
+        forward_warning: 'the role can bypass row-level security',
+        message:
+          fx.pgApplied.message +
+          " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warned about that role: the role can bypass row-level security.",
+      },
+      'Warning',
+    ],
+    [
+      'allowed',
+      {
+        forward: 'on',
+        message:
+          fx.pgApplied.message +
+          " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy.",
+      },
+      'Success',
+    ],
+  ])('a PostgreSQL result whose port forwarding was %s is drawn as it went, whole', async (name, change, severity) => {
+    const result: OwnLoginResult = { ...fx.pgApplied, ...change };
+    const t = await open({ statuses: [fx.pgStatus, fx.pgStatusOwn], plans: [ok(fx.pgCreate)], applies: [ok(result)] });
+    await t.click(SHOW);
+    await t.click(CREATE);
+    expect(t.alert(severity)).toEqual([result.message]);
+    expect(t.alert(severity === 'Success' ? 'Warning' : 'Success')).toEqual([]);
+    console.log(`own login, port ${name} (${severity}): ${result.message}`);
   });
 
   it('a result with warnings is a success, with the warnings listed under it (#3773)', async () => {

@@ -254,7 +254,8 @@ stays on screen until the next click, while the card above it is read again
 every 30 seconds. Only the card says whether the port answers for the
 database. If the forwarding is turned off later on DBTrail's side, the card
 shows the port's notice and the button again, and the result still says what
-DBTrail saved at that time.
+DBTrail saved at that time. The result also stays when a later read finds
+DBTrail not answering.
 
 ## History view
 
@@ -560,9 +561,11 @@ on a database DBTrail already has:
   until another click ends.
 - The result is the plugin's own text. It is shown as success only when
   DBTrail answers that it uses the new login, that its capture runs, and
-  nothing else came with it (on PostgreSQL, no warning of DBTrail about the
-  forwarding it saved for its port); DBTrail's failed checks and warnings are listed
-  under it.
+  nothing else came with it; DBTrail's failed checks and warnings are listed
+  under it. On PostgreSQL it is a warning when DBTrail did not let its port
+  forward as the new login (refused, an older DBTrail, or no answer), and when
+  DBTrail warned that it saved the forwarding without checking what the login
+  may do.
 - When no answer arrives, the tab says the result is not known and asks to
   wait a minute for the account line to say which login DBTrail uses. It does
   not send the click again.
