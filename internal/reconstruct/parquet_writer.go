@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -258,14 +257,10 @@ func mergeBaselineIntoParquet(ctx context.Context, in mergeInput, rep *TableRepo
 			return fmt.Errorf("%s.%s: a PostgreSQL fold to LSN %s was given no bound on how far back the changes after it reach; refusing to write a snapshot its reader would read from too late",
 				in.Schema, in.Table, lsnText(in.PGCutLSN))
 		}
-		// The columns added since the file was read follow its own (#3533).
-		names := colNames
-		if in.Added != nil {
-			names = slices.Clone(colNames)
-			for _, c := range in.Added.Columns {
-				names = append(names, c.Name)
-			}
-		}
+		// The columns added since the file was read follow its own (#3533);
+		// the dropped ones are left out and the renamed ones are written
+		// under their new names (#3749).
+		names := pgPublishedNames(colNames, in)
 		cols = rawTextColumns(names)
 	} else {
 		if cols, err = baseline.ParseSchemaText(in.CreateTableSQL); err != nil {

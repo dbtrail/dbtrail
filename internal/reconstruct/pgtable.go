@@ -187,16 +187,31 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if err != nil {
 		return nil, "", fmt.Errorf("%s.%s: %w", schema, table, err)
 	}
+	// added is the plan that brings the file to the source's columns, of
+	// either kind: columns added (#3533), or dropped, renamed or widened
+	// (#3749, changed). nil: the file's columns are the source's.
 	var added *pgAddedPlan
+	var changed *pgColumnChanges
 	var key []string
 	if srcShapeErr != nil {
 		plan, why := planPGAddedColumns(ctx, schema, table, rel, floor, b.Next, shapes)
 		if plan == nil {
-			return nil, "", explainPGAddedColumns(srcShapeErr, why)
+			var why2 string
+			if plan, changed, why2 = planPGColumnChanges(ctx, schema, table, rel, floor, b.Next, shapes); plan == nil {
+				if why2 != "" {
+					return nil, "", explainPGColumnChanges(srcShapeErr, why2)
+				}
+				return nil, "", explainPGAddedColumns(srcShapeErr, why)
+			}
 		}
 		added, key = plan, plan.key
-		slog.Info("columns added since the table's copy was read are filled in from it, not read from the source again",
-			"schema", schema, "table", table, "columns", plan.fill.names())
+		if changed != nil {
+			slog.Info("columns changed since the table's copy was read are applied to it, not read from the source again",
+				"schema", schema, "table", table, "changes", changed.said())
+		} else {
+			slog.Info("columns added since the table's copy was read are filled in from it, not read from the source again",
+				"schema", schema, "table", table, "columns", plan.fill.names())
+		}
 	} else if key, err = checkPGShapeKey(schema, table, rel, floor, b.Next, shapes); err != nil {
 		return nil, "", err
 	}
@@ -366,6 +381,14 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 	if noShape != nil && added != nil {
 		return nil, "", srcShapeErr
 	}
+	if changed != nil && capGap != nil {
+		return nil, "", explainPGColumnChanges(srcShapeErr, "capture lost changes inside the window")
+	}
+	if changed != nil && fold.pgUSeen {
+		// The value is looked up in an earlier change or in the file by
+		// the column's name, which may have changed (#3749).
+		return nil, "", explainPGColumnChanges(srcShapeErr, "a change inside the window left a large value as it was, which PostgreSQL did not send")
+	}
 	if added != nil && capGap != nil {
 		// A lost change of the table may be one the added column's fill
 		// would then stand in for (#3533).
@@ -475,6 +498,8 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		PGDeltaSince:      b.Since,
 		PGGenerated:       generated,
 		Added:             added.fillPlan(),
+		Dropped:           changed.droppedPlan(),
+		Renamed:           changed.renamedPlan(),
 		PGRelationNow:     added.relationText(),
 	}
 	// A table that changed, as its previous file and a delta beside it

@@ -114,6 +114,14 @@ func columnChangesOn3749(t *testing.T, source, intType, bigintType, three string
 			update("plain, widened", false)
 			check("plain, widened", "plain", nil, "`n` "+bigintType+" NOT NULL", "`val` varchar(80) NOT NULL")
 
+			// Renamed by CHANGE COLUMN, with the definition the column has
+			// and a comment it had not.
+			testutil.MustExec(t, r.src, "UPDATE items SET amount = 6 WHERE id = 5")
+			testutil.MustExec(t, r.src, "ALTER TABLE items CHANGE COLUMN amount total INT NOT NULL COMMENT 'was amount'")
+			testutil.MustExec(t, r.src, "UPDATE items SET total = 12 WHERE id = 6")
+			update("items, renamed by CHANGE", false)
+			check("items, renamed by CHANGE", "items", []string{"amount"}, "`total` "+intType+" NOT NULL COMMENT 'was amount'")
+
 			// Two types only MariaDB has, added as nullable columns.
 			if source == "mariadb" {
 				testutil.MustExec(t, r.src, "ALTER TABLE plain ADD COLUMN u UUID NULL, ADD COLUMN ip INET6 NULL")
@@ -124,7 +132,7 @@ func columnChangesOn3749(t *testing.T, source, intType, bigintType, three string
 
 			// No row change of any table after the statement: the update
 			// reaches it by capture's saved position.
-			testutil.MustExec(t, r.src, "UPDATE items SET amount = 5 WHERE id = 4")
+			testutil.MustExec(t, r.src, "UPDATE items SET total = 5 WHERE id = 4")
 			testutil.MustExec(t, r.src, "ALTER TABLE items ADD COLUMN flag INT NULL")
 			waitRecorded3749(t, r, "items ADD")
 			update("items, nothing after the statement", true)

@@ -150,6 +150,88 @@ func TestFold_renamedColumnOfAKey_3749(t *testing.T) {
 	}
 }
 
+// changeFlag3749 renames flag as CHANGE COLUMN does, with the definition
+// the column has.
+const changeFlag3749 = "ALTER TABLE orders CHANGE COLUMN flag state INT NOT NULL"
+
+// seedChange3749 is seedRename3749 with the rename written as CHANGE COLUMN
+// stmt, and the definition capture recorded after it when recorded is set.
+func seedChange3749(t *testing.T, f *fold3520, stmt string, recorded bool) {
+	f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
+	f.ddl(t, 10*time.Minute, 250, stmt, 2)
+	snapshotRenamed3749(t, f, 2, 10*time.Minute)
+	f.event(t, 15*time.Minute, 400, 2, "3", `{"id":3,"state":31,"status":"c-after"}`)
+	if recorded {
+		const after = "CREATE TABLE `orders` (\n" +
+			"  `id` int NOT NULL,\n" +
+			"  `state` int NOT NULL COMMENT 'was flag',\n" +
+			"  `status` varchar(32) DEFAULT NULL,\n" +
+			"  PRIMARY KEY (`id`)\n" +
+			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+		testutil.MustExec(t, f.db, `UPDATE schema_changes SET table_definition = ?, definition_read_file = 'binlog.000001', definition_read_pos = 260
+			WHERE ddl_query = ?`, after, stmt)
+	}
+}
+
+// A rename written as CHANGE COLUMN old new definition, with the type and
+// the NULL-ness the column has (#3749): the update renames the column in the
+// copy and publishes the definition capture recorded after the statement,
+// which is the only one that shows what else the statement wrote.
+func TestFold_changeColumnRenames_3749(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	for _, deltas := range []bool{false, true} {
+		t.Run(map[bool]string{false: "deltas_off", true: "deltas_on"}[deltas], func(t *testing.T) {
+			f := newFold3749(t, orders3749Create)
+			seedChange3749(t, f, changeFlag3749+" COMMENT 'was flag'", true)
+			_, failures, err := f.run(t, 30*time.Minute, deltas)
+			if err != nil || len(failures) > 0 {
+				t.Fatalf("update: err=%v failures=%+v", err, failures)
+			}
+			got, columns, create := renamed3749(t, f, 30*time.Minute)
+			if want := []string{"1=10/a", "2=21/b-before", "3=31/c-after", "4=40/d"}; !equalStrings(got, want) || !equalStrings(columns, []string{"id", "state", "status"}) {
+				t.Errorf("state = %v, columns %v", got, columns)
+			}
+			if !strings.Contains(create, "`state` int NOT NULL COMMENT 'was flag',\n") || strings.Contains(create, "`flag`") {
+				t.Errorf("published CREATE TABLE is not the recorded one:\n%s", create)
+			}
+		})
+	}
+}
+
+// A CHANGE COLUMN that does more than rename, or whose result nothing
+// recorded, keeps the refusal, with the reason.
+func TestFold_changeColumnStillRefused_3749(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	for _, tc := range []struct {
+		name, stmt string
+		recorded   bool
+		want       string
+	}{
+		{"no definition was recorded", changeFlag3749, false, "was renamed by CHANGE COLUMN, which writes the column's definition again, and capture recorded no definition"},
+		{"the type changes too", "ALTER TABLE orders CHANGE COLUMN flag state BIGINT NOT NULL", true, "the statement also changes its type (int to bigint)"},
+		{"NULL-ness changes too", "ALTER TABLE orders CHANGE COLUMN flag state INT NULL", true, "the statement also changes whether it can be NULL"},
+		{"the column moves too", changeFlag3749 + " FIRST", true, "the statement also moves the column"},
+		{"a character set is named", "ALTER TABLE orders CHANGE COLUMN flag state INT NOT NULL COLLATE utf8mb4_bin", true, "CHANGE COLUMN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFold3749(t, orders3749Create)
+			seedChange3749(t, f, tc.stmt, tc.recorded)
+			_, failures, err := f.run(t, 30*time.Minute, false)
+			msg := fmt.Sprint(err)
+			if err == nil && len(failures) == 1 {
+				msg, err = failures[0].Err.Error(), failures[0].Err
+			}
+			if !errors.Is(err, reconstruct.ErrSchemaChanged) || !strings.Contains(msg, tc.want) {
+				t.Fatalf("want a refusal saying %q, got: %s", tc.want, msg)
+			}
+			// The refusal names the statement that caused it.
+			if named := "Recorded for the table since the backup: `" + tc.stmt + "` at "; !strings.Contains(msg, named) {
+				t.Errorf("the refusal does not say %q: %s", named, msg)
+			}
+		})
+	}
+}
+
 // What cannot be proven keeps the refusal, which still names the column and
 // now says why.
 func TestFold_renamedColumnStillRefused_3749(t *testing.T) {

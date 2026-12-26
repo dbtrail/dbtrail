@@ -171,6 +171,8 @@ A later version decodes those changes, but an update writes only the rows change
 
 The check reads the index database only, not the archives: a change that rotation has already moved out is not seen, so it finds what the index still holds. It can also report a table whose row was changed again later, and so already holds the right value: the index says a value may be there, not that it is. To know, look at the rows the warning's change touched.
 
+A refusal for a change of columns on a MySQL or MariaDB source ends with the statements capture recorded for the table since the copy was read, oldest first, each with when and where in the binary log it was recorded ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)): `Recorded for the table since the backup: ...`. Up to three are quoted, each up to 300 bytes. A PostgreSQL refusal has none to quote: its change stream carries no statement text.
+
 ### On a PostgreSQL source
 
 A scheduled update of a PostgreSQL copy whose table got a column with `ALTER TABLE ... ADD COLUMN` fills the column in the same way, instead of refusing the table and reading it from the source again ([#3533](https://github.com/dbtrail/dbtrail/issues/3533)). PostgreSQL's stream carries no statement text, so what proves the value is the source's own catalog, which the update reads anyway:
@@ -187,9 +189,21 @@ Everything else refuses as before, and the refusal adds why:
 - a default PostgreSQL computes per row (`random()`, `now()`, a sequence, an identity column): the `ADD` rewrote the table;
 - a date, time, `bytea`, float or other type with a default (their text depends on session settings), or a default longer than 1 KiB;
 - `NOT NULL` with nothing kept for the older rows;
-- any other change of the table's columns since the copy was read (dropped, retyped, renamed, moved, a column dropped and added again), another table under the name, or the table rewritten (`VACUUM FULL`, `CLUSTER`, an `ALTER` that rewrites);
+- any other change of the table's columns beside the `ADD` (a column dropped, retyped or renamed in the same window, or dropped and added again), another table under the name, or the table rewritten (`VACUUM FULL`, `CLUSTER`, an `ALTER` that rewrites);
 - no change of the table after the `ADD` captured before the update's cut: until one is, the update does not know the column came inside its window. A table nothing writes to after the `ALTER TABLE` refuses, as in [#3112](https://github.com/dbtrail/dbtrail/issues/3112);
 - capture lost changes inside the window, or the source did not answer what the older rows hold.
+
+A column dropped, renamed or made wider on a PostgreSQL table is applied to the copy too ([#3749](https://github.com/dbtrail/dbtrail/issues/3749)): the update leaves the dropped column out, writes the renamed one under its new name, and keeps the values of the widened one, which are already the ones the new type holds. The proof is again the catalog. PostgreSQL never gives a column's position number (`pg_attribute.attnum`) to another column, so a column of the source with the number of one of the copy's is that column under whatever name and type it has now, and a number the source no longer has is a dropped column.
+
+| Change | Applied when |
+|---|---|
+| `DROP COLUMN` | the column is not in the primary key |
+| `RENAME COLUMN` | the column is not in the primary key, and its new name is not one the copy has for another column |
+| `ALTER COLUMN ... TYPE` | from `smallint` to `integer` or `bigint`, from `integer` to `bigint`, from `varchar(n)` to a longer `varchar`, to `varchar` with no limit or to `text`, and from `numeric(p,s)` to a `numeric` with more digits and the same `s`; the column is not in the primary key |
+
+Several of them on one table are applied together. As with an added column, a change of the table must have reached capture after the `ALTER` and before the update's cut: PostgreSQL's stream describes a table only with its next change, so an `ALTER` nothing wrote after is still refused, and the table is read again.
+
+These refuse as before, and the refusal adds why: any other type change (a `numeric` with another scale, `char(n)`, a date or time type, to a shorter type); a change beside an added column; a column dropped and added again under its name; a table with generated columns; a table with two column names that differ only by upper and lower case; a change in the window that left a large value as it was without PostgreSQL sending it (a table not at `REPLICA IDENTITY FULL`); and changes capture lost inside the window.
 
 **The update comes right away.** A scheduled PostgreSQL server does not wait for its next slot: once a minute the schedule looks for a table shape capture recorded since its last look, and when capture has indexed past it, it starts an update then. Only an update, never a full read, and only when no other snapshot job is running for the server. If that update fails, nothing reads the table or the source in its place: the table waits for the slot, unless the slot came while the update ran and was skipped for it, in which case the failure is handled as that slot's. New tables it finds get their full read at the slot, too. Until that update is published the PostgreSQL port sends statements on the table to the source (`copy_shape_differs`); with it, that lasts about as long as the update takes. The first change of each table after capture restarts also records a shape, which starts one such update more.
 
@@ -221,7 +235,7 @@ The published `CREATE TABLE` has the column's line under the new name, with the 
 
 The statement must do nothing but rename columns: `RENAME COLUMN old TO new`, several of them, `ALGORITHM` and `LOCK`. The table refuses as before, and the refusal adds why, for:
 
-- `CHANGE [COLUMN] old new definition`: it renames a column too, and writes its definition again, and the statement's text does not say whether that changed it;
+- `CHANGE [COLUMN] old new definition` that also changes the column's type or whether it can be `NULL`, moves it (`FIRST`, `AFTER`), or names a `CHARACTER SET` or a `COLLATE`. With the type and the `NULL`-ness the column has, the rename is applied, and the update publishes the definition capture recorded after the statement, because `CHANGE` writes the whole definition again (a default, a comment); when capture recorded none, the table is refused;
 - a column of the primary key or of a unique key;
 - a `BLOB`, `TEXT`, `JSON`, `BINARY`, `VARBINARY`, spatial, `VECTOR`, `ENUM` or `SET` column. The index stores the values of these types in a form that is read back by the column's name, with the schema snapshot in effect at the time of each change. Capture takes the snapshot of a rename when it reads the statement, so a row change indexed around it can carry one name and be read with the snapshot that has the other, and its value would reach the copy as it is stored, not as the column's value;
 - a name used twice inside the window: a column renamed and then renamed again, two columns that swap names, a column renamed to a name another column had at the last copy;
@@ -257,7 +271,7 @@ The statement must do nothing but `MODIFY [COLUMN] name definition`, several of 
 - `NULL` to `NOT NULL`: the server may have changed the rows that held `NULL`, and no row change records it;
 - a `VARCHAR` that had its own character set, different from the table's: a `MODIFY` that names none moves the column to the table's;
 - a definition with anything else in it: `CHARACTER SET`, `COLLATE`, a `DEFAULT` that is an expression or a function, `ZEROFILL` (also on the column as it was), `INVISIBLE`, `UNIQUE`, a generated column, `FIRST` or `AFTER`;
-- `CHANGE [COLUMN]` that gives the column another name, or the same name in another case: it renames the column as well. `CHANGE [COLUMN] name name definition`, with the one name twice, is read as `MODIFY name definition`;
+- `CHANGE [COLUMN]` that gives the column another name, or the same name in another case, together with a new type: it renames the column as well ([a rename alone is applied](#updating-a-copy-past-a-renamed-column)). `CHANGE [COLUMN] name name definition`, with the one name twice, is read as `MODIFY name definition`;
 - any other DDL on the table inside the window, a statement that modifies a column and does something else, or a window that also adds, drops or renames a column;
 - a statement that cannot be read, a statement capture has not passed yet or read while behind the source, or row changes capture dropped that may be of this table: the conditions listed above for a dropped column, for the same reasons;
 - a system-versioned table.
