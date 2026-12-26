@@ -27,3 +27,11 @@ func runMydumperCmd(cmd *exec.Cmd) ([]byte, error) {
 	defer runtime.UnlockOSThread()
 	return cmd.CombinedOutput()
 }
+
+// runMydumperCmdTo is runMydumperCmd for a command whose outputs are
+// already set.
+func runMydumperCmdTo(cmd *exec.Cmd) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return cmd.Run()
+}

@@ -69,6 +69,12 @@ type Config struct {
 	// be called from several goroutines at once. The console counts the
 	// tables of a full read with it. A table --retry skips is not told.
 	TableWritten func(database, table string)
+	// Early is the conversion that ran while mydumper was still writing
+	// this dump (#3822), nil for a dump converted from the start. Run waits
+	// for it, finishes the tables it converted instead of converting them
+	// again, and discards the rest of it whatever happens. It cannot be
+	// combined with Retry or Tables.
+	Early *EarlyConversion
 }
 
 // Stats describes the outcome of a baseline run.
@@ -88,6 +94,17 @@ type Stats struct {
 
 // Run converts a mydumper output directory into Parquet files.
 func Run(ctx context.Context, cfg Config) (Stats, error) {
+	if cfg.Early != nil {
+		// Whatever happens below, nothing of it is left behind.
+		defer cfg.Early.discardRest()
+		if cfg.Retry || len(cfg.Tables) > 0 {
+			cfg.Early.Abort()
+			return Stats{}, errors.New("a dump converted while it was written cannot be retried or converted for some tables only")
+		}
+		// Every file mydumper finished is converted before the dump is
+		// looked at: discovery then sees the files as they will stay.
+		cfg.Early.wait()
+	}
 	// Before anything is read or written (#1938): a retry converts again from
 	// the dump, and this would have removed what it needs.
 	if cfg.RemoveConvertedData && cfg.Retry {
@@ -303,7 +320,10 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 	// already taken by one table each and this changes little; a database
 	// that is mostly one table no longer converts on one CPU.
 	var pool *parsePool
-	if workers := tableWorkers(); workers > 1 {
+	if cfg.Early != nil {
+		// The early conversion's (#3822): one pool for the read.
+		pool = cfg.Early.pool
+	} else if workers := tableWorkers(); workers > 1 {
 		pool = newParsePool(workers)
 		defer pool.close()
 	}
@@ -427,7 +447,15 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 				TextDictionary: true,
 			}
 
-			n, err := processTableOn(ctx, tf, outPath, writerCfg, pool)
+			var (
+				n   int64
+				err error
+			)
+			if et := cfg.Early.take(tf.SchemaFile); et != nil {
+				n, err = et.finish(ctx, tf, outPath, md, writerCfg)
+			} else {
+				n, err = processTableOn(ctx, tf, outPath, writerCfg, pool)
+			}
 			if err == nil {
 				// The key index beside the table's file (#2496), for the
 				// refreshes that will look its rows up; logged, never a
@@ -462,6 +490,9 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		}()
 	}
 	wg.Wait()
+	// Before anything is signed or counted: the files of the tables this run
+	// left out, and the folder they were in.
+	cfg.Early.discardRest()
 
 	// snapDir was created and flagged _INCOMPLETE before the workers launched
 	// (see above), so every early return below leaves the snapshot positively
@@ -538,10 +569,67 @@ func processTable(ctx context.Context, tf TableFiles, outPath string, cfg Writer
 // does it all. The file written holds the same rows in the same order
 // either way.
 func processTableOn(ctx context.Context, tf TableFiles, outPath string, cfg WriterConfig, pool *parsePool) (int64, error) {
+	c, err := beginTable(tf, outPath, cfg)
+	if err != nil {
+		return 0, err
+	}
+	if err := c.readFiles(ctx, tf.DataFiles, pool); err != nil {
+		c.abandon()
+		return c.rowCount, err
+	}
+	return c.finish()
+}
+
+// readFiles writes the rows of data files into the table's Parquet file,
+// on pool when there is one and the dump is "sql" (#3852).
+func (c *tableConv) readFiles(ctx context.Context, files []string, pool *parsePool) error {
+	if pool != nil && c.tf.Format == "sql" {
+		i := 0
+		next := func() (string, bool) {
+			if i >= len(files) {
+				return "", false
+			}
+			i++
+			return files[i-1], true
+		}
+		n, err := convertSQLFilesParallel(ctx, c.tf, next, nil, c.cols, c.isLatin1, c.textCheck, c.w, c.hasher, pool)
+		c.rowCount += n
+		return err
+	}
+	for _, f := range files {
+		if err := c.readFile(ctx, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tableConv converts one table's dump files into one Parquet file, a data
+// file at a time: beginTable, readFile for each file, then finish (or
+// abandon, which removes what was written). processTable runs the three in
+// a row over a dump that is whole; an early conversion (#3822) reads each
+// file as mydumper finishes it.
+type tableConv struct {
+	tf      TableFiles
+	outPath string
+	cols    []Column
+	w       *Writer
+	// isLatin1 marks the latin1 text columns, nil when the table has none;
+	// storedLatin1 is the current data file's, set before each is read.
+	isLatin1     []bool
+	storedLatin1 bool
+	textCheck    *textCheck
+	hasher       *consistency.Hasher
+	rowCount     int64
+	closed       bool
+}
+
+// beginTable reads the table's schema file and creates its Parquet file.
+func beginTable(tf TableFiles, outPath string, cfg WriterConfig) (*tableConv, error) {
 	// Parse schema.
 	cols, err := ParseSchema(tf.SchemaFile)
 	if err != nil {
-		return 0, fmt.Errorf("parse schema: %w", err)
+		return nil, fmt.Errorf("parse schema: %w", err)
 	}
 
 	// latin1 text columns are decoded to UTF-8 on the way into the Parquet
@@ -549,30 +637,18 @@ func processTableOn(ctx context.Context, tf TableFiles, outPath string, cfg Writ
 	// decided per file (fileHoldsStoredLatin1).
 	createSQL, err := os.ReadFile(tf.SchemaFile)
 	if err != nil {
-		return 0, fmt.Errorf("read schema for its character sets: %w", err)
+		return nil, fmt.Errorf("read schema for its character sets: %w", err)
 	}
 	isLatin1 := Latin1Columns(string(createSQL), cols)
 	if !slices.Contains(isLatin1, true) {
 		isLatin1 = nil
 	}
-	storedLatin1 := true // the current data file's, set before each is read
-	textCheck := newTextCheck(tf, string(createSQL), cols)
 
 	// Create writer.
 	w, err := NewWriter(outPath, cols, cfg)
 	if err != nil {
-		return 0, fmt.Errorf("create writer: %w", err)
+		return nil, fmt.Errorf("create writer: %w", err)
 	}
-	// Close file on error — on success we close below and return any error.
-	var closed bool
-	defer func() {
-		if !closed {
-			w.Close() //nolint
-			if err := os.Remove(outPath); err != nil && !os.IsNotExist(err) {
-				slog.Warn("failed to remove partial file", "path", outPath, "error", err)
-			}
-		}
-	}()
 
 	// Fingerprint the rows as they stream past, in MySQL column order. The
 	// digest is byte-identical to a live consistency.ConsistentTableChecksum of
@@ -589,8 +665,29 @@ func processTableOn(ctx context.Context, tf TableFiles, outPath string, cfg Writ
 	// WriteRow here would instead produce a false MISMATCH on every zero-date
 	// table; the source-fidelity framing is the correct one. Parquet-encoding
 	// fidelity (and the zero-date NULLing) is the verify capstone's concern.
-	hasher := consistency.NewHasher()
-	var rowCount int64
+	return &tableConv{tf: tf, outPath: outPath, cols: cols, w: w, isLatin1: isLatin1, storedLatin1: true,
+		textCheck: newTextCheck(tf, string(createSQL), cols), hasher: consistency.NewHasher()}, nil
+}
+
+// abandon closes the Parquet file and removes it: the table failed, or is
+// not wanted after all. After finish it does nothing.
+func (c *tableConv) abandon() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	c.w.Close() //nolint
+	if err := os.Remove(c.outPath); err != nil && !os.IsNotExist(err) {
+		slog.Warn("failed to remove partial file", "path", c.outPath, "error", err)
+	}
+}
+
+// readFile writes the rows of one data file into the table's Parquet file.
+func (c *tableConv) readFile(ctx context.Context, dataFile string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	tf, cols := c.tf, c.cols
 	rowFn := func(values []string, nulls []bool) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -607,67 +704,59 @@ func processTableOn(ctx context.Context, tf TableFiles, outPath string, cfg Writ
 				len(values), tf.SchemaFile, len(cols), tf.Database, tf.Table)
 		}
 		written, stored := values, values
-		if isLatin1 != nil {
-			if storedLatin1 {
-				written = decodeLatin1Row(values, nulls, isLatin1)
+		if c.isLatin1 != nil {
+			if c.storedLatin1 {
+				written = decodeLatin1Row(values, nulls, c.isLatin1)
 			} else {
-				stored = storedLatin1Row(values, nulls, isLatin1)
+				stored = storedLatin1Row(values, nulls, c.isLatin1)
 			}
 		}
-		textCheck.row(written, nulls)
-		if err := w.WriteRow(written, nulls); err != nil {
+		c.textCheck.row(written, nulls)
+		if err := c.w.WriteRow(written, nulls); err != nil {
 			return err
 		}
-		hasher.AddStrings(stored, nulls)
-		rowCount++
+		c.hasher.AddStrings(stored, nulls)
+		c.rowCount++
 		return nil
 	}
 
-	if pool != nil && tf.Format == "sql" {
-		// On the run's workers (#3852); the writer is still this goroutine.
-		rowCount, err = convertSQLTableParallel(ctx, tf, cols, isLatin1, textCheck, w, hasher, pool)
+	if c.isLatin1 != nil {
+		var err error
+		c.storedLatin1, err = fileHoldsStoredLatin1(ctx, dataFile, tf.Format, c.isLatin1)
 		if err != nil {
-			return rowCount, err
-		}
-		tf.DataFiles = nil // read; what follows writes the footer
-	}
-	for _, dataFile := range tf.DataFiles {
-		if ctx.Err() != nil {
-			return rowCount, ctx.Err()
-		}
-		if isLatin1 != nil {
-			storedLatin1, err = fileHoldsStoredLatin1(ctx, dataFile, tf.Format, isLatin1)
-			if err != nil {
-				return rowCount, err
-			}
-		}
-		textCheck.setFile(dataFile)
-		switch tf.Format {
-		case "tab":
-			if err := ReadTabFile(dataFile, len(cols), rowFn); err != nil {
-				return rowCount, fmt.Errorf("read tab file %s: %w", dataFile, err)
-			}
-		case "sql":
-			if err := ReadSQLFile(dataFile, rowFn); err != nil {
-				return rowCount, fmt.Errorf("read sql file %s: %w", dataFile, err)
-			}
-		default:
-			return rowCount, fmt.Errorf("unknown format %q", tf.Format)
+			return err
 		}
 	}
+	c.textCheck.setFile(dataFile)
+	switch tf.Format {
+	case "tab":
+		if err := ReadTabFile(dataFile, len(cols), rowFn); err != nil {
+			return fmt.Errorf("read tab file %s: %w", dataFile, err)
+		}
+	case "sql":
+		if err := ReadSQLFile(dataFile, rowFn); err != nil {
+			return fmt.Errorf("read sql file %s: %w", dataFile, err)
+		}
+	default:
+		return fmt.Errorf("unknown format %q", tf.Format)
+	}
+	return nil
+}
 
+// finish closes the table's Parquet file and returns the rows written.
+func (c *tableConv) finish() (int64, error) {
 	// Persist the content fingerprint and row count into the Parquet footer
 	// before closing. SetMetadata upserts, so these win even if the same keys
 	// were seeded at writer construction.
-	w.SetMetadata(MetaKeyContentDigest, hasher.Digest())
-	w.SetMetadata(MetaKeyRowCount, strconv.FormatInt(rowCount, 10))
+	c.w.SetMetadata(MetaKeyContentDigest, c.hasher.Digest())
+	c.w.SetMetadata(MetaKeyRowCount, strconv.FormatInt(c.rowCount, 10))
 
-	closed = true
-	if err := w.Close(); err != nil {
-		os.Remove(outPath)
-		return rowCount, fmt.Errorf("close writer: %w", err)
+	c.closed = true
+	if err := c.w.Close(); err != nil {
+		os.Remove(c.outPath)
+		return c.rowCount, fmt.Errorf("close writer: %w", err)
 	}
-	return rowCount, nil
+	return c.rowCount, nil
 }
 
 // viewsInFilter returns the views a "db.table" filter names, compared the way

@@ -129,6 +129,45 @@ type parsePool struct {
 	wg     sync.WaitGroup
 	// blockBytes is sqlBlockBytes; a test cuts smaller blocks.
 	blockBytes int
+	// gate, when set, bounds how many workers parse at once (#3822).
+	gate *slotGate
+}
+
+// slotGate bounds how many jobs run at once, with a bound that can change.
+type slotGate struct {
+	mu    sync.Mutex
+	cv    *sync.Cond
+	busy  int
+	limit int
+}
+
+func newSlotGate(limit int) *slotGate {
+	g := &slotGate{limit: limit}
+	g.cv = sync.NewCond(&g.mu)
+	return g
+}
+
+func (g *slotGate) take() {
+	g.mu.Lock()
+	for g.busy >= g.limit {
+		g.cv.Wait()
+	}
+	g.busy++
+	g.mu.Unlock()
+}
+
+func (g *slotGate) free() {
+	g.mu.Lock()
+	g.busy--
+	g.mu.Unlock()
+	g.cv.Signal()
+}
+
+func (g *slotGate) setLimit(n int) {
+	g.mu.Lock()
+	g.limit = n
+	g.mu.Unlock()
+	g.cv.Broadcast()
 }
 
 // parseBlocksHeldPerWorker bounds the blocks a pool holds: cut, being parsed
@@ -145,7 +184,13 @@ func newParsePool(workers int) *parsePool {
 		go func() {
 			defer p.wg.Done()
 			for job := range p.jobs {
+				if p.gate != nil {
+					p.gate.take()
+				}
 				job()
+				if p.gate != nil {
+					p.gate.free()
+				}
 			}
 		}()
 	}
@@ -165,6 +210,22 @@ func (p *parsePool) close() {
 // writer waits for always holds a token and is on its way: tables that wait
 // for tokens cannot wait on each other.
 func convertSQLTableParallel(ctx context.Context, tf TableFiles, cols []Column, isLatin1 []bool, tc *textCheck, w *Writer, hasher *consistency.Hasher, pool *parsePool) (int64, error) {
+	i := 0
+	next := func() (string, bool) {
+		if i >= len(tf.DataFiles) {
+			return "", false
+		}
+		i++
+		return tf.DataFiles[i-1], true
+	}
+	return convertSQLFilesParallel(ctx, tf, next, nil, cols, isLatin1, tc, w, hasher, pool)
+}
+
+// convertSQLFilesParallel is convertSQLTableParallel over data files that
+// next hands out one at a time, false when there are no more; next may
+// block (an early conversion waits there for mydumper's next file, #3822).
+// cut, when set, is told each file once all of it is cut into blocks.
+func convertSQLFilesParallel(ctx context.Context, tf TableFiles, nextFile func() (string, bool), cut func(file string), cols []Column, isLatin1 []bool, tc *textCheck, w *Writer, hasher *consistency.Hasher, pool *parsePool) (int64, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -227,8 +288,9 @@ func convertSQLTableParallel(ctx context.Context, tf TableFiles, cols []Column, 
 		var inFlight sync.WaitGroup
 		defer inFlight.Wait()
 		seq := 0
-		for _, dataFile := range tf.DataFiles {
-			if ctx.Err() != nil {
+		for {
+			dataFile, ok := nextFile()
+			if !ok || ctx.Err() != nil {
 				return
 			}
 			stored := true
@@ -270,6 +332,9 @@ func convertSQLTableParallel(ctx context.Context, tf TableFiles, cols []Column, 
 					cancel()
 				}
 				return
+			}
+			if cut != nil {
+				cut(dataFile)
 			}
 		}
 	}()
