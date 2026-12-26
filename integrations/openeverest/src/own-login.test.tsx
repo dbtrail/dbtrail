@@ -9,7 +9,7 @@ import {
   OWN_LOGIN_APPLY_TIMEOUT_MS,
   OWN_LOGIN_PLAN_TIMEOUT_MS,
   ownLoginAccountText,
-  ownLoginClickTimeText,
+  clickTimeText,
   ownLoginDeniedText,
   ownLoginDismissLabel,
   OwnLoginError,
@@ -750,6 +750,9 @@ describe("DBTrail's own login", () => {
     ['the new login, capture stopped', { capturing: false, state: 'stopped' }, 'warning'],
     ['the new login with an error code', { error_code: 'not_reached_yet', capturing: false }, 'warning'],
     ['the new login, forwarding turned off', { forwarding_off: true }, 'warning'],
+    // DBTrail saved the yes for its port without checking what the login may do.
+    ['the new login, its port allowed with a warning', { forward_warning: 'DBTrail could not confirm that the account it captures with is limited to what the copy needs' }, 'warning'],
+    ['the new login, an empty port warning', { forward_warning: '  ' }, 'success'],
     ['the old login', { login: 'old', error_code: 'checks_failed', capturing: false }, 'error'],
     ['the old login, still capturing', { login: 'old', error_code: 'rolled_back', capturing: true }, 'error'],
     ["somebody else's login", { login: 'other', capturing: true }, 'warning'],
@@ -1335,13 +1338,13 @@ describe('which click the kept answer is about', () => {
   const answered = new Date(2026, 11, 22, 14, 7, 10).getTime();
 
   it('the time is the local hour and minute, with nothing else', () => {
-    const text = ownLoginClickTimeText(pressed);
+    const text = clickTimeText(pressed);
     expect(text.startsWith(PREFIX)).toBe(true);
     const time = text.slice(PREFIX.length);
     expect(time).toBe(new Date(pressed).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     expect(time).toMatch(/^(02|14)[:.]05/);
     expect(time).not.toContain('40');
-    expect(ownLoginClickTimeText(answered)).not.toBe(text);
+    expect(clickTimeText(answered)).not.toBe(text);
     console.log(`click time: ${text}`);
   });
 
@@ -1382,8 +1385,8 @@ describe('which click the kept answer is about', () => {
     now.mockReturnValue(pressed);
     await t.click(CREATE);
     expect(t.alert(severity)).toEqual([words]);
-    expect(t.text()).toContain(ownLoginClickTimeText(pressed));
-    expect(t.text()).not.toContain(ownLoginClickTimeText(answered));
+    expect(t.text()).toContain(clickTimeText(pressed));
+    expect(t.text()).not.toContain(clickTimeText(answered));
     expect(t.text().split(PREFIX).length).toBe(2);
   });
 
@@ -1410,7 +1413,7 @@ describe('which click the kept answer is about', () => {
       expect(t.text()).toContain(drawn(ownLoginPlanText(fx.mysqlAlready)));
       expect(t.confirmButtons()).toEqual([]);
       expect(t.alert('Warning')).toEqual([fx.maybeDone.error]);
-      expect(t.text()).toContain(ownLoginClickTimeText(pressed));
+      expect(t.text()).toContain(clickTimeText(pressed));
 
       const before = t.calls.length;
       await t.click(ownLoginDismissLabel);

@@ -243,8 +243,18 @@ Two places do it:
 
 The result says how it went, with DBTrail's own reason when it refuses. A
 yes DBTrail saved while its port still does not forward is said as not done,
-with DBTrail's note. A DBTrail that does not let the registration token call
+with DBTrail's note. A yes DBTrail saved with a warning (it could not check
+what the login may do) is drawn as a warning, not as a success, and still
+says it was saved. A DBTrail that does not let the registration token call
 the route is older than this plugin, and the tab says to upgrade it.
+
+The result says what happened at the click, under the line "Result of the
+click at" with the time it was pressed, and never what the port does now: it
+stays on screen until the next click, while the card above it is read again
+every 30 seconds. Only the card says whether the port answers for the
+database. If the forwarding is turned off later on DBTrail's side, the card
+shows the port's notice and the button again, and the result still says what
+DBTrail saved at that time.
 
 ## History view
 
@@ -550,7 +560,8 @@ on a database DBTrail already has:
   until another click ends.
 - The result is the plugin's own text. It is shown as success only when
   DBTrail answers that it uses the new login, that its capture runs, and
-  nothing else came with it; DBTrail's failed checks and warnings are listed
+  nothing else came with it (on PostgreSQL, no warning of DBTrail about the
+  forwarding it saved for its port); DBTrail's failed checks and warnings are listed
   under it.
 - When no answer arrives, the tab says the result is not known and asks to
   wait a minute for the account line to say which login DBTrail uses. It does

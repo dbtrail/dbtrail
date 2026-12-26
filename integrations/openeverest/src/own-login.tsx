@@ -5,7 +5,7 @@ import {
   getOwnLoginPlan,
   InstanceRef,
   ownLoginCanRun,
-  ownLoginClickTimeText,
+  clickTimeText,
   ownLoginConfirmLabel,
   ownLoginDismissLabel,
   OwnLoginError,
@@ -269,7 +269,7 @@ export const OwnLogin = ({ login, account }: { login: OwnLoginHandle; account: s
                 it move on, so it says its time and can be put away. */}
             {(result || failure) && at !== undefined ? (
               <Typography variant="caption" color="text.secondary" component="p">
-                {ownLoginClickTimeText(at)}
+                {clickTimeText(at)}
               </Typography>
             ) : null}
             {result ? <OwnLoginResultView result={result} /> : null}
