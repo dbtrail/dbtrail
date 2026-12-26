@@ -261,6 +261,46 @@ func TestOwnLoginAllowsForwarding(t *testing.T) {
 	}
 }
 
+// DBTrail's warning about the login it saved the yes for reaches the tab
+// through the own-login answer: in its own field, which the tab reads to draw
+// the result as a warning, and in the message, which still says the plugin
+// let the port forward.
+func TestOwnLoginForwardWarning(t *testing.T) {
+	h, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	fixedPassword(t, "Gen3rated-pass.word_abcdefghij")
+	oc.servers[0]["pg_port_refused"] = portRefusedText
+	oc.routeWarning = "the role can bypass row-level security"
+	_, p, _ := h.ownPlan(t)
+	code, res, body := h.ownApply(t, planBody(p))
+	if code != http.StatusOK || res.Forward != reportsOn ||
+		!strings.Contains(body, `"forward_warning":"the role can bypass row-level security"`) ||
+		!strings.Contains(res.Message, "The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db") ||
+		!strings.HasSuffix(res.Message, " DBTrail warned about that role: the role can bypass row-level security.") {
+		t.Fatalf("apply: %d %s", code, body)
+	}
+}
+
+// A warning of only spaces is none: not in the answer, not in the words.
+func TestForwardWarningOfSpacesIsNone(t *testing.T) {
+	h, c := turnOnHarness(t, "provider-cloudnative-pg")
+	c.servers = []map[string]any{pgSaved("dbtrail_db")}
+	c.routeWarning = " \n\t "
+	code, res, body := h.allowForwarding(t, instanceQuery, "tok")
+	if code != http.StatusOK || res.Forward != reportsOn || strings.Contains(body, "forward_warning") {
+		t.Fatalf("allow forwarding: %d %s", code, body)
+	}
+
+	h2, oc, _ := ownHarness(t, "provider-cloudnative-pg")
+	fixedPassword(t, "Gen3rated-pass.word_abcdefghij")
+	oc.servers[0]["pg_port_refused"] = portRefusedText
+	oc.routeWarning = "  "
+	_, p, _ := h2.ownPlan(t)
+	code, ores, body := h2.ownApply(t, planBody(p))
+	if code != http.StatusOK || ores.Forward != reportsOn || strings.Contains(body, "forward_warning") || strings.Contains(ores.Message, "warned") {
+		t.Fatalf("own login: %d %s", code, body)
+	}
+}
+
 // A yes DBTrail took back with the old login is given again, and the answer
 // does not tell the user to do it by hand.
 func TestOwnLoginForwardingGivenAgain(t *testing.T) {
@@ -285,7 +325,7 @@ func TestOwnLoginForwardingGivenAgain(t *testing.T) {
 	oc.routeStatus, oc.routeError = http.StatusForbidden, "forbidden: the registration token only calls GET /api/servers"
 	_, p, _ = h.ownPlan(t)
 	code, res, body = h.ownApply(t, planBody(p))
-	if code != http.StatusOK || res.Forward != reportsOldDBTrail || !res.ForwardingOff ||
+	if code != http.StatusOK || res.Forward != reportsOldDBTrail || !strings.Contains(body, `"forward":"old_dbtrail"`) || !res.ForwardingOff ||
 		!strings.Contains(res.Message, "allow it again") || !strings.Contains(res.Message, "older than this plugin") {
 		t.Fatalf("refused: %d %s", code, body)
 	}
@@ -334,19 +374,26 @@ func TestOwnLoginNoForwarding(t *testing.T) {
 	}
 }
 
-// The words of a forwarding that did not go through, each whole.
+// The words of how the forwarding went, each whole. Each says what happened
+// at the click, never what the port does now: the tab keeps the result while
+// the card above it moves on.
 func TestOwnForwardText(t *testing.T) {
 	for _, tc := range []struct {
 		r    ownLoginResult
 		want string
 	}{
-		{ownLoginResult{Forward: reportsOn, ForwardWarning: "it is a superuser."}, " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warns about that role: it is a superuser."},
-		{ownLoginResult{Forward: reportsRefused, ForwardNote: "DBTrail refused it (HTTP 403): no."}, " DBTrail's PostgreSQL port does not forward as dbtrail_db yet, which reports through the port need: DBTrail refused it: DBTrail refused it (HTTP 403): no. Press Allow forwarding on this tab to try again."},
+		{ownLoginResult{Forward: reportsOn}, " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy."},
+		{ownLoginResult{Forward: reportsOn, ForwardWarning: "it is a superuser."}, " The plugin also let DBTrail's PostgreSQL port send to the database, as dbtrail_db, what the copy does not answer: reads only, and only of tables of the copy. DBTrail warned about that role: it is a superuser."},
+		{ownLoginResult{Forward: reportsRefused, ForwardNote: "DBTrail refused it (HTTP 403): no."}, " DBTrail refused to let its PostgreSQL port forward as dbtrail_db, which reports through the port need: DBTrail refused it (HTTP 403): no. Press Allow forwarding on this tab to try again."},
+		{ownLoginResult{Forward: reportsRefused}, " DBTrail refused to let its PostgreSQL port forward as dbtrail_db, which reports through the port need. Press Allow forwarding on this tab to try again."},
+		{ownLoginResult{Forward: reportsOldDBTrail}, " DBTrail did not let the plugin allow its PostgreSQL port to forward as dbtrail_db, which reports through the port need, so this DBTrail is older than this plugin. Upgrade DBTrail and its chart, then press Allow forwarding on this tab."},
 		{ownLoginResult{Forward: reportsMaybe}, " The plugin asked DBTrail to let its PostgreSQL port forward as dbtrail_db, which reports through the port need, and DBTrail's answer did not arrive. The tab shows whether the port serves this server, and offers Allow forwarding when it does not."},
 	} {
-		if got := ownForwardText("dbtrail_db", tc.r); got != tc.want {
+		got := ownForwardText("dbtrail_db", tc.r)
+		if got != tc.want {
 			t.Errorf("%+v:\n got %q\nwant %q", tc.r, got, tc.want)
 		}
+		t.Logf("%s:%s", tc.r.Forward, got)
 	}
 }
 
