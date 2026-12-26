@@ -1624,7 +1624,12 @@ The router's startup lines, its card on the MySQL clients page and its
 Fresh mode costs memory taken from the statements: while at least one server
 is fresh, the router sets aside a fifth of its memory for the tails and may
 run fewer statements at once, and it updates the tails every second while
-statements arrive. For each table a statement
+statements arrive. Once no statement has read a table for 15 minutes its tail
+is updated every ten seconds instead, for a day after the last one
+([#3645](https://github.com/dbtrail/dbtrail/issues/3645)): the first
+statement after a quiet stretch reads the few seconds of changes written
+since the last update, not every change since the updates stopped. For each
+table a statement
 reads, the newest change of each row the
 index holds after the table's snapshot (the table's tail) replaces the
 snapshot's row, so the answer is about as far behind as capture, usually
@@ -1639,8 +1644,9 @@ that links the table's file forward, as a snapshot update does, usually
 does not rebuild its tail: at the first update over the new snapshot the
 tail is trimmed in memory to the changes the snapshot does not hold, with no
 read of the index. A tail is built from the index the first time a
-statement reads the table in a router's life (or after 30 minutes in which
-none did); after a snapshot that wrote the table's file again instead of
+statement reads the table in a router's life (or after about a day in which
+none did, or when another table needed its memory and no statement had read
+it for 15 minutes); after a snapshot that wrote the table's file again instead of
 linking it (a full backup, a compaction of its changes, snapshot folders on
 two filesystems) or whose file cannot be told apart by the file system; and
 when the tail could not go on (over its budget, a changed definition, a
