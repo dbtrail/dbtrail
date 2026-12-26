@@ -45,6 +45,12 @@ type FirstRunStep struct {
 	// Note is a line the snapshot failure card keeps visible: why the backup
 	// locations could not be checked, when they could not.
 	Note string `json:"note,omitempty"`
+	// SnapshotExists is on the snapshot step alone, in every state of it
+	// (#3801): whether one of the server's own snapshot folders holds a
+	// complete snapshot now, which a running or failed step does not say. It
+	// is absent when the folders could not be read: that is not "no
+	// snapshot".
+	SnapshotExists *bool `json:"snapshot_exists,omitempty"`
 }
 
 // FirstRunReport is GET /api/servers/{id}/first-run. Complete: the list is no
@@ -209,6 +215,23 @@ func firstRunSteps(in firstRunInput) FirstRunReport {
 
 // backupStep is the list's last step, or false when the list has none.
 func backupStep(in firstRunInput) (FirstRunStep, bool) {
+	step, ok := backupStepState(in)
+	if !ok {
+		return step, false
+	}
+	// checkOwnSnapshot reads no folder when this process's read left a
+	// snapshot: that answers by itself.
+	b := in.Backup
+	exists := in.SnapshotExists || (b != nil && (b.Published || b.State == "succeeded"))
+	if exists || in.SnapshotCheckError == "" {
+		step.SnapshotExists = &exists
+	}
+	return step, true
+}
+
+// backupStepState is backupStep without the snapshot_exists field: the
+// step's state and texts.
+func backupStepState(in firstRunInput) (FirstRunStep, bool) {
 	b := in.Backup
 	if b == nil {
 		step, ok := blockedBackupStep(in)

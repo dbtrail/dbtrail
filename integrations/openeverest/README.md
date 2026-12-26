@@ -178,21 +178,30 @@ row of the tab says where that stands, read with the monitoring token:
 | Row | What it means | Connection line |
 | --- | --- | --- |
 | Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
-| Reading the database | A full read is running. The row shows DBTrail's progress line. When DBTrail's history names an earlier run that left a copy, the row says so; otherwise it says that reports that worked before the read still read the earlier copy. | Shown when the history names an earlier copy |
+| Reading the database | A full read is running. The row shows DBTrail's progress line. When DBTrail's snapshot folder holds an earlier copy, the row says so. | Shown when an earlier copy exists |
 | Ready | A copy exists. When the last full read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. DBTrail keeps that count in memory, so it is shown only while DBTrail has not restarted since that read. | Shown |
-| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When the history names an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when the history names an earlier copy |
+| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When DBTrail's snapshot folder holds an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when an earlier copy exists |
 | Not known | DBTrail did not say, and the row says what happened: it answered an HTTP error, refused the token, did not answer in time, or does not know the server. | Shown, as before the plugin read the copy |
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
 DBTrail process ran, and, when that says nothing ran (as after a restart of
 DBTrail, which forgets it), `GET /api/servers/{id}/first-run`, whose snapshot
 step DBTrail fills from its snapshot folders. While a read runs or after one
-failed, it also reads `GET /api/servers/{id}/copy-jobs`, DBTrail's history of
-copy jobs, which it keeps on disk, to see whether an earlier run (a full
-read, an update of the copy or a restore) left a copy. The history says only
-that a run once left one: it does not see a copy made from the command line,
-a snapshot folder that was changed, or files removed by hand. So the row
-says reports read that copy while it is in DBTrail's snapshot folder. The
+failed, that step's state says so and not whether an earlier copy is there,
+so the plugin reads its `snapshot_exists` field, which DBTrail fills from the
+same folders in every state of the step. The row then says a fact: a copy is
+in the snapshot folder and reports read it, or there is none.
+
+DBTrail 0.175.0 and earlier do not send that field, and a DBTrail that could
+not read its snapshot folders leaves it out. Then the plugin reads
+`GET /api/servers/{id}/copy-jobs`, DBTrail's history of copy jobs, which it
+keeps on disk, to see whether an earlier run (a full read, an update of the
+copy or a restore) left a copy. The history says only that a run once left
+one: it does not see a copy made from the command line, a snapshot folder
+that was changed, or files removed by hand. So the row then says reports
+read that copy while it is in DBTrail's snapshot folder, and, when the
+history names none, that reports that worked before the read still read the
+earlier copy. The
 three reads share one limit of 5 seconds. The tab reads the state every 30
 seconds, also while a full read runs, since each read also checks the
 database's settings. The tab never shows DBTrail's error texts nor the names

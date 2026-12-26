@@ -100,10 +100,13 @@ export interface CopyState {
   reason?: string;
   // The command that takes the full read in the DBTrail pod.
   command?: string;
-  // While a read runs or after one failed: an earlier run left a copy, which
-  // reports keep reading (earlier), or whether one did is not known
-  // (earlier_unknown).
+  // While a read runs or after one failed: an earlier copy is there, which
+  // reports keep reading (earlier), or whether one is is not known
+  // (earlier_unknown). earlier_checked: DBTrail read its snapshot folders,
+  // so earlier is a fact, true or false; without it, earlier comes from
+  // DBTrail's history of copy jobs, which only says a run once left a copy.
   earlier?: boolean;
+  earlier_checked?: boolean;
   earlier_unknown?: boolean;
   // DBTrail refuses full reads: they are turned off where it starts.
   reads_off?: boolean;
@@ -135,13 +138,20 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
 export const copyText = (c: CopyState, portRefused = false): string[] => {
   const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
   const reason = c.reason ? ` ${c.reason}` : '';
-  // The history proves a run once left a copy, not that it is still there.
-  const earlier = portRefused
-    ? 'An earlier run left a copy.'
-    : "An earlier run left a copy. Reports read it while it is in DBTrail's snapshot folder.";
+  // DBTrail found the copy in its snapshot folders (earlier_checked), or
+  // only its history names one: that proves a run once left a copy, not
+  // that it is still there.
+  const earlier = c.earlier_checked
+    ? portRefused
+      ? "A copy is in DBTrail's snapshot folder."
+      : "A copy is in DBTrail's snapshot folder, and reports read it."
+    : portRefused
+      ? 'An earlier run left a copy.'
+      : "An earlier run left a copy. Reports read it while it is in DBTrail's snapshot folder.";
   // No history record of an earlier copy: one made from the command line
-  // leaves none, so this is said whenever the history names none.
-  const ifWorked = portRefused ? [] : ['If reports worked before this read, they still read the earlier copy.'];
+  // leaves none, so this is said whenever the history names none. Not when
+  // DBTrail read its folders and found no copy.
+  const ifWorked = portRefused || c.earlier_checked ? [] : ['If reports worked before this read, they still read the earlier copy.'];
   switch (c.state) {
     case 'ready':
       return [
