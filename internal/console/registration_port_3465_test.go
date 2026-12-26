@@ -109,32 +109,62 @@ func TestRegistrationPort_aPasswordMadeAheadIsKept_3465(t *testing.T) {
 // that: it is told a fixed reason, and the log says the port was left off
 // and how to turn it on. A person is told nothing new and nothing is logged.
 func TestRegistrationPort_aPortTurnedOffStaysOff_3465(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		s, ctl, path := newManagedFlashback(t, Config{})
+		if code, _, raw := doFlashback(t, s, "PUT", "/api/flashback", `{"enabled":false}`); code != 200 {
+			t.Fatalf("seed = %d %s", code, raw)
+		}
+		before, _ := os.ReadFile(path)
+		calls := len(ctl.calls)
+		logs := captureSlog(t)
+		got := s.portOnForNewServer(registrationPortRequest(), first)
+		onlyEnabled(t, got, false, false)
+		if got.NotTurnedOn != registrationPortChosenOffMessage {
+			t.Fatalf("first %v: reason: %+v", first, got)
+		}
+		added := "a server"
+		if first {
+			added = "the first server"
+		}
+		out := logs.String()
+		line := lineWith(out, "registration token added "+added+" and the MySQL port is off and was left off: it was turned off before")
+		if !strings.Contains(line, "Turn it on:  dbtrail port on") || !strings.Contains(line, "level=WARN") || strings.Count(out, "was left off") != 1 {
+			t.Errorf("first %v: log: %s", first, out)
+		}
+		t.Logf("logged: %s", line)
+		if after, _ := os.ReadFile(path); string(after) != string(before) || len(ctl.calls) != calls {
+			t.Fatalf("first %v: the saved setting changed or the port was asked to open:\n%s\nwas\n%s", first, after, before)
+		}
+		logs.Reset()
+		if p := s.portOnForNewServer(newServerRequest(), first); p.Enabled || p.NotTurnedOn != "" {
+			t.Fatalf("first %v: a person's answer: %+v", first, p)
+		}
+		if out := logs.String(); strings.Contains(out, "left off") {
+			t.Errorf("first %v: a person's add logged: %s", first, out)
+		}
+	}
+}
+
+// A port turned on before is on: the token's first server is told so and
+// nothing more, and nothing is logged about it being left off.
+func TestRegistrationPort_aPortTurnedOnBeforeSaysOnAndLogsNothing_3465(t *testing.T) {
 	s, ctl, path := newManagedFlashback(t, Config{})
-	if code, _, raw := doFlashback(t, s, "PUT", "/api/flashback", `{"enabled":false}`); code != 200 {
+	if code, _, raw := doFlashback(t, s, "PUT", "/api/flashback", `{"enabled":true}`); code != 200 {
 		t.Fatalf("seed = %d %s", code, raw)
 	}
 	before, _ := os.ReadFile(path)
 	calls := len(ctl.calls)
 	logs := captureSlog(t)
 	got := s.portOnForNewServer(registrationPortRequest(), true)
-	onlyEnabled(t, got, false, false)
-	if got.NotTurnedOn != registrationPortChosenOffMessage {
-		t.Fatalf("reason: %+v", got)
+	onlyEnabled(t, got, true, false)
+	if got.NotTurnedOn != "" {
+		t.Fatalf("reason on a port that is on: %+v", got)
 	}
-	out := logs.String()
-	if line := lineWith(out, "registration token added the first server and the MySQL port is off and was left off: it was turned off before"); !strings.Contains(line, "Turn it on:  dbtrail port on") || !strings.Contains(line, "level=WARN") {
+	if out := logs.String(); strings.Contains(out, "left off") || strings.Contains(out, "was turned on") {
 		t.Errorf("log: %s", out)
 	}
-	t.Logf("logged: %s", lineWith(out, "was left off"))
 	if after, _ := os.ReadFile(path); string(after) != string(before) || len(ctl.calls) != calls {
-		t.Fatalf("the saved setting changed or the port was asked to open:\n%s\nwas\n%s", after, before)
-	}
-	logs.Reset()
-	if p := s.portOnForNewServer(newServerRequest(), true); p.NotTurnedOn != "" || p.Enabled {
-		t.Fatalf("a person's answer: %+v", p)
-	}
-	if out := logs.String(); strings.Contains(out, "left off") {
-		t.Errorf("a person's add logged: %s", out)
+		t.Fatalf("the saved setting changed or the port was asked to open")
 	}
 }
 
@@ -438,7 +468,12 @@ func TestRegistrationPort_theCreateRouteSecondServerTurnsNothingOn_3465(t *testi
 		t.Fatalf("first = %d %s", rec.Code, rec.Body)
 	}
 	second := `{"source_host":"db2.shop.svc","source_user":"repl","source_password":"pw","schemas":"shop"}`
+	// The plugin's normal path: the port is on, so nothing warns.
+	logs := captureSlog(t)
 	rec := regDo(t, srv, "POST", "/api/servers", regTestToken, second)
+	if out := logs.String(); strings.Contains(out, "was left off") {
+		t.Errorf("the second add, with the port on, warned: %s", out)
+	}
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("second = %d %s", rec.Code, rec.Body)
 	}
