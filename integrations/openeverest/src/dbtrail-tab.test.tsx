@@ -367,6 +367,12 @@ describe('Tab hints from real answers', () => {
     expect(el.querySelectorAll('pre').length).toBe(1);
   });
 
+  it('the DBTrail card says why its list could not be read, as the capture card points to', async () => {
+    const why = 'DBTrail did not answer: dial tcp 10.0.0.9:8090: connect: connection refused';
+    const el = await showCard('postgres', { registered: false, server: undefined, copy: undefined, error: why });
+    expect(el.querySelector('.MuiAlert-standardWarning')?.textContent).toBe(why);
+  });
+
   for (const name of ['database_unknown', 'database_unknown_failing']) {
     it(`draws the checks DBTrail's database is needed for as not checked (${name})`, async () => {
       const c = fx.capture[name];
