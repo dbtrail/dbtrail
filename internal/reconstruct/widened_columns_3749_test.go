@@ -157,6 +157,7 @@ func TestColumnAlterAppliedByUpdate_3749(t *testing.T) {
 		"ALTER TABLE t RENAME COLUMN a TO b":           true,
 		"ALTER TABLE t MODIFY a BIGINT":                true,
 		"ALTER TABLE t CHANGE a b BIGINT":              false,
+		"ALTER TABLE t CHANGE a a BIGINT":              true,
 		"ALTER TABLE t ADD INDEX ix (a)":               false,
 		"ALTER TABLE t MODIFY a BIGINT, DROP COLUMN b": false,
 		"TRUNCATE TABLE t":                             false,

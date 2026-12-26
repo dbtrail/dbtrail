@@ -356,10 +356,6 @@ func TestFold_droppedColumnStillRefused_3749(t *testing.T) {
 			seedWindow3749(t, f)
 			f.captureState(t, "mysql", 300, "{}")
 		}, "capture has saved its position up to"},
-		{"a MariaDB source", orders3749Create, func(t *testing.T, f *fold3520) {
-			seedWindow3749(t, f)
-			f.captureState(t, "mariadb", 100000, "{}")
-		}, "MariaDB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFold3749(t, tc.create)

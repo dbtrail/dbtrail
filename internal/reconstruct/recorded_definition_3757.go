@@ -376,9 +376,25 @@ func comparableColumn(c baseline.Column) baseline.Column {
 	c.ParquetType = nil
 	c.MySQLType = strings.ToLower(c.MySQLType)
 	c.DeclaredType = lowerOutsideQuotes(c.DeclaredType)
+	// An integer's display width is the writer's too: MariaDB prints
+	// bigint(20) where a line built from an ALTER's BIGINT has none, and
+	// MySQL stopped printing it in 8.0.19. Not with ZEROFILL, where the
+	// width is what the server pads to.
+	if !strings.Contains(c.DeclaredType, "zerofill") {
+		if folded := baseline.ComparableColumnType(c.DeclaredType); isIntegerType(folded) {
+			c.DeclaredType = folded
+		}
+	}
 	c.Collation = strings.ToLower(c.Collation)
 	c.Charset = strings.ToLower(c.Charset)
 	return c
+}
+
+// isIntegerType reports whether comparable, a type as
+// baseline.ComparableColumnType spells it, is an integer type.
+func isIntegerType(comparable string) bool {
+	_, ok := integerRange[typeToken(comparable)]
+	return ok
 }
 
 // lowerOutsideQuotes lowers a declared type's words, not its quoted values:

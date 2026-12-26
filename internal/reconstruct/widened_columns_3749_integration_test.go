@@ -254,9 +254,6 @@ func TestFold_widenedColumnStillRefused_3749(t *testing.T) {
 		{"capture dropped changes of the table", modify(widenFlag3749, flagBigint3749, func(t *testing.T, f *fold3520) {
 			f.captureState(t, "mysql", 100000, `{"column_count_mismatch":{"count":1,"last_at":"2026-01-01T00:00:00Z","last_file":"binlog.000001","last_pos":300,"tables":["shop.orders"]}}`)
 		}), "capture dropped row changes"},
-		{"a MariaDB source", modify(widenFlag3749, flagBigint3749, func(t *testing.T, f *fold3520) {
-			f.captureState(t, "mariadb", 100000, "{}")
-		}), "MariaDB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFold3749(t, orders3749Create)
@@ -285,13 +282,34 @@ func TestFold_widenedColumnStillRefused_3749(t *testing.T) {
 	}
 }
 
+// CHANGE COLUMN under the name the column has is MODIFY (#3749): the update
+// publishes the column under its new type.
+func TestFold_changeColumnSameName_3749(t *testing.T) {
+	testutil.SkipIfNoMySQL(t)
+	f := newFold3749(t, orders3749Create)
+	f.event(t, 5*time.Minute, 100, 2, "2", `{"id":2,"flag":21,"status":"b-before"}`)
+	f.ddl(t, 10*time.Minute, 250, "ALTER TABLE orders CHANGE COLUMN flag flag BIGINT NOT NULL", 2)
+	snapshotWidened3749(t, f, 2, 10*time.Minute, flagBigint3749)
+	f.event(t, 15*time.Minute, 400, 2, "3", `{"id":3,"flag":5000000000,"status":"c-after"}`)
+	if _, failures, err := f.run(t, 30*time.Minute, false); err != nil || len(failures) > 0 {
+		t.Fatalf("the update: err=%v failures=%+v", err, failures)
+	}
+	got, _, create := stateOf3749(t, f, 30*time.Minute, "flag")
+	if want := []string{"1=10/a", "2=21/b-before", "3=5000000000/c-after", "4=40/d"}; !equalStrings(got, want) {
+		t.Errorf("state = %v, want %v", got, want)
+	}
+	if !strings.Contains(create, "  `flag` bigint NOT NULL,\n") {
+		t.Errorf("published CREATE TABLE:\n%s", create)
+	}
+}
+
 // With no statement in the window that only modifies columns, a changed type
 // is refused as before, in the words it had: the plan says nothing.
 func TestFold_noModifyRecordedRefusesAsBefore_3749(t *testing.T) {
 	testutil.SkipIfNoMySQL(t)
 	for _, stmt := range []string{
 		"",
-		"ALTER TABLE orders CHANGE COLUMN flag flag BIGINT NOT NULL",
+		"ALTER TABLE orders CHANGE COLUMN flag flag2 BIGINT NOT NULL",
 		"ALTER TABLE orders MODIFY flag BIGINT NOT NULL, ADD INDEX ix (flag)",
 	} {
 		t.Run(stmt, func(t *testing.T) {

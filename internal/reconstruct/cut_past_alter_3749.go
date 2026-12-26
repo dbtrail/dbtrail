@@ -25,15 +25,20 @@ import (
 // statement's end (resolveCutPastAlter). The statement is then inside the
 // window, and the update applies it by the proofs it always used.
 //
-// Only for a statement the update can apply, on a MySQL source: with any
-// other, the cut stays where it was, as before.
+// Only for a statement the update can apply, on a MySQL or MariaDB source:
+// with any other, the cut stays where it was, as before.
+//
+// In GTID mode capture used to hold its saves after any DDL until the next
+// transaction began, so on a source doing nothing the statement's end was
+// never saved and the cut never carried. An ALTER TABLE's end is now saved
+// like a transaction's (streamrun's EventDDL).
 
 // columnAlterScan is how many of the newest rows of schema_changes are
 // looked at. A statement past the newest indexed row change is among the
 // newest rows recorded.
 const columnAlterScan = 200
 
-// captureSavedMySQL is the position a MySQL capture last saved, or nil when
+// captureSavedMySQL is the position a MySQL or MariaDB capture last saved, or nil when
 // there is none to use: no stream_state row, another flavor, no position, or
 // a read that failed.
 //
@@ -49,7 +54,7 @@ func captureSavedMySQL(ctx context.Context, db *sql.DB) *query.BinlogPos {
 	var flavor, file sql.NullString
 	var pos sql.NullInt64
 	err := db.QueryRowContext(ctx, `SELECT flavor, binlog_file, binlog_position FROM stream_state WHERE id = 1`).Scan(&flavor, &file, &pos)
-	if err != nil || flavor.String != "mysql" || file.String == "" || !pos.Valid || pos.Int64 <= 0 {
+	if err != nil || (flavor.String != "mysql" && flavor.String != "mariadb") || file.String == "" || !pos.Valid || pos.Int64 <= 0 {
 		return nil
 	}
 	return &query.BinlogPos{File: file.String, Pos: uint64(pos.Int64)}
