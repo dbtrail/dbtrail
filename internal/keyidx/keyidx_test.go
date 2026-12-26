@@ -382,8 +382,13 @@ func TestBuild_skipsWhenTheDiskIsShort(t *testing.T) {
 	if _, serr := os.Stat(res.Path); serr == nil {
 		t.Fatal("an index was written on a short disk")
 	}
-	// One byte more and it builds; a disk that cannot be measured builds too.
-	diskSpace = func(string) (uint64, uint64, error) {
+	// One byte more and it builds (the spill directory, asked next, has
+	// room for the sort's working files: the records twice); a disk that
+	// cannot be measured builds too.
+	diskSpace = func(dir string) (uint64, uint64, error) {
+		if dir != filepath.Dir(base) {
+			return 2*100*12 + FreeMargin, 1 << 40, nil
+		}
 		return uint64(ExpectedSize(100, []string{"id"}, 4)) + FreeMargin, 1 << 40, nil
 	}
 	if res, err := Build(context.Background(), base, []string{"id"}, duckdbutil.DefaultTuning()); err != nil || res.Skipped != "" {
