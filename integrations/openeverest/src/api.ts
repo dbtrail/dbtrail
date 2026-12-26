@@ -1063,6 +1063,8 @@ export interface OwnLoginResult {
   // forward as it went: on, refused, old_dbtrail or maybe (a ForwardResult
   // word). Left out when the plugin did not ask.
   forward?: string;
+  // Why DBTrail refused it, in the plugin's words (also in message).
+  forward_note?: string;
   // DBTrail's warning when it saved the yes for its port without checking
   // what the login may do (PostgreSQL).
   forward_warning?: string;
