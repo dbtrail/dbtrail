@@ -25,6 +25,7 @@ Their status is then on the pod network, where it asks for a token. */ -}}
   "BINTRAIL_CONSOLE_BASELINE_TRIGGER" "1"
   "BINTRAIL_CONSOLE_VERIFY_TRIGGER" "1"
   "BINTRAIL_CONSOLE_PG_ROUTER_URL" "http://127.0.0.1:9092"
+  "BINTRAIL_CONSOLE_FAMILY" "postgres"
   "BINTRAIL_TELEMETRY_DIR" "/var/lib/bintrail/telemetry"
 }}
 {{- $router := dict

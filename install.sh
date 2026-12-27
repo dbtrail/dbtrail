@@ -708,6 +708,20 @@ if [ "$FOR" = postgres ] && [ -n "${FRESH:-}" ] && grep -q 'PG_ROUTER_GOMEMLIMIT
   fi
 fi
 
+# ── The family this installation is for (#3870) ─────────────────────────
+# Until the first server is added, nothing tells the web interface that this
+# installation is for PostgreSQL servers, and it opened the MySQL connection
+# form and named MySQL. CONSOLE_FAMILY=postgres in .env says it, and the
+# compose file passes it on. Written as the memory limits above are: by a
+# fresh install only (it only matters before the first server, and a new line
+# would start the service again), never over a value in .env or in this
+# shell, and not for a compose file that does not pass it on.
+if [ "$FOR" = postgres ] && [ -n "${FRESH:-}" ] && grep -q 'CONSOLE_FAMILY' docker-compose.yml \
+  && [ -z "${CONSOLE_FAMILY+set}" ] && ! env_has CONSOLE_FAMILY; then
+  if [ -s .env ] && [ -n "$(tail -c 1 .env)" ]; then printf '\n' >> .env; fi
+  printf 'CONSOLE_FAMILY=postgres\n' >> .env || die "Couldn't write ${DIR}/.env."
+fi
+
 # ── DuckDB's spatial extension (#3683) ──────────────────────────────────
 # The duckdb-spatial service downloads it on every start unless
 # DBTRAIL_SKIP_SPATIAL=1, which compose reads from .env. So the value goes

@@ -586,6 +586,11 @@ services:
       # to disable. The `ports` mapping above controls actual host exposure.
       BINTRAIL_METRICS_ADDR: ${METRICS_ADDR-:9090}
       BINTRAIL_CONSOLE_TOKEN: ${CONSOLE_TOKEN:-}
+      # The family this installation is for, read only until the first server
+      # is added: postgres makes "+ Add server" open the PostgreSQL form and
+      # the web interface name PostgreSQL. install-postgres.sh writes
+      # CONSOLE_FAMILY=postgres to .env; empty = not said (MySQL's words).
+      BINTRAIL_CONSOLE_FAMILY: ${CONSOLE_FAMILY:-}
       # Saved console connections persist across container recreations.
       BINTRAIL_CONSOLE_SERVERS: /var/lib/bintrail/console-servers.yaml
       # Local staging for the "Archive to S3" feature (a source's rotated

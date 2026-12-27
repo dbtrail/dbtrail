@@ -657,6 +657,13 @@ var docs = map[string]Doc{
 		Example: "1",
 		ReadBy:  "watch, serve",
 	},
+	"BINTRAIL_CONSOLE_FAMILY": {
+		Group:   "console",
+		Text:    "The database family this installation is for, postgres or mysql (MySQL and MariaDB), read only while it has no server. With postgres, adding the first server opens the PostgreSQL form, and the web interface and the log name PostgreSQL instead of MySQL. It refuses nothing: the first server added decides what the installation serves, and from then on this setting is not read. The PostgreSQL installers and the PostgreSQL Helm chart set it.",
+		Default: "none: the web interface speaks as an installation for MySQL until the first server is added",
+		Example: "postgres",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_CONSOLE_STARTUP_PAGE": {
 		Group:   "console",
 		Text:    "When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 300 seconds with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.",
