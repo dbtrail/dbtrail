@@ -2802,6 +2802,12 @@ $ curl -s -H "Authorization: Bearer $BINTRAIL_CONSOLE_MONITORING_TOKEN" \
 - It is read once, at start. Changing it (rotating the Secret, editing the
   file) takes effect at the next restart, and until then the old value keeps
   working.
+- The server list it reads says in `sql_port_on` whether the port for SQL
+  clients is set to on (`true` or `false`; left out when DBTrail cannot
+  tell), so a program that shows a connection line knows when it would be
+  refused. It is the setting, not whether the port answers, and nothing else
+  about the port is in that answer: its address and state stay behind
+  `settings:read`.
 - It holds two permissions, `servers:read` and `status:read`, and only for
   `GET` requests under `/api/`. Any other method gets `403`, and so does a
   route outside those permissions (events, SQL, snapshot downloads,
