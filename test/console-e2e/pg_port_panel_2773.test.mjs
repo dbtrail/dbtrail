@@ -48,6 +48,22 @@ test("what counts as PostgreSQL servers", () => {
   }
 });
 
+// #3870: with no server at all, the family the installation was made for
+// decides; with a server, the servers alone do.
+test("no server yet: the family the installation was made for", () => {
+  for (const [name, servers, madeFor, want] of [
+    ["made for PostgreSQL, no server", [], "postgres", true],
+    ["made for PostgreSQL, the list was not read", null, "postgres", true],
+    ["made for MySQL, no server", [], "mysql", false],
+    ["not said, no server", [], "", false],
+    ["made for PostgreSQL, a MySQL server", [my("a")], "postgres", false],
+    ["made for MySQL, a PostgreSQL server", [pg("a")], "mysql", true],
+    ["made for PostgreSQL, only an entry with no source", [{ id: "x", flavor: "mysql" }], "postgres", false],
+  ]) {
+    assert.equal(ctx.postgresInstall(servers, madeFor), want, name);
+  }
+});
+
 test("the psql line", () => {
   assert.equal(ctx.pgPortLine("10.0.0.5", "shop"), 'psql "host=10.0.0.5 port=5433 dbname=shop user=dbtrail_connect sslmode=require"');
   assert.equal(ctx.pgPortLine("", "shop.eu-1"), 'psql "host=127.0.0.1 port=5433 dbname=shop.eu-1 user=dbtrail_connect sslmode=require"');

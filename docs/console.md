@@ -2427,6 +2427,12 @@ server's statements instead of serving without it.
 - `BINTRAIL_CONSOLE_TLS_CERT` / `BINTRAIL_CONSOLE_TLS_KEY` — same as `--tls-cert` / `--tls-key`.
 - `BINTRAIL_CONSOLE_ALLOWED_HOSTS` — comma-separated, same as `--allowed-hosts`.
 - `BINTRAIL_CONSOLE_ALLOW_SETUP` — `1`/`true`, same as `--allow-setup`.
+- `BINTRAIL_CONSOLE_FAMILY` (`watch` only): `postgres` or `mysql`, the database
+  family this installation is for, read only while it has no server. With
+  `postgres`, "+ Add server" opens the PostgreSQL form and the web interface
+  and the log name PostgreSQL. It refuses nothing: the first server added
+  decides what the installation serves. The PostgreSQL installers and the
+  `dbtrail-postgres` Helm chart set it.
 - `BINTRAIL_CONSOLE_STARTUP_PAGE` (`watch` only): `0`/`false`/`off` turns off the
   startup-failure page. When `watch` stops on its configuration before the web
   interface opens (a malformed index DSN, missing grants, a failed preflight, a

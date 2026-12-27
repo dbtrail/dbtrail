@@ -404,6 +404,10 @@ type Config struct {
 	// --console-token and --console-allow-setup.
 	TokenFlag      string
 	AllowSetupFlag string
+	// Family is the family this installation was made for, FamilyPostgres or
+	// FamilyMySQL, "" when nothing said (FamilySettingEnv, #3870). Read only
+	// while the installation has no server: see Server.installationFamily.
+	Family string
 	// RotationDefaults carries the daemon's --rotate-* flag/env values so
 	// GET /api/rotation can report the effective policy (and the console panel
 	// prefill it) before any console override is saved. Set by the watch
@@ -870,6 +874,7 @@ type Server struct {
 	portCertDir  string
 	passwordCfg  bool
 	allowSetup   bool // assert a non-loopback bind is access-controlled (compose)
+	madeFor      string // Config.Family: the family of an installation with no server yet
 	sessions     *sessionStore
 	loginLimiter *loginLimiter
 	tlsConf      *tls.Config
@@ -1179,6 +1184,7 @@ func New(cfg Config) (*Server, error) {
 		authPath:                authPath,
 		passwordCfg:             passwordCfg,
 		allowSetup:              cfg.AllowSetup,
+		madeFor:                 cfg.Family,
 		sessions:                newSessionStore(),
 		loginLimiter:            newLoginLimiter(),
 		tlsConf:                 tlsConf,

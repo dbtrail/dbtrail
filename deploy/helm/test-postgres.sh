@@ -95,6 +95,10 @@ hasblock "$all" "- name: BINTRAIL_PG_ROUTER_STATUS_ADDR
 hasblock "$all" "- name: BINTRAIL_CONSOLE_PG_ROUTER_URL
               value: \"http://127.0.0.1$status\""
 hasnot "$all" "containerPort: ${status#:}"
+# The web interface is told this installation is for PostgreSQL: with no
+# server yet nothing else says so, and it opened the MySQL form (#3870).
+hasblock "$all" "- name: BINTRAIL_CONSOLE_FAMILY
+              value: \"postgres\""
 # Every fixed setting of the compose file's pg-router, with its value.
 pgr=$(sed -n '/^  pg-router:/,/^  # ── /p' "$compose")
 fixed=$(grep -E '^      [A-Z][A-Z0-9_]*: [^$]+$' <<<"$pgr" || true)

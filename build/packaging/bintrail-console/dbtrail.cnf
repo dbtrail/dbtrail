@@ -868,6 +868,17 @@
 # Read by: watch, serve.
 #console-allow-setup = 1
 
+# The database family this installation is for, postgres or mysql (MySQL and
+# MariaDB), read only while it has no server. With postgres, adding the first
+# server opens the PostgreSQL form, and the web interface and the log name
+# PostgreSQL instead of MySQL. It refuses nothing: the first server added
+# decides what the installation serves, and from then on this setting is not
+# read. The PostgreSQL installers and the PostgreSQL Helm chart set it.
+# Default: none: the web interface speaks as an installation for MySQL until
+# the first server is added.
+# Read by: watch.
+#console-family = postgres
+
 # When DBTrail fails at startup because of its configuration, permissions or a
 # missing database, it keeps the web interface port open for 300 seconds with
 # one page that says why, then exits so its service manager restarts it. Set

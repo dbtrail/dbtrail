@@ -811,6 +811,15 @@ Set to 1 or true to let the first password be created from the browser even when
 - Environment variable: `BINTRAIL_CONSOLE_ALLOW_SETUP`
 - Read by: watch, serve.
 
+### `console-family`
+
+The database family this installation is for, postgres or mysql (MySQL and MariaDB), read only while it has no server. With postgres, adding the first server opens the PostgreSQL form, and the web interface and the log name PostgreSQL instead of MySQL. It refuses nothing: the first server added decides what the installation serves, and from then on this setting is not read. The PostgreSQL installers and the PostgreSQL Helm chart set it.
+
+- Default: none: the web interface speaks as an installation for MySQL until the first server is added.
+- Example: `console-family = postgres`
+- Environment variable: `BINTRAIL_CONSOLE_FAMILY`
+- Read by: watch.
+
 ### `console-startup-page`
 
 When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 300 seconds with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.

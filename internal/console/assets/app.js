@@ -6157,7 +6157,11 @@ function statusFlowModel(data, capacity, caps, copy) {
   data = data || {};
   caps = caps || {};
   copy = copy || { unavailable: true };
-  const pg = caps.source === "postgresql";
+  // caps.family is set by the caller only while the installation has no
+  // server: the family it was made for (#3870). caps.source cannot say it
+  // then (it answers for the built-in index, as "mysql"), and a new
+  // PostgreSQL installation must not draw "Your MySQL".
+  const pg = caps.source === "postgresql" || caps.family === "postgres";
   const stream = data.stream || null;
   const cov = data.coverage || {};
   const arch = data.archives || null;
@@ -6428,7 +6432,7 @@ async function renderStatus() {
     el("span", { class: "page-asof" }, tzChip(), el("span", { class: "cov-asof", text: "as of " + nowClock().replace(" UTC", "") })),
     el("button", { class: "btn btn-primary btn-sm", type: "button", text: "Refresh", onclick: () => renderStatus() }),
   ]));
-  v.append(statusFlow(statusFlowModel(data, capacity, capsCache, copy)));
+  v.append(statusFlow(statusFlowModel(data, capacity, Object.assign({}, capsCache, { family: serversEmpty ? installFamily.family : "" }), copy)));
 
   // Trends (#2330), under the strip: only where this process keeps the
   // numbers, and for a server it captures (the label is the server's id).
@@ -15389,6 +15393,7 @@ async function renderMySQLClients() {
   try {
     const r = await api("/api/servers");
     servers = r.servers || [];
+    installFamily = { family: r.family || "", mixed: r.mixed || null };
     rememberHiddenRules(servers);
     // The sidebar, the palette and the notes are named after this list too,
     // so the page and the sidebar never say two different families (#2773).
@@ -16586,7 +16591,15 @@ function changeSQLPort(panel, servers, send, btn, rt, keep) {
 // PostgreSQL. An installation serves one family; an empty list, one that was
 // not read, and a mixed one from before that rule are read as MySQL, whose
 // panel is the one this page always drew.
-function postgresInstall(servers) {
+// With no server at all, the family the installation was made for decides
+// (#3870): installFamily.family, which the server answers from its
+// BINTRAIL_CONSOLE_FAMILY then, so a new PostgreSQL installation does not
+// read "MySQL clients" until its first server is added. madeFor is that
+// family for a caller that has it; left out, the page's own is read (typeof,
+// because the tests run this function alone, where there is no page).
+function postgresInstall(servers, madeFor) {
+  if (madeFor === undefined && typeof installFamily !== "undefined") madeFor = installFamily.family;
+  if (!(servers || []).length) return madeFor === "postgres";
   let found = false;
   for (const s of servers || []) {
     if (!s || !s.has_source) continue;
@@ -18671,6 +18684,9 @@ function applyFlavor(form) {
   // The box ticked by default on a new server is ticked for a PostgreSQL
   // only: no other type has it.
   if (captureDefaulted.has(form) && e.forward_capture) e.forward_capture.checked = f === "postgres";
+  // The port a blank Source port means, per type: a PostgreSQL form does
+  // not suggest MySQL's (#3870).
+  if (e.source_port) e.source_port.placeholder = f === "postgres" ? "5432" : "3306";
   // A PostgreSQL's separate forwarding user is folded (#3054): its nodes
   // carry "postgres-own" and show once the fold is opened, or while they
   // hold something (a saved account, or a value typed before the type was
