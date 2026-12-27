@@ -243,22 +243,49 @@ func answeredStatus(err error) int {
 }
 
 func (c *dbtrailClient) servers(ctx context.Context) ([]dbtrailServer, error) {
+	servers, _, err := c.serversAndPort(ctx)
+	return servers, err
+}
+
+// serversAndPort is servers with what the same answer says of DBTrail's
+// port for SQL clients (sql_port_on): portOff is true only when DBTrail
+// says the port is set to off. A DBTrail that does not say (0.175.0 and
+// earlier, or one that cannot tell) and a value that is no true or false
+// read as not off, so the tab shows what it showed before.
+func (c *dbtrailClient) serversAndPort(ctx context.Context) (servers []dbtrailServer, portOff bool, err error) {
 	// An answer without "servers" is not DBTrail's list, and must not read
 	// as a DBTrail that records nothing.
 	var raw map[string]json.RawMessage
 	if err := c.get(ctx, "/api/servers", &raw); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	list, ok := raw["servers"]
 	if !ok {
-		return nil, c.notAPI("/api/servers")
+		return nil, false, c.notAPI("/api/servers")
 	}
-	var servers []dbtrailServer
 	if err := json.Unmarshal(list, &servers); err != nil {
 		log.Printf("dbtrail GET /api/servers: %v", err)
-		return nil, c.notAPI("/api/servers")
+		return nil, false, c.notAPI("/api/servers")
 	}
-	return servers, nil
+	if word, ok := raw["sql_port_on"]; ok {
+		var on *bool
+		if json.Unmarshal(word, &on) == nil && on != nil {
+			portOff = !*on
+		}
+	}
+	return servers, portOff, nil
+}
+
+// portOffText is what the tab says in place of the connection line when
+// DBTrail's port for SQL clients is set to off: nothing answers on it, for
+// any server. The plugin does not turn it on.
+func portOffText(family string) string {
+	port := "DBTrail's MySQL port"
+	if family == familyPostgres {
+		port = "DBTrail's PostgreSQL port"
+	}
+	return port + " is turned off, so a connection to it is refused. " +
+		"To turn it on, run dbtrail port on in the DBTrail pod. The plugin does not turn it on."
 }
 
 func (c *dbtrailClient) monitor(ctx context.Context, id string) (monitorStatus, error) {

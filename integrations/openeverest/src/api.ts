@@ -82,6 +82,9 @@ export interface StatusResponse {
     port_line?: string;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
+    // DBTrail's port for SQL clients is turned off: no port_line comes, and
+    // port_refused says so and names the command that turns it on.
+    port_off?: boolean;
     // What is left before DBTrail's PostgreSQL port serves that server, and
     // whether the tab offers the Allow forwarding button for it.
     reports?: ForwardOffer;
