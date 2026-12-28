@@ -41,7 +41,9 @@ dbtrail:
   # resolve, and the connection line's. Empty: read from url
   # (<name>.<namespace>.svc...), else unknown, and such matches are unsure.
   namespace: ""
-  # The port's Service, for the connection line.
+  # The port's Service, for the connection line. Empty: <release>-postgres or
+  # <release>-mysql, as DBTrail's charts name it, when the release is set or
+  # url names DBTrail's Service; else the line shows <release>.
   portHost: ""
   # DBTrail's Helm release name (its Service and pod names start with it).
   # Empty: the first part of url's host.
@@ -70,7 +72,10 @@ dbtrail:
   # to DBTrail with the account OpenEverest publishes for it, whose password
   # DBTrail then stores, and starts recording it. Empty name: no button. A user
   # who may read a database's connection details and update it in OpenEverest can
-  # press it; see the README before setting it.
+  # press it; see the README before setting it. With a name the Plugin object
+  # also declares update on instances to OpenEverest 2.0.0-alpha.2, which
+  # answers whether a user may update a database only to a plugin that
+  # declares it. The plugin never updates one.
   registrationTokenSecret:
     name: ""
     key: registration-token

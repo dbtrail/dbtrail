@@ -110,21 +110,33 @@ func TestMatchServers(t *testing.T) {
 
 func TestPortLine(t *testing.T) {
 	cases := []struct {
-		family, ns, host, server, want string
+		family, ns, host, release, server, want string
 	}{
-		{familyPostgres, "dbtrail", "dbtrail-postgres.dbtrail.svc.cluster.local", "shop",
+		{familyPostgres, "dbtrail", "dbtrail-postgres.dbtrail.svc.cluster.local", "", "shop",
 			`kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres.dbtrail.svc.cluster.local port=5433 dbname=shop user=dbtrail_connect sslmode=require'`},
-		{familyPostgres, "", "", "my shop",
+		{familyPostgres, "", "", "", "my shop",
 			`kubectl -n '<namespace>' run psql --rm -it --image=postgres:17 -- psql 'host='\''<release>-postgres'\'' port=5433 dbname='\''my shop'\'' user=dbtrail_connect sslmode=require'`},
-		{familyMySQL, "dbtrail", "dbtrail-mysql", "shop",
+		{familyMySQL, "dbtrail", "dbtrail-mysql", "", "shop",
 			`kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p`},
-		{familyMySQL, "dbtrail", "dbtrail-mysql", "it's",
+		{familyMySQL, "dbtrail", "dbtrail-mysql", "", "it's",
 			`kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u 'it'\''s' -p`},
-		{"", "dbtrail", "x", "shop", ""},
+		{familyMySQL, "dbtrail", "", "", "shop",
+			`kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h '<release>-mysql' -P 3309 -u shop -p`},
+		// No portHost: the port's Service of the release.
+		{familyPostgres, "tools", "", "dbt", "shop",
+			`kubectl -n tools run psql --rm -it --image=postgres:17 -- psql 'host=dbt-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'`},
+		{familyMySQL, "tools", "", "dbt", "shop",
+			`kubectl -n tools run client --rm -it --image=mysql:8.4.9 -- mysql -h dbt-mysql -P 3309 -u shop -p`},
+		// portHost wins over the release.
+		{familyPostgres, "tools", "port.tools.svc", "dbt", "shop",
+			`kubectl -n tools run psql --rm -it --image=postgres:17 -- psql 'host=port.tools.svc port=5433 dbname=shop user=dbtrail_connect sslmode=require'`},
+		{familyMySQL, "tools", "port.tools.svc", "dbt", "shop",
+			`kubectl -n tools run client --rm -it --image=mysql:8.4.9 -- mysql -h port.tools.svc -P 3309 -u shop -p`},
+		{"", "dbtrail", "x", "dbt", "shop", ""},
 	}
 	for _, tc := range cases {
-		if got := portLine(tc.family, tc.ns, tc.host, tc.server); got != tc.want {
-			t.Errorf("portLine(%q, %q, %q, %q)\n got %s\nwant %s", tc.family, tc.ns, tc.host, tc.server, got, tc.want)
+		if got := portLine(tc.family, tc.ns, tc.host, tc.release, tc.server); got != tc.want {
+			t.Errorf("portLine(%q, %q, %q, %q, %q)\n got %s\nwant %s", tc.family, tc.ns, tc.host, tc.release, tc.server, got, tc.want)
 		}
 	}
 }

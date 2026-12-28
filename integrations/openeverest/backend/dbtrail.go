@@ -130,14 +130,26 @@ func monitoringToken(value string) (string, error) {
 // readTokenCommand is the command that prints DBTrail's monitoring token,
 // with placeholders for what the plugin does not know.
 func (c *dbtrailClient) readTokenCommand() string {
-	ns, rel := c.namespace, c.release
-	if ns == "" {
-		ns = "<namespace>"
+	return secretKeyCommand(c.namespace, c.release, "monitoring-token")
+}
+
+// secretKeyCommand is the command that prints key of DBTrail's Secret, which
+// DBTrail's charts name after the release unless existingSecret names one,
+// with placeholders for what the plugin does not know.
+func secretKeyCommand(namespace, release, key string) string {
+	if namespace == "" {
+		namespace = "<namespace>"
 	}
-	if rel == "" {
-		rel = "<release>"
+	if release == "" {
+		release = "<release>"
 	}
-	return fmt.Sprintf("kubectl -n %s get secret %s -o jsonpath='{.data.monitoring-token}' | base64 -d", shellWord(ns), shellWord(rel))
+	return fmt.Sprintf("kubectl -n %s get secret %s -o jsonpath='{.data.%s}' | base64 -d", shellWord(namespace), shellWord(release), key)
+}
+
+// portPasswordCommand prints the password of DBTrail's port on its charts,
+// the key port-password, and a line break after it.
+func portPasswordCommand(namespace, release string) string {
+	return secretKeyCommand(namespace, release, "port-password") + "; echo"
 }
 
 // tokenRefused is the 401 message. A wrong token and a DBTrail too old to
@@ -558,22 +570,36 @@ func conninfoValue(s string) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", `\'`) + "'"
 }
 
+// The suffixes DBTrail's charts give the Service of the port after the
+// release name (deploy/helm/dbtrail-postgres and deploy/helm/dbtrail,
+// templates/services.yaml; TestPortServiceMatchesCharts).
+const (
+	pgPortServiceSuffix    = "-postgres"
+	mysqlPortServiceSuffix = "-mysql"
+)
+
 // portLine is the client command that reaches DBTrail's port for server,
 // from a pod of the cluster, as the DBTrail docs print it for Kubernetes.
-func portLine(family, namespace, portHost, server string) string {
+// The host is portHost (dbtrail.portHost), which always wins; else the
+// port's Service of release, the release secretNames trusts; else a
+// placeholder.
+func portLine(family, namespace, portHost, release, server string) string {
 	if namespace == "" {
 		namespace = "<namespace>"
+	}
+	if release == "" {
+		release = "<release>"
 	}
 	switch family {
 	case familyPostgres:
 		if portHost == "" {
-			portHost = "<release>-postgres"
+			portHost = release + pgPortServiceSuffix
 		}
 		conninfo := fmt.Sprintf("host=%s port=5433 dbname=%s user=dbtrail_connect sslmode=require", conninfoValue(portHost), conninfoValue(server))
 		return fmt.Sprintf("kubectl -n %s run psql --rm -it --image=postgres:17 -- psql %s", shellWord(namespace), shellWord(conninfo))
 	case familyMySQL:
 		if portHost == "" {
-			portHost = "<release>-mysql"
+			portHost = release + mysqlPortServiceSuffix
 		}
 		return fmt.Sprintf("kubectl -n %s run client --rm -it --image=mysql:8.4.9 -- mysql -h %s -P 3309 -u %s -p",
 			shellWord(namespace), shellWord(portHost), shellWord(server))
