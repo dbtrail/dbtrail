@@ -42,7 +42,7 @@ die() { echo "FAIL: $*" >&2; state; exit 1; }
 # The mysql client of the source's pod, which stays up through the test.
 # $1 = host, $2 = user, $3 = password, $4 = statement.
 sql() { k exec src -- env MYSQL_PWD="$3" mysql -h "$1" -P "${5:-3309}" -u "$2" --ssl-mode=REQUIRED --connect-timeout=5 -N -e "$4" 2>/dev/null; }
-source_says() { k exec src -- env MYSQL_PWD="$src_pw" mysql -uroot -N -e "$1" 2>/dev/null; }
+source_says() { k exec src -- env MYSQL_PWD="$src_pw" mysql -h 127.0.0.1 -uroot -N -e "$1"; }
 # Asks a router ($1 = its address) until it says $2, for up to $3 seconds.
 answers() {
   local got="" n=0
@@ -120,9 +120,14 @@ k wait --for=condition=Ready pod/t-history-0 --timeout=300s || die "the history 
 k wait --for=condition=Ready pod/t-0 --timeout=300s || die "dbtrail-0 did not start"
 
 say "a table, its first snapshot, and the port"
-source_says "set session cte_max_recursion_depth = 5000; create database shop; create table shop.orders (id int primary key, total decimal(12,2) not null);
-  insert into shop.orders with recursive n(i) as (select 1 union all select i + 1 from n where i < 2000) select i, i * 1.5 from n;" \
-  || die "the test table could not be made"
+made=""
+for _ in 1 2 3 4 5 6; do
+  if source_says "set session cte_max_recursion_depth = 5000; create database if not exists shop;
+    create table if not exists shop.orders (id int primary key, total decimal(12,2) not null);
+    insert ignore into shop.orders with recursive n(i) as (select 1 union all select i + 1 from n where i < 2000) select i, i * 1.5 from n;"; then made=yes; break; fi
+  sleep 5
+done
+[ -n "$made" ] || die "the test table could not be made"
 echo "$src_pw" | k exec -i t-0 -c console -- dbtrail server add -h src -P 3306 -u root --password-stdin --name shop \
   || die "dbtrail server add failed"
 k exec t-0 -c console -- dbtrail snapshot run shop || die "the first snapshot failed"
