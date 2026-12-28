@@ -289,3 +289,22 @@ name ("history", "registration") and others (the keys it must differ from). */ -
     - {name: {{ $n }}-secret, mountPath: /run/{{ $n }}-secret, readOnly: true}
     - {name: {{ $n }}-token, mountPath: /run/{{ $n }}-token}
 {{- end }}
+
+{{/* port.ownCopy: "true" when each router pod keeps a copy of its own, on a
+volume of its own (#3888); empty otherwise. Only with router pods. */}}
+{{- define "dbtrail.ownCopy" -}}
+{{- if and (ne (include "dbtrail.portReplicas" .) "0") ((.Values.port.ownCopy | default dict).enabled) }}true{{ end }}
+{{- end }}
+
+{{/* Where the router pods run with port.ownCopy: ownCopy's own placement.
+With no topologySpreadConstraints given, one of the chart's: over the nodes,
+where it can (ScheduleAnyway: on one node they all still start). */}}
+{{- define "dbtrail.ownCopyPlacement" -}}
+{{- $v := .Values.port.ownCopy }}
+{{- $spread := $v.topologySpreadConstraints }}
+{{- if not $spread }}
+{{- $selector := dict "matchLabels" (merge (include "dbtrail.selector" . | fromYaml) (dict "app.kubernetes.io/component" "router")) }}
+{{- $spread = list (dict "maxSkew" 1 "topologyKey" "kubernetes.io/hostname" "whenUnsatisfiable" "ScheduleAnyway" "labelSelector" $selector) }}
+{{- end }}
+{{- include "dbtrail.placement" (dict "nodeSelector" $v.nodeSelector "tolerations" $v.tolerations "affinity" $v.affinity "topologySpreadConstraints" $spread) }}
+{{- end }}

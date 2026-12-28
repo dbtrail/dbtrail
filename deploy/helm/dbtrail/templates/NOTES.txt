@@ -15,7 +15,7 @@ and one for the port's light reads, and its binary logs kept 2 days or more
 The port's pods ({{ .Values.port.replicas }}) are ready once the port is open, which it is from the first
 database added:
 
-  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ .Release.Name }}-router
+  kubectl -n {{ .Release.Namespace }} rollout status {{ if include "dbtrail.ownCopy" . }}statefulset{{ else }}deployment{{ end }}/{{ .Release.Name }}-router
 {{- end }}
 
 Web interface: http://127.0.0.1:8090, user admin, while this runs:
