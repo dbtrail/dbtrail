@@ -282,3 +282,22 @@ func TestFollower_saysWhenItsTokenIsRefused_3888(t *testing.T) {
 		t.Fatalf("err = %v, want the refused token named", err)
 	}
 }
+
+// A table's key index is not brought: only a refresh reads it, and the
+// manifest does not record it, so it could never be linked.
+func TestFollower_leavesTheKeyIndex_3888(t *testing.T) {
+	r := newRig(t)
+	t0 := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	snap := r.snapshot(t0, map[string]string{"shop/orders.parquet": "orders v1"})
+	r.write(filepath.Join(copyRel, snap, "shop/orders.parquet.keyidx"), "an index")
+	r.write(filepath.Join(copyRel, snap, "shop/orders.parquet.keyidx.tmp"), "half an index")
+	r.once()
+	if got := r.read(filepath.Join(copyRel, snap, "shop/orders.parquet")); got != "orders v1" {
+		t.Fatalf("orders = %q", got)
+	}
+	for _, name := range []string{"shop/orders.parquet.keyidx", "shop/orders.parquet.keyidx.tmp"} {
+		if _, err := os.Stat(filepath.Join(r.dst, copyRel, snap, name)); !os.IsNotExist(err) {
+			t.Errorf("%s was brought (stat: %v)", name, err)
+		}
+	}
+}

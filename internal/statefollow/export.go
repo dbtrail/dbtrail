@@ -288,7 +288,7 @@ func (e *Export) copyList(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
-		if !d.Type().IsRegular() {
+		if !d.Type().IsRegular() || isKeyIndexArtifact(p) {
 			return nil
 		}
 		info, err := d.Info()
@@ -338,4 +338,18 @@ func (e *Export) copyGet(w http.ResponseWriter, r *http.Request) {
 	// ServeContent: a Content-Length the follower's stall watch and size
 	// check can rely on, and no directory listing or index.html handling.
 	http.ServeContent(w, r, "", time.Time{}, f)
+}
+
+// keyIndexSuffix is internal/keyidx.Suffix, written out here so that this
+// package does not link what that one does.
+const keyIndexSuffix = ".keyidx"
+
+// isKeyIndexArtifact reports a table's key index, or one being built. It is
+// not snapshot data: only a refresh reads it, and a refresh runs where capture
+// does. The snapshot's manifest does not record it, so a follower could never
+// link it and would bring it again at every snapshot (60 MB per snapshot for a
+// table of 5 million rows, measured). The upload to S3 leaves it out the same
+// way (internal/baseline, isKeyIndexArtifact).
+func isKeyIndexArtifact(name string) bool {
+	return strings.HasSuffix(name, keyIndexSuffix) || strings.HasSuffix(name, keyIndexSuffix+".tmp")
 }

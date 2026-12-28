@@ -5015,7 +5015,8 @@ BINTRAIL_FOLLOW_TOKEN_FILE=/run/secret/follow_token \
   snapshot did not change is linked to the file this folder already has, each
   file is checked against the snapshot's manifest, and a snapshot is visible
   to the router only once it is whole. A snapshot still being written on the
-  capturing machine is not brought.
+  capturing machine is not brought. A table's key index (`.keyidx`) is not
+  brought either: only a refresh reads it.
 - **Where the snapshots go.** At the path the capturing machine keeps them
   at, which the server list names. That path must be under the folder of
   `BINTRAIL_CONSOLE_SERVERS` on this machine; a server whose folder is
