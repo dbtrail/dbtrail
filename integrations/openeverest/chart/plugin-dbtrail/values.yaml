@@ -41,7 +41,9 @@ dbtrail:
   # resolve, and the connection line's. Empty: read from url
   # (<name>.<namespace>.svc...), else unknown, and such matches are unsure.
   namespace: ""
-  # The port's Service, for the connection line.
+  # The port's Service, for the connection line. Empty: <release>-postgres or
+  # <release>-mysql, as DBTrail's charts name it, when the release is set or
+  # url names DBTrail's Service; else the line shows <release>.
   portHost: ""
   # DBTrail's Helm release name (its Service and pod names start with it).
   # Empty: the first part of url's host.

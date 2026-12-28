@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HistoryState, StatusResponse } from './api';
 import { CaptureCard, DBTrailCard, DBTrailTab, PortLine } from './dbtrail-tab';
+import hints from './testdata/tab-hints.json';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -314,5 +315,149 @@ describe('DBTrailTab, History', () => {
     const { el, asked } = await openHistory(undefined);
     expect(el.textContent).toContain('The History view is not set up');
     expect(asked.some((p) => p.startsWith('/api/history'))).toBe(false);
+  });
+});
+
+// The same file the backend's tabhints_test.go checks its answers against.
+describe('Tab hints from real answers', () => {
+  type Family = 'postgres' | 'mysql';
+  const fx = hints as unknown as {
+    password_note: string;
+    port: Record<
+      string,
+      { family: Family; dbtrail: { port_line: string; port_password_command: string }; text: string[] }
+    >;
+    capture: Record<string, { capture: StatusResponse['capture']; chips?: string[]; text?: string; alert?: string }>;
+    ui_only: Record<string, { capture: StatusResponse['capture'] }>;
+  };
+
+  const showCard = async (family: Family, dbtrail: Partial<StatusResponse['dbtrail']>) => {
+    const status: StatusResponse = {
+      provider: family === 'postgres' ? 'provider-percona-postgresql' : 'percona-xtradb-cluster',
+      family,
+      supported: true,
+      capture: { checked: true, ready: true, checks: [] },
+      dbtrail: {
+        configured: true,
+        registered: true,
+        server: { id: '1', name: 'shop', state: 'running' },
+        copy: { state: 'ready' },
+        ...dbtrail,
+      },
+    };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<DBTrailCard status={status} />));
+    return host;
+  };
+
+  const showCapture = async (capture: StatusResponse['capture']) => {
+    const status: StatusResponse = {
+      provider: 'provider-percona-postgresql',
+      family: 'postgres',
+      supported: true,
+      capture,
+      dbtrail: { configured: true, registered: false, error: 'DBTrail did not answer' },
+    };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<CaptureCard status={status} />));
+    return host;
+  };
+
+  for (const name of Object.keys(fx.port)) {
+    it(`says where the password of the line comes from (${name})`, async () => {
+      const c = fx.port[name];
+      const el = await showCard(c.family, c.dbtrail);
+      const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
+      expect(text).toEqual(c.text);
+      // The note DBTrail prints too (the backend's TestTabTextsMatchDBTrail).
+      expect(text[text.length - 1]).toBe(fx.password_note);
+      // One sentence about placeholders when the line or the command has
+      // them, none otherwise.
+      const placeholders = /<namespace>|<release>/.test(c.dbtrail.port_line + c.dbtrail.port_password_command);
+      expect(text.filter((s) => s?.startsWith('Replace ')).length).toBe(placeholders ? 1 : 0);
+      // Both commands can be copied: the line, then the password's.
+      const lines = Array.from(el.querySelectorAll('pre')).map((p) => p.textContent);
+      expect(lines).toEqual([c.dbtrail.port_line, c.dbtrail.port_password_command]);
+      expect(Array.from(el.querySelectorAll('button')).filter((b) => b.textContent === 'Copy').length).toBe(2);
+    });
+  }
+
+  it('names only the placeholders the line and the command have', async () => {
+    const line = fx.port.postgres.dbtrail.port_line;
+    const said = async (command: string, portLine = line) => {
+      const el = await showCard('postgres', { port_line: portLine, port_password_command: command });
+      const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
+      await act(async () => root?.unmount());
+      root = null;
+      host?.remove();
+      return text.filter((s) => s?.startsWith('Replace '));
+    };
+    expect(await said("kubectl -n '<namespace>' get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo")).toEqual([
+      "Replace <namespace> with DBTrail's namespace.",
+    ]);
+    expect(await said("kubectl -n dbtrail get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo")).toEqual([
+      "Replace <release> with the name of DBTrail's Helm release.",
+    ]);
+    expect(await said(fx.port.postgres.dbtrail.port_password_command)).toEqual([]);
+
+    // Only the line has a placeholder: it is named all the same. The backend
+    // never leaves one in the line that the command resolved (the line's
+    // release is the command's, and its namespace is known whenever the
+    // command's is), so this is not one of the fixture's port cases.
+    const resolved = fx.port.postgres_release_host.dbtrail;
+    expect(resolved.port_password_command).not.toMatch(/<namespace>|<release>/);
+    expect(await said(resolved.port_password_command, fx.port.line_release_unknown.dbtrail.port_line)).toEqual([
+      "Replace <release> with the name of DBTrail's Helm release.",
+    ]);
+    expect(
+      await said(resolved.port_password_command, resolved.port_line.replace('kubectl -n tools ', "kubectl -n '<namespace>' ")),
+    ).toEqual(["Replace <namespace> with DBTrail's namespace."]);
+    // Neither has one.
+    expect(await said(resolved.port_password_command, resolved.port_line)).toEqual([]);
+  });
+
+  it('says nothing of a password when an older backend sends no command', async () => {
+    const el = await showCard('postgres', { port_line: fx.port.postgres.dbtrail.port_line });
+    expect(el.querySelectorAll('[data-testid="port-password-text"]').length).toBe(0);
+    expect(el.querySelectorAll('pre').length).toBe(1);
+  });
+
+  it('the DBTrail card says why its list could not be read, as the capture card points to', async () => {
+    const why = 'DBTrail did not answer: dial tcp 10.0.0.9:8090: connect: connection refused';
+    const el = await showCard('postgres', { registered: false, server: undefined, copy: undefined, error: why });
+    expect(el.querySelector('.MuiAlert-standardWarning')?.textContent).toBe(why);
+  });
+
+  for (const name of ['database_unknown', 'database_unknown_failing']) {
+    it(`draws the checks DBTrail's database is needed for as not checked (${name})`, async () => {
+      const c = fx.capture[name];
+      const el = await showCapture(c.capture);
+      const chips = Array.from(el.querySelectorAll('.MuiChip-label')).map((x) => x.textContent);
+      expect(chips).toEqual(c.chips);
+      expect(el.querySelector('[data-testid="database-unknown"]')?.textContent).toBe(c.text);
+      // Not checked is not a failure: no red chip for those rows.
+      const red = el.querySelectorAll('.MuiChip-colorError').length;
+      expect(red).toBe(name === 'database_unknown' ? 0 : 2);
+    });
+  }
+
+  it('draws why the settings were not read, and not the notice, when the probe failed', async () => {
+    const c = fx.capture.database_unknown_probe_failed;
+    const el = await showCapture(c.capture);
+    expect(el.querySelector('[data-testid="database-unknown"]')).toBeNull();
+    expect(el.querySelector('.MuiAlert-standardWarning')?.textContent).toBe(c.alert);
+    expect(el.querySelectorAll('table').length).toBe(0);
+  });
+
+  it('never shows a fix on a row that was not checked', async () => {
+    const c = fx.ui_only.unchecked_with_fix;
+    expect(c.capture.checks[0].fix).toContain('CREATE PUBLICATION');
+    const el = await showCapture(c.capture);
+    expect(Array.from(el.querySelectorAll('.MuiChip-label')).map((x) => x.textContent)).toContain('Not checked');
+    expect(el.textContent).not.toContain('CREATE PUBLICATION');
   });
 });
