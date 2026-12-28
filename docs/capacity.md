@@ -286,7 +286,7 @@ In every one of these synthetic cases the dump alone stayed below `DATA_LENGTH +
 
 ### One real table of 480 GB
 
-The first measurement on a public dataset, and the largest MySQL source measured so far ([#3820](https://github.com/dbtrail/dbtrail/issues/3820)). It is **one dataset of one shape**: larger sources, and sources of many tables, long text or JSON, have not been measured, so nothing here is a rule for 5 TB.
+The first measurement on a public dataset ([#3820](https://github.com/dbtrail/dbtrail/issues/3820)). It is **one dataset of one shape**, and its reads ran on builds older than today's; a second dataset, twice the size and read on a build with every change since, is [after it](#one-real-table-of-1-tb-with-every-change-in). Sources above 1 TB, and sources of many tables or JSON, have not been measured, so nothing here is a rule for 5 TB.
 
 **The source.** NYC TLC yellow-taxi trip records, all 214 monthly files as the ClickHouse public mirror held them in December 2026 (32.5 GB of Parquet), loaded into one InnoDB table on MySQL 8.4: 43 columns of numbers and dates with little text, an auto-increment primary key and two secondary indexes.
 
@@ -329,7 +329,50 @@ The row count of every finished read matched the source.
 
 **What it says about memory.** The process stayed near 2 GB for almost the whole read, then rose to 33 GB for about five minutes at the end, while the key index was built. That is fixed since (#3871): measured on the same table and machine, the key index build alone peaked at 6.4 GB with the fix where it peaked at 34.7 GB without it. A whole read with the fix has not been measured.
 
-**What has changed since and is not in these numbers.** The merged form of #3822, the row groups encoded on several CPUs (#3852), the key index fix (#3871) and the snapshot cleanup (#3874) are all in the code after these reads. Of those, only two pieces were measured on this table, each alone: the key index build above, and the conversion of the whole 486 GB dump with an earlier form of #3852, which took 44 min 10 s where `8bfe465` took 65 min 10 s. No full read of this table has been run with all of them together.
+**What has changed since and is not in these numbers.** The merged form of #3822, the row groups encoded on several CPUs (#3852), the key index fix (#3871) and the snapshot cleanup (#3874) are all in the code after these reads. Of those, only two pieces were measured on this table, each alone: the key index build above, and the conversion of the whole 486 GB dump with an earlier form of #3852, which took 44 min 10 s where `8bfe465` took 65 min 10 s. No full read of this table has been run with all of them together; the next table was read that way.
+
+### One real table of 1 TB, with every change in
+
+The second public dataset, read twice on commit `2de1164`, which has the merged form of #3822, #3852, #3871 and #3874 together. It is unreleased code after 0.175.0. **Each read ran once.**
+
+**The source.** The first 1,326,000,000 rows of the GitHub events file on the ClickHouse public mirror (`github_events_v3.tsv.xz`, last modified 2022-12-15; events from February 2011 to November 2022), loaded into one InnoDB table on MySQL 8.4: 54 columns of short text with many repeated values and some long text, an auto-increment primary key and two secondary indexes.
+
+| | |
+|---|---|
+| Rows | 1,326,000,000 (counted) |
+| `DATA_LENGTH` | 908.2 GB |
+| `INDEX_LENGTH` | 94.9 GB (9.5%) |
+| `DATA_LENGTH + INDEX_LENGTH` | 1,003.1 GB (934.2 GiB) |
+| The table's file on disk | 1,013.3 GB |
+
+**The machines.** As for the taxi table: source and DBTrail each on an `m7i.4xlarge` (16 vCPUs, 64 GiB), the working folder and the snapshot folder on one gp3 volume (2,000 GB, 16,000 IOPS, 1,000 MiB/s), mydumper 1.0.3-1, every setting at its default, reads started with `dbtrail snapshot run`.
+
+| | First read | Second read (first snapshot on disk) |
+|---|---|---|
+| Whole read | 2 h 07 min 28 s | 2 h 07 min 06 s |
+| Dump step | 1 h 56 min 38 s | 1 h 55 min 57 s |
+| After the dump | 10 min 49 s | 11 min 09 s |
+| Working folder at its largest | 1.5 GB | 0.9 GB |
+| Snapshot written (Parquet and its key index) | 96.3 GB (75.1 + 21.2) | 96.3 GB (75.0 + 21.2) |
+| Snapshot folder at its largest | 96.3 GB | 192.5 GB |
+| Both folders together at their largest | 96.3 GB | 192.5 GB |
+| Process memory at its largest | 19.4 GB | 17.3 GB |
+| Oldest transaction on the source | 6,992 s | 6,952 s |
+
+The row count of both snapshots matched the source.
+
+**What it says about disk.**
+
+- **The first read used 0.10× `DATA_LENGTH + INDEX_LENGTH`**, and almost all of it was the snapshot. The working folder never held more than 1.5 GB: each dump file was converted and emptied as mydumper finished it, and 99.6% of the Parquet was written when mydumper ended.
+- **The check asked for ten times that.** Before the read it said `a full read needs about 934.2 GiB free at /data/dbtrail-work (up to 1.6 TiB with the Parquet copy); 1.9 TiB free`. It still sizes for a whole dump on disk.
+- **How full the working folder gets depends on the source's speed, not only on its size.** Here mydumper wrote about 7.2 GiB a minute, held back by the source's own volume, and the conversion kept up. The taxi table was dumped at about 20 GB a minute, the conversion fell behind, and the working folder reached 298 GB (0.62×). A source that can be dumped faster than the DBTrail host converts fills the folder more, and how much at this size has not been measured. On a host with fewer than 8 CPUs the conversion starts when the dump ends, so the whole dump is on disk first.
+- **The snapshot was 0.096×** (0.075× Parquet, 0.021× key index), against 0.15× for the taxi table.
+- **A second read needed the room of the first snapshot too**: 192.5 GB with both. Neither was removed when the read ended, nor in the 68 minutes after it, which included one hourly cleanup; the number of snapshots to keep was at its default. The source had been shut down by then, so DBTrail was retrying its connection during that watch.
+- **The key index build writes temporary files outside the working folder.** The root disk grew by 16.5 GB for about five minutes during each build. The folder was not looked up on the machine; the build's sort spills under the system temp folder. Leave that room where the temp folder is.
+
+**What it says about memory.** The peak was again during the key index build, at 17 to 19 GB where the taxi reads before #3871 reached 33 GB. The process held 13 to 14 GB when the dump ended.
+
+**Not measured.** The total size of the dump, because its files lived for seconds. A host of 8 to 15 CPUs. A database of many tables. Any source above 1 TB.
 
 ## Disk for a PostgreSQL snapshot: the snapshot folder is the one that fills
 
