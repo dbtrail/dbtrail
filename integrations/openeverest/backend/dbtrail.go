@@ -578,11 +578,32 @@ const (
 	mysqlPortServiceSuffix = "-mysql"
 )
 
+// dbtrailPodSuffix makes the name of DBTrail's pod from its release: both
+// charts run DBTrail in a StatefulSet named after the release with one
+// replica, whose default container has the dbtrail command
+// (TestPodCommandMatchesCharts).
+const dbtrailPodSuffix = "-0"
+
+// podCommand is cmd run in DBTrail's pod with kubectl exec, written as
+// DBTrail's docs and its charts' notes write it. namespace and release are
+// the pair secretNames trusts; one it does not know is a placeholder.
+func podCommand(namespace, release, cmd string) string {
+	if namespace == "" {
+		namespace = "<namespace>"
+	}
+	if release == "" {
+		release = "<release>"
+	}
+	return fmt.Sprintf("kubectl -n %s exec %s -- %s", shellWord(namespace), shellWord(release+dbtrailPodSuffix), cmd)
+}
+
 // portLine is the client command that reaches DBTrail's port for server,
 // from a pod of the cluster, as the DBTrail docs print it for Kubernetes.
 // The host is portHost (dbtrail.portHost), which always wins; else the
 // port's Service of release, the release secretNames trusts; else a
-// placeholder.
+// placeholder. kubectl prints "If you don't see a command prompt, try
+// pressing enter." while the client waits for its password: the tab's note
+// says not to press Enter then (passwordNote in the tab).
 func portLine(family, namespace, portHost, release, server string) string {
 	if namespace == "" {
 		namespace = "<namespace>"

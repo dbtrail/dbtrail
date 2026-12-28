@@ -44,7 +44,10 @@ The password, then psql in a pod of its own:
   kubectl -n {{ .Release.Namespace }} get secret {{ include "dbtrail.secret" . }} -o jsonpath='{.data.port-password}' | base64 -d; echo
   kubectl -n {{ .Release.Namespace }} run psql --rm -it --image=postgres:17 -- psql "host={{ .Release.Name }}-postgres port=5433 dbname=<dbname> user=dbtrail_connect sslmode=require"
 
-psql asks for the password before kubectl shows its output: type it even when
-no question shows. An Enter pressed to bring up the prompt is an empty password.
+Type nothing while the client's pod starts: what you type then shows on
+screen and is still sent to the client. When kubectl prints "If you don't
+see a command prompt, try pressing enter.", do not press Enter: that sends
+an empty password and ends the session. Type the password, which does not
+show, then press Enter; the client never shows its own password question.
 
 Uninstalling leaves the volumes and the Secret{{ if not .Values.historyStore.externalDsnSecret }}: the history is in {{ .Release.Name }}-history{{ end }}.

@@ -6,7 +6,8 @@ This OpenEverest generic plugin adds a **DBTrail** tab to the page of a
 database instance. For reports, the tab shows whether DBTrail's copy of the
 database is ready, and once it is, the command that connects to DBTrail's
 port for them. In this version the first full read of the database into the
-copy is still a command you run in the DBTrail pod; the tab shows it. The
+copy is still a command you run in the DBTrail pod; the tab shows it, with
+`kubectl exec` and a Copy button. The
 tab also shows whether [DBTrail](https://dbtrail.com) records the database,
 the state of that capture, and which database settings capture needs.
 

@@ -16,6 +16,12 @@ on:
       - 'deploy/helm/dbtrail-postgres/templates/secret.yaml'
       - 'deploy/helm/dbtrail/templates/services.yaml'
       - 'deploy/helm/dbtrail-postgres/templates/services.yaml'
+      - 'deploy/helm/dbtrail/templates/server.yaml'
+      - 'deploy/helm/dbtrail-postgres/templates/server.yaml'
+      - 'deploy/helm/dbtrail/templates/NOTES.txt'
+      - 'deploy/helm/dbtrail-postgres/templates/NOTES.txt'
+      - 'deploy/helm/dbtrail-postgres/README.md'
+      - 'docs/kubernetes.md'
       - 'consoleapp/port_cluster_3556.go'
   pull_request:
     paths:
@@ -25,6 +31,12 @@ on:
       - 'deploy/helm/dbtrail-postgres/templates/secret.yaml'
       - 'deploy/helm/dbtrail/templates/services.yaml'
       - 'deploy/helm/dbtrail-postgres/templates/services.yaml'
+      - 'deploy/helm/dbtrail/templates/server.yaml'
+      - 'deploy/helm/dbtrail-postgres/templates/server.yaml'
+      - 'deploy/helm/dbtrail/templates/NOTES.txt'
+      - 'deploy/helm/dbtrail-postgres/templates/NOTES.txt'
+      - 'deploy/helm/dbtrail-postgres/README.md'
+      - 'docs/kubernetes.md'
       - 'consoleapp/port_cluster_3556.go'
 
 concurrency:

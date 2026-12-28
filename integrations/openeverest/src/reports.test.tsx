@@ -89,7 +89,18 @@ describe('Reports row', () => {
         const el = await show(status);
         const got = paragraphs(el);
         console.log(`reports row (${family}, ${name}): ${got.join(' | ')}`);
-        expect(got, name).toEqual(c.text);
+        // The fixture holds the row's words; the backend's command is drawn
+        // after the paragraph that leads to it ("run:"), whole, in a box of
+        // its own with a Copy button, taken from copy.command as sent.
+        expect(copyText(c.copy, !!c.port_refused), name).toEqual(c.text);
+        const withCommand = c.text.map((p) => (p.endsWith(' run:') ? `${p}${c.copy.command}Copy` : p));
+        expect(got, name).toEqual(withCommand);
+        const boxes = [...el.querySelectorAll('[data-testid="reports-row"] pre[aria-label="Command to run"]')].map((b) => b.textContent);
+        expect(boxes, name).toEqual(c.copy.command && !c.copy.reads_off ? [c.copy.command] : []);
+        // The box sits in the paragraph that leads to it.
+        for (const b of el.querySelectorAll('pre[aria-label="Command to run"]')) {
+          expect(b.closest('[data-testid="reports-text"]')?.textContent?.split(c.copy.command ?? '')[0].endsWith(' run:'), name).toBe(true);
+        }
         const whole = el.textContent ?? '';
         if (line) expect(whole, name).toContain(line);
         else expect(whole, name).not.toContain("Reports read the copy through DBTrail's port.");
@@ -130,13 +141,13 @@ describe('Reports row', () => {
     expect(copyText({ state: 'resting' })).toEqual(['The plugin could not tell whether reports are ready.']);
   });
 
-  it('with no command from the backend, names the command with a placeholder', () => {
+  it('with no command from the backend, says the command in words and why', () => {
     expect(copyText({ state: 'none' })).toEqual([
       "Reports need a first full read of this database into DBTrail's copy. It reads every table DBTrail records once, and loads the database while it runs.",
-      'In this version the tab does not start it. Run dbtrail snapshot run <server> in the DBTrail pod.',
+      "In this version the tab does not start it. To start it, run dbtrail snapshot run with this server's name in the DBTrail pod. The server's name, DBTrail's namespace or its release holds a character the tab does not put in a command.",
     ]);
     expect(copyText({ state: 'failed' })).toEqual([
-      "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run <server> in the DBTrail pod.",
+      "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run with this server's name in the DBTrail pod. The server's name, DBTrail's namespace or its release holds a character the tab does not put in a command.",
       'If reports worked before this read, they still read the earlier copy.',
     ]);
   });

@@ -6,7 +6,10 @@ import type { UseMutationResult } from '@tanstack/react-query';
 import type { LeftOutDatabase, StatusResponse, TurnOnResponse } from './api';
 import { turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
-import { TurnOn } from './turn-on';
+import { TurnOn, TurnOnResult } from './turn-on';
+// The same file the backend's TestTurnOnSnapshotCommandMatchesTab checks the
+// command of a click that started recording against.
+import hints from './testdata/tab-hints.json';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -132,7 +135,7 @@ const open = async (statuses: (StatusResponse | Error)[], answer?: Answer) => {
 describe('Turn on DBTrail', () => {
   it('names the account and says DBTrail keeps its password, before anything is sent', async () => {
     const confirm = vi.spyOn(window, 'confirm');
-    const t = await open([absent(), present('pending')], { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'dbtrail snapshot run db.ns' });
+    const t = await open([absent(), present('pending')], { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns' });
     await t.click('Turn on DBTrail');
     const text = t.el.textContent ?? '';
     expect(text).toContain('DBTrail will connect to db-haproxy.ns.svc:3306 with the account root, the one OpenEverest publishes');
@@ -254,7 +257,7 @@ describe('Turn on DBTrail', () => {
     expect(t.el.textContent).toContain("Reports cannot read the copy through DBTrail's port yet: run dbtrail server forward-user");
   });
 
-  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'dbtrail snapshot run db.ns' };
+  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns' };
   const noKey = { name: 'Primary keys', detail: 'shop.log has no primary key', remediation: 'ALTER TABLE shop.log ADD PRIMARY KEY (id)' };
   const press = async (t: Awaited<ReturnType<typeof open>>) => {
     await t.click('Turn on DBTrail');
@@ -364,13 +367,72 @@ describe('Turn on DBTrail', () => {
     expect(alert?.textContent?.includes('capture is on')).toBe(severity === 'Info');
   });
 
-  it('shows the command the plugin quoted, not one of its own', () => {
-    const command = "dbtrail snapshot run -- '-x; $(id)'";
-    const text = turnOnResultText({ ...started, server: '-x; $(id)', snapshot_command: command });
-    expect(text).toContain(`run ${command} in the DBTrail pod`);
-    expect(text.split('dbtrail snapshot run').length).toBe(2);
+  // The command is the backend's own field (snapshot_command), drawn as sent
+  // in a box of its own; it is not in the words, and never read back out of
+  // them (tab-hints.json, turn_on, which the backend's
+  // TestTurnOnSnapshotCommandMatchesTab produces). A server name with a
+  // control character gets no command, and the words name it with a
+  // placeholder.
+  const drawTurnOn = async (result: TurnOnResponse) => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<TurnOnResult result={result} />));
+    return {
+      alert: host.querySelector('.MuiAlert-standardSuccess')?.textContent,
+      warned: host.querySelector('.MuiAlert-standardWarning')?.textContent,
+      boxes: [...host.querySelectorAll('pre[aria-label="Command to run"]')].map((p) => p.textContent),
+    };
+  };
+
+  it('shows the command the plugin quoted, not one of its own, in a box of its own', async () => {
+    const command = "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run -- '-x; $(id)'";
+    const result = { ...started, server: '-x; $(id)', snapshot_command: command };
+    expect(turnOnResultText(result)).not.toContain('dbtrail snapshot run');
+    expect((await drawTurnOn(result)).boxes).toEqual([command]);
   });
 
+  it.each(
+    Object.entries(
+      (hints as unknown as { turn_on: Record<string, { server: string; snapshot_command: string; text: string; note: string }> }).turn_on
+    )
+  )('a start shows the full read command in a box, %s', async (_, c) => {
+    const result: TurnOnResponse = { started: true, added: true, server: c.server, state: 'pending', snapshot_command: c.snapshot_command || undefined };
+    expect(turnOnResultText(result)).toBe(c.text);
+    const got = await drawTurnOn(result);
+    expect(got.alert).toBe(c.text + (c.snapshot_command ? `${c.snapshot_command}Copy` : '') + c.note);
+    expect(got.boxes).toEqual(c.snapshot_command ? [c.snapshot_command] : []);
+    console.log(`turn on result: ${got.alert}`);
+  });
+
+  it('a start whose chosen databases went unused says so, then leads to the command in its box', async () => {
+    const command = 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns';
+    const result: TurnOnResponse = { started: true, added: false, server: 'db.ns', state: 'pending', choice_unused: true, snapshot_command: command };
+    const text =
+      "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. " +
+      'DBTrail had this database already, added by another click or by hand, so the databases chosen here were not used: it records the ones saved in it. ' +
+      'The copy that reports read needs a first full read, which this does not take. To take it, run:';
+    expect(turnOnResultText(result)).toBe(text);
+    const got = await drawTurnOn(result);
+    expect(got.alert).toBe(`${text}${command}Copy`);
+    expect(got.boxes).toEqual([command]);
+    console.log(`turn on, choice unused: ${got.alert}`);
+  });
+
+  it('a start with warnings still has the command box, in its yellow alert', async () => {
+    const command = 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns';
+    const warning = { name: 'Primary keys', detail: 'shop.log has no primary key', remediation: 'ALTER TABLE shop.log ADD PRIMARY KEY (id)' };
+    const result: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', warnings: [warning], snapshot_command: command };
+    const text =
+      'DBTrail is starting to record this database as db.ns, and its checks gave the warnings below: a table they name may be left out of the history. ' +
+      'The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:';
+    expect(turnOnResultText(result)).toBe(text);
+    const got = await drawTurnOn(result);
+    expect(got.alert).toBeUndefined();
+    expect(got.warned).toBe(`${text}${command}Copy`);
+    expect(got.boxes).toEqual([command]);
+    console.log(`turn on, warnings: ${got.warned}`);
+  });
 
   it('PostgreSQL: the confirmation names the slot another address would share', async () => {
     const t = await open([absent('postgres')]);
@@ -450,7 +512,7 @@ describe('Turn on DBTrail', () => {
 });
 
 describe('Turn on DBTrail: the databases it records', () => {
-  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'dbtrail snapshot run db.ns' };
+  const started: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns' };
   const box = (el: HTMLElement, name: string) =>
     [...el.querySelectorAll('label')].find((l) => l.textContent === name)?.querySelector('input') as HTMLInputElement | undefined;
   const toggle = async (el: HTMLElement, name: string) => {

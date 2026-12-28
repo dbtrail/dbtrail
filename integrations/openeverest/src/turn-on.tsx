@@ -17,6 +17,7 @@ import {
 import {
   FailedCheck,
   OfferedDatabase,
+  placeholderNote,
   StatusResponse,
   turnOnConfirmText,
   turnOnFirstChoice,
@@ -65,7 +66,15 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
   if (result.started) {
     return (
       <Stack spacing={1}>
-        <Alert severity={warnings.length ? 'warning' : 'success'}>{turnOnResultText(result)}</Alert>
+        <Alert severity={warnings.length ? 'warning' : 'success'}>
+          {/* The first full read's command is the backend's own field, drawn
+              as sent in a box of its own, never read back out of the words. */}
+          <Stack spacing={1}>
+            <Box>{turnOnResultText(result)}</Box>
+            {result.snapshot_command ? <CopyBox text={result.snapshot_command} label="Command to run" /> : null}
+            {result.snapshot_command && placeholderNote(result.snapshot_command) ? <Box>{placeholderNote(result.snapshot_command)}</Box> : null}
+          </Stack>
+        </Alert>
         <CheckList checks={warnings} />
       </Stack>
     );

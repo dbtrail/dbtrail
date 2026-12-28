@@ -234,7 +234,7 @@ has "$notes" "exec t-0 -- dbtrail server forward-user <dbname> --capture-account
 has "$notes" "port=5433"
 # A client pod on the Service, and the password question kubectl may hide (#3556).
 has "$notes" "run psql --rm -it --image=postgres:17 -- psql \"host=t-postgres port=5433"
-has "$notes" "type it even when"
+has "$notes" "do not press Enter: that sends"
 count "$all" "name: BINTRAIL_K8S_NAMESPACE" 1
 has "$all" "value: t-postgres"
 # The guide is the chart's README, what helm show readme prints.

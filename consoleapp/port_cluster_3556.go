@@ -35,9 +35,14 @@ func k8sTarget(defaultHost string) (ns, host string) {
 }
 
 // k8sPasswordNote is said under a client pod's line: the client asks for the
-// password before kubectl is attached to the terminal, so the question may
-// not show, and an Enter sent to find the prompt is an empty password.
-const k8sPasswordNote = "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter."
+// password before kubectl is attached to the terminal, so its question never
+// shows. What is typed before kubectl's "If you don't see a command prompt"
+// notice is echoed by the terminal and still sent to the client (a password
+// typed then and again after the notice is sent twice), and an Enter pressed
+// at that notice is an empty password that ends the session (recorded with
+// kubectl 1.34.2, psql 17 and mysql 8.4.9). The OpenEverest plugin's tab says
+// the same (integrations/openeverest, TestTabTextsMatchDBTrail).
+const k8sPasswordNote = "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
 
 // k8sMySQLLine is the client pod for the MySQL port, as user (with @copy, the
 // copy alone, as the guide does for reports).

@@ -91,6 +91,10 @@ export interface StatusResponse {
     // Beside port_line: the command that prints the port's password from
     // DBTrail's Secret.
     port_password_command?: string;
+    // The line would come, but a name in it or in the password command
+    // holds a character a terminal does not show as itself: neither comes,
+    // and the tab says why (portLineLeftOut).
+    port_line_left_out?: boolean;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
     // DBTrail's port for SQL clients is turned off: no port_line comes, and
@@ -130,6 +134,20 @@ export interface CopyState {
 
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
 
+// placeholderNote names the placeholders the backend puts in a command for
+// what the plugin does not know of DBTrail, each once even when several
+// commands have it; "" when there are none.
+export const placeholderNote = (...commands: string[]): string => {
+  const namespace = commands.some((c) => c.includes('<namespace>'));
+  const release = commands.some((c) => c.includes('<release>'));
+  if (namespace && release) {
+    return "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.";
+  }
+  if (namespace) return "Replace <namespace> with DBTrail's namespace.";
+  if (release) return "Replace <release> with the name of DBTrail's Helm release.";
+  return '';
+};
+
 // copyChip is the label of the Reports row.
 export const copyChip = (c: CopyState): { label: string; color: 'success' | 'info' | 'warning' | 'error' | 'default' } => {
   switch (c.state) {
@@ -145,12 +163,40 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
   return { label: 'Not known', color: 'default' };
 };
 
-// copyText is what the Reports row says, one paragraph per entry.
+// runInWords is the full-read command said in words, for a backend that sent
+// none: it leaves the command out when a name the command needs holds a
+// character a terminal or a page does not show as itself (a line break, an
+// escape, a bidi override), so the words say why instead of naming it.
+const runInWords =
+  "dbtrail snapshot run with this server's name in the DBTrail pod. The server's name, DBTrail's namespace or its release holds a character the tab does not put in a command.";
+
+// CopyParagraph is one paragraph of the Reports row. command: the backend's
+// command (kubectl exec into DBTrail's pod) that the paragraph's words lead
+// to, drawn as the backend sent it in a box of its own with a Copy button.
+// It is a value of its own, never read back out of the words.
+export interface CopyParagraph {
+  text: string;
+  command?: string;
+}
+
+// copyText is what the Reports row says, one paragraph per entry, without
+// the commands (copyParagraphs has them).
+export const copyText = (c: CopyState, portRefused = false): string[] => copyParagraphs(c, portRefused).map((p) => p.text);
+
+// copyParagraphs is what the Reports row says, one paragraph per entry.
 // portRefused: DBTrail's PostgreSQL port does not serve this server, so the
 // row neither promises a connection line nor says that reports read a copy:
 // the notice below it says they cannot yet.
-export const copyText = (c: CopyState, portRefused = false): string[] => {
-  const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
+export const copyParagraphs = (c: CopyState, portRefused = false): CopyParagraph[] => {
+  const t = (...texts: string[]): CopyParagraph[] => texts.map((text) => ({ text }));
+  // lead ends in "run"; the backend's command follows it, and the names it
+  // could not know are said after it. A backend that sent none gets the
+  // command as words (runInWords).
+  const run = (lead: string): CopyParagraph[] => {
+    if (!c.command) return t(`${lead} ${runInWords}`);
+    const note = placeholderNote(c.command);
+    return [{ text: `${lead}:`, command: c.command }, ...(note ? t(note) : [])];
+  };
   const reason = c.reason ? ` ${c.reason}` : '';
   // DBTrail found the copy in its snapshot folders (earlier_checked), or
   // only its history names one: that proves a run once left a copy, not
@@ -165,13 +211,13 @@ export const copyText = (c: CopyState, portRefused = false): string[] => {
   // No history record of an earlier copy: one made from the command line
   // leaves none, so this is said whenever the history names none. Not when
   // DBTrail read its folders and found no copy.
-  const ifWorked = portRefused || c.earlier_checked ? [] : ['If reports worked before this read, they still read the earlier copy.'];
+  const ifWorked = portRefused || c.earlier_checked ? [] : t('If reports worked before this read, they still read the earlier copy.');
   switch (c.state) {
     case 'ready':
-      return [
+      return t(
         portRefused ? "DBTrail's copy of this database is ready." : "Reports are ready: they read DBTrail's copy of this database.",
-        ...(c.reason ? [c.reason] : []),
-      ];
+        ...(c.reason ? [c.reason] : [])
+      );
     case 'reading': {
       const out = c.earlier
         ? [`DBTrail is reading the database again. ${earlier}`]
@@ -180,26 +226,28 @@ export const copyText = (c: CopyState, portRefused = false): string[] => {
               (portRefused ? '' : ' The command that connects to it shows here when the read ends.'),
           ];
       if (c.line) out.push(`Progress: ${c.line}`);
-      return c.earlier ? out : [...out, ...ifWorked];
+      return c.earlier ? t(...out) : [...t(...out), ...ifWorked];
     }
     case 'none':
       return [
-        'Reports need a first full read of this database into DBTrail\'s copy. ' +
-          'It reads every table DBTrail records once, and loads the database while it runs.',
-        c.reads_off
-          ? 'Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.'
-          : `In this version the tab does not start it. Run ${run}.`,
+        ...t(
+          'Reports need a first full read of this database into DBTrail\'s copy. ' +
+            'It reads every table DBTrail records once, and loads the database while it runs.'
+        ),
+        ...(c.reads_off
+          ? t('Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.')
+          : run('In this version the tab does not start it. To start it, run')),
       ];
     case 'failed':
       if (c.earlier) {
         return [
-          `DBTrail's last full read failed. ${earlier}${reason}`,
-          `If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run ${run}.`,
+          ...t(`DBTrail's last full read failed. ${earlier}${reason}`),
+          ...run('If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run'),
         ];
       }
-      return [`DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`, ...ifWorked];
+      return [...run(`DBTrail's last full read of this database failed.${reason} To try again, run`), ...ifWorked];
   }
-  return [`The plugin could not tell whether reports are ready.${reason}`];
+  return t(`The plugin could not tell whether reports are ready.${reason}`);
 };
 
 // clusterOf is the OpenEverest cluster an instance lives in, read the way the
@@ -877,10 +925,15 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
         ? `DBTrail is starting to record this database as ${r.server}, and its checks gave the warnings below: ` +
           'a table they name may be left out of the history. '
         : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
-      'The state above says how that goes. ' +
-      'The copy that reports read needs a first full read, which this does not take: ' +
-      `run ${r.snapshot_command} in the DBTrail pod.` +
-      (r.choice_unused ? choiceUnusedText : '')
+      'The state above says how that goes.' +
+      (r.choice_unused ? choiceUnusedText : '') +
+      // The command itself is not in these words: TurnOnResult draws
+      // r.snapshot_command after them, in a box of its own, as the Reports
+      // row does.
+      (r.snapshot_command
+        ? ' The copy that reports read needs a first full read, which this does not take. To take it, run:'
+        : ' The copy that reports read needs a first full read, which this does not take: ' +
+          `run ${runInWords}`)
     );
   }
   if (r.already_on) {

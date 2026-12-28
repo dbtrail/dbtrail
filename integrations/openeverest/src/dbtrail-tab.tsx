@@ -24,7 +24,7 @@ import {
   Check,
   copyChip,
   CopyState,
-  copyText,
+  copyParagraphs,
   getStatus,
   forwardPortText,
   noProviderText,
@@ -33,6 +33,7 @@ import {
   otherFamilyText,
   ownLoginAccountText,
   ownLoginOffered,
+  placeholderNote,
   poolerUnknownText,
   recordedDatabasesText,
   stateWords,
@@ -40,7 +41,7 @@ import {
   turnOn,
   unsupportedText,
 } from './api';
-import { HistoryView } from './history-view';
+import { CopyBox, HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
 import { AllowForwarding } from './reports';
 import { TurnOn } from './turn-on';
@@ -212,24 +213,17 @@ const CopyLine = ({ line }: { line: string }) => {
 };
 
 // passwordNote is DBTrail's own note under a client pod's line (dbtrail port
-// status prints it too): the client asks before kubectl is attached to the
-// terminal, so the question may not show.
+// status prints it too, k8sPasswordNote): the client asks for its password
+// before kubectl is attached to the terminal, so its question never shows;
+// what is typed before kubectl's notice is echoed and still sent to the
+// client, and an Enter pressed at the notice is an empty password.
 const passwordNote =
-  'The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.';
+  "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question.";
 
-// placeholderNote names the placeholders the backend puts in the connection
-// line and in the password's command for what the plugin does not know, each
-// once even when both have it; "" when there are none.
-const placeholderNote = (...commands: string[]): string => {
-  const namespace = commands.some((c) => c.includes('<namespace>'));
-  const release = commands.some((c) => c.includes('<release>'));
-  if (namespace && release) {
-    return "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.";
-  }
-  if (namespace) return "Replace <namespace> with DBTrail's namespace.";
-  if (release) return "Replace <release> with the name of DBTrail's Helm release.";
-  return '';
-};
+// portLineLeftOut is said instead of the connection line when the backend
+// leaves it and the password command out (port_line_left_out).
+export const portLineLeftOut =
+  "Reports read the copy through DBTrail's port. The command that connects to it is not shown: the server's name, DBTrail's namespace or release, or the port's host holds a character the tab does not put in a command.";
 
 // PortLine is the line that reaches DBTrail's port and, when the backend
 // sends the command for it, where that line's password comes from. The tab
@@ -270,10 +264,17 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
         <Typography variant="body1">Reports</Typography>
         <Chip size="small" color={chip.color} label={chip.label} />
       </Stack>
-      {copyText(copy, portRefused).map((p) => (
-        <Typography key={p} variant="body2" sx={{ mt: 0.5 }} data-testid="reports-text">
-          {p}
-        </Typography>
+      {/* A paragraph's command is the backend's own field, drawn as sent in a
+          box with a Copy button, never read back out of the words. */}
+      {copyParagraphs(copy, portRefused).map((p) => (
+        <Box key={p.text} sx={{ mt: 0.5 }} data-testid="reports-text">
+          <Typography variant="body2">{p.text}</Typography>
+          {p.command !== undefined ? (
+            <Box sx={{ mt: 0.5 }}>
+              <CopyBox text={p.command} label="Command to run" />
+            </Box>
+          ) : null}
+        </Box>
       ))}
     </Box>
   );
@@ -353,6 +354,11 @@ export const DBTrailCard = ({ status, action, forward }: { status: StatusRespons
         ) : null}
         {d.copy ? <ReportsRow copy={d.copy} portRefused={!!d.port_refused} /> : null}
         {d.port_line ? <PortLine line={d.port_line} passwordCommand={d.port_password_command} /> : null}
+        {d.port_line_left_out ? (
+          <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-line-left-out">
+            {portLineLeftOut}
+          </Typography>
+        ) : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}

@@ -184,11 +184,31 @@ row of the tab says where that stands, read with the monitoring token:
 
 | Row | What it means | Connection line |
 | --- | --- | --- |
-| Not prepared | DBTrail records the database and has no copy of it. The row shows `dbtrail snapshot run <server>`, to run in the DBTrail pod. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
+| Not prepared | DBTrail records the database and has no copy of it. The row shows the command that takes the full read, `kubectl -n <namespace> exec <release>-0 -- dbtrail snapshot run <server>`, in a box with a Copy button. When full reads are turned off where DBTrail starts, it says so instead, since DBTrail would refuse the command. | Not shown |
 | Reading the database | A full read is running. The row shows DBTrail's progress line. When DBTrail's snapshot folder holds an earlier copy, the row says so. | Shown when an earlier copy exists |
 | Ready | A copy exists. When the last full read left tables out, the row says how many and names `dbtrail snapshot status <server>`, which lists them. DBTrail keeps that count in memory, so it is shown only while DBTrail has not restarted since that read. | Shown |
-| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message. When DBTrail's snapshot folder holds an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when an earlier copy exists |
+| Failed | The last full read failed. The row says why when DBTrail names the cause (a missing permission, an old mydumper, no disk), and otherwise names `dbtrail snapshot status <server>`, which shows DBTrail's own message, and shows the command that takes the full read again, in a box with a Copy button. When DBTrail's snapshot folder holds an earlier copy, the row says so, and that if DBTrail started the read on its own that copy may not get updates until a full read works. | Shown when an earlier copy exists |
 | Not known | DBTrail did not say, and the row says what happened: it answered an HTTP error, refused the token, did not answer in time, or does not know the server. | Shown, as before the plugin read the copy |
+
+The command of the full read runs in DBTrail's pod, `<release>-0`: both of
+DBTrail's charts run DBTrail in a StatefulSet named after the release, with
+one replica, whose default container has the `dbtrail` command. It names
+DBTrail's namespace and release as the command that prints the port's
+password does (see [Turn on DBTrail](#turn-on-dbtrail)); when they are
+not known it shows `<namespace>` and `<release>`, and the row says which to
+replace. When the server's name, the namespace or the release holds a
+character a terminal or a page does not show as itself (a control character
+such as a line break or an escape, a format character such as a bidi
+override or a zero-width space, a line or paragraph separator), the plugin
+sends no command: the row says to run `dbtrail snapshot run` with the
+server's name and why there is no box, the sentence that points at
+`dbtrail snapshot status` leaves the name out too, and the plugin's log names
+which of the three holds it. The connection line to the port and the command
+that prints its password follow the same rule, over the server's name,
+DBTrail's namespace and release and `dbtrail.portHost`: when one holds such a
+character, the tab says why it shows neither. After **Turn on DBTrail**
+starts recording, its
+message shows the same command, or the same words.
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
 DBTrail process ran, and, when that says nothing ran (as after a restart of
@@ -459,7 +479,7 @@ nothing is read, so nothing changes. Each refusal also names the other way
 in: `dbtrail server add` in the DBTrail pod.
 
 **What it does not do.** Reports read DBTrail's copy, and the copy needs a
-first full read: `dbtrail snapshot run <server>` in the DBTrail pod. The
+first full read: `kubectl -n <namespace> exec <release>-0 -- dbtrail snapshot run <server>`. The
 **Reports** row of the tab shows that command until the copy is ready (see
 [Reports](#reports)). On
 PostgreSQL, DBTrail's port also needs to be told it may send to the database
@@ -470,7 +490,12 @@ DBTrail turns its port on when the plugin adds the first database DBTrail
 has, unless someone turned the port on or off before; the password is the
 key `port-password` of DBTrail's Secret, and the plugin never gets it. Beside
 the connection line the tab shows the `kubectl` command that prints that key,
-and says to type the password even when the client shows no question. The
+and says when to type the password: kubectl prints "If you don't see a
+command prompt, try pressing enter." while the client already waits for its
+password, whose question never shows. An Enter pressed then is an empty
+password and ends the session, and what is typed before that line shows on
+screen and is still sent to the client, so a password typed then and again
+after it is sent twice and refused. The
 command names DBTrail's namespace and release from `dbtrail.namespace` and
 `dbtrail.release`, else from `dbtrail.url` when its host is a Service name
 (`<release>.<namespace>.svc`, with or without `.cluster.local`, or a bare

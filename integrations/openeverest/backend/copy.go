@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // The states of the copy reports read, as the tab shows them.
@@ -55,8 +56,8 @@ type copyView struct {
 	// Reason says why a read failed, why the state is unknown, or, on a
 	// ready copy, that tables were left out of it.
 	Reason string `json:"reason,omitempty"`
-	// Command takes the full read in the DBTrail pod, for "none" and
-	// "failed".
+	// Command takes the full read, for "none" and "failed": kubectl exec
+	// into DBTrail's pod (snapshotRunCommand).
 	Command string `json:"command,omitempty"`
 	// Earlier: while a read runs or after one failed, an earlier copy is
 	// there, so reports keep reading that one. EarlierChecked: DBTrail read
@@ -98,8 +99,13 @@ type copyLogs struct {
 	last map[string]string
 }
 
-// note logs line for server id unless it is the last one logged for it.
-func (l *copyLogs) note(id, line string) {
+// note logs line about server id's copy unless it is the last one logged.
+func (l *copyLogs) note(id, line string) { l.noteAbout("copy", id, line) }
+
+// noteAbout logs line about what of server id unless it is the last one
+// logged for it. An empty line logs nothing and forgets the last one, so the
+// same line logs again after a change back.
+func (l *copyLogs) noteAbout(what, id, line string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.last == nil {
@@ -109,7 +115,10 @@ func (l *copyLogs) note(id, line string) {
 		return
 	}
 	l.last[id] = line
-	log.Printf("dbtrail copy of server %s: %s", id, line)
+	if line == "" {
+		return
+	}
+	log.Printf("dbtrail %s of server %s: %s", what, id, line)
 }
 
 // copyReadStarts runs as readCopy starts; a test makes it panic.
@@ -134,7 +143,7 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	statusCmd := serverCommand("snapshot status", name)
+	statusCmd := statusCommand(name)
 	var notes []string
 	v, settled := copyView{}, false
 	b, berr := s.dbtrail.baseline(ctx, id)
@@ -182,10 +191,65 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 		}
 	}
 	if (v.State == copyNone && !v.ReadsOff) || v.State == copyFailed {
-		v.Command = serverCommand("snapshot run", name)
+		v.Command = snapshotRunCommand(s.secretNamespace, s.secretRelease, name)
+		if field := unshownField(s.secretNamespace, s.secretRelease, name); field != "" {
+			notes = append(notes, "no command to copy: the "+field+" holds a character the tab does not put in a command")
+		}
 	}
 	s.copyLog.note(id, strings.Join(append([]string{"state " + v.State}, notes...), "; "))
 	return v
+}
+
+// snapshotRunCommand takes a full read of server's copy, from a shell that
+// reaches the cluster: kubectl exec into DBTrail's pod (podCommand). It is ""
+// when the server's name, the namespace or the release holds a character a
+// terminal or a page does not show as itself (unshownField): quoted, such a
+// command still runs as built, but it can look like another one, so the tab
+// says it in words instead.
+func snapshotRunCommand(namespace, release, server string) string {
+	if unshownField(namespace, release, server) != "" {
+		return ""
+	}
+	return podCommand(namespace, release, serverCommand("snapshot run", server))
+}
+
+// unshownField names the first of namespace, release and server that holds
+// an unshown character (unshown), "" when none does.
+func unshownField(namespace, release, server string) string {
+	return firstUnshown(namedValue{"namespace", namespace}, namedValue{"release", release}, namedValue{"server name", server})
+}
+
+// namedValue is a value that goes into a command, with the name the log
+// gives it.
+type namedValue struct{ name, value string }
+
+// firstUnshown names the first of fields that holds an unshown character,
+// "" when none does: every command the tab shows to copy is left out then.
+func firstUnshown(fields ...namedValue) string {
+	for _, f := range fields {
+		if strings.IndexFunc(f.value, unshown) >= 0 {
+			return f.name
+		}
+	}
+	return ""
+}
+
+// unshown is a character a terminal or a page does not show as itself: a
+// control character (a line break, a tab, an escape, DEL, U+0085), a format
+// character (the bidi overrides U+202A to U+202E and U+2066 to U+2069, the
+// zero-width ones) or a line or paragraph separator (U+2028, U+2029).
+func unshown(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// statusCommand is the command, said in a sentence, that shows the state of
+// server's full reads; in words without the name when the name holds an
+// unshown character, which the sentence would carry as is.
+func statusCommand(server string) string {
+	if strings.IndexFunc(server, unshown) >= 0 {
+		return "dbtrail snapshot status with this server's name"
+	}
+	return serverCommand("snapshot status", server)
 }
 
 // snapshotExists is what the first-run list's snapshot step says about

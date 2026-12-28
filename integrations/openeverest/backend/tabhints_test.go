@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"sort"
@@ -27,6 +30,17 @@ type tabHints struct {
 	Capture map[string]struct {
 		Capture map[string]any `json:"capture"`
 	} `json:"capture"`
+	// TurnOn: the full read's command a click that started recording
+	// answers, from the names the plugin knows of DBTrail. Text is the tab's
+	// (turn-on.test.tsx).
+	TurnOn map[string]struct {
+		DBTrailNames struct {
+			Namespace string `json:"namespace"`
+			Release   string `json:"release"`
+		} `json:"dbtrail_names"`
+		Server          string `json:"server"`
+		SnapshotCommand string `json:"snapshot_command"`
+	} `json:"turn_on"`
 }
 
 func loadTabHints(t *testing.T) tabHints {
@@ -169,15 +183,25 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 	known := map[string]struct {
 		namespace, secretNamespace, secretRelease string
 		noPortHost                                bool
-		release                                   string
+		// portHost and server, when set: dbtrail.portHost and the saved
+		// server's name.
+		portHost, server string
+		release          string
 	}{
-		"postgres":              {"dbtrail", "dbtrail", "dbtrail", false, ""},
-		"mysql":                 {"dbtrail", "dbtrail", "dbtrail", false, ""},
-		"placeholders":          {"", "", "", false, ""},
-		"release_unknown":       {"dbtrail", "dbtrail", "", false, ""},
-		"postgres_release_host": {"tools", "tools", "dbt", true, "dbt"},
-		"mysql_release_host":    {"tools", "tools", "dbt", true, "dbt"},
-		"line_release_unknown":  {"dbtrail", "dbtrail", "", true, "dbtrail"},
+		"postgres":              {"dbtrail", "dbtrail", "dbtrail", false, "", "", ""},
+		"mysql":                 {"dbtrail", "dbtrail", "dbtrail", false, "", "", ""},
+		"placeholders":          {"", "", "", false, "", "", ""},
+		"release_unknown":       {"dbtrail", "dbtrail", "", false, "", "", ""},
+		"postgres_release_host": {"tools", "tools", "dbt", true, "", "", "dbt"},
+		"mysql_release_host":    {"tools", "tools", "dbt", true, "", "", "dbt"},
+		"line_release_unknown":  {"dbtrail", "dbtrail", "", true, "", "", "dbtrail"},
+		// A character a terminal does not show as itself, in any name of
+		// the line or the password command: neither is sent.
+		"server_name_with_a_bidi_override": {"dbtrail", "dbtrail", "dbtrail", false, "", "shop\u202ex", ""},
+		"port_host_with_a_line_separator":  {"dbtrail", "dbtrail", "dbtrail", false, "dbtrail-mysql\u2028x", "", ""},
+		"namespace_with_a_newline":         {"dbtrail\nx", "dbtrail", "dbtrail", false, "", "", ""},
+		"secret_namespace_with_a_tab":      {"dbtrail", "dbtrail\tx", "dbtrail", false, "", "", ""},
+		"release_with_an_escape":           {"dbtrail", "dbtrail", "dbtrail\x1bx", true, "", "", ""},
 	}
 	var names []string
 	for name := range fx.Port {
@@ -203,11 +227,28 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 			if k.noPortHost {
 				h.srv.portHost = ""
 			}
+			if k.portHost != "" {
+				h.srv.portHost = k.portHost
+			}
+			if k.server != "" {
+				h.dt.servers[0].Name = k.server
+			}
 			_, _, body := h.status(t, "namespace=ns&instance=db", "tok")
 			d := answerBlock(t, body, "dbtrail")
 			want := c.DBTrail
+			if want["port_line_left_out"] == true {
+				// Neither command, and the tab's words say why
+				// (dbtrail-tab.test.tsx).
+				if len(want) != 1 || d["port_line"] != nil || d["port_password_command"] != nil || d["port_line_left_out"] != true {
+					t.Errorf("left out: %v, want %v", d, want)
+				}
+				return
+			}
 			if len(want) != 2 {
 				t.Fatalf("fixture for %s: %v", name, want)
+			}
+			if d["port_line_left_out"] != nil {
+				t.Errorf("port_line_left_out = %v beside a line", d["port_line_left_out"])
 			}
 			for k, v := range want {
 				if d[k] != v {
@@ -276,6 +317,16 @@ func TestTabTextsMatchDBTrail(t *testing.T) {
 			t.Errorf("%s holds no key port-password, which the tab's command prints", path)
 		}
 	}
+	note := corePasswordNote(t)
+	if fx.PasswordNote == "" || note != fx.PasswordNote {
+		t.Errorf("DBTrail's note %q is not the tab's %q", note, fx.PasswordNote)
+	}
+}
+
+// corePasswordNote is k8sPasswordNote, read out of the core's source: the
+// note dbtrail port status prints under a client pod's line.
+func corePasswordNote(t *testing.T) string {
+	t.Helper()
 	const console = "../../../consoleapp/port_cluster_3556.go"
 	raw, err := os.ReadFile(console)
 	if err != nil {
@@ -289,8 +340,27 @@ func TestTabTextsMatchDBTrail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fx.PasswordNote == "" || !strings.Contains(note, fx.PasswordNote) {
-		t.Errorf("DBTrail's note %q does not hold the tab's %q", note, fx.PasswordNote)
+	return note
+}
+
+// The Kubernetes guide, the PostgreSQL chart's README and both charts' notes
+// say the core's password note under their client pod lines, word for word
+// once line breaks and indentation are read as single spaces.
+func TestPasswordNoteInDocs(t *testing.T) {
+	note := corePasswordNote(t)
+	for _, path := range []string{
+		"../../../docs/kubernetes.md",
+		"../../../deploy/helm/dbtrail-postgres/README.md",
+		"../../../deploy/helm/dbtrail/templates/NOTES.txt",
+		"../../../deploy/helm/dbtrail-postgres/templates/NOTES.txt",
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(strings.Fields(string(raw)), " "), note) {
+			t.Errorf("%s does not say the core's password note %q", path, note)
+		}
 	}
 }
 
@@ -599,5 +669,207 @@ func TestPortServiceMatchesCharts(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Errorf("%s line %q does not dial %q", c.family, line, want)
 		}
+	}
+}
+
+// The full read's command names DBTrail's pod as both charts make it, and is
+// written as their notes and docs/kubernetes.md write it: a StatefulSet named
+// after the release, with one replica, so its one pod is <release>-0, whose
+// default container (the one kubectl exec runs in) is the console, which has
+// the dbtrail command. The router's Deployment is not it: it does not take
+// full reads.
+func TestPodCommandMatchesCharts(t *testing.T) {
+	cmd := func(ns, rel string) string { return snapshotRunCommand(ns, rel, "shop") }
+	for _, chart := range []string{"../../../deploy/helm/dbtrail", "../../../deploy/helm/dbtrail-postgres"} {
+		raw, err := os.ReadFile(chart + "/templates/server.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "\n{{- $name := .Release.Name }}\n") {
+			t.Errorf("%s/templates/server.yaml: $name is not the release's name", chart)
+		}
+		var sets []string
+		for _, doc := range strings.Split(string(raw), "\n---\n") {
+			if strings.Contains(doc, "\nkind: StatefulSet\n") && strings.Contains(doc, "\n  name: {{ $name }}\n") {
+				sets = append(sets, doc)
+			}
+		}
+		if len(sets) != 1 {
+			t.Errorf("%s: %d StatefulSets named {{ $name }}, want 1", chart, len(sets))
+			continue
+		}
+		for _, want := range []string{
+			"\n  replicas: 1\n",
+			"\n        kubectl.kubernetes.io/default-container: console\n",
+			"\n      containers:\n        - name: console\n",
+		} {
+			if !strings.Contains(sets[0], want) {
+				t.Errorf("%s: DBTrail's StatefulSet has no %q", chart, strings.TrimSpace(want))
+			}
+		}
+		notes, err := os.ReadFile(chart + "/templates/NOTES.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The chart's own line, with the plugin's command made from the
+		// same two names in their place.
+		want := strings.NewReplacer("NS", "{{ .Release.Namespace }}", "REL", "{{ .Release.Name }}").Replace(strings.TrimSuffix(cmd("NS", "REL"), "shop"))
+		if !strings.Contains(string(notes), "\n  "+want) {
+			t.Errorf("%s/templates/NOTES.txt does not write %q", chart, want)
+		}
+	}
+	doc, err := os.ReadFile("../../../docs/kubernetes.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := cmd("dbtrail", "dbtrail"); !strings.Contains(string(doc), "\n"+want+"\n") {
+		t.Errorf("docs/kubernetes.md does not write %q", want)
+	}
+}
+
+// The full read's command, as a shell reads it: the names the plugin does
+// not know are placeholders, a name a shell would split or read otherwise is
+// quoted, and one that starts with a dash is not read as a flag by dbtrail.
+func TestSnapshotRunCommand(t *testing.T) {
+	cases := []struct {
+		ns, rel, server string
+		want            string
+		args            []string
+	}{
+		{"dbtrail", "dbtrail", "shop", "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop", nil},
+		// Two different names: swapped arguments would show.
+		{"tools", "dbt", "shop-pg.dbs", "kubectl -n tools exec dbt-0 -- dbtrail snapshot run shop-pg.dbs", nil},
+		{"", "", "shop", "kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run shop", nil},
+		{"tools", "", "shop", "kubectl -n tools exec '<release>-0' -- dbtrail snapshot run shop", nil},
+		{"", "dbt", "shop", "kubectl -n '<namespace>' exec dbt-0 -- dbtrail snapshot run shop", nil},
+		{"dbtrail", "dbtrail", "my shop", "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'my shop'", nil},
+		{"dbtrail", "dbtrail", "it's", `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'it'\''s'`, nil},
+		{"dbtrail", "dbtrail", "-x; $(id)", `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run -- '-x; $(id)'`,
+			[]string{"-n", "dbtrail", "exec", "dbtrail-0", "--", "dbtrail", "snapshot", "run", "--", "-x; $(id)"}},
+	}
+	for _, c := range cases {
+		got := snapshotRunCommand(c.ns, c.rel, c.server)
+		if got != c.want {
+			t.Errorf("snapshotRunCommand(%q, %q, %q) = %s, want %s", c.ns, c.rel, c.server, got, c.want)
+			continue
+		}
+		args := c.args
+		if args == nil {
+			ns, pod := c.ns, c.rel+"-0"
+			if ns == "" {
+				ns = "<namespace>"
+			}
+			if c.rel == "" {
+				pod = "<release>-0"
+			}
+			args = []string{"-n", ns, "exec", pod, "--", "dbtrail", "snapshot", "run", c.server}
+		}
+		out, err := exec.Command("sh", "-c", `kubectl() { for a in "$@"; do printf '[%s]' "$a"; done; }; `+got).CombinedOutput()
+		if want := "[" + strings.Join(args, "][") + "]"; err != nil || string(out) != want {
+			t.Errorf("%s: a shell passes %s (%v), want %s", got, out, err, want)
+		}
+	}
+}
+
+// A character a terminal does not show as itself, in the server's name, the
+// namespace or the release, leaves the command out: the tab then says it in
+// words and says why, so no box with a Copy button can show a command other
+// than the one built.
+func TestSnapshotRunCommandRefusesControlCharacters(t *testing.T) {
+	// Control characters (C0, DEL, C1 with U+0085), line and paragraph
+	// separators, a bidi override and a zero-width space: none shows as
+	// itself, so a command holding one can look like another.
+	for _, ch := range []string{"\n", "\r", "\t", "\x1b", "\x7f", "\u0085", "\u2028", "\u2029", "\u202e", "\u2066", "\u200b", "\ufeff"} {
+		for _, c := range []struct{ where, ns, rel, server string }{
+			{"server name", "dbtrail", "dbtrail", "shop" + ch + "x"},
+			{"namespace", "dbtrail" + ch + "x", "dbtrail", "shop"},
+			{"release", "dbtrail", "dbtrail" + ch + "x", "shop"},
+		} {
+			if got := snapshotRunCommand(c.ns, c.rel, c.server); got != "" {
+				t.Errorf("%q in the %s: %q, want no command", ch, c.where, got)
+			}
+			if got := unshownField(c.ns, c.rel, c.server); got != c.where {
+				t.Errorf("%q in the %s: field %q", ch, c.where, got)
+			}
+			if got := statusCommand(c.server); strings.Contains(got, ch) {
+				t.Errorf("%q in the %s: the status command %q carries it", ch, c.where, got)
+			}
+		}
+	}
+	// Names a terminal shows as they are keep their command: a space, a
+	// quote, letters outside ASCII.
+	for _, name := range []string{"shop x", "my shop's", "tienda-ñandú", "магазин", "店"} {
+		if snapshotRunCommand("dbtrail", "dbtrail", name) == "" {
+			t.Errorf("%q lost its command", name)
+		}
+		if got, want := statusCommand(name), serverCommand("snapshot status", name); got != want {
+			t.Errorf("%q: status command %q, want %q", name, got, want)
+		}
+	}
+}
+
+// The command a click of Turn on DBTrail answers for the first full read is
+// the one the tab's fixture holds, for DBTrail's names known and unknown.
+func TestTurnOnSnapshotCommandMatchesTab(t *testing.T) {
+	fx := loadTabHints(t)
+	if len(fx.TurnOn) != 3 {
+		t.Fatalf("turn_on cases: %d, want 3", len(fx.TurnOn))
+	}
+	for name, c := range fx.TurnOn {
+		t.Run(name, func(t *testing.T) {
+			h, core := turnOnHarness(t, "percona-xtradb-cluster")
+			core.servers = []map[string]any{{"id": "a", "name": c.Server, "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+			h.srv.secretNamespace, h.srv.secretRelease = c.DBTrailNames.Namespace, c.DBTrailNames.Release
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
+			if code != 200 || !resp.Started {
+				t.Fatalf("%d %s", code, body)
+			}
+			if resp.SnapshotCommand != c.SnapshotCommand {
+				t.Errorf("snapshot_command = %s, want %s", resp.SnapshotCommand, c.SnapshotCommand)
+			}
+			// The click's log says why the command is left out, naming the
+			// field; with a command it says nothing of the kind.
+			leftOut := strings.Contains(logged.String(), "no command to copy: the server name holds a character the tab does not put in a command")
+			if leftOut != (c.SnapshotCommand == "") {
+				t.Errorf("log %q: says the command was left out %t, want %t", logged.String(), leftOut, c.SnapshotCommand == "")
+			}
+		})
+	}
+}
+
+// A connection line left out is logged once per change, naming the field
+// (here dbtrail.portHost alone) and never its character; shown again in
+// between, the same refusal is logged again.
+func TestPortLineLeftOutLogsOnce(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.srv.namespace, h.srv.secretNamespace, h.srv.secretRelease = "dbtrail", "dbtrail", "dbtrail"
+	read := func(portHost string, leftOut bool) {
+		t.Helper()
+		h.srv.portHost = portHost
+		_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+		if resp.DBTrail.PortLineLeftOut != leftOut || (resp.DBTrail.PortLine == "") != leftOut {
+			t.Fatalf("portHost %q: %s", portHost, body)
+		}
+	}
+	const said = "connection line of server "
+	const field = "left out: the port's host (dbtrail.portHost) holds a character the tab does not put in a command"
+	read("dbtrail-mysql\u200bx", true)
+	read("dbtrail-mysql\u200bx", true)
+	if n := strings.Count(logged.String(), field); n != 1 || !strings.Contains(logged.String(), said) {
+		t.Errorf("after two reads, logged %d times: %q", n, logged.String())
+	}
+	read("dbtrail-mysql", false)
+	read("dbtrail-mysql\u200bx", true)
+	if n := strings.Count(logged.String(), field); n != 2 {
+		t.Errorf("after a change back, logged %d times: %q", n, logged.String())
+	}
+	if strings.IndexFunc(logged.String(), func(r rune) bool { return r != '\n' && unshown(r) }) >= 0 {
+		t.Errorf("the log carries the character: %q", logged.String())
 	}
 }
