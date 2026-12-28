@@ -196,7 +196,10 @@ one replica, whose default container has the `dbtrail` command. It names
 DBTrail's namespace and release as the command that prints the port's
 password does (see [Turn on DBTrail](#turn-on-dbtrail)); when they are
 not known it shows `<namespace>` and `<release>`, and the row says which to
-replace. After **Turn on DBTrail** starts recording, its message shows the
+replace. When the server's name, the namespace or the release holds a control
+character (a line break, a carriage return, a tab, an escape), the plugin
+sends no command and the row names it in words. After **Turn on DBTrail**
+starts recording, its message shows the
 same command.
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this

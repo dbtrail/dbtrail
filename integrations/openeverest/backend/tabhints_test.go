@@ -36,6 +36,7 @@ type tabHints struct {
 			Namespace string `json:"namespace"`
 			Release   string `json:"release"`
 		} `json:"dbtrail_names"`
+		Server          string `json:"server"`
 		SnapshotCommand string `json:"snapshot_command"`
 	} `json:"turn_on"`
 }
@@ -687,7 +688,6 @@ func TestSnapshotRunCommand(t *testing.T) {
 		{"dbtrail", "dbtrail", "it's", `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'it'\''s'`, nil},
 		{"dbtrail", "dbtrail", "-x; $(id)", `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run -- '-x; $(id)'`,
 			[]string{"-n", "dbtrail", "exec", "dbtrail-0", "--", "dbtrail", "snapshot", "run", "--", "-x; $(id)"}},
-		{"dbtrail", "dbtrail", "a\nb", "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'a\nb'", nil},
 	}
 	for _, c := range cases {
 		got := snapshotRunCommand(c.ns, c.rel, c.server)
@@ -713,17 +713,38 @@ func TestSnapshotRunCommand(t *testing.T) {
 	}
 }
 
+// A control character in the server's name, the namespace or the release
+// leaves the command out: the tab then says it in words, so no box with a
+// Copy button can show a command other than the one built.
+func TestSnapshotRunCommandRefusesControlCharacters(t *testing.T) {
+	for _, ch := range []string{"\n", "\r", "\t", "\x1b"} {
+		for _, c := range []struct{ where, ns, rel, server string }{
+			{"server", "dbtrail", "dbtrail", "shop" + ch + "x"},
+			{"namespace", "dbtrail" + ch + "x", "dbtrail", "shop"},
+			{"release", "dbtrail", "dbtrail" + ch + "x", "shop"},
+		} {
+			if got := snapshotRunCommand(c.ns, c.rel, c.server); got != "" {
+				t.Errorf("%q in the %s: %q, want no command", ch, c.where, got)
+			}
+		}
+	}
+	// A plain name still gets it: the check is not a blanket refusal.
+	if snapshotRunCommand("dbtrail", "dbtrail", "shop x") == "" {
+		t.Error("a name with a space lost its command")
+	}
+}
+
 // The command a click of Turn on DBTrail answers for the first full read is
 // the one the tab's fixture holds, for DBTrail's names known and unknown.
 func TestTurnOnSnapshotCommandMatchesTab(t *testing.T) {
 	fx := loadTabHints(t)
-	if len(fx.TurnOn) != 2 {
-		t.Fatalf("turn_on cases: %d, want 2", len(fx.TurnOn))
+	if len(fx.TurnOn) != 3 {
+		t.Fatalf("turn_on cases: %d, want 3", len(fx.TurnOn))
 	}
 	for name, c := range fx.TurnOn {
 		t.Run(name, func(t *testing.T) {
 			h, core := turnOnHarness(t, "percona-xtradb-cluster")
-			core.servers = []map[string]any{{"id": "a", "name": "db.ns", "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+			core.servers = []map[string]any{{"id": "a", "name": c.Server, "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
 			h.srv.secretNamespace, h.srv.secretRelease = c.DBTrailNames.Namespace, c.DBTrailNames.Release
 			code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 			if code != 200 || !resp.Started {

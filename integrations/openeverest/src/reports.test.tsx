@@ -2,7 +2,7 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { copyText, textBlocks } from './api';
+import { copyText } from './api';
 import type { CopyState, StatusResponse } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 // The same file the backend's TestStatusCopyStates checks its answers
@@ -75,15 +75,6 @@ const unmount = async () => {
 const paragraphs = (el: HTMLElement): string[] =>
   Array.from(el.querySelectorAll('[data-testid="reports-text"]')).map((p) => p.textContent ?? '');
 
-// drawn is the text of the tab where it draws s (#3774): as it is when it
-// holds no command, else its paragraphs with each command in a box of its
-// own, which has a Copy button after it.
-const drawn = (s: string): string => {
-  const blocks = textBlocks(s);
-  if (!blocks.some((b) => b.kind === 'code')) return s;
-  return blocks.map((b) => (b.kind === 'code' ? `${b.text}Copy` : b.text)).join('');
-};
-
 describe('Reports row', () => {
   it('shows every paragraph of every case whole, beside the line the backend sends', async () => {
     expect(Object.keys(cases).length).toBeGreaterThan(30);
@@ -98,13 +89,18 @@ describe('Reports row', () => {
         const el = await show(status);
         const got = paragraphs(el);
         console.log(`reports row (${family}, ${name}): ${got.join(' | ')}`);
-        // The fixture holds the row's paragraphs as copyText writes them; on
-        // screen a command is in a box of its own, with a Copy button after
-        // it, and whole.
+        // The fixture holds the row's words; the backend's command is drawn
+        // after the paragraph that leads to it ("run:"), whole, in a box of
+        // its own with a Copy button, taken from copy.command as sent.
         expect(copyText(c.copy, !!c.port_refused), name).toEqual(c.text);
-        expect(got, name).toEqual(c.text.map(drawn));
+        const withCommand = c.text.map((p) => (p.endsWith(' run:') ? `${p}${c.copy.command}Copy` : p));
+        expect(got, name).toEqual(withCommand);
         const boxes = [...el.querySelectorAll('[data-testid="reports-row"] pre[aria-label="Command to run"]')].map((b) => b.textContent);
         expect(boxes, name).toEqual(c.copy.command && !c.copy.reads_off ? [c.copy.command] : []);
+        // The box sits in the paragraph that leads to it.
+        for (const b of el.querySelectorAll('pre[aria-label="Command to run"]')) {
+          expect(b.closest('[data-testid="reports-text"]')?.textContent?.split(c.copy.command ?? '')[0].endsWith(' run:'), name).toBe(true);
+        }
         const whole = el.textContent ?? '';
         if (line) expect(whole, name).toContain(line);
         else expect(whole, name).not.toContain("Reports read the copy through DBTrail's port.");

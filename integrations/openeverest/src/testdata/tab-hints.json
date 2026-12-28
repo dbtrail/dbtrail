@@ -1,5 +1,5 @@
 {
-  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). Both tests read this file, so the backend and the tab cannot drift apart. password_note: the tab's note under the password's command, which the Go test also finds in DBTrail's own note (consoleapp/port_cluster_3556.go). port: the connection line and the command that prints its password, per case: DBTrail's namespace and release known (postgres, mysql), both unknown (placeholders), the release unknown (release_unknown), with dbtrail.portHost set in those four; with no portHost, the release known names the port's Service (postgres_release_host, mysql_release_host), and the release unknown leaves a placeholder in the line too (line_release_unknown). capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail did not say which of its servers records the instance, with the server's settings good (database_unknown), with wal_level wrong (database_unknown_failing), and with the settings not read (database_unknown_probe_failed). turn_on: the full read's command a click of Turn on DBTrail that started recording answers (snapshot_command), from the names the plugin knows of DBTrail (dbtrail_names), and the whole text the tab draws for that click (text), its command in a box with a Copy button. ui_only: blocks the backend does not produce, for the tab's own guards; the Go test does not compare them.",
+  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). Both tests read this file, so the backend and the tab cannot drift apart. password_note: the tab's note under the password's command, which the Go test also finds in DBTrail's own note (consoleapp/port_cluster_3556.go). port: the connection line and the command that prints its password, per case: DBTrail's namespace and release known (postgres, mysql), both unknown (placeholders), the release unknown (release_unknown), with dbtrail.portHost set in those four; with no portHost, the release known names the port's Service (postgres_release_host, mysql_release_host), and the release unknown leaves a placeholder in the line too (line_release_unknown). capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail did not say which of its servers records the instance, with the server's settings good (database_unknown), with wal_level wrong (database_unknown_failing), and with the settings not read (database_unknown_probe_failed). turn_on: the full read's command a click of Turn on DBTrail that started recording answers (snapshot_command), from the names the plugin knows of DBTrail (dbtrail_names), the words the tab says for that click (text), after which it draws snapshot_command as sent in a box with a Copy button, and the sentence naming the placeholders under it (note). A server name with a control character gets no command (server_name_with_a_newline). ui_only: blocks the backend does not produce, for the tab's own guards; the Go test does not compare them.",
   "password_note": "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.",
   "port": {
     "postgres": {
@@ -133,13 +133,24 @@
   "turn_on": {
     "names_known": {
       "dbtrail_names": {"namespace": "dbtrail", "release": "dbtrail"},
+      "server": "db.ns",
       "snapshot_command": "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns",
-      "text": "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:\n\n  kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns"
+      "text": "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:",
+      "note": ""
     },
     "names_unknown": {
       "dbtrail_names": {"namespace": "", "release": ""},
+      "server": "db.ns",
       "snapshot_command": "kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run db.ns",
-      "text": "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:\n\n  kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run db.ns\n\nReplace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release."
+      "text": "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:",
+      "note": "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release."
+    },
+    "server_name_with_a_newline": {
+      "dbtrail_names": {"namespace": "dbtrail", "release": "dbtrail"},
+      "server": "db\nx",
+      "snapshot_command": "",
+      "text": "DBTrail's checks passed and it is starting to record this database as db\nx. The state above says how that goes. The copy that reports read needs a first full read, which this does not take: run dbtrail snapshot run <server> in the DBTrail pod.",
+      "note": ""
     }
   },
   "ui_only": {

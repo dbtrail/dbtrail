@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // The states of the copy reports read, as the tab shows them.
@@ -189,8 +190,17 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 }
 
 // snapshotRunCommand takes a full read of server's copy, from a shell that
-// reaches the cluster: kubectl exec into DBTrail's pod (podCommand).
+// reaches the cluster: kubectl exec into DBTrail's pod (podCommand). It is ""
+// when the server's name, the namespace or the release holds a control
+// character (a line break, a carriage return, a tab, an escape): quoted, such
+// a command still runs as built, but a terminal or a page can show it as
+// something else, so the tab says it in words instead.
 func snapshotRunCommand(namespace, release, server string) string {
+	for _, s := range []string{namespace, release, server} {
+		if strings.IndexFunc(s, unicode.IsControl) >= 0 {
+			return ""
+		}
+	}
 	return podCommand(namespace, release, serverCommand("snapshot run", server))
 }
 

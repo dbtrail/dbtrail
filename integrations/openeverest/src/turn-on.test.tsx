@@ -4,7 +4,7 @@ import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UseMutationResult } from '@tanstack/react-query';
 import type { LeftOutDatabase, StatusResponse, TurnOnResponse } from './api';
-import { textBlocks, turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
+import { turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 import { TurnOn, TurnOnResult } from './turn-on';
 // The same file the backend's TestTurnOnSnapshotCommandMatchesTab checks the
@@ -367,35 +367,42 @@ describe('Turn on DBTrail', () => {
     expect(alert?.textContent?.includes('capture is on')).toBe(severity === 'Info');
   });
 
-  it('shows the command the plugin quoted, not one of its own, in a box of its own', () => {
+  // The command is the backend's own field (snapshot_command), drawn as sent
+  // in a box of its own; it is not in the words, and never read back out of
+  // them (tab-hints.json, turn_on, which the backend's
+  // TestTurnOnSnapshotCommandMatchesTab produces). A server name with a
+  // control character gets no command, and the words name it with a
+  // placeholder.
+  const drawTurnOn = async (result: TurnOnResponse) => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<TurnOnResult result={result} />));
+    return {
+      alert: host.querySelector('.MuiAlert-standardSuccess')?.textContent,
+      boxes: [...host.querySelectorAll('pre[aria-label="Command to run"]')].map((p) => p.textContent),
+    };
+  };
+
+  it('shows the command the plugin quoted, not one of its own, in a box of its own', async () => {
     const command = "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run -- '-x; $(id)'";
-    const text = turnOnResultText({ ...started, server: '-x; $(id)', snapshot_command: command });
-    expect(textBlocks(text).filter((b) => b.kind === 'code')).toEqual([{ kind: 'code', text: command }]);
-    expect(text.split('dbtrail snapshot run').length).toBe(2);
+    const result = { ...started, server: '-x; $(id)', snapshot_command: command };
+    expect(turnOnResultText(result)).not.toContain('dbtrail snapshot run');
+    expect((await drawTurnOn(result)).boxes).toEqual([command]);
   });
 
-  // The command a click that started recording answers is the backend's
-  // (tab-hints.json, turn_on), drawn whole in a box with a Copy button, and
-  // the names it could not know are said after it.
-  it.each(Object.entries((hints as unknown as { turn_on: Record<string, { snapshot_command: string; text: string }> }).turn_on))(
-    'a start shows the full read command in a box, %s',
-    async (_, c) => {
-      const result: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', snapshot_command: c.snapshot_command };
-      expect(turnOnResultText(result)).toBe(c.text);
-      host = document.createElement('div');
-      document.body.appendChild(host);
-      root = createRoot(host);
-      await act(async () => root?.render(<TurnOnResult result={result} />));
-      const alert = host.querySelector('.MuiAlert-standardSuccess');
-      const drawn = textBlocks(c.text)
-        .map((b) => (b.kind === 'code' ? `${b.text}Copy` : b.text))
-        .join('');
-      expect(alert?.textContent).toBe(drawn);
-      expect([...host.querySelectorAll('pre[aria-label="Command to run"]')].map((p) => p.textContent)).toEqual([c.snapshot_command]);
-      console.log(`turn on result: ${alert?.textContent}`);
-    }
-  );
-
+  it.each(
+    Object.entries(
+      (hints as unknown as { turn_on: Record<string, { server: string; snapshot_command: string; text: string; note: string }> }).turn_on
+    )
+  )('a start shows the full read command in a box, %s', async (_, c) => {
+    const result: TurnOnResponse = { started: true, added: true, server: c.server, state: 'pending', snapshot_command: c.snapshot_command || undefined };
+    expect(turnOnResultText(result)).toBe(c.text);
+    const got = await drawTurnOn(result);
+    expect(got.alert).toBe(c.text + (c.snapshot_command ? `${c.snapshot_command}Copy` : '') + c.note);
+    expect(got.boxes).toEqual(c.snapshot_command ? [c.snapshot_command] : []);
+    console.log(`turn on result: ${got.alert}`);
+  });
 
   it('PostgreSQL: the confirmation names the slot another address would share', async () => {
     const t = await open([absent('postgres')]);

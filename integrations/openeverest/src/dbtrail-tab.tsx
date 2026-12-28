@@ -24,7 +24,7 @@ import {
   Check,
   copyChip,
   CopyState,
-  copyText,
+  copyParagraphs,
   getStatus,
   forwardPortText,
   noProviderText,
@@ -41,7 +41,7 @@ import {
   turnOn,
   unsupportedText,
 } from './api';
-import { HistoryView, Said } from './history-view';
+import { CopyBox, HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
 import { AllowForwarding } from './reports';
 import { TurnOn } from './turn-on';
@@ -257,10 +257,16 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
         <Typography variant="body1">Reports</Typography>
         <Chip size="small" color={chip.color} label={chip.label} />
       </Stack>
-      {/* A paragraph with a command draws it in a box with a Copy button (Said). */}
-      {copyText(copy, portRefused).map((p) => (
-        <Box key={p} sx={{ mt: 0.5 }} data-testid="reports-text">
-          <Said text={p} />
+      {/* A paragraph's command is the backend's own field, drawn as sent in a
+          box with a Copy button, never read back out of the words. */}
+      {copyParagraphs(copy, portRefused).map((p) => (
+        <Box key={p.text} sx={{ mt: 0.5 }} data-testid="reports-text">
+          <Typography variant="body2">{p.text}</Typography>
+          {p.command !== undefined ? (
+            <Box sx={{ mt: 0.5 }}>
+              <CopyBox text={p.command} label="Command to run" />
+            </Box>
+          ) : null}
         </Box>
       ))}
     </Box>

@@ -230,6 +230,16 @@ var copyCases = []copyCase{
 	{name: "no copy, a server name with a dot", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "no copy, a server name with a space and a quote", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "failed, a server name that starts with a dash", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
+	// A control character in a name: the backend sends no command, so no
+	// box can hold a command other than the one built (the row says it in
+	// words).
+	{name: "no copy, a server name with a newline", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, a server name with a carriage return", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, a server name with a tab", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, a server name with an escape", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, DBTrail's namespace with a newline", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, DBTrail's release with an escape", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "failed, a server name with a newline", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
 	{name: "a scheduled read failed over an earlier copy, DBTrail's names unknown", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
 	// Reads from the web interface off: the baseline route answers 403, and
 	// `snapshot run` would be refused the same way.
