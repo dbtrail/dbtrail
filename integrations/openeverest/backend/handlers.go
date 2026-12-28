@@ -198,6 +198,10 @@ type dbtrailView struct {
 	// PortPasswordCommand, beside PortLine, prints the port's password from
 	// DBTrail's Secret (portPasswordCommand). The plugin never reads it.
 	PortPasswordCommand string `json:"port_password_command,omitempty"`
+	// PortLineLeftOut: the line would be shown, but a name in it or in the
+	// password command holds a character a terminal does not show as
+	// itself, so neither is sent and the tab says why.
+	PortLineLeftOut bool `json:"port_line_left_out,omitempty"`
 	// Reports is what is left before DBTrail's PostgreSQL port serves that
 	// server, and whether the tab offers the Allow forwarding button for it
 	// (reports.go); left out when there is nothing to do or to say.
@@ -711,6 +715,13 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		return v
 	}
 	if showPortLine(cp) {
+		// Neither command when a name in them holds a character a terminal
+		// does not show as itself (firstUnshown): the tab says why instead.
+		if firstUnshown(namedValue{"namespace", s.namespace}, namedValue{"port host", s.portHost}, namedValue{"namespace", s.secretNamespace},
+			namedValue{"release", s.secretRelease}, namedValue{"server name", only.Name}) != "" {
+			v.PortLineLeftOut = true
+			return v
+		}
 		v.PortLine = portLine(family, s.namespace, s.portHost, s.secretRelease, only.Name)
 		v.PortPasswordCommand = portPasswordCommand(s.secretNamespace, s.secretRelease)
 	}

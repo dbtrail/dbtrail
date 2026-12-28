@@ -203,7 +203,11 @@ override or a zero-width space, a line or paragraph separator), the plugin
 sends no command: the row says to run `dbtrail snapshot run` with the
 server's name and why there is no box, the sentence that points at
 `dbtrail snapshot status` leaves the name out too, and the plugin's log names
-which of the three holds it. After **Turn on DBTrail** starts recording, its
+which of the three holds it. The connection line to the port and the command
+that prints its password follow the same rule, over the server's name,
+DBTrail's namespace and release and `dbtrail.portHost`: when one holds such a
+character, the tab says why it shows neither. After **Turn on DBTrail**
+starts recording, its
 message shows the same command, or the same words.
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this

@@ -220,6 +220,11 @@ const CopyLine = ({ line }: { line: string }) => {
 const passwordNote =
   "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question.";
 
+// portLineLeftOut is said instead of the connection line when the backend
+// leaves it and the password command out (port_line_left_out).
+export const portLineLeftOut =
+  "Reports read the copy through DBTrail's port. The command that connects to it is not shown: the server's name, DBTrail's namespace or release, or the port's host holds a character the tab does not put in a command.";
+
 // PortLine is the line that reaches DBTrail's port and, when the backend
 // sends the command for it, where that line's password comes from. The tab
 // never has the password itself.
@@ -349,6 +354,11 @@ export const DBTrailCard = ({ status, action, forward }: { status: StatusRespons
         ) : null}
         {d.copy ? <ReportsRow copy={d.copy} portRefused={!!d.port_refused} /> : null}
         {d.port_line ? <PortLine line={d.port_line} passwordCommand={d.port_password_command} /> : null}
+        {d.port_line_left_out ? (
+          <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-line-left-out">
+            {portLineLeftOut}
+          </Typography>
+        ) : null}
         {d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}

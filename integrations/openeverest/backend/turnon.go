@@ -1021,7 +1021,8 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 	ans, err := s.registration.start(ctx, saved.ID, conn.Password)
 	if errors.Is(err, errMaybeDone) {
 		after := ", so its recording may or may not have started. " + turnOnAgain
-		if isStatus(err, http.StatusGatewayTimeout) {
+		// No command with a name a terminal does not show as itself (unshown).
+		if isStatus(err, http.StatusGatewayTimeout) && strings.IndexFunc(saved.Name, unshown) < 0 {
 			after += " If it takes this long every time, run this in the DBTrail pod:" + strings.TrimRight(commandLine(serverCommand("server start", saved.Name)), "\n")
 		}
 		return none, wrapStatus(err, had+". ", after)

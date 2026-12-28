@@ -208,7 +208,17 @@ func snapshotRunCommand(namespace, release, server string) string {
 // unshownField names the first of namespace, release and server that holds
 // an unshown character (unshown), "" when none does.
 func unshownField(namespace, release, server string) string {
-	for _, f := range []struct{ name, value string }{{"namespace", namespace}, {"release", release}, {"server name", server}} {
+	return firstUnshown(namedValue{"namespace", namespace}, namedValue{"release", release}, namedValue{"server name", server})
+}
+
+// namedValue is a value that goes into a command, with the name the log
+// gives it.
+type namedValue struct{ name, value string }
+
+// firstUnshown names the first of fields that holds an unshown character,
+// "" when none does: every command the tab shows to copy is left out then.
+func firstUnshown(fields ...namedValue) string {
+	for _, f := range fields {
 		if strings.IndexFunc(f.value, unshown) >= 0 {
 			return f.name
 		}

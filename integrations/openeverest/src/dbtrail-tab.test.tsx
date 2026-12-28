@@ -325,7 +325,7 @@ describe('Tab hints from real answers', () => {
     password_note: string;
     port: Record<
       string,
-      { family: Family; dbtrail: { port_line: string; port_password_command: string }; text: string[] }
+      { family: Family; dbtrail: { port_line: string; port_password_command: string; port_line_left_out?: boolean }; text: string[] }
     >;
     capture: Record<string, { capture: StatusResponse['capture']; chips?: string[]; text?: string; alert?: string }>;
     ui_only: Record<string, { capture: StatusResponse['capture'] }>;
@@ -371,6 +371,17 @@ describe('Tab hints from real answers', () => {
     it(`says where the password of the line comes from (${name})`, async () => {
       const c = fx.port[name];
       const el = await showCard(c.family, c.dbtrail);
+      if (c.dbtrail.port_line_left_out) {
+        // Neither command: the words say why, and nothing can be copied.
+        const said = Array.from(el.querySelectorAll('[data-testid="port-line-left-out"]')).map((p) => p.textContent);
+        expect(said).toEqual(c.text);
+        expect(el.querySelectorAll('[data-testid="port-password-text"]').length).toBe(0);
+        expect(el.querySelectorAll('pre').length).toBe(0);
+        expect(Array.from(el.querySelectorAll('button')).filter((b) => b.textContent === 'Copy').length).toBe(0);
+        console.log(`port line left out (${name}): ${said.join(' ')}`);
+        return;
+      }
+      expect(el.querySelectorAll('[data-testid="port-line-left-out"]').length).toBe(0);
       const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
       expect(text).toEqual(c.text);
       // The note DBTrail prints too (the backend's TestTabTextsMatchDBTrail).

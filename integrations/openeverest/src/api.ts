@@ -91,6 +91,10 @@ export interface StatusResponse {
     // Beside port_line: the command that prints the port's password from
     // DBTrail's Secret.
     port_password_command?: string;
+    // The line would come, but a name in it or in the password command
+    // holds a character a terminal does not show as itself: neither comes,
+    // and the tab says why (portLineLeftOut).
+    port_line_left_out?: boolean;
     // Why DBTrail's PostgreSQL port does not serve this server.
     port_refused?: string;
     // DBTrail's port for SQL clients is turned off: no port_line comes, and

@@ -183,15 +183,25 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 	known := map[string]struct {
 		namespace, secretNamespace, secretRelease string
 		noPortHost                                bool
+		// portHost and server, when set: dbtrail.portHost and the saved
+		// server's name.
+		portHost, server string
 		release                                   string
 	}{
-		"postgres":              {"dbtrail", "dbtrail", "dbtrail", false, ""},
-		"mysql":                 {"dbtrail", "dbtrail", "dbtrail", false, ""},
-		"placeholders":          {"", "", "", false, ""},
-		"release_unknown":       {"dbtrail", "dbtrail", "", false, ""},
-		"postgres_release_host": {"tools", "tools", "dbt", true, "dbt"},
-		"mysql_release_host":    {"tools", "tools", "dbt", true, "dbt"},
-		"line_release_unknown":  {"dbtrail", "dbtrail", "", true, "dbtrail"},
+		"postgres":              {"dbtrail", "dbtrail", "dbtrail", false, "", "", ""},
+		"mysql":                 {"dbtrail", "dbtrail", "dbtrail", false, "", "", ""},
+		"placeholders":          {"", "", "", false, "", "", ""},
+		"release_unknown":       {"dbtrail", "dbtrail", "", false, "", "", ""},
+		"postgres_release_host": {"tools", "tools", "dbt", true, "", "", "dbt"},
+		"mysql_release_host":    {"tools", "tools", "dbt", true, "", "", "dbt"},
+		"line_release_unknown":  {"dbtrail", "dbtrail", "", true, "", "", "dbtrail"},
+		// A character a terminal does not show as itself, in any name of
+		// the line or the password command: neither is sent.
+		"server_name_with_a_bidi_override": {"dbtrail", "dbtrail", "dbtrail", false, "", "shop\u202ex", ""},
+		"port_host_with_a_line_separator":  {"dbtrail", "dbtrail", "dbtrail", false, "dbtrail-mysql\u2028x", "", ""},
+		"namespace_with_a_newline":         {"dbtrail\nx", "dbtrail", "dbtrail", false, "", "", ""},
+		"secret_namespace_with_a_tab":      {"dbtrail", "dbtrail\tx", "dbtrail", false, "", "", ""},
+		"release_with_an_escape":           {"dbtrail", "dbtrail", "dbtrail\x1bx", true, "", "", ""},
 	}
 	var names []string
 	for name := range fx.Port {
@@ -217,11 +227,28 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 			if k.noPortHost {
 				h.srv.portHost = ""
 			}
+			if k.portHost != "" {
+				h.srv.portHost = k.portHost
+			}
+			if k.server != "" {
+				h.dt.servers[0].Name = k.server
+			}
 			_, _, body := h.status(t, "namespace=ns&instance=db", "tok")
 			d := answerBlock(t, body, "dbtrail")
 			want := c.DBTrail
+			if want["port_line_left_out"] == true {
+				// Neither command, and the tab's words say why
+				// (dbtrail-tab.test.tsx).
+				if len(want) != 1 || d["port_line"] != nil || d["port_password_command"] != nil || d["port_line_left_out"] != true {
+					t.Errorf("left out: %v, want %v", d, want)
+				}
+				return
+			}
 			if len(want) != 2 {
 				t.Fatalf("fixture for %s: %v", name, want)
+			}
+			if d["port_line_left_out"] != nil {
+				t.Errorf("port_line_left_out = %v beside a line", d["port_line_left_out"])
 			}
 			for k, v := range want {
 				if d[k] != v {
