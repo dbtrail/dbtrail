@@ -20,6 +20,7 @@ on:
       - 'deploy/helm/dbtrail-postgres/templates/server.yaml'
       - 'deploy/helm/dbtrail/templates/NOTES.txt'
       - 'deploy/helm/dbtrail-postgres/templates/NOTES.txt'
+      - 'deploy/helm/dbtrail-postgres/README.md'
       - 'docs/kubernetes.md'
       - 'consoleapp/port_cluster_3556.go'
   pull_request:
@@ -34,6 +35,7 @@ on:
       - 'deploy/helm/dbtrail-postgres/templates/server.yaml'
       - 'deploy/helm/dbtrail/templates/NOTES.txt'
       - 'deploy/helm/dbtrail-postgres/templates/NOTES.txt'
+      - 'deploy/helm/dbtrail-postgres/README.md'
       - 'docs/kubernetes.md'
       - 'consoleapp/port_cluster_3556.go'
 

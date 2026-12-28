@@ -377,6 +377,11 @@ func TestStatusCopyStates(t *testing.T) {
 				if (d.PortLine != "") != want.PortLine {
 					t.Errorf("port line %q, want shown=%v", d.PortLine, want.PortLine)
 				}
+				// No line shown here (no copy yet, a read running or failed, the
+				// port refused): nothing was left out either, whatever the names.
+				if !want.PortLine && d.PortLineLeftOut {
+					t.Errorf("port_line_left_out where the row shows no line")
+				}
 				// The password's command comes with the line, and only with it.
 				if (d.PortPasswordCommand != "") != (d.PortLine != "") {
 					t.Errorf("password command %q beside port line %q", d.PortPasswordCommand, d.PortLine)

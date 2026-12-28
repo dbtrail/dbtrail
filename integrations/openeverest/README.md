@@ -494,7 +494,8 @@ and says when to type the password: kubectl prints "If you don't see a
 command prompt, try pressing enter." while the client already waits for its
 password, whose question never shows. An Enter pressed then is an empty
 password and ends the session, and what is typed before that line shows on
-screen. The
+screen and is still sent to the client, so a password typed then and again
+after it is sent twice and refused. The
 command names DBTrail's namespace and release from `dbtrail.namespace` and
 `dbtrail.release`, else from `dbtrail.url` when its host is a Service name
 (`<release>.<namespace>.svc`, with or without `.cluster.local`, or a bare

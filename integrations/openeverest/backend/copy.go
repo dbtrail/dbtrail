@@ -99,8 +99,13 @@ type copyLogs struct {
 	last map[string]string
 }
 
-// note logs line for server id unless it is the last one logged for it.
-func (l *copyLogs) note(id, line string) {
+// note logs line about server id's copy unless it is the last one logged.
+func (l *copyLogs) note(id, line string) { l.noteAbout("copy", id, line) }
+
+// noteAbout logs line about what of server id unless it is the last one
+// logged for it. An empty line logs nothing and forgets the last one, so the
+// same line logs again after a change back.
+func (l *copyLogs) noteAbout(what, id, line string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.last == nil {
@@ -110,7 +115,10 @@ func (l *copyLogs) note(id, line string) {
 		return
 	}
 	l.last[id] = line
-	log.Printf("dbtrail copy of server %s: %s", id, line)
+	if line == "" {
+		return
+	}
+	log.Printf("dbtrail %s of server %s: %s", what, id, line)
 }
 
 // copyReadStarts runs as readCopy starts; a test makes it panic.

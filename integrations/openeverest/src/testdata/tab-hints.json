@@ -1,6 +1,6 @@
 {
   "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). Both tests read this file, so the backend and the tab cannot drift apart. password_note: the tab's note under the password's command, which the Go test also finds in DBTrail's own note (consoleapp/port_cluster_3556.go). port: the connection line and the command that prints its password, per case: DBTrail's namespace and release known (postgres, mysql), both unknown (placeholders), the release unknown (release_unknown), with dbtrail.portHost set in those four; with no portHost, the release known names the port's Service (postgres_release_host, mysql_release_host), and the release unknown leaves a placeholder in the line too (line_release_unknown); a character a terminal does not show as itself in the server's name, the port's host, either namespace or the release leaves both commands out (port_line_left_out), and the tab says why (text). capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail did not say which of its servers records the instance, with the server's settings good (database_unknown), with wal_level wrong (database_unknown_failing), and with the settings not read (database_unknown_probe_failed). turn_on: the full read's command a click of Turn on DBTrail that started recording answers (snapshot_command), from the names the plugin knows of DBTrail (dbtrail_names), the words the tab says for that click (text), after which it draws snapshot_command as sent in a box with a Copy button, and the sentence naming the placeholders under it (note). A server name with a control character gets no command (server_name_with_a_newline). ui_only: blocks the backend does not produce, for the tab's own guards; the Go test does not compare them.",
-  "password_note": "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question.",
+  "password_note": "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question.",
   "port": {
     "postgres": {
       "family": "postgres",
@@ -10,7 +10,7 @@
       },
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "mysql": {
@@ -21,7 +21,7 @@
       },
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "placeholders": {
@@ -33,7 +33,7 @@
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
         "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "release_unknown": {
@@ -45,7 +45,7 @@
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
         "Replace <release> with the name of DBTrail's Helm release.",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "postgres_release_host": {
@@ -56,7 +56,7 @@
       },
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "mysql_release_host": {
@@ -67,7 +67,7 @@
       },
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "line_release_unknown": {
@@ -79,7 +79,7 @@
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
         "Replace <release> with the name of DBTrail's Helm release.",
-        "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
+        "Type nothing while the client's pod starts: what you type then shows on screen and is still sent to the client. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question."
       ]
     },
     "server_name_with_a_bidi_override": {"family": "postgres", "dbtrail": {"port_line_left_out": true}, "text": ["Reports read the copy through DBTrail's port. The command that connects to it is not shown: the server's name, DBTrail's namespace or release, or the port's host holds a character the tab does not put in a command."]},

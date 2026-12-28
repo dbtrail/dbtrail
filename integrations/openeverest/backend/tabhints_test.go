@@ -317,6 +317,16 @@ func TestTabTextsMatchDBTrail(t *testing.T) {
 			t.Errorf("%s holds no key port-password, which the tab's command prints", path)
 		}
 	}
+	note := corePasswordNote(t)
+	if fx.PasswordNote == "" || note != fx.PasswordNote {
+		t.Errorf("DBTrail's note %q is not the tab's %q", note, fx.PasswordNote)
+	}
+}
+
+// corePasswordNote is k8sPasswordNote, read out of the core's source: the
+// note dbtrail port status prints under a client pod's line.
+func corePasswordNote(t *testing.T) string {
+	t.Helper()
 	const console = "../../../consoleapp/port_cluster_3556.go"
 	raw, err := os.ReadFile(console)
 	if err != nil {
@@ -330,8 +340,27 @@ func TestTabTextsMatchDBTrail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fx.PasswordNote == "" || !strings.Contains(note, fx.PasswordNote) {
-		t.Errorf("DBTrail's note %q does not hold the tab's %q", note, fx.PasswordNote)
+	return note
+}
+
+// The Kubernetes guide, the PostgreSQL chart's README and both charts' notes
+// say the core's password note under their client pod lines, word for word
+// once line breaks and indentation are read as single spaces.
+func TestPasswordNoteInDocs(t *testing.T) {
+	note := corePasswordNote(t)
+	for _, path := range []string{
+		"../../../docs/kubernetes.md",
+		"../../../deploy/helm/dbtrail-postgres/README.md",
+		"../../../deploy/helm/dbtrail/templates/NOTES.txt",
+		"../../../deploy/helm/dbtrail-postgres/templates/NOTES.txt",
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(strings.Fields(string(raw)), " "), note) {
+			t.Errorf("%s does not say the core's password note %q", path, note)
+		}
 	}
 }
 
@@ -808,5 +837,39 @@ func TestTurnOnSnapshotCommandMatchesTab(t *testing.T) {
 				t.Errorf("log %q: says the command was left out %t, want %t", logged.String(), leftOut, c.SnapshotCommand == "")
 			}
 		})
+	}
+}
+
+// A connection line left out is logged once per change, naming the field
+// (here dbtrail.portHost alone) and never its character; shown again in
+// between, the same refusal is logged again.
+func TestPortLineLeftOutLogsOnce(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	h := newHarness(t, "percona-xtradb-cluster")
+	h.srv.namespace, h.srv.secretNamespace, h.srv.secretRelease = "dbtrail", "dbtrail", "dbtrail"
+	read := func(portHost string, leftOut bool) {
+		t.Helper()
+		h.srv.portHost = portHost
+		_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+		if resp.DBTrail.PortLineLeftOut != leftOut || (resp.DBTrail.PortLine == "") != leftOut {
+			t.Fatalf("portHost %q: %s", portHost, body)
+		}
+	}
+	const said = "connection line of server "
+	const field = "left out: the port's host (dbtrail.portHost) holds a character the tab does not put in a command"
+	read("dbtrail-mysql\u200bx", true)
+	read("dbtrail-mysql\u200bx", true)
+	if n := strings.Count(logged.String(), field); n != 1 || !strings.Contains(logged.String(), said) {
+		t.Errorf("after two reads, logged %d times: %q", n, logged.String())
+	}
+	read("dbtrail-mysql", false)
+	read("dbtrail-mysql\u200bx", true)
+	if n := strings.Count(logged.String(), field); n != 2 {
+		t.Errorf("after a change back, logged %d times: %q", n, logged.String())
+	}
+	if strings.IndexFunc(logged.String(), func(r rune) bool { return r != '\n' && unshown(r) }) >= 0 {
+		t.Errorf("the log carries the character: %q", logged.String())
 	}
 }

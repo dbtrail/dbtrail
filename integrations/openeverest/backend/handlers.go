@@ -95,6 +95,9 @@ type server struct {
 	// logged about each server's copy (copy.go).
 	copyBudget time.Duration
 	copyLog    copyLogs
+	// portLineLog keeps what was last logged about each server's connection
+	// line left out (handlers.go), apart from copyLog.
+	portLineLog copyLogs
 }
 
 type captureView struct {
@@ -716,9 +719,16 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	if showPortLine(cp) {
 		// Neither command when a name in them holds a character a terminal
-		// does not show as itself (firstUnshown): the tab says why instead.
-		if firstUnshown(namedValue{"namespace", s.namespace}, namedValue{"port host", s.portHost}, namedValue{"namespace", s.secretNamespace},
-			namedValue{"release", s.secretRelease}, namedValue{"server name", only.Name}) != "" {
+		// does not show as itself (firstUnshown): the tab says why instead,
+		// and the log names which, once per change.
+		field := firstUnshown(namedValue{"the plugin's namespace setting", s.namespace}, namedValue{"the port's host (dbtrail.portHost)", s.portHost},
+			namedValue{"DBTrail's namespace", s.secretNamespace}, namedValue{"DBTrail's release", s.secretRelease}, namedValue{"the server's name", only.Name})
+		line := ""
+		if field != "" {
+			line = "left out: " + field + " holds a character the tab does not put in a command"
+		}
+		s.portLineLog.noteAbout("connection line", only.ID, line)
+		if field != "" {
 			v.PortLineLeftOut = true
 			return v
 		}

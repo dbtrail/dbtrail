@@ -1300,14 +1300,15 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 			t.Errorf("%q: %s", name, msg)
 		}
 	}
-	// A name a terminal does not show as itself: the 504 says to try again,
-	// with no command in it.
+	// A name a terminal does not show as itself: the 504 says the advice in
+	// words, with no command in it.
 	for _, name := range []string{"db\u202ex", "db\nx"} {
 		h, c := saved(name)
 		c.startDelay = 600 * time.Millisecond
 		_, _, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 		msg := errorOf(t, body)
-		if !strings.Contains(msg, "may or may not have started") || strings.Contains(msg, "server start") {
+		if !strings.Contains(msg, "may or may not have started") || strings.Contains(msg, "run this in the DBTrail pod") ||
+			!strings.Contains(msg, "If it takes this long every time, run dbtrail server start with this server's name in the DBTrail pod.") {
 			t.Errorf("%q: %s", name, msg)
 		}
 	}
