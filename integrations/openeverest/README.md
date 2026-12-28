@@ -486,6 +486,11 @@ databases, since only the first one turns the port on: run
 `dbtrail port on` in the DBTrail pod once. DBTrail's log says so each time
 the plugin adds a database while the port is off.
 
+While the port is off, the tab shows no connection line: it says the port is
+turned off and names that command. The plugin reads this from DBTrail's list
+of servers and never turns the port on. A DBTrail that does not say whether
+its port is on (0.175.0 and earlier) keeps the line, as before.
+
 To set it up, use a DBTrail release after 0.173.0 (0.173.0 and earlier have no
 registration token), copy the key `registration-token` of its Secret, and name
 the copy:

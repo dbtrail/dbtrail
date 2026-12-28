@@ -811,6 +811,15 @@ Set to 1 or true to let the first password be created from the browser even when
 - Environment variable: `BINTRAIL_CONSOLE_ALLOW_SETUP`
 - Read by: watch, serve.
 
+### `console-family`
+
+The database family this installation is for, postgres or mysql (MySQL and MariaDB), read only while it has no server. With postgres, adding the first server opens the PostgreSQL form, and the web interface and the log name PostgreSQL instead of MySQL. It refuses nothing: the first server added decides what the installation serves, and from then on this setting is not read. The PostgreSQL installers and the PostgreSQL Helm chart set it.
+
+- Default: none: the web interface speaks as an installation for MySQL until the first server is added.
+- Example: `console-family = postgres`
+- Environment variable: `BINTRAIL_CONSOLE_FAMILY`
+- Read by: watch.
+
 ### `console-startup-page`
 
 When DBTrail fails at startup because of its configuration, permissions or a missing database, it keeps the web interface port open for 300 seconds with one page that says why, then exits so its service manager restarts it. Set to 0, false, off or no to exit at once instead, for example if your alerting watches for a stopped process.
@@ -881,6 +890,15 @@ Set to 1 or true to have the MySQL or MariaDB source compress what a snapshot re
 - Default: off.
 - Example: `console-baseline-compress = 1`
 - Environment variable: `BINTRAIL_CONSOLE_BASELINE_COMPRESS`
+- Read by: watch.
+
+### `console-baseline-early-convert`
+
+A full read of a MySQL or MariaDB server writes its copy while mydumper is still dumping: each dump file is converted and emptied once mydumper has closed it, so the read ends sooner and the working folder holds less of the dump at once. While mydumper runs, only the processors its four threads leave free are used, and none on a machine with fewer than 8. 0 or false turns it off: the whole dump is written first and converted after, as before. Any other value is logged and leaves it on. Needs mydumper 1.0.3 or newer; with an older one the read runs as before. No effect on PostgreSQL.
+
+- Default: on.
+- Example: `console-baseline-early-convert = false`
+- Environment variable: `BINTRAIL_CONSOLE_BASELINE_EARLY_CONVERT`
 - Read by: watch.
 
 ### `console-archive-staging`

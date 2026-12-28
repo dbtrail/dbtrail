@@ -277,11 +277,39 @@ type familiesDTO struct {
 	MySQL    []string `json:"mysql"`
 }
 
+// FamilySettingEnv says which family an installation was made for, before it
+// has a server (#3870): the PostgreSQL installers and the PostgreSQL chart
+// set it to postgres. Until the first server nothing else tells the console,
+// and it spoke as a MySQL installation: the short connection form, which
+// adds MySQL and MariaDB servers, "a new MySQL database" in the Servers
+// dialog, "the MySQL port" in the log.
+const FamilySettingEnv = "BINTRAIL_CONSOLE_FAMILY"
+
+// FamilySetting reads a value of FamilySettingEnv: the family it names, ""
+// for an empty value, and false for one it does not know, which the caller
+// says and reads as empty.
+func FamilySetting(v string) (family string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "":
+		return "", true
+	case "postgres", "postgresql":
+		return FamilyPostgres, true
+	case "mysql", "mariadb":
+		return FamilyMySQL, true
+	}
+	return "", false
+}
+
 // installationFamily is what the page is told about the families: the one
-// this installation serves ("" while it has no server), and, when it holds
-// both, the servers of each. The server given on the command line counts, as
-// it does for an add (newServerFamilyRefusal): the two must never disagree
-// about what an add will be answered.
+// this installation serves, and, when it holds both, the servers of each.
+// The server given on the command line counts, as it does for an add
+// (newServerFamilyRefusal): the two must never disagree about what an add
+// will be answered.
+//
+// With no server at all the family is the one the installation was made for
+// (Config.Family, #3870), "" when it was not said. That one is words and the
+// form the page opens, never a refusal: the first server still fixes the
+// family, whatever it is, and from then on the servers alone are read.
 func (s *Server) installationFamily() (family string, mixed *familiesDTO) {
 	var servers []ServerEntry
 	if s.cm.reg != nil {
@@ -302,5 +330,5 @@ func (s *Server) installationFamily() (family string, mixed *familiesDTO) {
 	case len(mysql) > 0:
 		return FamilyMySQL, nil
 	}
-	return "", nil
+	return s.madeFor, nil
 }

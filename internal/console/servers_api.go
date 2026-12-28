@@ -189,6 +189,13 @@ type serversResponse struct {
 	// registry entry, else the first entry; "" on a fresh hidden-boot
 	// install (the browser then renders via the hidden boot fallback).
 	DefaultID string `json:"default_id"`
+	// SQLPortOn says whether the port for SQL clients is set to on
+	// (Server.sqlPortOn), so a program that shows a connection line and
+	// holds no settings:read, which GET /api/flashback asks for, does not
+	// show one that is refused (#3879). Left out when this console cannot
+	// say. One word, as the answer to adding a server gives a session
+	// without settings:read: no address, no login, no password.
+	SQLPortOn *bool `json:"sql_port_on,omitempty"`
 }
 
 // scopedServerDTO is a server as GET /api/servers lists it to the history
@@ -394,7 +401,7 @@ func (s *Server) handleServersList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	family, mixed := s.installationFamily()
-	writeJSON(w, http.StatusOK, serversResponse{Family: family, Mixed: mixed, Servers: out, DefaultID: s.cm.defaultID()})
+	writeJSON(w, http.StatusOK, serversResponse{Family: family, Mixed: mixed, Servers: out, DefaultID: s.cm.defaultID(), SQLPortOn: s.sqlPortOn()})
 }
 
 // handleServersGet serves GET /api/servers/{id} — the masked single-entry view

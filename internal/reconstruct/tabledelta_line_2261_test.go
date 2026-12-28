@@ -91,7 +91,7 @@ func TestTableDelta_resolvedTableGoesPastTheLine(t *testing.T) {
 		}
 		// The ordinary line: two pairs under it, three over. The resolved
 		// one: six under it, seven over.
-		line, resolvedLine := 5*ui.Size()/2, 13*ui.Size()/2
+		line, resolvedLine := 9*ui.Size()/4, 13*ui.Size()/2
 		base, prevTime := base1, at1
 		for i := 2; i <= 8; i++ {
 			at := t0.Add(time.Duration(i) * 5 * time.Minute)

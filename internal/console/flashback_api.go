@@ -226,6 +226,28 @@ func (s *Server) flashbackStatus() flashbackStatusDTO {
 	return dto
 }
 
+// sqlPortOn says whether the port for SQL clients is set to on: its address
+// was given where DBTrail is started, or its saved setting says on. It is
+// the setting, not whether the port answers: a port saved as on that could
+// not be opened is still "on" here, and GET /api/flashback says why it does
+// not answer. Nil when this console cannot say: it runs no port (serve), or
+// the settings file could not be read.
+func (s *Server) sqlPortOn() *bool {
+	fb := &s.flashback
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	var on bool
+	switch {
+	case fb.startup:
+		on = fb.listen != ""
+	case fb.control == nil || fb.path == "" || fb.loadErr != "":
+		return nil
+	default:
+		on = fb.saved.Enabled
+	}
+	return &on
+}
+
 // handleFlashbackGet reports the time-travel port's state and address, never
 // a password that authenticates it. Behind tokenMiddleware like every /api
 // route; classified settings:read (it is daemon configuration, not row data).

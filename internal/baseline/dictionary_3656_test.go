@@ -155,7 +155,7 @@ func TestTextDictionary_sameRowsAndTypes(t *testing.T) {
 	}
 	for _, f := range openParquetFile(t, on).Schema().Fields() {
 		if f.Name() == "status" {
-			if lt := f.Type().LogicalType(); lt == nil || lt.UTF8 == nil {
+			if lt := f.Type().LogicalType(); lt == nil || !isStringLogicalType(lt) {
 				t.Fatalf("status is %v with a dictionary, want a UTF8 string", f.Type())
 			}
 		}

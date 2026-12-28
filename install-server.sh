@@ -496,6 +496,7 @@ main() {
     logged rpm -U --oldpackage --replacepkgs "$WORK/$pkg" || die "installing $pkg failed."
   fi
   [ -f "$ENVF" ] || die "the package did not leave its settings file at $ENVF."
+  set_env_family
   # The export program, in a call of its own and after the services: a
   # bintrail package newer than this release (installed by hand) is left as it
   # is, never moved back, and that must not stop DBTrail itself from being
@@ -882,6 +883,20 @@ keep_mysql_config() {
   else
     warn "a package moved /etc/mysql/my.cnf to $now; it points at $MYCNF_BEFORE again, as before this installer ran."
   fi
+}
+
+# set_env_family says, in the settings file, that this installation is for
+# PostgreSQL servers (#3870): until the first server is added nothing else
+# tells the web interface, which then opened the MySQL connection form and
+# named MySQL. A line already there, whatever it says, is left as it is.
+set_env_family() {
+  [ "$FOR" = postgres ] || return 0
+  grep -q '^BINTRAIL_CONSOLE_FAMILY=' "$ENVF" && return 0
+  if [ -s "$ENVF" ] && [ -n "$(tail -c 1 "$ENVF")" ]; then printf '\n' >> "$ENVF"; fi
+  printf '%s\n' \
+    '# This installation is for PostgreSQL servers (written by install-server.sh).' \
+    '# Read only until the first server is added.' \
+    'BINTRAIL_CONSOLE_FAMILY=postgres' >> "$ENVF" || die "could not write $ENVF."
 }
 
 # go_memory gives the capture service and the PostgreSQL port a Go memory
