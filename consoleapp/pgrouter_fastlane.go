@@ -104,18 +104,23 @@ func (l *pgCopyLanes) limitLocked() int { return l.workers() - 1 }
 // runner's own kind (a *sqlsandbox.BusyError past the wait,
 // sqlsandbox.ErrBusy for a full line), or ctx's when the client left.
 func (l *pgCopyLanes) enter(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
-	return l.enterAt(ctx, opts, false)
+	return l.enterAt(ctx, opts, false, nil)
 }
 
 // enterAhead is enter for a long statement that had its turn already and
 // gave it back to wait for memory (place): it waits in front of those that
 // have not had one, behind the others that come back as it does, and the
-// line's length does not refuse it, since it was in it once.
-func (l *pgCopyLanes) enterAhead(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
-	return l.enterAt(ctx, opts, true)
+// line's length does not refuse it, since it was in it once. lined, when not
+// nil, is called once it has its turn or its place in the line, before any
+// wait; not when it returns without either.
+func (l *pgCopyLanes) enterAhead(ctx context.Context, opts pgshim.RunOptions, lined func()) (release func(), err error) {
+	return l.enterAt(ctx, opts, true, lined)
 }
 
-func (l *pgCopyLanes) enterAt(ctx context.Context, opts pgshim.RunOptions, ahead bool) (release func(), err error) {
+func (l *pgCopyLanes) enterAt(ctx context.Context, opts pgshim.RunOptions, ahead bool, lined func()) (release func(), err error) {
+	if lined == nil {
+		lined = func() {}
+	}
 	if l == nil || opts.FastLane || opts.Probe {
 		return func() {}, nil
 	}
@@ -131,6 +136,7 @@ func (l *pgCopyLanes) enterAt(ctx context.Context, opts pgshim.RunOptions, ahead
 	if len(l.waiters) == 0 && l.long < limit {
 		l.long++
 		l.mu.Unlock()
+		lined()
 		return l.releaser(), nil
 	}
 	wait := l.maxWait()
@@ -151,6 +157,7 @@ func (l *pgCopyLanes) enterAt(ctx context.Context, opts pgshim.RunOptions, ahead
 	}
 	l.waiters = slices.Insert(l.waiters, at, w)
 	l.mu.Unlock()
+	lined()
 
 	// The wait is not the statement running, as in the runner's line.
 	defer stmtclock.Hold(ctx)()
@@ -268,7 +275,9 @@ func (l *pgCopyLanes) grantLocked() {
 // that the memory's line held while no turn was free leaves that line, takes
 // a turn in front the same way, and asks for memory again with it: the
 // memory's line is for a machine short of memory, and the wait for a turn is
-// this line's. The time a report spends in the memory's line adds up over
+// this line's. One given memory in that line holds it still until it is in
+// this one (pgMemoryGate.placed), so the report behind it does not take the
+// free turn first (#3893). The time a report spends in the memory's line adds up over
 // its returns to it, and is bounded as one wait.
 func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (release func(), err error) {
 	turn, err := l.enter(ctx, opts)
@@ -292,7 +301,16 @@ func (l *pgCopyLanes) place(ctx context.Context, opts pgshim.RunOptions) (releas
 		if err != nil && !errors.Is(err, errPGMemoryNoTurn) {
 			return nil, err
 		}
-		if turn, err = l.enterAhead(ctx, opts); err != nil {
+		// With memory, the memory's line waits for this report to be in the
+		// turns' line; with an error it never was, and is let go here.
+		placed := sync.OnceFunc(func() {
+			if mem != nil {
+				l.memory.placed(waiter)
+			}
+		})
+		turn, err = l.enterAhead(ctx, opts, placed)
+		placed()
+		if err != nil {
 			if mem != nil {
 				mem()
 			}
