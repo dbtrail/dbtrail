@@ -500,6 +500,8 @@ type rowHasher struct {
 	h   hash.Hash64
 	acc uint64
 	cnt int64
+	// buf is addStrings's copy of the value being hashed.
+	buf []byte
 }
 
 func newRowHasher() *rowHasher { return &rowHasher{h: fnv.New64a()} }
@@ -518,6 +520,29 @@ func (r *rowHasher) add(values [][]byte) {
 		n := binary.PutUvarint(lb[:], uint64(len(v)))
 		_, _ = r.h.Write(lb[:n])
 		_, _ = r.h.Write(v)
+	}
+	r.acc += r.h.Sum64()
+	r.cnt++
+}
+
+// addStrings is add for a row held as strings, a column being NULL when
+// nulls[i] is true or absent. It hashes the bytes add would be given, and
+// copies each value through one buffer it keeps instead of allocating a
+// byte slice per value: the conversion of a dump calls it once per row.
+func (r *rowHasher) addStrings(values []string, nulls []bool) {
+	r.h.Reset()
+	var lb [binary.MaxVarintLen64]byte
+	for i, v := range values {
+		if i >= len(nulls) || nulls[i] {
+			r.buf = append(r.buf[:0], 0x00)
+			_, _ = r.h.Write(r.buf)
+			continue
+		}
+		n := binary.PutUvarint(lb[:], uint64(len(v)))
+		r.buf = append(r.buf[:0], 0x01)
+		r.buf = append(r.buf, lb[:n]...)
+		r.buf = append(r.buf, v...)
+		_, _ = r.h.Write(r.buf)
 	}
 	r.acc += r.h.Sum64()
 	r.cnt++

@@ -854,9 +854,9 @@ func TestGuessBloomLayout(t *testing.T) {
 	for _, n := range []int64{32, 64, 1024, 153600, 1 << 20, 8 << 20} {
 		b, err := thrift.Marshal(&thrift.CompactProtocol{}, &format.BloomFilterHeader{
 			NumBytes:    int32(n),
-			Algorithm:   format.BloomFilterAlgorithm{Block: &format.SplitBlockAlgorithm{}},
-			Hash:        format.BloomFilterHash{XxHash: &format.XxHash{}},
-			Compression: format.BloomFilterCompression{Uncompressed: &format.BloomFilterUncompressed{}},
+			Algorithm:   format.BloomFilterAlgorithm{Value: &format.SplitBlockAlgorithm{}},
+			Hash:        format.BloomFilterHash{Value: &format.XxHash{}},
+			Compression: format.BloomFilterCompression{Value: &format.BloomFilterUncompressed{}},
 		})
 		if err != nil {
 			t.Fatal(err)

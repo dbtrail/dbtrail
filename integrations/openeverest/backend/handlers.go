@@ -186,6 +186,10 @@ type dbtrailView struct {
 	// PortRefused is DBTrail's reason for not serving this server on its
 	// PostgreSQL port, in place of a line that would be refused.
 	PortRefused string `json:"port_refused,omitempty"`
+	// PortOff: DBTrail says its port for SQL clients is set to off, so no
+	// line is shown and PortRefused starts with that and the command that
+	// turns it on (portOffText).
+	PortOff bool `json:"port_off,omitempty"`
 
 	// sourceDatabase is Server's PostgreSQL database (checksConn).
 	sourceDatabase string
@@ -557,7 +561,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		port = defaultPort(family)
 	}
 	v.Address = net.JoinHostPort(conn.Host, port)
-	servers, err := s.dbtrail.servers(ctx)
+	servers, portOff, err := s.dbtrail.serversAndPort(ctx)
 	if err != nil {
 		log.Printf("dbtrail servers: %v", err)
 		v.Error = err.Error()
@@ -645,6 +649,14 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	} else {
 		v.Server.State, v.Server.LastError, v.Server.Since = st.State, st.LastError, st.Since
 		v.Server.Retrying, v.Server.Phase, v.Server.PhaseDetail = st.Retrying, st.Phase, st.PhaseDetail
+	}
+	if portOff {
+		// The port is off for every server: a line would be refused, ready
+		// copy or not. What DBTrail says of this server's own forwarding
+		// stays, after it.
+		v.PortOff = true
+		v.PortRefused = strings.TrimSpace(portOffText(family) + " " + only.PGPortRefused)
+		return v
 	}
 	if only.PGPortRefused != "" {
 		v.PortRefused = only.PGPortRefused

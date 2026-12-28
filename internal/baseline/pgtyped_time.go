@@ -33,7 +33,13 @@ const pgTimestampMaxDays = (math.MaxInt64 - 1) / pgMicrosPerDay
 type pgLocalTimestamp struct{ parquet.Type }
 
 func (pgLocalTimestamp) LogicalType() *format.LogicalType {
-	return &format.LogicalType{Timestamp: &format.TimestampType{IsAdjustedToUTC: false, Unit: format.TimeUnit{Micros: &format.MicroSeconds{}}}}
+	return &format.LogicalType{Value: &format.TimestampType{IsAdjustedToUTC: false, Unit: format.TimeUnit{Value: &format.MicroSeconds{}}}}
+}
+
+// isStringLogicalType reports whether a leaf's logical type is STRING (UTF8).
+func isStringLogicalType(lt *format.LogicalType) bool {
+	_, ok := lt.Value.(*format.StringType)
+	return ok
 }
 
 func (pgLocalTimestamp) String() string { return "TIMESTAMP(isAdjustedToUTC=false,unit=MICROS)" }
@@ -43,7 +49,7 @@ func (pgLocalTimestamp) String() string { return "TIMESTAMP(isAdjustedToUTC=fals
 type pgLocalTime struct{ parquet.Type }
 
 func (pgLocalTime) LogicalType() *format.LogicalType {
-	return &format.LogicalType{Time: &format.TimeType{IsAdjustedToUTC: false, Unit: format.TimeUnit{Micros: &format.MicroSeconds{}}}}
+	return &format.LogicalType{Value: &format.TimeType{IsAdjustedToUTC: false, Unit: format.TimeUnit{Value: &format.MicroSeconds{}}}}
 }
 
 func (pgLocalTime) String() string { return "TIME(isAdjustedToUTC=false,unit=MICROS)" }

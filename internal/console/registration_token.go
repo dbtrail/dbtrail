@@ -49,6 +49,11 @@ import (
 // takes from it one body only, {"capture_account": true}
 // (registrationRouteBodyRefusal).
 //
+// The first server it adds turns the port for SQL clients on, as a person's
+// first server does (portOnForNewServer): the one place it changes a setting
+// without settings:write. Its answer says whether the port is on and whether
+// that add turned it on, never the password (registrationPortDTO).
+//
 // Like the monitoring and history tokens it is NOT a credential for the bind
 // policy and does not close first-run setup.
 

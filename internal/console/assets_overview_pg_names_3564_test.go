@@ -30,7 +30,7 @@ for (const [name, c] of Object.entries(cases)) {
   const use = call("useCopySection")();
   const before = find(use.section, hasClass("use-card")).map((k) => k.textContent);
   use.update(m, inp);
-  const st = call("statusFlowModel")({ servers: inp.server ? [Object.assign({ host: "db1", port: 5432 }, inp.server)] : [] }, null, { source: c.capsSource || "" }, null);
+  const st = call("statusFlowModel")({ servers: inp.server ? [Object.assign({ host: "db1", port: 5432 }, inp.server)] : [] }, null, { source: c.capsSource || "", family: inp.server ? "" : (c.family || "") }, null);
   out[name] = {
     pg: !!m.pg,
     source: m.pieces[0].title, arrow: m.pieces[1].title,
@@ -168,6 +168,17 @@ func TestOverviewNamesPostgreSQL(t *testing.T) {
 	}
 	if out["pg"].StatusLogo != "postgres" || out["pg"].StatusSource != "Your PostgreSQL" {
 		t.Errorf("pg: status strip source %q logo %q", out["pg"].StatusSource, out["pg"].StatusLogo)
+	}
+	// With no server to ask, the Status strip follows the installation too
+	// (#3870): a new PostgreSQL installation does not draw "Your MySQL".
+	if o := out["pg-no-server-list"]; o.StatusLogo != "postgres" || o.StatusSource != "Your PostgreSQL" {
+		t.Errorf("pg-no-server-list: status strip source %q logo %q", o.StatusSource, o.StatusLogo)
+	}
+	if o := out["mysql-no-server-list"]; o.StatusLogo != "mysql" || o.StatusSource != "Your MySQL" {
+		t.Errorf("mysql-no-server-list: status strip source %q logo %q", o.StatusSource, o.StatusLogo)
+	}
+	if o := out["mixed-mysql"]; o.StatusSource != "Your MySQL" {
+		t.Errorf("mixed-mysql: status strip source %q: the server on screen decides", o.StatusSource)
 	}
 
 	// Everything that is not PostgreSQL reads as before this change.

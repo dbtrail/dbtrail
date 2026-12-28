@@ -117,6 +117,9 @@ var (
 	upConsoleTLSKey         string
 	upConsoleAllowedHost    []string
 	upConsoleAllowSetup     bool
+	// upConsoleFamily is the family this installation was made for
+	// (console.FamilySettingEnv), read by resolveConsoleFamily.
+	upConsoleFamily string
 	// upConsoleFlashbackListen opts into the embedded MySQL-protocol time-travel
 	// port (#996): _flashback/_snapshot/_diff for every monitored server, routed
 	// by the connection username, with no separate `bintrail shim` container.
@@ -1332,7 +1335,11 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	}
 	// Only the creation opt-in runs mydumper; a refresh-only daemon never does,
 	// and a lock-mode typo already has its own refusal (configErr).
-	if upConsoleBaselineTrigger && upConsoleBaselineLockModeErr == nil {
+	// Not on an installation made for PostgreSQL servers (#3870): they are
+	// not read with mydumper, which install-server.sh does not install for
+	// them, so this line would warn about MySQL at every start. A MySQL
+	// server added to one anyway still gets the verdict from each run.
+	if upConsoleBaselineTrigger && upConsoleBaselineLockModeErr == nil && upConsoleFamily != console.FamilyPostgres {
 		src := lockModeAutomatic
 		if upConsoleBaselineLockModeSet {
 			src = lockModeFromEnv
@@ -1473,6 +1480,7 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 			upConsoleAllowSetup = true
 		}
 	}
+	upConsoleFamily = resolveConsoleFamily(os.Getenv(console.FamilySettingEnv), os.Stderr)
 	if err := resolveRouteFlags(cmd); err != nil {
 		return err
 	}
@@ -1490,6 +1498,7 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	}
 	resolveBaselineLockModeEnv()
 	upConsoleBaselineCompress = baselineCompressFromEnv()
+	upConsoleBaselineEarlyConvert = baselineEarlyConvertFromEnv()
 	// Verify trigger is env-only (no flag), same shape as baseline trigger.
 	if v := os.Getenv("BINTRAIL_CONSOLE_VERIFY_TRIGGER"); v == "1" || v == "true" {
 		upConsoleVerifyTrigger = true
@@ -2526,6 +2535,8 @@ type consoleOpts struct {
 	TLSKey       string
 	AllowedHosts []string
 	AllowSetup   bool
+	// Family is the family the installation was made for (#3870).
+	Family string
 	// SQLMemoryLimit is the resolved --sql-memory as DuckDB takes it
 	// ("4096MiB"), "" for the default (#2210).
 	SQLMemoryLimit string
@@ -2584,6 +2595,7 @@ func upConsoleOpts() consoleOpts {
 		TLSKey:           upConsoleTLSKey,
 		AllowedHosts:     upConsoleAllowedHost,
 		AllowSetup:       upConsoleAllowSetup,
+		Family:           upConsoleFamily,
 		SQLMaxInFlight:   upSQLMaxInFlight,
 		SQLMemoryLimit:   upSQLMemoryLimit,
 		SQLPortMaxRows:   upSQLPortMaxRows,
@@ -2825,6 +2837,7 @@ func upConsoleConfigFor(db *sql.DB, indexDSN string, opts consoleOpts, reg *cons
 			RefreshEveryRaw:         strings.TrimSpace(upBaselineRefreshEvery),
 		},
 		AllowSetup: opts.AllowSetup,
+		Family:     opts.Family,
 		// watch's spelling of the flags the bind refusal quotes.
 		TokenFlag:      "--console-token",
 		AllowSetupFlag: "--console-allow-setup",
@@ -3406,4 +3419,17 @@ func tableNameList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// resolveConsoleFamily reads console.FamilySettingEnv (#3870): the family
+// this installation was made for, "" when it is not set. A value it does not
+// know is said once on w and read as not set; it never stops the start, since
+// it only changes words and which form opens first.
+func resolveConsoleFamily(v string, w io.Writer) string {
+	family, ok := console.FamilySetting(v)
+	if !ok {
+		fmt.Fprintf(w, "WARNING: %s is %q, which is not a database family: it takes postgres or mysql. It was ignored, so until the first server is added the web interface speaks as an installation for MySQL.\n",
+			console.FamilySettingEnv, strings.TrimSpace(v))
+	}
+	return family
 }

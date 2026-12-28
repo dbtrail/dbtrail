@@ -189,6 +189,13 @@ type serversResponse struct {
 	// registry entry, else the first entry; "" on a fresh hidden-boot
 	// install (the browser then renders via the hidden boot fallback).
 	DefaultID string `json:"default_id"`
+	// SQLPortOn says whether the port for SQL clients is set to on
+	// (Server.sqlPortOn), so a program that shows a connection line and
+	// holds no settings:read, which GET /api/flashback asks for, does not
+	// show one that is refused (#3879). Left out when this console cannot
+	// say. One word, as the answer to adding a server gives a session
+	// without settings:read: no address, no login, no password.
+	SQLPortOn *bool `json:"sql_port_on,omitempty"`
 }
 
 // scopedServerDTO is a server as GET /api/servers lists it to the history
@@ -206,6 +213,24 @@ type scopedServerDTO struct {
 	SourcePort     string `json:"source_port,omitempty"`
 	SourceDatabase string `json:"source_database,omitempty"`
 	MonitorState   string `json:"monitor_state,omitempty"`
+}
+
+// registrationCreateDTO is the answer to POST /api/servers with the
+// registration token: the short view of the server it added, and the port
+// for SQL clients.
+type registrationCreateDTO struct {
+	scopedServerDTO
+	Port *registrationPortDTO `json:"port"`
+}
+
+// registrationPortDTO is what the registration token is told about the port
+// for SQL clients when it adds a server: whether it is on, whether this add
+// turned it on, and why a port nobody chose for was left off. No address,
+// no login and no password: the token holds no settings:read.
+type registrationPortDTO struct {
+	Enabled     bool   `json:"enabled"`
+	TurnedOn    bool   `json:"turned_on"`
+	NotTurnedOn string `json:"not_turned_on,omitempty"`
 }
 
 func scopedServerView(d serverDTO) scopedServerDTO {
@@ -376,7 +401,7 @@ func (s *Server) handleServersList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	family, mixed := s.installationFamily()
-	writeJSON(w, http.StatusOK, serversResponse{Family: family, Mixed: mixed, Servers: out, DefaultID: s.cm.defaultID()})
+	writeJSON(w, http.StatusOK, serversResponse{Family: family, Mixed: mixed, Servers: out, DefaultID: s.cm.defaultID(), SQLPortOn: s.sqlPortOn()})
 }
 
 // handleServersGet serves GET /api/servers/{id} — the masked single-entry view
@@ -480,6 +505,11 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, detail+". "+fix)
 		return
 	}
+	// Read right before the save, as the Connect check reads it: the
+	// registration token's first server turns the port for SQL clients on
+	// (portOnForNewServer). A person's add on this route leaves the port as
+	// it is.
+	first := registration && s.cm.reg.Len() == 0 && !s.cm.bootSelectable()
 	added, _, err := s.persistNewEntry(entry, deriveIndex,
 		DeriveServerName(req.SourceHost, req.SourcePort, entry.SourceFlavor()), localCopyOf(req))
 	if err != nil {
@@ -488,7 +518,11 @@ func (s *Server) handleServersCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if registration {
 		slog.Info("console: server added with the registration token", "actor", registrationTokenActor, "server", added.Name, "id", added.ID)
-		writeJSON(w, http.StatusCreated, scopedServerView(s.entryDTO(added)))
+		port := s.portOnForNewServer(r, first)
+		writeJSON(w, http.StatusCreated, registrationCreateDTO{
+			scopedServerDTO: scopedServerView(s.entryDTO(added)),
+			Port:            &registrationPortDTO{Enabled: port.Enabled, TurnedOn: port.TurnedOn, NotTurnedOn: port.NotTurnedOn},
+		})
 		return
 	}
 	writeJSON(w, http.StatusCreated, s.entryDTO(added))

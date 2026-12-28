@@ -162,7 +162,9 @@ func (c *registrationClient) captureAccount(ctx context.Context, id, password st
 		}
 		return "", &statusError{status: http.StatusConflict, message: "DBTrail saved the answer and its port still does not forward for this server: " + why}
 	}
-	return out.Warning, nil
+	// Trimmed here, once: a warning of only spaces is none, for the words of
+	// the result and for the tab, which draws a result with one as a warning.
+	return strings.TrimSpace(out.Warning), nil
 }
 
 // refusalWords turns an error of a call to DBTrail into a word of a

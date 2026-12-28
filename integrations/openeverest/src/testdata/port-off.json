@@ -1,0 +1,5 @@
+{
+  "_comment": "What the plugin's status answer says in port_refused when DBTrail's port for SQL clients is turned off, per family. TestStatusPortOff (backend/portoff_test.go) checks its answers against this file and port-off.test.tsx renders them, so the backend and the tab cannot drift apart.",
+  "mysql": "DBTrail's MySQL port is turned off, so a connection to it is refused. To turn it on, run dbtrail port on in the DBTrail pod. The plugin does not turn it on.",
+  "postgres": "DBTrail's PostgreSQL port is turned off, so a connection to it is refused. To turn it on, run dbtrail port on in the DBTrail pod. The plugin does not turn it on."
+}

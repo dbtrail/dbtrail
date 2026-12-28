@@ -11,7 +11,9 @@ const pgPortWhere = "5433, unless the PostgreSQL router was given another"
 // SQLPortFamilies reports which families the servers this console reads
 // belong to (#3611): mysql for a MySQL or MariaDB registry entry, or for the
 // server given on the command line, which has no saved family; pg for a
-// PostgreSQL registry entry. Both false with no server at all.
+// PostgreSQL registry entry. With no server at all, the family the
+// installation was made for (Config.Family, #3870), and both false when that
+// was not said: a new PostgreSQL installation is not told about a MySQL port.
 func (s *Server) SQLPortFamilies() (mysql, pg bool) {
 	if s.cm == nil {
 		return false, false
@@ -27,6 +29,9 @@ func (s *Server) SQLPortFamilies() (mysql, pg bool) {
 	}
 	if s.cm.bootSelectable() {
 		mysql = true
+	}
+	if !mysql && !pg {
+		return s.madeFor == FamilyMySQL, s.madeFor == FamilyPostgres
 	}
 	return mysql, pg
 }

@@ -217,7 +217,9 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
 };
 
 // forward: the Allow forwarding button and its result, drawn under the
-// notice of a PostgreSQL port that does not serve the server.
+// notice of a PostgreSQL port that does not serve the server. Drawn under
+// whatever the card says: a result stays when a later read of the status
+// finds DBTrail not answering, and there is no button then.
 export const DBTrailCard = ({ status, action, forward }: { status: StatusResponse; action?: ReactNode; forward?: ReactNode }) => {
   const d = status.dbtrail;
   let body;
@@ -298,7 +300,6 @@ export const DBTrailCard = ({ status, action, forward }: { status: StatusRespons
             ) : null}
           </Alert>
         ) : null}
-        {forward}
       </>
     );
   }
@@ -314,6 +315,7 @@ export const DBTrailCard = ({ status, action, forward }: { status: StatusRespons
           </Alert>
         ) : null}
         {body}
+        {forward}
         {action}
       </CardContent>
     </Card>

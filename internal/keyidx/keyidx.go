@@ -84,6 +84,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/doctor"
@@ -116,6 +117,50 @@ const (
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+// sortedSeq numbers the working files of this process's builds.
+var sortedSeq atomic.Uint64
+
+// readColumn appends the rows values of one column of a row group to dst.
+func readColumn(chunk parquet.ColumnChunk, dst []parquet.Value, rows int) ([]parquet.Value, error) {
+	// One more than the group holds, so a read never has an empty buffer
+	// and a column longer than its group is seen.
+	if cap(dst) < rows+1 {
+		dst = make([]parquet.Value, 0, rows+1)
+	}
+	pages := chunk.Pages()
+	defer pages.Close()
+	for {
+		page, err := pages.ReadPage()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		vals := page.Values()
+		for {
+			n, err := vals.ReadValues(dst[len(dst):cap(dst)])
+			dst = dst[:len(dst)+n]
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				parquet.Release(page)
+				return nil, err
+			}
+			if n == 0 || len(dst) > rows {
+				parquet.Release(page)
+				return nil, fmt.Errorf("a column of the sorted keys holds more than the %d rows of its group", rows)
+			}
+		}
+		parquet.Release(page)
+	}
+	if len(dst) != rows {
+		return nil, fmt.Errorf("a column of the sorted keys holds %d values in a group of %d rows", len(dst), rows)
+	}
+	return dst, nil
+}
 
 // buildSlots is the one build at a time per process; see the package doc.
 var buildSlots = make(chan struct{}, 1)
@@ -322,10 +367,12 @@ func orderKeys(keys, fileCols []string) ([]string, error) {
 
 // Build writes the key index beside the local Parquet file at basePath for
 // the key columns keyCols, in that order, and returns what it did. One
-// DuckDB statement reads the base's keys with their row numbers sorted, and
-// the records stream into the file block by block, so the memory held is one
-// block plus the skip table (one entry per BlockRecords records); the sort
-// itself runs under tuning (the daemon's budget when zero) and spills.
+// DuckDB statement sorts the base's keys with their row numbers into a
+// working file in the spill directory, under tuning (the daemon's budget
+// when zero), and the records are read back from it a row group at a time
+// and written block by block, so the memory held outside DuckDB's budget is
+// one row group, one block and the skip table (one entry per BlockRecords
+// records). The working file is removed when Build returns.
 //
 // A non-integer key, an s3:// base, a table with no key and too little free
 // disk (beside the base for the index, in the spill directory for the sort;
@@ -410,20 +457,53 @@ func Build(ctx context.Context, basePath string, keyCols []string, tuning duckdb
 		keyWidth += keyBytes(t)
 	}
 	expected := ExpectedSize(numRows, names, keyWidth)
-	if reason := freeSpaceShort(filepath.Dir(basePath), spillDir(), expected, numRows*int64(keyWidth+rowWidth)); reason != "" {
+	if reason := freeSpaceShort(filepath.Dir(basePath), spillDir(), expected, 2*numRows*int64(keyWidth+rowWidth)); reason != "" {
 		res.Skipped = reason
 		res.Warn = true
 		return res, nil
 	}
 
 	hdr := encodeHeader(types, names, ident)
-	cols := strings.Join(quoted, ", ")
-	q := "SELECT " + cols + ", file_row_number FROM " + scanSQL + " ORDER BY " + cols + ", file_row_number"
-	rows, err := ddb.QueryContext(ctx, q)
+	// DuckDB writes the sorted records to a working file and this reads the
+	// file back, a row group at a time. The driver hands a statement's result
+	// over whole and outside the session's memory limit, so reading the
+	// records as a result set held every one of them in memory at once: 32 MB
+	// per million rows measured, 6.4 GB for 200 million under a 4 GB limit.
+	// A COPY streams under the limit, and reading whole columns of a group is
+	// faster than scanning a result row by row.
+	sortedPath := filepath.Join(spillDir(), fmt.Sprintf("keyidx-sorted-%d-%d.parquet", os.Getpid(), sortedSeq.Add(1)))
+	defer os.Remove(sortedPath)
+	// Ordered by position: a key column may be named as one of the aliases.
+	var sel, order strings.Builder
+	for i, c := range quoted {
+		fmt.Fprintf(&sel, "%s AS k%d, ", c, i)
+		fmt.Fprintf(&order, "%d, ", i+1)
+	}
+	fmt.Fprintf(&order, "%d", len(quoted)+1)
+	q := "COPY (SELECT " + sel.String() + "file_row_number AS rownum FROM " + scanSQL + " ORDER BY " + order.String() + ") TO '" +
+		strings.ReplaceAll(sortedPath, "'", "''") + "' (FORMAT parquet, COMPRESSION zstd)"
+	if _, err := ddb.ExecContext(ctx, q); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return res, cerr
+		}
+		return res, fmt.Errorf("read the base's keys in order: %w", err)
+	}
+	sortedFile, err := os.Open(sortedPath)
 	if err != nil {
 		return res, fmt.Errorf("read the base's keys in order: %w", err)
 	}
-	defer rows.Close()
+	defer sortedFile.Close()
+	sortedInfo, err := sortedFile.Stat()
+	if err != nil {
+		return res, fmt.Errorf("read the base's keys in order: %w", err)
+	}
+	sorted, err := parquet.OpenFile(sortedFile, sortedInfo.Size())
+	if err != nil {
+		return res, fmt.Errorf("read the base's keys in order: %w", err)
+	}
+	if got := len(sorted.Schema().Columns()); got != len(types)+1 {
+		return res, fmt.Errorf("internal: the sorted keys have %d columns, not %d", got, len(types)+1)
+	}
 
 	tmp := res.Path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
@@ -461,56 +541,65 @@ func Build(ctx context.Context, basePath string, keyCols []string, tuning duckdb
 		}
 		return err
 	}
-	scan := make([]any, len(types)+1)
-	ptrs := make([]any, len(scan))
-	for i := range scan {
-		ptrs[i] = &scan[i]
-	}
 	var prev []byte
 	rec := make([]byte, recordWidth)
 	var n int64
-	for rows.Next() {
-		if err := rows.Scan(ptrs...); err != nil {
-			return fail(fmt.Errorf("scan a key row: %w", err))
+	colVals := make([][]parquet.Value, len(types)+1)
+	for _, rg := range sorted.RowGroups() {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
 		}
-		off := 0
-		for i, typ := range types {
-			if scan[i] == nil {
-				return fail(fmt.Errorf("key column %s holds NULL in the base file", quoted[i]))
+		groupRows := int(rg.NumRows())
+		for c, chunk := range rg.ColumnChunks() {
+			vals, err := readColumn(chunk, colVals[c][:0], groupRows)
+			if err != nil {
+				return fail(fmt.Errorf("read the base's keys in order: %w", err))
 			}
-			if err := encodeKey(rec[off:off+keyBytes(typ)], typ, scan[i]); err != nil {
-				return fail(fmt.Errorf("key column %s: %w", quoted[i], err))
+			colVals[c] = vals
+		}
+		for r := range groupRows {
+			off := 0
+			for i, typ := range types {
+				v := colVals[i][r]
+				if v.IsNull() {
+					return fail(fmt.Errorf("key column %s holds NULL in the base file", quoted[i]))
+				}
+				switch typ {
+				case "INTEGER":
+					binary.BigEndian.PutUint32(rec[off:], uint32(v.Int32())^(1<<31))
+				case "BIGINT":
+					binary.BigEndian.PutUint64(rec[off:], uint64(v.Int64())^(1<<63))
+				case "UBIGINT":
+					binary.BigEndian.PutUint64(rec[off:], uint64(v.Int64()))
+				default:
+					return fail(fmt.Errorf("key column %s: no encoding for type %s", quoted[i], typ))
+				}
+				off += keyBytes(typ)
 			}
-			off += keyBytes(typ)
-		}
-		row, ok := scan[len(types)].(int64)
-		if !ok {
-			return fail(fmt.Errorf("internal: file_row_number came back as %T, not int64", scan[len(types)]))
-		}
-		if row < 0 || row >= numRows {
-			return fail(fmt.Errorf("row number %d is outside the base's %d rows", row, numRows))
-		}
-		binary.BigEndian.PutUint64(rec[off:], uint64(row))
-		// Byte order is numeric order by construction, and DuckDB sorted
-		// numerically: a record that does not follow its predecessor as
-		// bytes is an index the reader could not search.
-		if prev != nil && bytes.Compare(rec, prev) <= 0 {
-			return fail(fmt.Errorf("record %d is not after the one before it", n))
-		}
-		prev = append(prev[:0], rec...)
-		block = append(block, rec...)
-		n++
-		if len(block) == cap(block) {
-			if err := flushBlock(); err != nil {
-				return fail(err)
+			rv := colVals[len(types)][r]
+			if rv.IsNull() {
+				return fail(errors.New("internal: a row number came back NULL"))
+			}
+			row := rv.Int64()
+			if row < 0 || row >= numRows {
+				return fail(fmt.Errorf("row number %d is outside the base's %d rows", row, numRows))
+			}
+			binary.BigEndian.PutUint64(rec[off:], uint64(row))
+			// Byte order is numeric order by construction, and DuckDB sorted
+			// numerically: a record that does not follow its predecessor as
+			// bytes is an index the reader could not search.
+			if prev != nil && bytes.Compare(rec, prev) <= 0 {
+				return fail(fmt.Errorf("record %d is not after the one before it", n))
+			}
+			prev = append(prev[:0], rec...)
+			block = append(block, rec...)
+			n++
+			if len(block) == cap(block) {
+				if err := flushBlock(); err != nil {
+					return fail(err)
+				}
 			}
 		}
-	}
-	if err := rows.Err(); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return fail(cerr)
-		}
-		return fail(fmt.Errorf("read the base's keys in order: %w", err))
 	}
 	if n != numRows {
 		return fail(fmt.Errorf("the key scan returned %d rows, the base's footer says %d", n, numRows))
@@ -552,9 +641,9 @@ func Build(ctx context.Context, basePath string, keyCols []string, tuning duckdb
 }
 
 // freeSpaceShort says why a build would not fit, or "": the index of
-// indexBytes beside the base in baseDir, and the sort's spill of about
-// spillBytes (the sorted keys and row numbers, the records once more) in
-// spill, each against its own filesystem's free space plus FreeMargin, or
+// indexBytes beside the base in baseDir, and the sort's working files of at
+// most spillBytes (the sort's own spill and the sorted records DuckDB writes
+// for Build to read back, compressed: the records twice at most) in spill, each against its own filesystem's free space plus FreeMargin, or
 // their sum when the two directories are one filesystem. A filesystem whose
 // space cannot be measured lets the build through.
 func freeSpaceShort(baseDir, spill string, indexBytes, spillBytes int64) string {

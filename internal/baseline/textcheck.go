@@ -35,7 +35,7 @@ func newTextCheck(tf TableFiles, createSQL string, cols []Column) *textCheck {
 		if col.ParquetType == nil {
 			continue
 		}
-		if lt := col.ParquetType.Type().LogicalType(); lt != nil && lt.UTF8 != nil {
+		if lt := col.ParquetType.Type().LogicalType(); lt != nil && isStringLogicalType(lt) {
 			c.isText[i] = true
 			found = true
 		}

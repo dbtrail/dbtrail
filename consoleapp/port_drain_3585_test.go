@@ -303,14 +303,40 @@ func TestFlashbackDrain_aConnectionAddedDuringTheDrainIsClosed_3585(t *testing.T
 	}
 }
 
+// portListener3585 is the listener a test serves the port on. It says
+// whether the port closed it, and its Close returns only once the socket is
+// gone (closeOnceListener, as the daemon wraps its own listener).
+type portListener3585 struct {
+	closeOnceListener
+	closeCalled atomic.Bool
+}
+
+func (l *portListener3585) Close() error {
+	l.closeCalled.Store(true)
+	return l.closeOnceListener.Close()
+}
+
+// stoppedListening reports whether the port itself closed its listener, and
+// returns once that close is finished. It does not dial the address to find
+// out (#3882): the address is free for any other process from the moment
+// the socket is gone, and Accept returns net.ErrClosed, and serveFlashback
+// with it, a moment before the first Close has released the socket (#2149),
+// so a dial there can connect with nothing wrong in the port.
+func (l *portListener3585) stoppedListening() bool {
+	byThePort := l.closeCalled.Load()
+	_ = l.Close()
+	return byThePort
+}
+
 // servePort3585 serves the MySQL port with cfg until the returned cancel.
-func servePort3585(t *testing.T, cfg flashbackConfig) (addr string, cancel func(), served <-chan struct{}) {
+func servePort3585(t *testing.T, cfg flashbackConfig) (addr string, cancel func(), served <-chan struct{}, port *portListener3585) {
 	t.Helper()
 	srv := newFlashbackConsole(t, "tok")
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	ln := &portListener3585{closeOnceListener: closeOnceListener{Listener: raw}}
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = serveFlashback(ctx, srv, ln, cfg); close(done) }()
@@ -322,7 +348,7 @@ func servePort3585(t *testing.T, cfg flashbackConfig) (addr string, cancel func(
 			t.Error("serveFlashback did not return")
 		}
 	})
-	return ln.Addr().String(), stop, done
+	return ln.Addr().String(), stop, done, ln
 }
 
 // closedSoon reports whether the port closed c within d.
@@ -343,7 +369,7 @@ func closedSoon(c *mysqlwire.Conn, d time.Duration) bool {
 // serveFlashback returns.
 func TestFlashbackPort_drainClosesIdleConnections_3585(t *testing.T) {
 	d := newPortDrain(time.Hour)
-	addr, cancel, served := servePort3585(t, flashbackConfig{Drain: d})
+	addr, cancel, served, port := servePort3585(t, flashbackConfig{Drain: d})
 	c, err := mysqlwire.Dial(addr, "no-such-server", "tok", "")
 	if err != nil {
 		t.Fatal(err)
@@ -359,15 +385,15 @@ func TestFlashbackPort_drainClosesIdleConnections_3585(t *testing.T) {
 	if !closedSoon(c, 3*time.Second) {
 		t.Fatal("the idle connection was not closed")
 	}
-	if _, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-		t.Fatal("the port still accepts connections after the drain")
+	if !port.stoppedListening() {
+		t.Fatal("the port did not close its listener after the drain")
 	}
 }
 
 // Drain set but not begun (the password withdrawn, the port turned off):
 // the context ending closes the connections at once, as before.
 func TestFlashbackPort_withoutTheDrainBegunConnectionsCloseAtOnce_3585(t *testing.T) {
-	addr, cancel, served := servePort3585(t, flashbackConfig{Drain: newPortDrain(time.Hour)})
+	addr, cancel, served, _ := servePort3585(t, flashbackConfig{Drain: newPortDrain(time.Hour)})
 	c, err := mysqlwire.Dial(addr, "no-such-server", "tok", "")
 	if err != nil {
 		t.Fatal(err)

@@ -110,8 +110,9 @@ func TestBuild_oneBuildAtATime(t *testing.T) {
 	}
 }
 
-// The disk guard: the index beside the base and the sort's spill (the
-// records once more) in the spill directory, summed when the two are one
+// The disk guard: the index beside the base and the sort's working files (its
+// spill and the sorted records it writes: the records twice) in the spill
+// directory, summed when the two are one
 // filesystem, each against its own when they are not.
 func TestBuild_diskGuardCountsTheSpill(t *testing.T) {
 	base := writeBase(t, "SELECT i::INTEGER AS id FROM range(100) r(i)", 1000)
@@ -120,7 +121,7 @@ func TestBuild_diskGuardCountsTheSpill(t *testing.T) {
 	spill := t.TempDir()
 	spillDir = func() string { return spill }
 	index := uint64(ExpectedSize(100, []string{"id"}, 4))
-	records := uint64(100 * 12)
+	records := uint64(2 * 100 * 12)
 	free := map[string]uint64{}
 	diskSpace = func(dir string) (uint64, uint64, error) { return free[dir], 1 << 40, nil }
 	run := func() (Result, error) {

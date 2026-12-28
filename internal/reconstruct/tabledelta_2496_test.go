@@ -301,8 +301,11 @@ func TestLookupBasePositions_planKeepsTheSemiJoin_2496(t *testing.T) {
 		if has("payload") {
 			t.Errorf("%s: a non-key column is read by the lookup:\n%s", tc.name, q)
 		}
-		// The NULL arm is a filter on the scan, not a join.
-		if nullFilter := has("IS") && has("NULL)"); nullFilter != tc.nullArm {
+		// The NULL arm is a filter on the scan, not a join. A file whose
+		// column statistics say the key holds no NULL (parquet-go writes
+		// that count from v0.32) has the arm answered from them, with no
+		// read at all.
+		if nullFilter := (has("IS") && has("NULL)")) || has("EMPTY_RESULT"); nullFilter != tc.nullArm {
 			t.Errorf("%s: NULL filter in the plan = %v, want %v:\n%s", tc.name, nullFilter, tc.nullArm, q)
 		}
 	}

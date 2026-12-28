@@ -144,6 +144,8 @@ type fakeDBTrail struct {
 	servers      []dbtrailServer
 	requests     atomic.Int32
 	monitorDown  bool
+	// sqlPortOn, when set, is the answer's sql_port_on: any JSON value.
+	sqlPortOn any
 	// baselineRaw and firstRunRaw, when set, are the whole answers to GET
 	// /api/servers/{id}/baseline and /first-run; baselineStatus and
 	// firstRunStatus, when set, the status they answer with instead. With
@@ -338,7 +340,11 @@ func (f *fakeDBTrail) handler() http.Handler {
 		if !authed(w, r) {
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"servers": f.servers})
+		out := map[string]any{"servers": f.servers}
+		if f.sqlPortOn != nil {
+			out["sql_port_on"] = f.sqlPortOn
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("/api/servers/{id}/monitor", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(w, r) {
