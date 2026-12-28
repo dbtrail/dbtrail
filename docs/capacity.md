@@ -233,13 +233,13 @@ Prevention is rotation: without a scheduled `rotate`, `binlog_events` grows **un
 
 ## Disk for a full read: the dump is on disk before it is Parquet
 
-A full read (the web interface's **Read database now**, or a scheduled full read) first writes the whole database as an uncompressed dump into the **working folder**, and only then converts it to Parquet. That folder has to have the room.
+A full read (the web interface's **Read database now**, or a scheduled full read) writes the whole database as an uncompressed dump into the **working folder** and converts it to Parquet. On a host with 8 CPUs or more the conversion starts while mydumper is still dumping (#3822), so the folder holds less than the whole dump at once; on a smaller host it starts when the dump ends. Either way that folder has to have the room, and the check below still asks for room for the whole dump.
 
 **The rule.** Free space at the working folder ≥ the size of the dumped tables (data + indexes), and about 1.8× that when the Parquet goes to the same disk and the data is mostly binary or random. This is disk on the DBTrail host, not on the database server. It is transient, but it has to fit, and a full disk also hurts anything else on that disk, the index included if it lives there.
 
 **Where the working folder is, and how to move it.** It is the folder DBTrail's messages call the working folder (the staging folder, in versions before this name). With nothing set it is `baseline-staging` beside DBTrail's own data: in the folder that holds the servers file (`~/.config/bintrail`, or wherever `BINTRAIL_CONSOLE_SERVERS` points; `/var/lib/bintrail/baseline-staging` in the compose stack, which sets it itself). Three cases keep the folder DBTrail used before, `bintrail-baseline-staging` under the system temp folder (`$TMPDIR`, usually `/tmp`): when DBTrail's data is on network storage such as EFS or NFS, where a dump would be slow and the disk check could not tell whether it fits; when that data is itself held in memory; and when the folder beside the data cannot be created or written. In those cases the startup log names the folder in use and says why. The temp folder is on many hosts a small filesystem, which the check before each read measures, or memory, which it cannot make safe: when the folder is memory on this host the startup log carries a warning, because a full read would write the whole database into RAM. When the folder in use changes between two starts (an upgrade from a version whose default was the temp folder, for one), a `.sql` build the previous process left in the other default is removed once nothing in it has been written for a day: DBTrail looks at startup and every hour after. It removes only `.sql` builds there, and only inside folders that belong to its own user and that no other user can write into, because that folder may be in use by another DBTrail on the host and the system temp folder is open to every user. Where it will not remove one, the log names the folder so it can be removed by hand. Dump and staged-snapshot folders there are not touched by this; a dead job's are reclaimed at startup as before. Whichever folder is in use, a full read's dump now shares a disk with whatever else is there, DBTrail's own data included: give it room. Point it at a disk with room with `BINTRAIL_CONSOLE_BASELINE_STAGING=/path`, or with `console-baseline-staging = /path` in the [option file](option-file.md), then restart DBTrail. It is read once at startup. The web interface has had no row for it since 0.89.0. A folder saved there by 0.85 to 0.88 is still in the servers file and wins over both: `dbtrail config check` names a `console-baseline-staging` line that loses to it, and `PUT /api/backup-settings/daemon/staging_dir` with `{"use_startup":true}` removes the saved folder (restart DBTrail after that).
 
-**What DBTrail checks.** Before mydumper starts, a full read of a MySQL or MariaDB server reads the size of every table it is about to dump and compares it with the free space at the working folder. It reads two sums. `DATA_LENGTH + INDEX_LENGTH` is an upper bound for the dump itself (secondary indexes are not dumped, and rows that were deleted still count), so the warnings use it. `DATA_LENGTH` alone is what a dump is closest to, and the refusal uses that, so a table that is mostly indexes is never a reason to refuse. The check refuses only when a dump clearly cannot fit, and otherwise warns:
+**What DBTrail checks.** Before mydumper starts, a full read of a MySQL or MariaDB server reads the size of every table it is about to dump and compares it with the free space at the working folder. It reads two sums. `DATA_LENGTH + INDEX_LENGTH` is used as an upper bound for the dump itself (secondary indexes are not dumped, and rows that were deleted still count), so the warnings use it. It is not a strict one: the one real table measured dumped to 1.3% more than that sum ([below](#one-real-table-of-480-gb)). `DATA_LENGTH` alone is what a dump is closest to, and the refusal uses that, so a table that is mostly indexes is never a reason to refuse. The check refuses only when a dump clearly cannot fit, and otherwise warns:
 
 - Less free than **half the size of the data**, not counting indexes: the read is **refused** before anything is dumped. No measured dump came to less than that (the smallest, apart from a table with most of its rows deleted, was 0.89× its data).
 - Less free than the data plus the indexes: the read runs, with a loud warning that the dump may not fit.
@@ -264,15 +264,15 @@ A disk can also fill later, while the dump is being converted to Parquet. A full
 
 **What is not checked.** A dump you run yourself with `bintrail dump`. A PostgreSQL snapshot writes Parquet directly, with no dump in between, and has its own check: the next section.
 
-**Why both are on disk at once.** A full read (the web interface's **Read database now**, or a scheduled full read) runs mydumper, which writes the **whole dump, uncompressed**, into the working folder. Only after the dump finishes is it converted to Parquet, and the dump is deleted when the run ends. So for a short while both are on disk at once:
+**Why both are on disk at once.** A full read (the web interface's **Read database now**, or a scheduled full read) runs mydumper, which writes the **whole dump, uncompressed**, into the working folder. The dump is converted to Parquet, and what is left of it is deleted when the run ends. So for a while both are on disk at once:
 
 ```
 peak = the uncompressed dump  +  the Parquet being written
 ```
 
-A full read started by DBTrail (the web interface's **Read database now**, or a schedule) lowers that peak: as soon as a table's Parquet file is written, that table's part of the dump is deleted, so what is on disk is the whole dump at the start and less of it as the conversion goes, plus the Parquet written so far. The dump on its own still has to fit. How much the peak drops depends on the data: tables are converted as many at once as the host has CPUs and a table's dump goes only when that table is done, so a database that is mostly one table, or one with fewer tables than CPUs, gains little. When the snapshot folder is on another disk the working folder only ever held the dump, and that does not change. The numbers below were measured **before** this, with the whole dump kept to the end, and the check still uses them: it warns earlier than it now needs to. `bintrail baseline`, which converts a dump you made, never deletes any of it.
+A full read started by DBTrail (the web interface's **Read database now**, or a schedule) lowers that peak: as soon as a table's Parquet file is written, that table's part of the dump is deleted, so what is on disk is the whole dump at the start and less of it as the conversion goes, plus the Parquet written so far. The dump on its own still has to fit. How much the peak drops depends on the data: tables are converted as many at once as the host has CPUs and a table's dump goes only when that table is done, so a database that is mostly one table, or one with fewer tables than CPUs, gains little. When the snapshot folder is on another disk the working folder only ever held the dump, and that does not change. On a host with 8 CPUs or more the conversion also starts while mydumper is still dumping, and each dump file is emptied once it is converted (#3822; [Dump and baseline](./dump-and-baseline.md) says how), so there even a database that is one table never has its whole dump on disk. The synthetic numbers below were measured **before** both, with the whole dump kept to the end, and the check still uses them: it warns earlier than it now needs to. The [real table](#one-real-table-of-480-gb) after them was measured with the per-table delete, with and without the early conversion. `bintrail baseline`, which converts a dump you made, never deletes any of it.
 
-**The measurement behind those numbers.** It is synthetic (MySQL 8.4, mydumper 1.0.5 with the flags DBTrail passes, five tables of different shapes, one machine; not yet confirmed on real datasets, and not repeated on mydumper 1.0.3-1, the version the DBTrail images ship). Ratios are against `DATA_LENGTH + INDEX_LENGTH`, the number DBTrail reads before a full read:
+**The measurement behind those numbers.** It is synthetic (MySQL 8.4, mydumper 1.0.5 with the flags DBTrail passes, five tables of different shapes, one machine; one real dataset has been measured since, [below](#one-real-table-of-480-gb), and it was not repeated on mydumper 1.0.3-1, the version the DBTrail images ship). Ratios are against `DATA_LENGTH + INDEX_LENGTH`, the number DBTrail reads before a full read:
 
 | Table shape | Dump ÷ (data + indexes) | Peak (dump + Parquet) ÷ (data + indexes) |
 |---|---|---|
@@ -282,7 +282,54 @@ A full read started by DBTrail (the web interface's **Read database now**, or a 
 | Random binary | 0.95 | 1.80 |
 | 90% of rows deleted | stale sizes | stale sizes |
 
-In every case the dump alone stayed below `DATA_LENGTH + INDEX_LENGTH`. `DATA_LENGTH` alone is not a safe bound: numbers and dates are written as text, and one table dumped to 1.6× its `DATA_LENGTH`. With the Parquet copy on the same disk, data that does not compress (random strings, binary) peaked above the tables' size, up to 1.8×. Compressible data stayed near or below it. The table with 90% of its rows deleted kept its file size and reported sizes from before the delete, while its dump held only the live rows (0.08× the file): sizes that lag make the estimate too high, not too low. Compressed storage was not measured: `ROW_FORMAT=COMPRESSED` and MyRocks report their compressed size, so their dump can be larger than the estimate (see "Compressed tables" above, which also says what is not known about InnoDB page compression).
+In every one of these synthetic cases the dump alone stayed below `DATA_LENGTH + INDEX_LENGTH`; the real table below came out 1.3% above it. `DATA_LENGTH` alone is not a safe bound: numbers and dates are written as text, and one table dumped to 1.6× its `DATA_LENGTH`. With the Parquet copy on the same disk, data that does not compress (random strings, binary) peaked above the tables' size, up to 1.8×. Compressible data stayed near or below it. The table with 90% of its rows deleted kept its file size and reported sizes from before the delete, while its dump held only the live rows (0.08× the file): sizes that lag make the estimate too high, not too low. Compressed storage was not measured: `ROW_FORMAT=COMPRESSED` and MyRocks report their compressed size, so their dump can be larger than the estimate (see "Compressed tables" above, which also says what is not known about InnoDB page compression).
+
+### One real table of 480 GB
+
+The first measurement on a public dataset, and the largest MySQL source measured so far ([#3820](https://github.com/dbtrail/dbtrail/issues/3820)). It is **one dataset of one shape**: larger sources, and sources of many tables, long text or JSON, have not been measured, so nothing here is a rule for 5 TB.
+
+**The source.** NYC TLC yellow-taxi trip records, all 214 monthly files as the ClickHouse public mirror held them in December 2026 (32.5 GB of Parquet), loaded into one InnoDB table on MySQL 8.4: 43 columns of numbers and dates with little text, an auto-increment primary key and two secondary indexes.
+
+| | |
+|---|---|
+| Rows | 1,864,906,135 (counted) |
+| `DATA_LENGTH` | 353.8 GB |
+| `INDEX_LENGTH` | 126.4 GB (26%) |
+| `DATA_LENGTH + INDEX_LENGTH` | 480.2 GB (447.3 GiB) |
+| The table's file on disk | 485.1 GB |
+
+**The machines.** Source and DBTrail each on their own AWS `m7i.4xlarge` (16 vCPUs, which are 8 cores, and 64 GiB). On the DBTrail host one gp3 volume of 1,300 GB (16,000 IOPS, 1,000 MiB/s) held both the working folder and the snapshot folder. mydumper 1.0.3-1, the version the images ship, with the flags DBTrail passes. Every read was started with `dbtrail snapshot run` and **ran once**: there are no repeats, so small differences between columns mean nothing.
+
+**Which build each number is from.** None of these reads ran on a released version after 0.175.0, and none ran on a build that has all of today's changes together:
+
+- **0.175.0**: the released version, where one table is converted on one CPU. Its read was stopped on purpose 60% into the conversion, so its totals are projections.
+- **`8bfe465`**: a commit after 0.175.0 that converts one large table on several CPUs (#3861).
+- **`a10fea1`**: `8bfe465` plus a test build of the conversion that starts while mydumper dumps (#3822). The form that was merged differs slightly: while the dump runs it parses on one CPU fewer.
+
+| | 0.175.0 | `8bfe465`, first read | `8bfe465`, second read | `a10fea1` (third read) |
+|---|---|---|---|---|
+| Whole read | about 4.5 h (projected) | 1 h 24 min 54 s | 1 h 24 min 55 s | 1 h 4 min 36 s |
+| Dump step | 23 min 37 s | about 25 min | about 23.5 min | 24 min 17 s |
+| After the dump | about 248 min (projected) | about 59 min | about 61 min | 40 min 19 s |
+| Dump at its largest (working folder) | 486.4 GB | 486.4 GB | 486.4 GB | 298.2 GB |
+| Snapshot written (Parquet and its key index) | not reached | 70.92 GB | 70.92 GB | 71.01 GB |
+| Snapshot folder at its largest | not reached | 70.9 GB | 141.8 GB | 212.8 GB |
+| Process memory at its largest | 1.1 GB at the stop | 32.9 GB | 33.2 GB | 33.8 GB |
+| Oldest transaction on the source | 1,408 s | 1,397 s | 1,401 s | 1,454 s |
+
+The row count of every finished read matched the source.
+
+**What it says about disk.**
+
+- **The dump was 1.01× `DATA_LENGTH + INDEX_LENGTH`** (486.4 GB against 480.2 GB) and 1.37× `DATA_LENGTH`. The columns are numbers and dates, which a dump writes as text. Before the read the check said `a full read needs about 447.3 GiB free at /data/dbtrail-work (up to 805.1 GiB with the Parquet copy); 1.2 TiB free`: its figure for the dump was 1.3% low, and its figure with the copy was well above what the read used.
+- **The snapshot was 0.15× `DATA_LENGTH + INDEX_LENGTH`**: 70.9 GB, of which 41.1 GB is the Parquet file and 29.8 GB its key index.
+- **First read, dump kept until its table is converted (`8bfe465`): 557 GB at the peak, 1.16×** the table's data plus indexes, as the dump plus the finished snapshot. The volume as a whole peaked at 586 GB (1.22×); the 29 GB between the two were not broken down, and temporary files of the key index build are the likely cause. This is one table, so the per-table delete could not lower the peak, as said above.
+- **With the conversion started during the dump (`a10fea1`) the working folder peaked at 298 GB, 0.62×**, instead of 486 GB. 38.6% of the dump was already converted when mydumper ended. The peak of working folder plus snapshot together was not recorded for this read.
+- **A second read needed the room of the first plus the snapshot already there.** The earlier snapshot was still on disk when the second read ended (141.8 GB of snapshots, the volume peaking at 657 GB, 1.37×), and three were there after the third. Why they stayed was not looked into: a server keeps a set number of snapshots, and these may have been within it. A cleanup that ran too late after a refresh has been fixed since (#3874); whether that changes anything for full reads has not been measured.
+
+**What it says about memory.** The process stayed near 2 GB for almost the whole read, then rose to 33 GB for about five minutes at the end, while the key index was built. That is fixed since (#3871): measured on the same table and machine, the key index build alone peaked at 6.4 GB with the fix where it peaked at 34.7 GB without it. A whole read with the fix has not been measured.
+
+**What has changed since and is not in these numbers.** The merged form of #3822, the row groups encoded on several CPUs (#3852), the key index fix (#3871) and the snapshot cleanup (#3874) are all in the code after these reads. Of those, only two pieces were measured on this table, each alone: the key index build above, and the conversion of the whole 486 GB dump with an earlier form of #3852, which took 44 min 10 s where `8bfe465` took 65 min 10 s. No full read of this table has been run with all of them together.
 
 ## Disk for a PostgreSQL snapshot: the snapshot folder is the one that fills
 
