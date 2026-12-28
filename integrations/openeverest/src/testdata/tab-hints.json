@@ -1,7 +1,9 @@
 {
-  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). port: the connection line and the command that prints its password, per family. capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail's list of servers could not be read, with the server's settings good (database_unknown) and with wal_level wrong (database_unknown_failing). Both tests read this file, so the backend and the tab cannot drift apart.",
+  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). Both tests read this file, so the backend and the tab cannot drift apart. password_note: the tab's note under the password's command, which the Go test also finds in DBTrail's own note (consoleapp/port_cluster_3556.go). port: the connection line and the command that prints its password, per case: DBTrail's namespace and release known (postgres, mysql), both unknown (placeholders), the release unknown (release_unknown). capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail did not say which of its servers records the instance, with the server's settings good (database_unknown), with wal_level wrong (database_unknown_failing), and with the settings not read (database_unknown_probe_failed). ui_only: blocks the backend does not produce, for the tab's own guards; the Go test does not compare them.",
+  "password_note": "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.",
   "port": {
     "postgres": {
+      "family": "postgres",
       "dbtrail": {
         "port_line": "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
         "port_password_command": "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"
@@ -12,12 +14,37 @@
       ]
     },
     "mysql": {
+      "family": "mysql",
       "dbtrail": {
         "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
         "port_password_command": "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
         "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
+        "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter."
+      ]
+    },
+    "placeholders": {
+      "family": "postgres",
+      "dbtrail": {
+        "port_line": "kubectl -n '<namespace>' run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
+        "port_password_command": "kubectl -n '<namespace>' get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"
+      },
+      "text": [
+        "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
+        "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.",
+        "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter."
+      ]
+    },
+    "release_unknown": {
+      "family": "mysql",
+      "dbtrail": {
+        "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
+        "port_password_command": "kubectl -n dbtrail get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"
+      },
+      "text": [
+        "On DBTrail's Helm charts the password is the key port-password of DBTrail's Secret, which is named after DBTrail's release unless its chart sets existingSecret. To print it:",
+        "Replace <release> with the name of DBTrail's Helm release.",
         "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter."
       ]
     }
@@ -39,7 +66,7 @@
         ]
       },
       "chips": ["Not fully checked", "OK", "OK", "OK", "OK", "Not checked", "Not checked"],
-      "text": "OpenEverest publishes no database name for this instance, and DBTrail's list of servers could not be read (the DBTrail card says why), so the plugin does not know which database DBTrail records. The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. The settings of the whole server were."
+      "text": "OpenEverest publishes no database name for this instance, and DBTrail did not say which of its servers records it (the DBTrail card says why), so the plugin does not know which database DBTrail records. The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. The settings of the whole server were."
     },
     "database_unknown_failing": {
       "capture": {
@@ -56,7 +83,30 @@
         ]
       },
       "chips": ["Not yet", "Needed", "OK", "OK", "OK", "Not checked", "Not checked"],
-      "text": "OpenEverest publishes no database name for this instance, and DBTrail's list of servers could not be read (the DBTrail card says why), so the plugin does not know which database DBTrail records. The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. The settings of the whole server were."
+      "text": "OpenEverest publishes no database name for this instance, and DBTrail did not say which of its servers records it (the DBTrail card says why), so the plugin does not know which database DBTrail records. The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. The settings of the whole server were."
+    },
+    "database_unknown_probe_failed": {
+      "capture": {
+        "checked": false,
+        "reason": "its settings could not be read: dial tcp 10.0.0.7:5432: connect: connection refused",
+        "database_unknown": true,
+        "ready": false,
+        "checks": []
+      },
+      "alert": "Its settings were not checked: its settings could not be read: dial tcp 10.0.0.7:5432: connect: connection refused"
+    }
+  },
+  "ui_only": {
+    "unchecked_with_fix": {
+      "capture": {
+        "checked": true,
+        "database_unknown": true,
+        "ready": false,
+        "incomplete": true,
+        "checks": [
+          {"name": "publication bintrail_pub", "have": "not checked", "want": "exists, with the tables to record", "level": "required", "ok": false, "unchecked": true, "fix": "CREATE PUBLICATION bintrail_pub FOR ALL TABLES"}
+        ]
+      }
     }
   }
 }

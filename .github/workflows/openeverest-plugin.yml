@@ -1,15 +1,26 @@
 # Tests the DBTrail plugin for OpenEverest (integrations/openeverest): its Go
 # backend (a module of its own, which the root `go test ./...` does not
-# reach), its React tab, and its Helm chart. It runs only when the plugin or
-# this file changes.
+# reach), its React tab, and its Helm chart. It runs only when the plugin,
+# this file, or a DBTrail file the plugin's tests read changes (the backend's
+# TestTabTextsMatchDBTrail: the Secret's keys and DBTrail's password note).
 name: openeverest-plugin
 
 on:
   push:
     branches: [main]
-    paths: ['integrations/openeverest/**', '.github/workflows/openeverest-plugin.yml']
+    paths:
+      - 'integrations/openeverest/**'
+      - '.github/workflows/openeverest-plugin.yml'
+      - 'deploy/helm/dbtrail/templates/secret.yaml'
+      - 'deploy/helm/dbtrail-postgres/templates/secret.yaml'
+      - 'consoleapp/port_cluster_3556.go'
   pull_request:
-    paths: ['integrations/openeverest/**', '.github/workflows/openeverest-plugin.yml']
+    paths:
+      - 'integrations/openeverest/**'
+      - '.github/workflows/openeverest-plugin.yml'
+      - 'deploy/helm/dbtrail/templates/secret.yaml'
+      - 'deploy/helm/dbtrail-postgres/templates/secret.yaml'
+      - 'consoleapp/port_cluster_3556.go'
 
 concurrency:
   group: openeverest-plugin-${{ github.event.pull_request.number || github.run_id }}

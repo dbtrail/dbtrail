@@ -66,6 +66,11 @@ type server struct {
 	// release is DBTrail's Helm release, for the command that reads its
 	// monitoring token.
 	release string
+	// secretNamespace and secretRelease name DBTrail's Secret in the command
+	// that prints the port's password, shown on every healthy tab: the
+	// settings, or what dbtrail.url says when it has the shape of a Service
+	// (secretNames); "" otherwise, so the command shows placeholders.
+	secretNamespace, secretRelease string
 
 	// history reads change history with DBTrail's history token; nil when
 	// the plugin has none, or one it cannot use (historyProblem says why).
@@ -104,9 +109,10 @@ type captureView struct {
 	// DatabaseAssumed: OpenEverest publishes no database name, so the
 	// PostgreSQL checks used postgres.
 	DatabaseAssumed bool `json:"database_assumed,omitempty"`
-	// DatabaseUnknown: OpenEverest publishes no database name and DBTrail's
-	// list of servers could not be read, so the database DBTrail records is
-	// not known. The settings of the whole server were checked; the checks
+	// DatabaseUnknown: OpenEverest publishes no database name and DBTrail did
+	// not say which of its servers records the instance (its list could not
+	// be read, or several may), so the database DBTrail records is not
+	// known. The settings of the whole server were checked; the checks
 	// that live in one database say they were not (pgDatabaseUnknown).
 	DatabaseUnknown bool `json:"database_unknown,omitempty"`
 	Ready           bool `json:"ready"`
@@ -494,14 +500,15 @@ func isStatus(err error, status int) bool {
 // PostgreSQL with no published database name and one server that records
 // the instance, that server's database (the one Turn on DBTrail added), as
 // the own-login button does. postgres is assumed when DBTrail's list says no
-// one server records the instance. When the list could not be read, which
-// database DBTrail records is not known: unknown is true, and the checks
-// that live in one database are not judged (pgDatabaseUnknown).
+// server records the instance. When the list could not be read, or more than
+// one server may record the instance (Ambiguous: several, or one matched by a
+// guess), which database DBTrail records is not known: unknown is true, and
+// the checks that live in one database are not judged (pgDatabaseUnknown).
 func checksConn(family string, conn *connection, d dbtrailView) (c *connection, unknown bool) {
 	if conn == nil || family != familyPostgres || publishedDatabase(conn) != "" {
 		return conn, false
 	}
-	if d.serversUnread {
+	if d.serversUnread || d.Ambiguous {
 		return conn, true
 	}
 	if d.Server == nil || d.sourceDatabase == "" {
@@ -691,7 +698,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	}
 	if showPortLine(cp) {
 		v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
-		v.PortPasswordCommand = portPasswordCommand(s.namespace, s.release)
+		v.PortPasswordCommand = portPasswordCommand(s.secretNamespace, s.secretRelease)
 	}
 	return v
 }

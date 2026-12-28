@@ -79,7 +79,7 @@ const CheckRow = ({ c }: { c: Check }) => (
       )}
     </TableCell>
     <TableCell>
-      {!c.ok && c.fix ? (
+      {!c.ok && !c.unchecked && c.fix ? (
         <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
           {c.fix}
         </Typography>
@@ -140,8 +140,9 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
             ) : null}
             {capture.database_unknown ? (
               <Alert severity="info" sx={{ mb: 1 }} data-testid="database-unknown">
-                OpenEverest publishes no database name for this instance, and DBTrail's list of servers could not
-                be read (the DBTrail card says why), so the plugin does not know which database DBTrail records.
+                OpenEverest publishes no database name for this instance, and DBTrail did not say which of its
+                servers records it (the DBTrail card says why), so the plugin does not know which database DBTrail
+                records.
                 The publication and the REPLICA IDENTITY of its tables live in one database, so they were not
                 checked. The settings of the whole server were.
               </Alert>
@@ -213,8 +214,21 @@ const CopyLine = ({ line }: { line: string }) => {
 // passwordNote is DBTrail's own note under a client pod's line (dbtrail port
 // status prints it too): the client asks before kubectl is attached to the
 // terminal, so the question may not show.
-export const passwordNote =
+const passwordNote =
   'The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.';
+
+// placeholderNote names the placeholders the backend puts in the password's
+// command for what the plugin does not know; "" when there are none.
+const placeholderNote = (command: string): string => {
+  const namespace = command.includes('<namespace>');
+  const release = command.includes('<release>');
+  if (namespace && release) {
+    return "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.";
+  }
+  if (namespace) return "Replace <namespace> with DBTrail's namespace.";
+  if (release) return "Replace <release> with the name of DBTrail's Helm release.";
+  return '';
+};
 
 // PortLine is the line that reaches DBTrail's port and, when the backend
 // sends the command for it, where that line's password comes from. The tab
@@ -232,6 +246,11 @@ export const PortLine = ({ line, passwordCommand }: { line: string; passwordComm
           DBTrail's release unless its chart sets existingSecret. To print it:
         </Typography>
         <CopyLine line={passwordCommand} />
+        {placeholderNote(passwordCommand) ? (
+          <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-password-text">
+            {placeholderNote(passwordCommand)}
+          </Typography>
+        ) : null}
         <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-password-text">
           {passwordNote}
         </Typography>

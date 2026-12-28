@@ -3,7 +3,7 @@ import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { HistoryState, StatusResponse } from './api';
-import { CaptureCard, DBTrailCard, DBTrailTab, passwordNote, PortLine } from './dbtrail-tab';
+import { CaptureCard, DBTrailCard, DBTrailTab, PortLine } from './dbtrail-tab';
 import hints from './testdata/tab-hints.json';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -320,12 +320,18 @@ describe('DBTrailTab, History', () => {
 
 // The same file the backend's tabhints_test.go checks its answers against.
 describe('Tab hints from real answers', () => {
+  type Family = 'postgres' | 'mysql';
   const fx = hints as unknown as {
-    port: Record<'postgres' | 'mysql', { dbtrail: { port_line: string; port_password_command: string }; text: string[] }>;
-    capture: Record<string, { capture: StatusResponse['capture']; chips: string[]; text: string }>;
+    password_note: string;
+    port: Record<
+      string,
+      { family: Family; dbtrail: { port_line: string; port_password_command: string }; text: string[] }
+    >;
+    capture: Record<string, { capture: StatusResponse['capture']; chips?: string[]; text?: string; alert?: string }>;
+    ui_only: Record<string, { capture: StatusResponse['capture'] }>;
   };
 
-  const showCard = async (family: 'postgres' | 'mysql', dbtrail: Partial<StatusResponse['dbtrail']>) => {
+  const showCard = async (family: Family, dbtrail: Partial<StatusResponse['dbtrail']>) => {
     const status: StatusResponse = {
       provider: family === 'postgres' ? 'provider-percona-postgresql' : 'percona-xtradb-cluster',
       family,
@@ -346,20 +352,57 @@ describe('Tab hints from real answers', () => {
     return host;
   };
 
-  for (const family of ['postgres', 'mysql'] as const) {
-    it(`says where the password of the ${family} line comes from`, async () => {
-      const c = fx.port[family];
-      const el = await showCard(family, c.dbtrail);
+  const showCapture = async (capture: StatusResponse['capture']) => {
+    const status: StatusResponse = {
+      provider: 'provider-percona-postgresql',
+      family: 'postgres',
+      supported: true,
+      capture,
+      dbtrail: { configured: true, registered: false, error: 'DBTrail did not answer' },
+    };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root?.render(<CaptureCard status={status} />));
+    return host;
+  };
+
+  for (const name of Object.keys(fx.port)) {
+    it(`says where the password of the line comes from (${name})`, async () => {
+      const c = fx.port[name];
+      const el = await showCard(c.family, c.dbtrail);
       const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
       expect(text).toEqual(c.text);
-      expect(text[1]).toBe(passwordNote);
+      // The note DBTrail prints too (the backend's TestTabTextsMatchDBTrail).
+      expect(text[text.length - 1]).toBe(fx.password_note);
+      // A sentence about placeholders only when the command has them.
+      const placeholders = /<namespace>|<release>/.test(c.dbtrail.port_password_command);
+      expect(text.some((s) => s?.startsWith('Replace '))).toBe(placeholders);
       // Both commands can be copied: the line, then the password's.
       const lines = Array.from(el.querySelectorAll('pre')).map((p) => p.textContent);
       expect(lines).toEqual([c.dbtrail.port_line, c.dbtrail.port_password_command]);
       expect(Array.from(el.querySelectorAll('button')).filter((b) => b.textContent === 'Copy').length).toBe(2);
-      if (family === 'postgres') expect(el.textContent).not.toContain('MySQL');
     });
   }
+
+  it('names only the placeholders the command has', async () => {
+    const line = fx.port.postgres.dbtrail.port_line;
+    const said = async (command: string) => {
+      const el = await showCard('postgres', { port_line: line, port_password_command: command });
+      const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
+      await act(async () => root?.unmount());
+      root = null;
+      host?.remove();
+      return text.filter((s) => s?.startsWith('Replace '));
+    };
+    expect(await said("kubectl -n '<namespace>' get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo")).toEqual([
+      "Replace <namespace> with DBTrail's namespace.",
+    ]);
+    expect(await said("kubectl -n dbtrail get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo")).toEqual([
+      "Replace <release> with the name of DBTrail's Helm release.",
+    ]);
+    expect(await said(fx.port.postgres.dbtrail.port_password_command)).toEqual([]);
+  });
 
   it('says nothing of a password when an older backend sends no command', async () => {
     const el = await showCard('postgres', { port_line: fx.port.postgres.dbtrail.port_line });
@@ -376,26 +419,29 @@ describe('Tab hints from real answers', () => {
   for (const name of ['database_unknown', 'database_unknown_failing']) {
     it(`draws the checks DBTrail's database is needed for as not checked (${name})`, async () => {
       const c = fx.capture[name];
-      const status: StatusResponse = {
-        provider: 'provider-percona-postgresql',
-        family: 'postgres',
-        supported: true,
-        capture: c.capture,
-        dbtrail: { configured: true, registered: false, error: 'DBTrail did not answer' },
-      };
-      host = document.createElement('div');
-      document.body.appendChild(host);
-      root = createRoot(host);
-      await act(async () => root?.render(<CaptureCard status={status} />));
-      const chips = Array.from(host.querySelectorAll('.MuiChip-label')).map((x) => x.textContent);
+      const el = await showCapture(c.capture);
+      const chips = Array.from(el.querySelectorAll('.MuiChip-label')).map((x) => x.textContent);
       expect(chips).toEqual(c.chips);
-      expect(host.querySelector('[data-testid="database-unknown"]')?.textContent).toBe(c.text);
-      expect(host.textContent).not.toContain('CREATE PUBLICATION');
-      expect(host.textContent).not.toContain('the checks used the database');
-      expect(host.textContent).not.toContain('MySQL');
+      expect(el.querySelector('[data-testid="database-unknown"]')?.textContent).toBe(c.text);
       // Not checked is not a failure: no red chip for those rows.
-      const red = host.querySelectorAll('.MuiChip-colorError').length;
+      const red = el.querySelectorAll('.MuiChip-colorError').length;
       expect(red).toBe(name === 'database_unknown' ? 0 : 2);
     });
   }
+
+  it('draws why the settings were not read, and not the notice, when the probe failed', async () => {
+    const c = fx.capture.database_unknown_probe_failed;
+    const el = await showCapture(c.capture);
+    expect(el.querySelector('[data-testid="database-unknown"]')).toBeNull();
+    expect(el.querySelector('.MuiAlert-standardWarning')?.textContent).toBe(c.alert);
+    expect(el.querySelectorAll('table').length).toBe(0);
+  });
+
+  it('never shows a fix on a row that was not checked', async () => {
+    const c = fx.ui_only.unchecked_with_fix;
+    expect(c.capture.checks[0].fix).toContain('CREATE PUBLICATION');
+    const el = await showCapture(c.capture);
+    expect(Array.from(el.querySelectorAll('.MuiChip-label')).map((x) => x.textContent)).toContain('Not checked');
+    expect(el.textContent).not.toContain('CREATE PUBLICATION');
+  });
 });

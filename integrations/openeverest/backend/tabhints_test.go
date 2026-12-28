@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -14,8 +18,11 @@ import (
 // too: the blocks are compared here with real answers, and the tab's text for
 // them there.
 type tabHints struct {
-	Port map[string]struct {
+	PasswordNote string `json:"password_note"`
+	Port         map[string]struct {
+		Family  string         `json:"family"`
 		DBTrail map[string]any `json:"dbtrail"`
+		Text    []string       `json:"text"`
 	} `json:"port"`
 	Capture map[string]struct {
 		Capture map[string]any `json:"capture"`
@@ -53,6 +60,8 @@ func answerBlock(t *testing.T, body, name string) map[string]any {
 func TestPortPasswordCommand(t *testing.T) {
 	cases := []struct{ ns, release, want string }{
 		{"dbtrail", "dbtrail", "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"},
+		// Two different names: swapped arguments would show.
+		{"tools", "dbt", "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo"},
 		{"", "", "kubectl -n '<namespace>' get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"},
 		{"dbtrail-pg", "", "kubectl -n dbtrail-pg get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"},
 	}
@@ -66,6 +75,75 @@ func TestPortPasswordCommand(t *testing.T) {
 	cl.namespace, cl.release = "dbtrail", "dbtrail"
 	if got, want := cl.readTokenCommand(), "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d"; got != want {
 		t.Errorf("readTokenCommand = %s, want %s", got, want)
+	}
+}
+
+// The names in the password's command come from dbtrail.url only when its
+// host has the shape of a Service; a setting always wins.
+func TestSecretNames(t *testing.T) {
+	cases := []struct {
+		host, namespace, release, pod string
+		wantNS, wantRelease           string
+	}{
+		{"dbtrail.dbtrail.svc.cluster.local", "", "", "everest-system", "dbtrail", "dbtrail"},
+		{"dbt.tools.svc", "", "", "everest-system", "tools", "dbt"},
+		{"DBT.Tools.svc.cluster.local.", "", "", "", "tools", "dbt"},
+		{"dbt", "", "", "everest-system", "everest-system", "dbt"},
+		{"dbt", "", "", "", "", "dbt"},
+		// Not a Service for certain: placeholders.
+		{"dbtrail.acme.io", "", "", "everest-system", "", ""},
+		{"dbtrail.corp", "", "", "everest-system", "", ""},
+		{"dbtrail.tools", "", "", "everest-system", "", ""},
+		{"10.43.0.5", "", "", "everest-system", "", ""},
+		{"fd00::5", "", "", "everest-system", "", ""},
+		{"dbtrail.", "", "", "everest-system", "", ""},
+		{"", "", "", "everest-system", "", ""},
+		// Settings win, each on its own.
+		{"dbtrail.acme.io", "set", "", "", "set", ""},
+		{"dbtrail.acme.io", "", "mine", "", "", "mine"},
+		{"dbt.tools.svc", "set", "mine", "", "set", "mine"},
+		{"dbt.tools.svc", "set", "", "", "set", "dbt"},
+		{"dbt", "", "mine", "everest-system", "everest-system", "mine"},
+	}
+	for _, c := range cases {
+		ns, rel := secretNames(c.host, c.namespace, c.release, c.pod)
+		if ns != c.wantNS || rel != c.wantRelease {
+			t.Errorf("secretNames(%q, %q, %q, %q) = %q %q, want %q %q", c.host, c.namespace, c.release, c.pod, ns, rel, c.wantNS, c.wantRelease)
+		}
+	}
+
+	// config wires it, and leaves the names the rest of the plugin uses as
+	// they were (the monitoring token's 401 command still says dbtrail).
+	t.Setenv("DBTRAIL_TOKEN", "tok")
+	t.Setenv("DBTRAIL_NAMESPACE", "")
+	t.Setenv("DBTRAIL_RELEASE", "")
+	t.Setenv("POD_NAMESPACE", "everest-system")
+	for _, c := range []struct {
+		url, namespace, release string
+		wantNS, wantRelease     string
+	}{
+		{"http://dbtrail.acme.io:8090", "", "", "", ""},
+		{"http://dbtrail.corp:8090", "", "", "", ""},
+		{"http://dbt.tools.svc.cluster.local:8090", "", "", "tools", "dbt"},
+		{"http://dbt:8090", "", "", "everest-system", "dbt"},
+		{"http://dbtrail.acme.io:8090", "set", "mine", "set", "mine"},
+	} {
+		t.Setenv("DBTRAIL_URL", c.url)
+		t.Setenv("DBTRAIL_NAMESPACE", c.namespace)
+		t.Setenv("DBTRAIL_RELEASE", c.release)
+		s, err := config()
+		if err != nil {
+			t.Fatalf("%s: %v", c.url, err)
+		}
+		if s.secretNamespace != c.wantNS || s.secretRelease != c.wantRelease {
+			t.Errorf("%s: secret names %q %q, want %q %q", c.url, s.secretNamespace, s.secretRelease, c.wantNS, c.wantRelease)
+		}
+	}
+	t.Setenv("DBTRAIL_URL", "http://dbtrail.acme.io:8090")
+	t.Setenv("DBTRAIL_NAMESPACE", "")
+	t.Setenv("DBTRAIL_RELEASE", "")
+	if s, err := config(); err != nil || s.release != "dbtrail" || !strings.Contains(s.dbtrail.readTokenCommand(), "get secret dbtrail ") {
+		t.Errorf("the 401 command changed: %v %+v", err, s)
 	}
 }
 
@@ -84,23 +162,48 @@ func pgPortHarness(t *testing.T) *harness {
 // line, and only beside it, for both families, as the tab's fixture says.
 func TestStatusPortPasswordBesideLine(t *testing.T) {
 	fx := loadTabHints(t)
-	for _, family := range []string{familyPostgres, familyMySQL} {
-		t.Run(family, func(t *testing.T) {
+	// What the plugin knows of DBTrail in each case of the fixture.
+	known := map[string]struct{ namespace, secretNamespace, secretRelease string }{
+		"postgres":        {"dbtrail", "dbtrail", "dbtrail"},
+		"mysql":           {"dbtrail", "dbtrail", "dbtrail"},
+		"placeholders":    {"", "", ""},
+		"release_unknown": {"dbtrail", "dbtrail", ""},
+	}
+	var names []string
+	for name := range fx.Port {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) != len(known) {
+		t.Fatalf("fixture cases %v, want those of %v", names, known)
+	}
+	for _, name := range names {
+		c := fx.Port[name]
+		k, ok := known[name]
+		if !ok {
+			t.Fatalf("fixture case %s: not known here", name)
+		}
+		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, "percona-xtradb-cluster")
-			if family == familyPostgres {
+			if c.Family == familyPostgres {
 				h = pgPortHarness(t)
 			}
-			h.srv.release = "dbtrail"
+			h.srv.namespace, h.srv.secretNamespace, h.srv.secretRelease = k.namespace, k.secretNamespace, k.secretRelease
 			_, _, body := h.status(t, "namespace=ns&instance=db", "tok")
 			d := answerBlock(t, body, "dbtrail")
-			want := fx.Port[family].DBTrail
+			want := c.DBTrail
 			if len(want) != 2 {
-				t.Fatalf("fixture for %s: %v", family, want)
+				t.Fatalf("fixture for %s: %v", name, want)
 			}
 			for k, v := range want {
 				if d[k] != v {
 					t.Errorf("%s: %q, want %q", k, d[k], v)
 				}
+			}
+			// The tab's last sentence is the password note, the same one
+			// DBTrail prints (TestTabTextsMatchDBTrail).
+			if len(c.Text) == 0 || c.Text[len(c.Text)-1] != fx.PasswordNote {
+				t.Errorf("fixture text of %s does not end with the password note: %q", name, c.Text)
 			}
 			t.Logf("tab: %s\n%s", d["port_line"], d["port_password_command"])
 
@@ -118,11 +221,54 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortRefused == "" || resp.DBTrail.PortLine != "" || resp.DBTrail.PortPasswordCommand != "" {
 		t.Errorf("refused: %+v", resp.DBTrail)
 	}
-	// Namespace and release unknown: placeholders, never a guessed name.
+	// Two different names, so arguments swapped on the way would show.
 	h = pgPortHarness(t)
-	h.srv.namespace, h.srv.release = "", ""
+	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
+	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortPasswordCommand != "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo" {
+		t.Errorf("tools/dbt: %q", resp.DBTrail.PortPasswordCommand)
+	}
+	// The password's command takes its own names, not the ones the
+	// connection line and the matching use.
+	h = pgPortHarness(t)
+	h.srv.namespace, h.srv.release = "dbtrail", "dbtrail"
+	h.srv.secretNamespace, h.srv.secretRelease = "", ""
 	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortPasswordCommand != "kubectl -n '<namespace>' get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo" {
-		t.Errorf("unknown namespace: %q", resp.DBTrail.PortPasswordCommand)
+		t.Errorf("names guessed: %q", resp.DBTrail.PortPasswordCommand)
+	}
+}
+
+// The tab's texts say what DBTrail's own files say: the key its charts put
+// the port's password in, and the note DBTrail prints under a client pod's
+// line. A change there fails here (and the plugin's workflow runs on it).
+func TestTabTextsMatchDBTrail(t *testing.T) {
+	fx := loadTabHints(t)
+	for _, path := range []string{
+		"../../../deploy/helm/dbtrail/templates/secret.yaml",
+		"../../../deploy/helm/dbtrail-postgres/templates/secret.yaml",
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"port-password"`) {
+			t.Errorf("%s holds no key port-password, which the tab's command prints", path)
+		}
+	}
+	const console = "../../../consoleapp/port_cluster_3556.go"
+	raw, err := os.ReadFile(console)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^const k8sPasswordNote = ("(?:[^"\\]|\\.)*")$`).FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatalf("%s: no k8sPasswordNote", console)
+	}
+	note, err := strconv.Unquote(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fx.PasswordNote == "" || !strings.Contains(note, fx.PasswordNote) {
+		t.Errorf("DBTrail's note %q does not hold the tab's %q", note, fx.PasswordNote)
 	}
 }
 
@@ -147,7 +293,12 @@ func TestChecksConn(t *testing.T) {
 		{"pg, spaces only, DBTrail did not answer", familyPostgres, "  ", dbtrailView{serversUnread: true}, "postgres", true},
 		{"pg, published, DBTrail did not answer", familyPostgres, "billing", dbtrailView{serversUnread: true}, "billing", false},
 		{"pg, DBTrail answered, none", familyPostgres, "", dbtrailView{}, "postgres", false},
-		{"pg, DBTrail answered, several", familyPostgres, "", dbtrailView{Registered: true, Ambiguous: true}, "postgres", false},
+		// Changed on purpose: several servers (or one matched by a guess)
+		// do not say which database DBTrail records either.
+		{"pg, DBTrail answered, several", familyPostgres, "", dbtrailView{Registered: true, Ambiguous: true, Candidates: []string{"a", "b"}}, "postgres", true},
+		{"pg, DBTrail answered, one unsure", familyPostgres, "", dbtrailView{Registered: true, Ambiguous: true, Candidates: []string{"a"}}, "postgres", true},
+		{"pg, published, several", familyPostgres, "billing", dbtrailView{Registered: true, Ambiguous: true}, "billing", false},
+		{"mysql, several", familyMySQL, "", dbtrailView{Registered: true, Ambiguous: true}, "postgres", false},
 		{"pg, DBTrail answered, one", familyPostgres, "", one, "shopdb", false},
 		{"pg, spaces only, one", familyPostgres, " \t", one, "shopdb", false},
 		{"pg, one with no database saved", familyPostgres, "", dbtrailView{Server: &serverView{Name: "shop"}}, "postgres", false},
@@ -281,4 +432,111 @@ func TestOnlyUnchecked(t *testing.T) {
 	if ready([]check{ok, unchecked}) {
 		t.Error("ready with a check not judged")
 	}
+}
+
+// pgNoDatabase is a PostgreSQL instance that publishes no database name, whose
+// postgres database holds no publication: checks judged there would say it is
+// missing and advise creating it.
+func pgNoDatabase(t *testing.T) (*harness, *[]string) {
+	h := pgHarness(t, nil)
+	h.ev.conn["host"] = "db-primary.ns.svc"
+	delete(h.ev.conn, "database")
+	var checked []string
+	h.srv.probePostgres = func(_ context.Context, c *connection, _ string, _ bool) (pgProbe, error) {
+		checked = append(checked, pgDatabase(c))
+		return pgProbe{vars: goodPG()}, nil
+	}
+	return h, &checked
+}
+
+// wantDatabaseUnknown says the capture block is the fixture's
+// database_unknown: the server's settings judged in postgres, the publication
+// and REPLICA IDENTITY not judged, and no CREATE advice anywhere.
+func wantDatabaseUnknown(t *testing.T, name, body string, checked []string) {
+	t.Helper()
+	fx := loadTabHints(t)
+	got := answerBlock(t, body, "capture")
+	if want := fx.Capture["database_unknown"].Capture; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: capture\n got %s\nwant %v", name, mustJSON(t, got), want)
+	}
+	if strings.Join(checked, ",") != "postgres" {
+		t.Errorf("%s: the server's settings were read in %q", name, checked)
+	}
+	if strings.Contains(body, "CREATE PUBLICATION") || strings.Contains(body, `"missing"`) {
+		t.Errorf("%s: advice judged in another database: %s", name, body)
+	}
+}
+
+// DBTrail answers, but refuses the token: its list could not be read, as when
+// it does not answer, and the card says why (the 401 advice).
+func TestStatusPGDBTrailTokenRefused(t *testing.T) {
+	h, checked := pgNoDatabase(t)
+	h.dt.token = "rotated"
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	if d := resp.DBTrail; d.Registered || !strings.Contains(d.Error, "refused the plugin's monitoring token") {
+		t.Fatalf("dbtrail: %+v", d)
+	}
+	if !resp.Capture.DatabaseUnknown {
+		t.Errorf("database_unknown not set: %+v", resp.Capture)
+	}
+	wantDatabaseUnknown(t, "401", body, *checked)
+}
+
+// DBTrail answers, and more than one of its servers may record the instance:
+// which database it records is not known either.
+func TestStatusPGAmbiguousDatabaseUnknown(t *testing.T) {
+	t.Run("several", func(t *testing.T) {
+		h, checked := pgNoDatabase(t)
+		h.dt.servers = []dbtrailServer{
+			{ID: "s", Name: "shop", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432", SourceDatabase: "shop"},
+			{ID: "b", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432", SourceDatabase: "billing"},
+		}
+		_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+		if d := resp.DBTrail; !d.Ambiguous || d.Server != nil || d.Error != "" || strings.Join(d.Candidates, ",") != "shop,billing" {
+			t.Fatalf("dbtrail: %+v", d)
+		}
+		wantDatabaseUnknown(t, "several", body, *checked)
+	})
+	t.Run("one unsure", func(t *testing.T) {
+		// A host saved with no namespace, and DBTrail's namespace unknown:
+		// the one match is a guess.
+		h, checked := pgNoDatabase(t)
+		h.srv.namespace = ""
+		h.dt.servers = []dbtrailServer{{ID: "s", Name: "shop", HasSource: true, SourceHost: "db-primary", SourcePort: "5432", SourceDatabase: "shop"}}
+		_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+		if d := resp.DBTrail; !d.Ambiguous || d.Server != nil || len(d.Candidates) != 1 {
+			t.Fatalf("dbtrail: %+v", d)
+		}
+		wantDatabaseUnknown(t, "one unsure", body, *checked)
+	})
+	t.Run("one sure", func(t *testing.T) {
+		// Unchanged: its database is the one checked.
+		h, checked := pgNoDatabase(t)
+		h.dt.servers = []dbtrailServer{{ID: "s", Name: "shop", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432", SourceDatabase: "shop"}}
+		_, resp, _ := h.status(t, "namespace=ns&instance=db", "tok")
+		if c := resp.Capture; c.DatabaseUnknown || c.Database != "shop" || strings.Join(*checked, ",") != "shop" {
+			t.Errorf("one sure: %+v, checked %q", c, *checked)
+		}
+	})
+}
+
+// The settings cannot be read while the database is unknown: the answer says
+// why, with no checks; the tab draws the reason and not the notice
+// (dbtrail-tab.test.tsx, same fixture block).
+func TestStatusPGDatabaseUnknownProbeFails(t *testing.T) {
+	fx := loadTabHints(t)
+	h, _ := pgNoDatabase(t)
+	dbtrailDown(h)
+	h.srv.probePostgres = func(context.Context, *connection, string, bool) (pgProbe, error) {
+		return pgProbe{}, errors.New("dial tcp 10.0.0.7:5432: connect: connection refused")
+	}
+	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+	got := answerBlock(t, body, "capture")
+	if want := fx.Capture["database_unknown_probe_failed"].Capture; !reflect.DeepEqual(got, want) {
+		t.Errorf("capture\n got %s\nwant %v", mustJSON(t, got), want)
+	}
+	if resp.Capture.Checked || resp.Capture.Reason == "" {
+		t.Errorf("capture: %+v", resp.Capture)
+	}
+	t.Logf("capture: %s", mustJSON(t, got))
 }

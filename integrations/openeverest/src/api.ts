@@ -48,8 +48,9 @@ export interface StatusResponse {
     database?: string;
     // OpenEverest publishes no database name: the checks used postgres.
     database_assumed?: boolean;
-    // OpenEverest publishes no database name and DBTrail's list of servers
-    // could not be read: the checks that live in one database were not judged.
+    // OpenEverest publishes no database name and DBTrail did not say which of
+    // its servers records the instance (its list could not be read, or several
+    // may): the checks that live in one database were not judged.
     database_unknown?: boolean;
     ready: boolean;
     // Not ready only because of checks that were not judged.
