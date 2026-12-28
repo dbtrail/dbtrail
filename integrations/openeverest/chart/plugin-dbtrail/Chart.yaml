@@ -1,6 +1,6 @@
 apiVersion: v2
 name: plugin-dbtrail
-description: DBTrail tab on a database's page in OpenEverest 2 (prototype, for 2.0.0-alpha.1)
+description: DBTrail tab on a database's page in OpenEverest 2 (prototype, for 2.0.0-alpha.1 and 2.0.0-alpha.2)
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

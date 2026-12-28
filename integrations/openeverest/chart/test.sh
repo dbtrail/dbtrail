@@ -128,6 +128,16 @@ for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; 
   if grep -qx "kind: $k" <<<"$reg"; then fail "with a registration token, renders a $k"; fi
 done
 refused "dbtrail.registrationTokenSecret needs dbtrail.url" --set dbtrail.registrationTokenSecret.name=dbtrail-registration
+
+# What OpenEverest 2.0.0-alpha.2 reads (spec.access.delegated.permissions):
+# the same two reads, and update, which the plugin only asks about, only with
+# a registration token.
+delegated() { awk '/^      permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$1" | tr '\n' ' '; }
+for r in "$plain" "$all" "$own" "$hist"; do
+  [ "$(delegated "$r")" = "read read-connection " ] || fail "without a registration token, the Plugin declares to OpenEverest 2.0.0-alpha.2: $(delegated "$r")"
+done
+[ "$(delegated "$reg")" = "read read-connection update " ] || fail "with a registration token, the Plugin declares to OpenEverest 2.0.0-alpha.2: $(delegated "$reg")"
+[ "$(delegated "$three")" = "read read-connection update " ] || fail "with the three tokens, the Plugin declares to OpenEverest 2.0.0-alpha.2: $(delegated "$three")"
 refused "names the monitoring token's key" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-monitoring --set dbtrail.registrationTokenSecret.key=monitoring-token
 refused "names the history token's key" "${url[@]}" --set dbtrail.historyTokenSecret.name=h --set dbtrail.registrationTokenSecret.name=h --set dbtrail.registrationTokenSecret.key=history-token
 # From a chart without the value (--reuse-values), and a name with no key.

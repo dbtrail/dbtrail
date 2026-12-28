@@ -19,6 +19,24 @@ spec:
     bundlePath: {{ .Values.plugin.bundlePath | quote }}
     extensionPoints:
       {{- toYaml .Values.plugin.extensionPoints | nindent 6 }}
+  # OpenEverest 2.0.0-alpha.2 hands the backend a token for the user that
+  # is narrowed to these. With a registration token the list also has
+  # update: OpenEverest answers whether the user may update an instance (the
+  # permission Turn on DBTrail needs) only to a plugin that declares it. The
+  # plugin asks about it and never updates an instance.
+  access:
+    delegated:
+      permissions:
+        - verb: read
+          resource: instances
+        - verb: read-connection
+          resource: instances
+        {{- if (.Values.dbtrail.registrationTokenSecret | default dict).name }}
+        - verb: update
+          resource: instances
+        {{- end }}
+  # OpenEverest 2.0.0-alpha.1 reads this list, and each version drops the
+  # field it does not know.
   permissions:
     - verb: read
       resource: instances

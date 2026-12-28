@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,14 @@ type fakeEverest struct {
 	// instance when empty), permStatus its status when set.
 	perms      string
 	permStatus int
+	// review is the whole answer to POST /v1/self-access-reviews and
+	// reviewStatus its status when set. With neither the route does not
+	// exist, as on OpenEverest 2.0.0-alpha.1, and permsAsked counts the
+	// requests for the list of permissions.
+	review       string
+	reviewStatus int
+	reviewAsked  atomic.Value
+	permsAsked   atomic.Int32
 	// seen is the token of the last request that reached it.
 	seen atomic.Value
 }
@@ -65,7 +74,25 @@ func (f *fakeEverest) handler() http.Handler {
 		}
 		return true
 	}
+	mux.HandleFunc("POST /v1/self-access-reviews", func(w http.ResponseWriter, r *http.Request) {
+		if f.review == "" && f.reviewStatus == 0 {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"no matching operation was found"}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+f.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		asked, _ := io.ReadAll(r.Body)
+		f.reviewAsked.Store(string(asked))
+		if f.reviewStatus != 0 {
+			w.WriteHeader(f.reviewStatus)
+		}
+		_, _ = w.Write([]byte(f.review))
+	})
 	mux.HandleFunc("GET /v1/permissions", func(w http.ResponseWriter, r *http.Request) {
+		f.permsAsked.Add(1)
 		if r.Header.Get("Authorization") != "Bearer "+f.token {
 			w.WriteHeader(http.StatusUnauthorized)
 			return

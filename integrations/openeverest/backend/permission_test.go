@@ -124,3 +124,87 @@ func TestTurnOnLogsTheUser(t *testing.T) {
 		}
 	}
 }
+
+// reviewCases are answers of OpenEverest's POST /v1/self-access-reviews
+// (v2.0.0-alpha.2) to the one item the plugin sends, and whether its user may
+// turn DBTrail on. The list of permissions, which that version does not have,
+// answers 404 in every case.
+var reviewCases = []struct {
+	name, body string
+	status     int
+	ok         bool
+	says       string
+}{
+	{"allowed", `{"items":[{"id":"update","decision":"allowed"}],"revision":"r"}`, 0, true, ""},
+	{"conditional", `{"items":[{"id":"update","decision":"conditional","conditions":[{"reason":"MissingPermission","field":"spec.backup.storages"}]}]}`, 0, true, ""},
+	{"denied to the user", `{"items":[{"id":"update","decision":"denied","reasons":[{"reason":"MissingPermission","message":"m"}]}]}`, 0, false, notAllowedText},
+	{"denied with no reason", `{"items":[{"id":"update","decision":"denied"}]}`, 0, false, notAllowedText},
+	{"denied to the plugin", `{"items":[{"id":"update","decision":"denied","reasons":[{"reason":"PluginTokenDenied","message":"m"}]}]}`, 0, false, "does not declare it"},
+	{"denied to the plugin and to the user", `{"items":[{"id":"update","decision":"denied","reasons":[{"reason":"MissingPermission"},{"reason":"PluginTokenDenied"}]}]}`, 0, false, "does not declare it"},
+	{"an error", `{"items":[{"id":"update","decision":"error","error":{"reason":"NotImplemented"}}]}`, 0, false, "could not be checked"},
+	{"a scope, not a decision", `{"items":[{"id":"update","scope":"all"}]}`, 0, false, "could not be checked"},
+	{"a decision this plugin does not know", `{"items":[{"id":"update","decision":"permitted"}]}`, 0, false, "could not be checked"},
+	{"another item's answer", `{"items":[{"id":"other","decision":"allowed"}]}`, 0, false, "could not be checked"},
+	{"two answers", `{"items":[{"id":"update","decision":"allowed"},{"id":"update","decision":"allowed"}]}`, 0, false, "could not be checked"},
+	{"no answers", `{"items":[]}`, 0, false, "could not be checked"},
+	{"null", `null`, 0, false, "could not be checked"},
+	{"not JSON", `<html>`, 0, false, "could not be checked"},
+	{"500", `{}`, 500, false, "could not be checked"},
+	{"429", `{}`, 429, false, "could not be checked"},
+	{"403", `{}`, 403, false, "could not be checked"},
+}
+
+// On an OpenEverest with self-access-reviews the plugin asks it, about
+// updateInstance on this instance, and never the list of permissions.
+func TestTurnOnAsksTheAccessReview(t *testing.T) {
+	for _, tc := range reviewCases {
+		h, c := turnOnHarness(t, "percona-xtradb-cluster")
+		h.ev.review, h.ev.reviewStatus, h.ev.permStatus = tc.body, tc.status, http.StatusNotFound
+		_, st, _ := h.status(t, instanceQuery, "tok")
+		if v := st.TurnOn; tc.ok != (v.NotAllowed == "" && v.Account == "root") || !strings.Contains(v.NotAllowed, tc.says) || !v.Configured {
+			t.Errorf("%s: status %+v", tc.name, v)
+		}
+		c.mu.Lock()
+		c.lists = 0 // the status card's own
+		c.mu.Unlock()
+		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
+		if n := h.ev.permsAsked.Load(); n != 0 {
+			t.Errorf("%s: the list of permissions was asked %d times", tc.name, n)
+		}
+		const want = `{"items":[{"id":"update","operation":"updateInstance","params":{"cluster":"main","instance":"db","namespace":"ns"}}]}`
+		if asked, _ := h.ev.reviewAsked.Load().(string); asked != want {
+			t.Errorf("%s: asked %s", tc.name, asked)
+		}
+		if tc.ok {
+			if code != http.StatusOK || !resp.Started {
+				t.Errorf("%s: %d %s", tc.name, code, body)
+			}
+			continue
+		}
+		if code == http.StatusOK || !strings.Contains(body, tc.says) || (tc.says == notAllowedText && code != http.StatusForbidden) {
+			t.Errorf("%s: %d %s", tc.name, code, body)
+		}
+		c.mu.Lock()
+		if len(c.bodies)+len(c.starts)+c.lists != 0 {
+			t.Errorf("%s: DBTrail was called", tc.name)
+		}
+		c.mu.Unlock()
+	}
+}
+
+// Without the route (OpenEverest 2.0.0-alpha.1 answers 404) the list of
+// permissions decides.
+func TestTurnOnFallsBackToThePermissionList(t *testing.T) {
+	h, _ := turnOnHarness(t, "percona-xtradb-cluster")
+	h.ev.perms = `{"enabled":true,"permissions":[["u","instances","read","*/*/*"]]}`
+	if code, _, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusForbidden || !strings.Contains(body, notAllowedText) {
+		t.Errorf("%d %s", code, body)
+	}
+	if h.ev.permsAsked.Load() == 0 {
+		t.Error("the list of permissions was not asked")
+	}
+	h.ev.perms = ""
+	if code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop); code != http.StatusOK || !resp.Started {
+		t.Errorf("%d %s", code, body)
+	}
+}
