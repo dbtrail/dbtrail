@@ -84,6 +84,41 @@ port:
   # network plugin enforces NetworkPolicy. false leaves it out (for a
   # Prometheus that reads /metrics there, for one).
   networkPolicy: true
+  # Each router pod with a copy of its own, on a volume of its own, so the
+  # router pods can run on other nodes than dbtrail-0 and a lost node does not
+  # close the port (#3888). Needs replicas 1 or more; 2 or more for the port
+  # to stay open when a node is lost. The router pods are then a StatefulSet,
+  # spread over the nodes, each with a volume (size, below) and a second
+  # container, follow, that keeps that volume like dbtrail-0's state volume:
+  # the server list, the port's settings and each server's newest snapshots,
+  # asked from dbtrail-0 over TLS (Service <release>-follow, port 8443) with
+  # a token. A table a snapshot did not change is not moved again.
+  # While dbtrail-0 is away the router pods answer from the last snapshot
+  # they have; nothing new is captured until it is back.
+  # With a Secret of yours (existingSecret) it needs three more keys:
+  # follow-token (a long random text), and follow-tls.crt and follow-tls.key,
+  # a certificate (PEM, key not encrypted) valid for the name
+  # <release>-follow. The chart's own Secret gets a certificate good for ten
+  # years; with helm template or Argo CD and no existingSecret it would be
+  # made anew at every sync, so use a Secret of yours there.
+  ownCopy:
+    enabled: false
+    # Room for the snapshots of every server: the size of the copy, not of
+    # the history. A full read's working files stay on dbtrail-0.
+    size: 50Gi
+    # Empty = the cluster's default StorageClass.
+    storageClass: ""
+    # The follow container. Not measured on a large copy.
+    resources:
+      requests: {cpu: 100m, memory: 256M}
+      limits: {memory: 512M}
+    # Where the router pods may run, as for server below. With no
+    # topologySpreadConstraints of yours, the chart spreads them over the
+    # nodes where it can (and still starts them where it cannot).
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    topologySpreadConstraints: []
 
 # Saved servers, logins and the snapshots (the copy), and room for a full
 # read, which takes about the size of the source while it runs.

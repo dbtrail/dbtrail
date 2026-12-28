@@ -323,6 +323,18 @@ var table = []Entry{
 	{Env: "BINTRAIL_ROUTER_STATEMENT_TABLE"},
 	{Env: "BINTRAIL_ROUTER_TLS_CERT"},
 	{Env: "BINTRAIL_ROUTER_TLS_KEY"},
+	// A router on another machine, with a copy of its own (#3888): the
+	// listener watch serves, and the follow command that asks it.
+	{Env: "BINTRAIL_CONSOLE_FOLLOW_LISTEN"},
+	{Env: "BINTRAIL_CONSOLE_FOLLOW_TOKEN", Secret: true},
+	{Env: "BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE"},
+	{Env: "BINTRAIL_CONSOLE_FOLLOW_TLS_CERT"},
+	{Env: "BINTRAIL_CONSOLE_FOLLOW_TLS_KEY"},
+	{Env: "BINTRAIL_FOLLOW_FROM"},
+	{Env: "BINTRAIL_FOLLOW_CA"},
+	{Env: "BINTRAIL_FOLLOW_EVERY"},
+	{Env: "BINTRAIL_FOLLOW_TOKEN", Secret: true},
+	{Env: "BINTRAIL_FOLLOW_TOKEN_FILE"},
 	// The PostgreSQL router: a process of its own (pg-router).
 	{Env: "BINTRAIL_PG_ROUTER_LISTEN"},
 	{Env: "BINTRAIL_PG_ROUTER_TLS_CERT"},

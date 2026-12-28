@@ -45,12 +45,12 @@ spec:
       channels:
         stable:
           ref: oci://ghcr.io/dbtrail/charts/plugin-dbtrail
-          version: "0.175.0"
+          version: "0.176.0"
 
   install:
     prerequisites:
       - name: DBTrail
-        description: "DBTrail 0.172.0 or later, installed with its Helm chart, and its read-only monitoring token copied into everest-system as the Secret dbtrail-monitoring. The History view needs DBTrail 0.173.0 or later, and Turn on DBTrail and DBTrail's own login need 0.174.0 or later. Without DBTrail the tab only checks the database's settings."
+        description: "DBTrail 0.172.0 or later, installed with its Helm chart, and its read-only monitoring token copied into everest-system as the Secret dbtrail-monitoring. The History view needs DBTrail 0.173.0 or later, and Turn on DBTrail and DBTrail's own login need 0.174.0 or later. From 0.176.0 DBTrail turns its port on when the plugin adds the installation's first database. Without DBTrail the tab only checks the database's settings."
         installUrl: https://github.com/dbtrail/dbtrail/blob/main/integrations/openeverest/README.md
     helm:
       releaseName: plugin-dbtrail

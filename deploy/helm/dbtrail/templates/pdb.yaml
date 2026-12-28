@@ -25,4 +25,22 @@ spec:
     matchExpressions:
       - {key: app.kubernetes.io/component, operator: NotIn, values: [router]}
     {{- end }}
+{{- if and (include "dbtrail.ownCopy" .) (gt (include "dbtrail.portReplicas" . | int) 1) }}
+---
+{{- /* With port.ownCopy the router pods are on nodes of their own and each
+has its copy: a drain evicts them one at a time, and the others serve. */}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-router
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+      app.kubernetes.io/component: router
+{{- end }}
 {{- end }}

@@ -1150,6 +1150,98 @@ Private key file (PEM, not encrypted) that goes with router-tls-cert for the MyS
 - Environment variable: `BINTRAIL_ROUTER_TLS_KEY`
 - Read by: router.
 
+### `console-follow-listen`
+
+Address watch serves its saved files and each server's snapshots on, read-only, for a MySQL router that runs on another machine with a copy of its own (the follow command there asks it). It needs console-follow-token, and on an address other machines reach also console-follow-tls-cert and console-follow-tls-key: what it serves holds each server's passwords. Asked for without them, nothing is served and the log says why; capture starts as usual.
+
+- Default: none: nothing is served.
+- Example: `console-follow-listen = 0.0.0.0:8443`
+- Environment variable: `BINTRAIL_CONSOLE_FOLLOW_LISTEN`
+- Read by: watch.
+
+### `console-follow-token`
+
+Token every request to console-follow-listen must carry, as a bearer token. The follow command sends it (follow-token).
+
+- Default: none: console-follow-listen serves nothing without one.
+- Example: `console-follow-token = a long random string`
+- Environment variable: `BINTRAIL_CONSOLE_FOLLOW_TOKEN`
+- Read by: watch.
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `console-follow-token-file`
+
+File that holds console-follow-token, for a token kept out of the environment (spaces and line ends around it are ignored). Set one of the two, not both.
+
+- Default: none.
+- Example: `console-follow-token-file = /run/secret/follow_token`
+- Environment variable: `BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE`
+- Read by: watch.
+
+### `console-follow-tls-cert`
+
+Certificate file (PEM) console-follow-listen serves, with console-follow-tls-key. Required on an address other machines reach. The follow command checks it against its --ca-file.
+
+- Default: none: served without TLS, on an address of this machine only.
+- Example: `console-follow-tls-cert = /run/secret/follow_tls.crt`
+- Environment variable: `BINTRAIL_CONSOLE_FOLLOW_TLS_CERT`
+- Read by: watch.
+
+### `console-follow-tls-key`
+
+Private key file (PEM, not encrypted) of console-follow-tls-cert.
+
+- Default: none.
+- Example: `console-follow-tls-key = /run/secret/follow_tls.key`
+- Environment variable: `BINTRAIL_CONSOLE_FOLLOW_TLS_KEY`
+- Read by: watch.
+
+### `follow-from`
+
+Address of the capturing DBTrail's follower listener (console-follow-listen there), which the follow command keeps this machine's copy from. https, or http on an address of this machine.
+
+- Default: none: follow refuses to start.
+- Example: `follow-from = https://dbtrail:8443`
+- Environment variable: `BINTRAIL_FOLLOW_FROM`
+- Read by: follow.
+
+### `follow-ca`
+
+Certificate file (PEM) the follow command checks the listener's certificate against, when a public authority did not sign it.
+
+- Default: none: the system's authorities.
+- Example: `follow-ca = /run/secret/follow_ca.crt`
+- Environment variable: `BINTRAIL_FOLLOW_CA`
+- Read by: follow.
+
+### `follow-every`
+
+How often the follow command asks for something new. A round with nothing new is two small requests.
+
+- Default: 15s.
+- Example: `follow-every = 1m`
+- Environment variable: `BINTRAIL_FOLLOW_EVERY`
+- Read by: follow.
+
+### `follow-token`
+
+Token the follow command sends: the capturing DBTrail's console-follow-token.
+
+- Default: none: follow refuses to start.
+- Example: `follow-token = a long random string`
+- Environment variable: `BINTRAIL_FOLLOW_TOKEN`
+- Read by: follow.
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
+### `follow-token-file`
+
+File that holds follow-token, for a token kept out of the environment (spaces and line ends around it are ignored). Set one of the two, not both.
+
+- Default: none.
+- Example: `follow-token-file = /run/secret/follow_token`
+- Environment variable: `BINTRAIL_FOLLOW_TOKEN_FILE`
+- Read by: follow.
+
 ## The PostgreSQL port (bintrail-console pg-router)
 
 ### `pg-router-listen`

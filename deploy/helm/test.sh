@@ -784,6 +784,81 @@ notes2=$(helm template t "$tmp/c" --set port.replicas=2 --show-only templates/no
 has "$notes2" "rollout status deployment/t-router"
 hasnot "$notes" "deployment/"
 
+# Each router pod with a copy of its own (port.ownCopy, #3888).
+own=$(helm template t "$chart" --set port.replicas=2,port.ownCopy.enabled=true)
+# Off, the default, renders as before, with router pods too.
+[ "$(nopw "$(helm template t "$chart" --set port.ownCopy.enabled=false)")" = "$(nopw "$all")" ] || fail "port.ownCopy.enabled=false does not render as the default"
+[ "$(nopw "$(helm template t "$chart" --set port.replicas=2,port.ownCopy.enabled=false)")" = "$(nopw "$(helm template t "$chart" --set port.replicas=2)")" ] || fail "port.ownCopy.enabled=false changes the router pods"
+for w in "t-follow" "FOLLOW" "follow-tls" "volumeClaimTemplates"; do hasnot "$(helm template t "$chart" --set port.replicas=2)" "$w"; done
+# The router pods: a StatefulSet with a volume each, not on dbtrail-0's node
+# and not on its volume, spread over the nodes.
+hasnot "$own" "kind: Deployment"
+rs=$(doc "$own" StatefulSet t-router)
+[ -n "$rs" ] || fail "port.ownCopy: no router StatefulSet"
+has "$rs" "replicas: 2"
+has "$rs" "volumeClaimTemplates:"
+has "$rs" "storage: 50Gi"
+hasnot "$rs" "claimName: t-state"
+hasnot "$rs" "podAffinity"
+has "$rs" "topologyKey: kubernetes.io/hostname"
+has "$rs" "whenUnsatisfiable: ScheduleAnyway"
+# Its two containers: the router reads the volume, follow writes it, asking
+# dbtrail-0 by its Service, over TLS, with the token. follow is not given the
+# certificate's key, nor any password.
+has "$rs" "- {name: state, mountPath: /var/lib/bintrail, readOnly: true}"
+has "$rs" 'args: ["follow"]'
+has "$rs" '- {name: BINTRAIL_FOLLOW_FROM, value: "https://t-follow:8443"}'
+has "$rs" "- {name: BINTRAIL_FOLLOW_CA, value: /run/follow/follow-tls.crt}"
+has "$rs" "- {name: BINTRAIL_FOLLOW_TOKEN_FILE, value: /run/follow/follow-token}"
+has "$rs" "- {name: BINTRAIL_ROUTER_STATUS_TOKEN_FILE, value: /var/lib/bintrail/router-status-token}"
+hasnot "$rs" "follow-tls.key"
+count "$rs" "secretKeyRef" 1
+count "$rs" "path: /readyz" 1
+count "$rs" "runAsNonRoot: true" 1
+count "$rs" "allowPrivilegeEscalation: false" 4
+# dbtrail-0 serves it: the listener, its token, certificate and key, a
+# Service, and no tie to the router pods' node.
+os=$(doc "$own" StatefulSet t)
+has "$os" 'value: "0.0.0.0:8443"'
+has "$os" 'value: "/run/follow/follow-token"'
+has "$os" 'value: "/run/follow/follow-tls.crt"'
+has "$os" 'value: "/run/follow/follow-tls.key"'
+has "$os" "- {name: follow, containerPort: 8443}"
+hasnot "$os" "podAffinity"
+if grep -qx ' *- name: router' <<<"$os"; then fail "port.ownCopy: the router container is still in dbtrail-0"; fi
+fs=$(doc "$own" Service t-follow)
+has "$fs" "app.kubernetes.io/component: server"
+has "$fs" "- {name: follow, port: 8443, targetPort: follow}"
+# The Secret holds the token and a certificate for the Service's name.
+sec=$(doc "$own" Secret t)
+for k in follow-token follow-tls.crt follow-tls.key; do count "$sec" "  $k: " 1; done
+if command -v openssl >/dev/null; then
+  san=$(awk '$1 == "follow-tls.crt:" { print $2 }' <<<"$sec" | base64 -d | openssl x509 -noout -ext subjectAltName 2>/dev/null) || fail "port.ownCopy: follow-tls.crt is not a certificate"
+  has "$san" "DNS:t-follow,"
+  has "$san" "DNS:t-follow.default.svc.cluster.local"
+fi
+hasnot "$all" "follow-token"
+# A Secret of yours is used as it is.
+oext=$(helm template t "$chart" --set port.replicas=2,port.ownCopy.enabled=true,existingSecret=mine)
+hasnot "$oext" "kind: Secret"
+# Five uses without it, and two more: dbtrail-0 and the router pods.
+count "$oext" "secretName: mine" 7
+# The budget: the router pods one at a time, with 2 or more.
+ob=$(helm template t "$chart" --set port.replicas=2,port.ownCopy.enabled=true,podDisruptionBudget.enabled=true)
+[ -n "$(doc "$ob" PodDisruptionBudget t-router)" ] || fail "port.ownCopy with 2 router pods: no budget over them"
+[ -z "$(doc "$(helm template t "$chart" --set port.replicas=1,port.ownCopy.enabled=true,podDisruptionBudget.enabled=true)" PodDisruptionBudget t-router)" ] || fail "port.ownCopy with 1 router pod: a budget over it would stop every drain"
+# Placement and size of yours.
+op=$(doc "$(helm template t "$chart" --set port.replicas=2,port.ownCopy.enabled=true,port.ownCopy.size=200Gi,port.ownCopy.storageClass=fast,port.ownCopy.nodeSelector.pool=a)" StatefulSet t-router)
+has "$op" "storage: 200Gi"
+has "$op" "storageClassName: fast"
+has "$op" "pool: a"
+helm lint --strict "$chart" --set port.replicas=2,port.ownCopy.enabled=true >/dev/null || fail "port.ownCopy does not lint"
+has "$(helm template t "$tmp/c" --set port.replicas=2,port.ownCopy.enabled=true --show-only templates/notes.yaml)" "rollout status statefulset/t-router"
+refused "port.replicas 1 or more" --set port.ownCopy.enabled=true
+refused "the chart sets it" --set port.replicas=2,port.ownCopy.enabled=true,console.env.BINTRAIL_CONSOLE_FOLLOW_LISTEN=x
+refused "/port/ownCopy/size" --set port.replicas=2,port.ownCopy.enabled=true,port.ownCopy.size=lots
+refused "/port/ownCopy" --set port.ownCopy.replicas=2
+
 # The chart is the newest release (the release commit sets it), and the check
 # itself does what it says.
 bash check-version.sh || fail "Chart.yaml is not the newest release of docs/CHANGELOG.md"

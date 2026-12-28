@@ -44,6 +44,11 @@ published with.
   chart. Without it, the tab only checks the database's settings.
 - For History: DBTrail 0.173.0 or later.
 - For Turn on DBTrail and DBTrail's own login: DBTrail 0.174.0 or later.
+- For reports with nothing to run but the first full read: DBTrail 0.176.0
+  or later. From that release DBTrail turns its port on when the plugin adds
+  the installation's first database. On an installation that already had
+  databases, or where the port was turned off, the tab says the port is off
+  and `dbtrail port on` in the DBTrail pod turns it on.
 
 ## Permissions
 
@@ -90,7 +95,7 @@ tables.
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.175.0 \
+  --version 0.176.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
@@ -104,7 +109,7 @@ For DBTrail installed with its `dbtrail` chart. The tab checks `log_bin`,
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.175.0 \
+  --version 0.176.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
@@ -122,7 +127,7 @@ install:
 
 ```bash
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.175.0 \
+  --version 0.176.0 \
   --namespace everest-system \
   --reuse-values \
   --set databaseTLS=encrypt
@@ -147,7 +152,7 @@ History:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.175.0 \
+  --version 0.176.0 \
   --namespace everest-system --reuse-values \
   --set dbtrail.historyTokenSecret.name=dbtrail-history
 ```
@@ -158,7 +163,7 @@ Turn on DBTrail and DBTrail's own login, which share the registration token:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.175.0 \
+  --version 0.176.0 \
   --namespace everest-system --reuse-values \
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```

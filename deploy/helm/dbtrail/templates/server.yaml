@@ -7,6 +7,7 @@ With port.replicas (1 or more) the router leaves this pod for pods of its own
 (a Deployment, below), on the same node: they read the same state volume. */ -}}
 {{- $name := .Release.Name }}
 {{- $replicas := include "dbtrail.portReplicas" . | int }}
+{{- $own := include "dbtrail.ownCopy" . }}
 {{- $hosts := list $name (printf "%s.%s" $name .Release.Namespace) (printf "%s.%s.svc" $name .Release.Namespace) (printf "%s.%s.svc.cluster.local" $name .Release.Namespace) }}
 {{- $console := dict
   "BINTRAIL_CONSOLE_LISTEN" "0.0.0.0:8090"
@@ -53,6 +54,15 @@ cross the pod network in clear text. */ -}}
 {{- /* Not a mount of its own: dbtrail.spatialMount says why. */ -}}
 {{- $_ := set $router "BINTRAIL_DUCKDB_EXTENSION_DIR" "/var/lib/bintrail/dbtrail-duckdb" }}
 {{- end }}
+{{- /* port.ownCopy: dbtrail-0 serves its saved files and snapshots to the
+follow container of each router pod, over TLS and with a token, both from
+the Secret (#3888). */ -}}
+{{- if $own }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_LISTEN" "0.0.0.0:8443" }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TLS_CERT" "/run/follow/follow-tls.crt" }}
+{{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TLS_KEY" "/run/follow/follow-tls.key" }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -85,7 +95,7 @@ spec:
       enableServiceLinks: false
       # Time for capture to save its position.
       terminationGracePeriodSeconds: 60
-      {{- if $replicas }}
+      {{- if and $replicas (not $own) }}
       {{- include "dbtrail.portPlacement" (dict "root" . "router" false) | trim | nindent 6 }}
       {{- else }}
       {{- with (include "dbtrail.placement" .Values.server | trim) }}
@@ -165,6 +175,9 @@ spec:
           ports:
             - {name: http, containerPort: 8090}
             - {name: metrics, containerPort: 9090}
+            {{- if $own }}
+            - {name: follow, containerPort: 8443}
+            {{- end }}
           # The compose file's health check. Not ready after 90 seconds
           # without an answer; restarted after 5 minutes without one.
           startupProbe:
@@ -192,6 +205,9 @@ spec:
             - {name: monitoring-token, mountPath: /run/monitoring-token, readOnly: true}
             - {name: history-token, mountPath: /run/history-token, readOnly: true}
             - {name: registration-token, mountPath: /run/registration-token, readOnly: true}
+            {{- if $own }}
+            - {name: follow, mountPath: /run/follow, readOnly: true}
+            {{- end }}
         {{- if not $replicas }}
         {{- include "dbtrail.routerContainer" (dict "root" . "env" $router) | nindent 8 }}
         {{- end }}
@@ -235,7 +251,19 @@ spec:
             secretName: {{ include "dbtrail.secret" . }}
             defaultMode: 0440
             optional: true
-{{- if $replicas }}
+        {{- if $own }}
+        # What the router pods' follow containers are served with
+        # (port.ownCopy): the token they send, the certificate and its key.
+        - name: follow
+          secret:
+            secretName: {{ include "dbtrail.secret" . }}
+            defaultMode: 0440
+            items:
+              - {key: follow-token, path: follow-token}
+              - {key: follow-tls.crt, path: follow-tls.crt}
+              - {key: follow-tls.key, path: follow-tls.key}
+        {{- end }}
+{{- if and $replicas (not $own) }}
 ---
 {{- /* The MySQL port in pods of their own (port.replicas): the port stays open
 while dbtrail-0 restarts or is upgraded, and while one of these does. They only
@@ -287,4 +315,100 @@ spec:
         - name: state
           persistentVolumeClaim:
             claimName: {{ $name }}-state
+{{- end }}
+{{- if $own }}
+---
+{{- /* port.ownCopy (#3888): the router pods on nodes of their own, each with
+a volume of its own that its follow container keeps like dbtrail-0's state
+volume (the server list, the port's settings, each server's newest
+snapshots). A StatefulSet, for one volume per pod. A lost node, dbtrail-0's
+too, leaves the router pods of the other nodes answering from their copy. */}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}-router
+  labels:
+    {{- include "dbtrail.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  replicas: {{ $replicas }}
+  serviceName: {{ $name }}-port-routers
+  # All at once at first: none waits for the one before to be ready, which
+  # it is only once the port is on. An upgrade still goes one at a time.
+  podManagementPolicy: Parallel
+  updateStrategy: {type: RollingUpdate}
+  selector:
+    matchLabels:
+      {{- include "dbtrail.selector" . | nindent 6 }}
+      app.kubernetes.io/component: router
+  template:
+    metadata:
+      labels:
+        {{- include "dbtrail.selector" . | nindent 8 }}
+        app.kubernetes.io/component: router
+      annotations:
+        kubectl.kubernetes.io/default-container: router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ add 10 $drain 20 }}
+      {{- include "dbtrail.ownCopyPlacement" . | trim | nindent 6 }}
+      securityContext:
+        {{- include "dbtrail.podSecurity" . | nindent 8 }}
+      initContainers:
+        # The folder of DuckDB's spatial extension, made as the image's user
+        # before a container mounts it by itself (dbtrail.spatialMount).
+        - name: copy-folder
+          image: {{ include "dbtrail.image" . }}
+          command: ["/bin/sh", "-c", "mkdir -p /var/lib/bintrail/dbtrail-duckdb"]
+          securityContext:
+            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/bintrail}
+        {{- if .Values.duckdbSpatial.download }}
+        {{- include "dbtrail.spatialInit" . | nindent 8 }}
+        {{- end }}
+      containers:
+        {{- include "dbtrail.routerContainer" (dict "root" . "env" $router "pod" true) | nindent 8 }}
+        # Keeps this pod's volume like dbtrail-0's state volume. It asks
+        # dbtrail-0 every 15 s; while dbtrail-0 is away it keeps what it has.
+        - name: follow
+          image: {{ include "dbtrail.image" . }}
+          args: ["follow"]
+          env:
+            - {name: BINTRAIL_CONSOLE_SERVERS, value: /var/lib/bintrail/console-servers.yaml}
+            - {name: BINTRAIL_ROUTER_STATUS_TOKEN_FILE, value: {{ $token }}}
+            - {name: BINTRAIL_FOLLOW_FROM, value: "https://{{ $name }}-follow:8443"}
+            - {name: BINTRAIL_FOLLOW_CA, value: /run/follow/follow-tls.crt}
+            - {name: BINTRAIL_FOLLOW_TOKEN_FILE, value: /run/follow/follow-token}
+            - {name: BINTRAIL_TELEMETRY, value: "off"}
+          securityContext:
+            {{- include "dbtrail.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.port.ownCopy.resources | nindent 12 }}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/bintrail}
+            - {name: follow, mountPath: /run/follow, readOnly: true}
+      volumes:
+        # The token and the certificate to check, not its key.
+        - name: follow
+          secret:
+            secretName: {{ include "dbtrail.secret" . }}
+            defaultMode: 0440
+            items:
+              - {key: follow-token, path: follow-token}
+              - {key: follow-tls.crt, path: follow-tls.crt}
+  # One volume per router pod. Kept when the pod, the StatefulSet or the
+  # release is deleted: a pod that comes back finds its copy.
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.port.ownCopy.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.port.ownCopy.size }}
 {{- end }}
