@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"sort"
@@ -27,6 +28,16 @@ type tabHints struct {
 	Capture map[string]struct {
 		Capture map[string]any `json:"capture"`
 	} `json:"capture"`
+	// TurnOn: the full read's command a click that started recording
+	// answers, from the names the plugin knows of DBTrail. Text is the tab's
+	// (turn-on.test.tsx).
+	TurnOn map[string]struct {
+		DBTrailNames struct {
+			Namespace string `json:"namespace"`
+			Release   string `json:"release"`
+		} `json:"dbtrail_names"`
+		SnapshotCommand string `json:"snapshot_command"`
+	} `json:"turn_on"`
 }
 
 func loadTabHints(t *testing.T) tabHints {
@@ -240,13 +251,13 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 	h = pgPortHarness(t)
 	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
 	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortPasswordCommand != "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo" ||
-		resp.DBTrail.PortLine != "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'" {
+		resp.DBTrail.PortLine != "kubectl -n dbtrail run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'" {
 		t.Errorf("tools/dbt: %q\n%q", resp.DBTrail.PortLine, resp.DBTrail.PortPasswordCommand)
 	}
 	h = newHarness(t, "percona-xtradb-cluster")
 	h.srv.portHost = "port.tools.svc"
 	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
-	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortLine != "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h port.tools.svc -P 3309 -u shop -p" {
+	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortLine != "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h port.tools.svc -P 3309 -u shop -p" {
 		t.Errorf("mysql portHost: %q", resp.DBTrail.PortLine)
 	}
 	// The password's command takes its own names, not the ones the
@@ -599,5 +610,128 @@ func TestPortServiceMatchesCharts(t *testing.T) {
 		if !strings.Contains(line, want) {
 			t.Errorf("%s line %q does not dial %q", c.family, line, want)
 		}
+	}
+}
+
+// The full read's command names DBTrail's pod as both charts make it, and is
+// written as their notes and docs/kubernetes.md write it: a StatefulSet named
+// after the release, with one replica, so its one pod is <release>-0, whose
+// default container (the one kubectl exec runs in) is the console, which has
+// the dbtrail command. The router's Deployment is not it: it does not take
+// full reads.
+func TestPodCommandMatchesCharts(t *testing.T) {
+	cmd := func(ns, rel string) string { return snapshotRunCommand(ns, rel, "shop") }
+	for _, chart := range []string{"../../../deploy/helm/dbtrail", "../../../deploy/helm/dbtrail-postgres"} {
+		raw, err := os.ReadFile(chart + "/templates/server.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "\n{{- $name := .Release.Name }}\n") {
+			t.Errorf("%s/templates/server.yaml: $name is not the release's name", chart)
+		}
+		var sets []string
+		for _, doc := range strings.Split(string(raw), "\n---\n") {
+			if strings.Contains(doc, "\nkind: StatefulSet\n") && strings.Contains(doc, "\n  name: {{ $name }}\n") {
+				sets = append(sets, doc)
+			}
+		}
+		if len(sets) != 1 {
+			t.Errorf("%s: %d StatefulSets named {{ $name }}, want 1", chart, len(sets))
+			continue
+		}
+		for _, want := range []string{
+			"\n  replicas: 1\n",
+			"\n        kubectl.kubernetes.io/default-container: console\n",
+			"\n      containers:\n        - name: console\n",
+		} {
+			if !strings.Contains(sets[0], want) {
+				t.Errorf("%s: DBTrail's StatefulSet has no %q", chart, strings.TrimSpace(want))
+			}
+		}
+		notes, err := os.ReadFile(chart + "/templates/NOTES.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The chart's own line, with the plugin's command made from the
+		// same two names in their place.
+		want := strings.NewReplacer("NS", "{{ .Release.Namespace }}", "REL", "{{ .Release.Name }}").Replace(strings.TrimSuffix(cmd("NS", "REL"), "shop"))
+		if !strings.Contains(string(notes), "\n  "+want) {
+			t.Errorf("%s/templates/NOTES.txt does not write %q", chart, want)
+		}
+	}
+	doc, err := os.ReadFile("../../../docs/kubernetes.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := cmd("dbtrail", "dbtrail"); !strings.Contains(string(doc), "\n"+want+"\n") {
+		t.Errorf("docs/kubernetes.md does not write %q", want)
+	}
+}
+
+// The full read's command, as a shell reads it: the names the plugin does
+// not know are placeholders, a name a shell would split or read otherwise is
+// quoted, and one that starts with a dash is not read as a flag by dbtrail.
+func TestSnapshotRunCommand(t *testing.T) {
+	cases := []struct {
+		ns, rel, server string
+		want            string
+		args            []string
+	}{
+		{"dbtrail", "dbtrail", "shop", "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run shop", nil},
+		// Two different names: swapped arguments would show.
+		{"tools", "dbt", "shop-pg.dbs", "kubectl -n tools exec dbt-0 -- dbtrail snapshot run shop-pg.dbs", nil},
+		{"", "", "shop", "kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run shop", nil},
+		{"tools", "", "shop", "kubectl -n tools exec '<release>-0' -- dbtrail snapshot run shop", nil},
+		{"", "dbt", "shop", "kubectl -n '<namespace>' exec dbt-0 -- dbtrail snapshot run shop", nil},
+		{"dbtrail", "dbtrail", "my shop", "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'my shop'", nil},
+		{"dbtrail", "dbtrail", "it's", `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'it'\''s'`, nil},
+		{"dbtrail", "dbtrail", "-x; $(id)", `kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run -- '-x; $(id)'`,
+			[]string{"-n", "dbtrail", "exec", "dbtrail-0", "--", "dbtrail", "snapshot", "run", "--", "-x; $(id)"}},
+		{"dbtrail", "dbtrail", "a\nb", "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run 'a\nb'", nil},
+	}
+	for _, c := range cases {
+		got := snapshotRunCommand(c.ns, c.rel, c.server)
+		if got != c.want {
+			t.Errorf("snapshotRunCommand(%q, %q, %q) = %s, want %s", c.ns, c.rel, c.server, got, c.want)
+			continue
+		}
+		args := c.args
+		if args == nil {
+			ns, pod := c.ns, c.rel+"-0"
+			if ns == "" {
+				ns = "<namespace>"
+			}
+			if c.rel == "" {
+				pod = "<release>-0"
+			}
+			args = []string{"-n", ns, "exec", pod, "--", "dbtrail", "snapshot", "run", c.server}
+		}
+		out, err := exec.Command("sh", "-c", `kubectl() { for a in "$@"; do printf '[%s]' "$a"; done; }; `+got).CombinedOutput()
+		if want := "[" + strings.Join(args, "][") + "]"; err != nil || string(out) != want {
+			t.Errorf("%s: a shell passes %s (%v), want %s", got, out, err, want)
+		}
+	}
+}
+
+// The command a click of Turn on DBTrail answers for the first full read is
+// the one the tab's fixture holds, for DBTrail's names known and unknown.
+func TestTurnOnSnapshotCommandMatchesTab(t *testing.T) {
+	fx := loadTabHints(t)
+	if len(fx.TurnOn) != 2 {
+		t.Fatalf("turn_on cases: %d, want 2", len(fx.TurnOn))
+	}
+	for name, c := range fx.TurnOn {
+		t.Run(name, func(t *testing.T) {
+			h, core := turnOnHarness(t, "percona-xtradb-cluster")
+			core.servers = []map[string]any{{"id": "a", "name": "db.ns", "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+			h.srv.secretNamespace, h.srv.secretRelease = c.DBTrailNames.Namespace, c.DBTrailNames.Release
+			code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
+			if code != 200 || !resp.Started {
+				t.Fatalf("%d %s", code, body)
+			}
+			if resp.SnapshotCommand != c.SnapshotCommand {
+				t.Errorf("snapshot_command = %s, want %s", resp.SnapshotCommand, c.SnapshotCommand)
+			}
+		})
 	}
 }

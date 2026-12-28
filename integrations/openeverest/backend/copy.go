@@ -55,8 +55,8 @@ type copyView struct {
 	// Reason says why a read failed, why the state is unknown, or, on a
 	// ready copy, that tables were left out of it.
 	Reason string `json:"reason,omitempty"`
-	// Command takes the full read in the DBTrail pod, for "none" and
-	// "failed".
+	// Command takes the full read, for "none" and "failed": kubectl exec
+	// into DBTrail's pod (snapshotRunCommand).
 	Command string `json:"command,omitempty"`
 	// Earlier: while a read runs or after one failed, an earlier copy is
 	// there, so reports keep reading that one. EarlierChecked: DBTrail read
@@ -182,10 +182,16 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 		}
 	}
 	if (v.State == copyNone && !v.ReadsOff) || v.State == copyFailed {
-		v.Command = serverCommand("snapshot run", name)
+		v.Command = snapshotRunCommand(s.secretNamespace, s.secretRelease, name)
 	}
 	s.copyLog.note(id, strings.Join(append([]string{"state " + v.State}, notes...), "; "))
 	return v
+}
+
+// snapshotRunCommand takes a full read of server's copy, from a shell that
+// reaches the cluster: kubectl exec into DBTrail's pod (podCommand).
+func snapshotRunCommand(namespace, release, server string) string {
+	return podCommand(namespace, release, serverCommand("snapshot run", server))
 }
 
 // snapshotExists is what the first-run list's snapshot step says about

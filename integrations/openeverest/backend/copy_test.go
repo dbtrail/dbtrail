@@ -134,6 +134,14 @@ type copyFixture struct {
 	Text        []string       `json:"text"`
 	MySQLOnly   bool           `json:"mysql_only"`
 	PortRefused bool           `json:"port_refused"`
+	// DBTrailNames: DBTrail's namespace and release as the plugin knows them
+	// (secretNames); nil is dbtrail and dbtrail. Server: the saved server's
+	// name; "" is shop.
+	DBTrailNames *struct {
+		Namespace string `json:"namespace"`
+		Release   string `json:"release"`
+	} `json:"dbtrail_names"`
+	Server string `json:"server"`
 }
 
 func loadCopyFixtures(t *testing.T) map[string]copyFixture {
@@ -213,6 +221,16 @@ var copyCases = []copyCase{
 	// DBTrail restarted: its memory says idle, its folders hold a copy.
 	{name: "restart with a copy", baseline: baselineIdle, firstRun: firstRunDone, wantFirstRun: true},
 	{name: "no copy", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	// The command of the full read, from the names the plugin knows of
+	// DBTrail (dbtrail_names in the fixture) and the saved server's name
+	// (server): placeholders, and names a shell must get quoted.
+	{name: "no copy, DBTrail's names unknown", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, DBTrail's release unknown", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, another release in another namespace", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, a server name with a dot", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, a server name with a space and a quote", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "failed, a server name that starts with a dash", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
+	{name: "a scheduled read failed over an earlier copy, DBTrail's names unknown", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
 	// Reads from the web interface off: the baseline route answers 403, and
 	// `snapshot run` would be refused the same way.
 	{name: "no copy, reads from the web off", baselineStatus: 403, firstRun: firstRunBlocked, wantFirstRun: true},
@@ -299,6 +317,13 @@ func TestStatusCopyStates(t *testing.T) {
 					}
 				} else {
 					h = newHarness(t, "percona-xtradb-cluster")
+				}
+				h.srv.secretNamespace, h.srv.secretRelease = "dbtrail", "dbtrail"
+				if n := want.DBTrailNames; n != nil {
+					h.srv.secretNamespace, h.srv.secretRelease = n.Namespace, n.Release
+				}
+				if want.Server != "" {
+					h.dt.servers[0].Name = want.Server
 				}
 				h.dt.baselineRaw, h.dt.baselineStatus = tc.baseline, tc.baselineStatus
 				h.dt.firstRunRaw, h.dt.firstRunStatus = tc.firstRun, tc.firstRunStatus
@@ -493,9 +518,10 @@ func TestStatusCopyReadyPortRefused(t *testing.T) {
 func TestStatusCopyServerStopped(t *testing.T) {
 	h, c := turnOnHarness(t, "percona-xtradb-cluster")
 	c.servers = []map[string]any{{"id": "1", "name": "db.ns", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+	h.srv.secretNamespace, h.srv.secretRelease = "dbtrail", "dbtrail"
 	_, st, body := h.status(t, instanceQuery, "tok")
 	d := st.DBTrail
-	if d.Server == nil || d.Server.State != "stopped" || d.Copy == nil || d.Copy.State != copyNone || d.Copy.Command != "dbtrail snapshot run db.ns" || d.PortLine != "" {
+	if d.Server == nil || d.Server.State != "stopped" || d.Copy == nil || d.Copy.State != copyNone || d.Copy.Command != "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns" || d.PortLine != "" {
 		t.Fatalf("%s", body)
 	}
 }
@@ -507,7 +533,7 @@ func TestStatusCopyCommandQuoted(t *testing.T) {
 	h.dt.baselineRaw = baselineFailed
 	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
 	c := resp.DBTrail.Copy
-	if c == nil || c.Command != "dbtrail snapshot run -- '-x; $(id)'" || c.Reason != "To see why, run dbtrail snapshot status -- '-x; $(id)' in the DBTrail pod." {
+	if c == nil || c.Command != "kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run -- '-x; $(id)'" || c.Reason != "To see why, run dbtrail snapshot status -- '-x; $(id)' in the DBTrail pod." {
 		t.Fatalf("%s", body)
 	}
 }

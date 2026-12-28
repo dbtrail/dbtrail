@@ -1,11 +1,11 @@
 {
-  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). Both tests read this file, so the backend and the tab cannot drift apart. password_note: the tab's note under the password's command, which the Go test also finds in DBTrail's own note (consoleapp/port_cluster_3556.go). port: the connection line and the command that prints its password, per case: DBTrail's namespace and release known (postgres, mysql), both unknown (placeholders), the release unknown (release_unknown), with dbtrail.portHost set in those four; with no portHost, the release known names the port's Service (postgres_release_host, mysql_release_host), and the release unknown leaves a placeholder in the line too (line_release_unknown). capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail did not say which of its servers records the instance, with the server's settings good (database_unknown), with wal_level wrong (database_unknown_failing), and with the settings not read (database_unknown_probe_failed). ui_only: blocks the backend does not produce, for the tab's own guards; the Go test does not compare them.",
+  "_comment": "Blocks of the plugin's status answer that backend/tabhints_test.go produces from real answers, and what the tab shows for them (dbtrail-tab.test.tsx). Both tests read this file, so the backend and the tab cannot drift apart. password_note: the tab's note under the password's command, which the Go test also finds in DBTrail's own note (consoleapp/port_cluster_3556.go). port: the connection line and the command that prints its password, per case: DBTrail's namespace and release known (postgres, mysql), both unknown (placeholders), the release unknown (release_unknown), with dbtrail.portHost set in those four; with no portHost, the release known names the port's Service (postgres_release_host, mysql_release_host), and the release unknown leaves a placeholder in the line too (line_release_unknown). capture: the PostgreSQL checks when OpenEverest publishes no database name and DBTrail did not say which of its servers records the instance, with the server's settings good (database_unknown), with wal_level wrong (database_unknown_failing), and with the settings not read (database_unknown_probe_failed). turn_on: the full read's command a click of Turn on DBTrail that started recording answers (snapshot_command), from the names the plugin knows of DBTrail (dbtrail_names), and the whole text the tab draws for that click (text), its command in a box with a Copy button. ui_only: blocks the backend does not produce, for the tab's own guards; the Go test does not compare them.",
   "password_note": "The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.",
   "port": {
     "postgres": {
       "family": "postgres",
       "dbtrail": {
-        "port_line": "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
+        "port_line": "kubectl -n dbtrail run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
         "port_password_command": "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -16,7 +16,7 @@
     "mysql": {
       "family": "mysql",
       "dbtrail": {
-        "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
+        "port_line": "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
         "port_password_command": "kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -27,7 +27,7 @@
     "placeholders": {
       "family": "postgres",
       "dbtrail": {
-        "port_line": "kubectl -n '<namespace>' run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
+        "port_line": "kubectl -n '<namespace>' run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
         "port_password_command": "kubectl -n '<namespace>' get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -39,7 +39,7 @@
     "release_unknown": {
       "family": "mysql",
       "dbtrail": {
-        "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
+        "port_line": "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p",
         "port_password_command": "kubectl -n dbtrail get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -51,7 +51,7 @@
     "postgres_release_host": {
       "family": "postgres",
       "dbtrail": {
-        "port_line": "kubectl -n tools run psql --rm -it --image=postgres:17 -- psql 'host=dbt-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
+        "port_line": "kubectl -n tools run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbt-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
         "port_password_command": "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -62,7 +62,7 @@
     "mysql_release_host": {
       "family": "mysql",
       "dbtrail": {
-        "port_line": "kubectl -n tools run client --rm -it --image=mysql:8.4.9 -- mysql -h dbt-mysql -P 3309 -u shop -p",
+        "port_line": "kubectl -n tools run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbt-mysql -P 3309 -u shop -p",
         "port_password_command": "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -73,7 +73,7 @@
     "line_release_unknown": {
       "family": "postgres",
       "dbtrail": {
-        "port_line": "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host='\\''<release>-postgres'\\'' port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
+        "port_line": "kubectl -n dbtrail run psql --rm -it --quiet --image=postgres:17 -- psql 'host='\\''<release>-postgres'\\'' port=5433 dbname=shop user=dbtrail_connect sslmode=require'",
         "port_password_command": "kubectl -n dbtrail get secret '<release>' -o jsonpath='{.data.port-password}' | base64 -d; echo"
       },
       "text": [
@@ -128,6 +128,18 @@
         "checks": []
       },
       "alert": "Its settings were not checked: its settings could not be read: dial tcp 10.0.0.7:5432: connect: connection refused"
+    }
+  },
+  "turn_on": {
+    "names_known": {
+      "dbtrail_names": {"namespace": "dbtrail", "release": "dbtrail"},
+      "snapshot_command": "kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns",
+      "text": "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:\n\n  kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns"
+    },
+    "names_unknown": {
+      "dbtrail_names": {"namespace": "", "release": ""},
+      "snapshot_command": "kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run db.ns",
+      "text": "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:\n\n  kubectl -n '<namespace>' exec '<release>-0' -- dbtrail snapshot run db.ns\n\nReplace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release."
     }
   },
   "ui_only": {

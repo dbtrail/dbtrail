@@ -33,6 +33,7 @@ import {
   otherFamilyText,
   ownLoginAccountText,
   ownLoginOffered,
+  placeholderNote,
   poolerUnknownText,
   recordedDatabasesText,
   stateWords,
@@ -40,7 +41,7 @@ import {
   turnOn,
   unsupportedText,
 } from './api';
-import { HistoryView } from './history-view';
+import { HistoryView, Said } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
 import { AllowForwarding } from './reports';
 import { TurnOn } from './turn-on';
@@ -217,20 +218,6 @@ const CopyLine = ({ line }: { line: string }) => {
 const passwordNote =
   'The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.';
 
-// placeholderNote names the placeholders the backend puts in the connection
-// line and in the password's command for what the plugin does not know, each
-// once even when both have it; "" when there are none.
-const placeholderNote = (...commands: string[]): string => {
-  const namespace = commands.some((c) => c.includes('<namespace>'));
-  const release = commands.some((c) => c.includes('<release>'));
-  if (namespace && release) {
-    return "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.";
-  }
-  if (namespace) return "Replace <namespace> with DBTrail's namespace.";
-  if (release) return "Replace <release> with the name of DBTrail's Helm release.";
-  return '';
-};
-
 // PortLine is the line that reaches DBTrail's port and, when the backend
 // sends the command for it, where that line's password comes from. The tab
 // never has the password itself.
@@ -270,10 +257,11 @@ export const ReportsRow = ({ copy, portRefused = false }: { copy: CopyState; por
         <Typography variant="body1">Reports</Typography>
         <Chip size="small" color={chip.color} label={chip.label} />
       </Stack>
+      {/* A paragraph with a command draws it in a box with a Copy button (Said). */}
       {copyText(copy, portRefused).map((p) => (
-        <Typography key={p} variant="body2" sx={{ mt: 0.5 }} data-testid="reports-text">
-          {p}
-        </Typography>
+        <Box key={p} sx={{ mt: 0.5 }} data-testid="reports-text">
+          <Said text={p} />
+        </Box>
       ))}
     </Box>
   );

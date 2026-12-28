@@ -130,6 +130,25 @@ export interface CopyState {
 
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
 
+// commandBlock sets a command on a paragraph of its own after a text, two
+// spaces in, as the backend's commandLine does: textBlocks reads it as code,
+// and Said draws it in a box with a Copy button (#3774).
+export const commandBlock = (cmd: string): string => `\n\n  ${cmd}`;
+
+// placeholderNote names the placeholders the backend puts in a command for
+// what the plugin does not know of DBTrail, each once even when several
+// commands have it; "" when there are none.
+export const placeholderNote = (...commands: string[]): string => {
+  const namespace = commands.some((c) => c.includes('<namespace>'));
+  const release = commands.some((c) => c.includes('<release>'));
+  if (namespace && release) {
+    return "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.";
+  }
+  if (namespace) return "Replace <namespace> with DBTrail's namespace.";
+  if (release) return "Replace <release> with the name of DBTrail's Helm release.";
+  return '';
+};
+
 // copyChip is the label of the Reports row.
 export const copyChip = (c: CopyState): { label: string; color: 'success' | 'info' | 'warning' | 'error' | 'default' } => {
   switch (c.state) {
@@ -150,7 +169,15 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
 // row neither promises a connection line nor says that reports read a copy:
 // the notice below it says they cannot yet.
 export const copyText = (c: CopyState, portRefused = false): string[] => {
-  const run = c.command ? `${c.command} in the DBTrail pod` : 'dbtrail snapshot run <server> in the DBTrail pod';
+  // lead ends in "run"; the backend's command (kubectl exec into DBTrail's
+  // pod) follows it in a box of its own (commandBlock), and the names it
+  // could not know are said after it. A backend that sent none gets the
+  // command as words, with a placeholder.
+  const run = (lead: string): string[] => {
+    if (!c.command) return [`${lead} dbtrail snapshot run <server> in the DBTrail pod.`];
+    const note = placeholderNote(c.command);
+    return [`${lead}:${commandBlock(c.command)}`, ...(note ? [note] : [])];
+  };
   const reason = c.reason ? ` ${c.reason}` : '';
   // DBTrail found the copy in its snapshot folders (earlier_checked), or
   // only its history names one: that proves a run once left a copy, not
@@ -186,18 +213,18 @@ export const copyText = (c: CopyState, portRefused = false): string[] => {
       return [
         'Reports need a first full read of this database into DBTrail\'s copy. ' +
           'It reads every table DBTrail records once, and loads the database while it runs.',
-        c.reads_off
-          ? 'Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.'
-          : `In this version the tab does not start it. Run ${run}.`,
+        ...(c.reads_off
+          ? ['Full reads are turned off where DBTrail starts, so DBTrail refuses one now. Turn them on there and restart DBTrail.']
+          : run('In this version the tab does not start it. To start it, run')),
       ];
     case 'failed':
       if (c.earlier) {
         return [
           `DBTrail's last full read failed. ${earlier}${reason}`,
-          `If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run ${run}.`,
+          ...run('If DBTrail started this read on its own, that copy may not get updates until a full read works. To start one now, run'),
         ];
       }
-      return [`DBTrail's last full read of this database failed.${reason} To try again, run ${run}.`, ...ifWorked];
+      return [...run(`DBTrail's last full read of this database failed.${reason} To try again, run`), ...ifWorked];
   }
   return [`The plugin could not tell whether reports are ready.${reason}`];
 };
@@ -877,10 +904,16 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
         ? `DBTrail is starting to record this database as ${r.server}, and its checks gave the warnings below: ` +
           'a table they name may be left out of the history. '
         : `DBTrail's checks passed and it is starting to record this database as ${r.server}. `) +
-      'The state above says how that goes. ' +
-      'The copy that reports read needs a first full read, which this does not take: ' +
-      `run ${r.snapshot_command} in the DBTrail pod.` +
-      (r.choice_unused ? choiceUnusedText : '')
+      'The state above says how that goes.' +
+      (r.choice_unused ? choiceUnusedText : '') +
+      // The command last, in a box of its own (commandBlock), as the Reports
+      // row has it.
+      (r.snapshot_command
+        ? ' The copy that reports read needs a first full read, which this does not take. To take it, run:' +
+          commandBlock(r.snapshot_command) +
+          (placeholderNote(r.snapshot_command) ? `\n\n${placeholderNote(r.snapshot_command)}` : '')
+        : ' The copy that reports read needs a first full read, which this does not take: ' +
+          'run dbtrail snapshot run <server> in the DBTrail pod.')
     );
   }
   if (r.already_on) {

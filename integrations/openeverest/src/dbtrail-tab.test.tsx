@@ -138,7 +138,7 @@ describe('DBTrailCard, recorded', () => {
       configured: true,
       registered: true,
       server: { id: '1', name: 'shop', state: 'running', since: '2026-12-16T10:00:00Z' },
-      port_line: 'kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p',
+      port_line: 'kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p',
     });
     expect(text).toContain('Recorded as shop');
     expect(text).toContain('Capturing');

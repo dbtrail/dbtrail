@@ -65,7 +65,10 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
   if (result.started) {
     return (
       <Stack spacing={1}>
-        <Alert severity={warnings.length ? 'warning' : 'success'}>{turnOnResultText(result)}</Alert>
+        <Alert severity={warnings.length ? 'warning' : 'success'}>
+          {/* The first full read's command is in a box of its own (Said). */}
+          <Said bare text={turnOnResultText(result)} />
+        </Alert>
         <CheckList checks={warnings} />
       </Stack>
     );

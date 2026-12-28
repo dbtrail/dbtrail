@@ -2,7 +2,7 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { copyText } from './api';
+import { copyText, textBlocks } from './api';
 import type { CopyState, StatusResponse } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 // The same file the backend's TestStatusCopyStates checks its answers
@@ -39,9 +39,9 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-const mysqlLine = 'kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p';
+const mysqlLine = 'kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p';
 const pgLine =
-  "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'";
+  "kubectl -n dbtrail run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'";
 
 const card = (family: 'mysql' | 'postgres', copy: CopyState | undefined, portLine: string | undefined): StatusResponse => ({
   provider: family === 'postgres' ? 'provider-percona-postgresql' : 'percona-xtradb-cluster',
@@ -75,6 +75,15 @@ const unmount = async () => {
 const paragraphs = (el: HTMLElement): string[] =>
   Array.from(el.querySelectorAll('[data-testid="reports-text"]')).map((p) => p.textContent ?? '');
 
+// drawn is the text of the tab where it draws s (#3774): as it is when it
+// holds no command, else its paragraphs with each command in a box of its
+// own, which has a Copy button after it.
+const drawn = (s: string): string => {
+  const blocks = textBlocks(s);
+  if (!blocks.some((b) => b.kind === 'code')) return s;
+  return blocks.map((b) => (b.kind === 'code' ? `${b.text}Copy` : b.text)).join('');
+};
+
 describe('Reports row', () => {
   it('shows every paragraph of every case whole, beside the line the backend sends', async () => {
     expect(Object.keys(cases).length).toBeGreaterThan(30);
@@ -89,7 +98,13 @@ describe('Reports row', () => {
         const el = await show(status);
         const got = paragraphs(el);
         console.log(`reports row (${family}, ${name}): ${got.join(' | ')}`);
-        expect(got, name).toEqual(c.text);
+        // The fixture holds the row's paragraphs as copyText writes them; on
+        // screen a command is in a box of its own, with a Copy button after
+        // it, and whole.
+        expect(copyText(c.copy, !!c.port_refused), name).toEqual(c.text);
+        expect(got, name).toEqual(c.text.map(drawn));
+        const boxes = [...el.querySelectorAll('[data-testid="reports-row"] pre[aria-label="Command to run"]')].map((b) => b.textContent);
+        expect(boxes, name).toEqual(c.copy.command && !c.copy.reads_off ? [c.copy.command] : []);
         const whole = el.textContent ?? '';
         if (line) expect(whole, name).toContain(line);
         else expect(whole, name).not.toContain("Reports read the copy through DBTrail's port.");
@@ -133,7 +148,7 @@ describe('Reports row', () => {
   it('with no command from the backend, names the command with a placeholder', () => {
     expect(copyText({ state: 'none' })).toEqual([
       "Reports need a first full read of this database into DBTrail's copy. It reads every table DBTrail records once, and loads the database while it runs.",
-      'In this version the tab does not start it. Run dbtrail snapshot run <server> in the DBTrail pod.',
+      'In this version the tab does not start it. To start it, run dbtrail snapshot run <server> in the DBTrail pod.',
     ]);
     expect(copyText({ state: 'failed' })).toEqual([
       "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run <server> in the DBTrail pod.",

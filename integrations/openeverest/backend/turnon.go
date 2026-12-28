@@ -850,7 +850,8 @@ type turnOnResponse struct {
 	Server string `json:"server"`
 	State  string `json:"state,omitempty"`
 	// SnapshotCommand takes the first full read of the copy, which a start
-	// does not: a command to paste in the DBTrail pod.
+	// does not: kubectl exec into DBTrail's pod (snapshotRunCommand), to
+	// paste in a shell that reaches the cluster.
 	SnapshotCommand string `json:"snapshot_command,omitempty"`
 	// Checks are the failed ones when it did not start; FixBlock is, on
 	// PostgreSQL, DBTrail's one block of SQL to paste, and FixNotes what the
@@ -1027,7 +1028,7 @@ func (s *server) turnOn(ctx context.Context, token string, ref instanceRef, chos
 	clean := func(v string) string { return cutText(redactText(v, conn.Password), turnOnMaxCheck) }
 	resp.Checks, resp.Warnings = ans.Doctor.split(clean)
 	if resp.Started {
-		resp.SnapshotCommand = serverCommand("snapshot run", saved.Name)
+		resp.SnapshotCommand = snapshotRunCommand(s.secretNamespace, s.secretRelease, saved.Name)
 		return resp, nil
 	}
 	if len(resp.Checks) == 0 {

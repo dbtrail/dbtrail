@@ -1270,19 +1270,22 @@ func TestTurnOnCommandsQuoteTheName(t *testing.T) {
 	saved := func(name string) (*harness, *registrationCore) {
 		h, c := turnOnHarness(t, "percona-xtradb-cluster")
 		c.servers = []map[string]any{{"id": "a", "name": name, "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
+		// DBTrail's namespace and release, as the plugin knows them: the
+		// full read runs in DBTrail's pod.
+		h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
 		return h, c
 	}
 	for name, want := range names {
 		h, _ := saved(name)
 		code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
-		if code != 200 || !resp.Started || resp.SnapshotCommand != "dbtrail snapshot run "+want {
+		if code != 200 || !resp.Started || resp.SnapshotCommand != "kubectl -n tools exec dbt-0 -- dbtrail snapshot run "+want {
 			t.Errorf("%q: %d %s", name, code, body)
 		}
-		wantArgs := "[snapshot][run][" + name + "]"
+		wantArgs := "[-n][tools][exec][dbt-0][--][dbtrail][snapshot][run][" + name + "]"
 		if strings.HasPrefix(name, "-") {
-			wantArgs = "[snapshot][run][--][" + name + "]"
+			wantArgs = "[-n][tools][exec][dbt-0][--][dbtrail][snapshot][run][--][" + name + "]"
 		}
-		out, err := exec.Command("sh", "-c", `dbtrail() { printf '[%s]' "$@"; }; `+resp.SnapshotCommand).CombinedOutput()
+		out, err := exec.Command("sh", "-c", `kubectl() { printf '[%s]' "$@"; }; `+resp.SnapshotCommand).CombinedOutput()
 		if err != nil || string(out) != wantArgs {
 			t.Errorf("%q: a shell passes %s (%v), want %s", name, out, err, wantArgs)
 		}

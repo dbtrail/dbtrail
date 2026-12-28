@@ -258,10 +258,10 @@ describe('the Allow forwarding button', () => {
     expect(t.el.querySelector('[data-testid="forward-port-text"]')).toBeNull();
     await act(async () => root?.unmount());
     host?.remove();
-    t = await open([recorded('mysql', { copy: { state: 'none', command: 'dbtrail snapshot run db.ns' } })]);
+    t = await open([recorded('mysql', { copy: { state: 'none', command: 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns' } })]);
     expect(t.button('Allow forwarding')).toBeUndefined();
     // The first full read stays a command.
-    expect(t.el.textContent).toContain('dbtrail snapshot run db.ns in the DBTrail pod');
+    expect(t.el.querySelector('pre[aria-label="Command to run"]')?.textContent).toBe('kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns');
     await act(async () => root?.unmount());
     host?.remove();
     t = await open([
