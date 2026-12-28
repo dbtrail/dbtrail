@@ -319,6 +319,10 @@ func TestStatusCopyStates(t *testing.T) {
 				if (d.PortLine != "") != want.PortLine {
 					t.Errorf("port line %q, want shown=%v", d.PortLine, want.PortLine)
 				}
+				// The password's command comes with the line, and only with it.
+				if (d.PortPasswordCommand != "") != (d.PortLine != "") {
+					t.Errorf("password command %q beside port line %q", d.PortPasswordCommand, d.PortLine)
+				}
 				if family == familyPostgres && d.PortLine != "" && !strings.Contains(d.PortLine, "psql") {
 					t.Errorf("port line on PostgreSQL: %s", d.PortLine)
 				}

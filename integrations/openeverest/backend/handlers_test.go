@@ -993,7 +993,7 @@ func TestStatusPluginOutOfTime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	conn := &connection{Host: "db", CA: "x", Password: "longer-password"}
-	v := h.srv.capture(ctx, instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}, familyMySQL, "percona-xtradb-cluster", conn)
+	v := h.srv.capture(ctx, instanceRef{k8sCluster: "main", namespace: "ns", name: "db"}, familyMySQL, "percona-xtradb-cluster", conn, false)
 	if !strings.Contains(v.Reason, "plugin ran out") || strings.Contains(v.Reason, "database did not answer") {
 		t.Fatalf("reason: %q", v.Reason)
 	}

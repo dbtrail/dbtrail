@@ -269,10 +269,12 @@ func TestStatusMonitorFields(t *testing.T) {
 	}
 }
 
-// pgHarness with no published database: the checks use postgres and say so,
-// and a server of any database on the same address records the instance,
-// since the tab's Turn on DBTrail adds the one the user chose. With a
-// published name, servers of other databases are named.
+// pgHarness with no published database: a server of any database on the same
+// address records the instance, since the tab's Turn on DBTrail adds the one
+// the user chose. With several, which database DBTrail records is not known:
+// the publication and REPLICA IDENTITY are not judged (#3881; before, they
+// were judged in postgres, assumed). With one, its database is checked. With
+// a published name, servers of other databases are named.
 func TestStatusPGDatabaseAssumed(t *testing.T) {
 	h := pgHarness(t, nil)
 	h.ev.conn["host"] = "db-primary.ns.svc"
@@ -285,7 +287,7 @@ func TestStatusPGDatabaseAssumed(t *testing.T) {
 		{ID: "5", Name: "other-port", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5433", SourceDatabase: "y"},
 	}
 	_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
-	if c := resp.Capture; c.Database != "postgres" || !c.DatabaseAssumed {
+	if c := resp.Capture; c.Database != "" || c.DatabaseAssumed || !c.DatabaseUnknown || byName(t, c.Checks, "publication bintrail_pub").Fix != "" {
 		t.Fatalf("capture: %+v", c)
 	}
 	d := resp.DBTrail
@@ -309,13 +311,14 @@ func TestStatusPGDatabaseAssumed(t *testing.T) {
 	if h.ev.conn["database"] != "" {
 		t.Errorf("the published connection was changed: %v", h.ev.conn)
 	}
-	// Ambiguous again: postgres, assumed, as before.
+	// Ambiguous again: the database is unknown; the server's settings are
+	// still read, in postgres.
 	checked = nil
 	h.dt.servers = []dbtrailServer{
 		{ID: "1", Name: "billing", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "billing"},
 		{ID: "3", Name: "audit-2", HasSource: true, SourceHost: "db-primary.ns.svc", SourceDatabase: "audit"},
 	}
-	if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); resp.Capture.Database != "postgres" || !resp.Capture.DatabaseAssumed || strings.Join(checked, ",") != "postgres" {
+	if _, resp, _ = h.status(t, "namespace=ns&instance=db", "tok"); resp.Capture.Database != "" || resp.Capture.DatabaseAssumed || !resp.Capture.DatabaseUnknown || strings.Join(checked, ",") != "postgres" {
 		t.Fatalf("ambiguous, capture: %+v, checked %q", resp.Capture, checked)
 	}
 	h.dt.servers = []dbtrailServer{
