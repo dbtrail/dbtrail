@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/views"
 )
@@ -167,6 +169,102 @@ func indexHoldsChange(ctx context.Context, db *sql.DB) (bool, error) {
 	}
 	return true, nil
 }
+
+// How long a statement's warning waits for the index to say whether it holds
+// a change, and how long after an index that did not answer the next
+// statements do not ask (#3888).
+//
+// The answer only chooses between two wordings of a warning that is given
+// either way. Asked with the statement's own context, an index that had
+// stopped answering (its node lost: connections neither made nor refused)
+// kept every statement of the port waiting for the connection timeout, 10 s
+// each, after the copy had already answered: measured on EKS, 58 s of answers
+// 1 to 10 s late, and here 10 s on every statement for as long as the index
+// was away.
+const (
+	indexHoldsWait    = 2 * time.Second
+	indexHoldsBackoff = 15 * time.Second
+)
+
+// indexHoldsAsker asks indexHoldsChange for a statement's warning: bounded,
+// and not at all for a while after an index that did not answer.
+type indexHoldsAsker struct {
+	ask  func(context.Context, *sql.DB) (bool, error)
+	now  func() time.Time
+	wait time.Duration // 0: indexHoldsWait
+
+	mu     sync.Mutex
+	failed map[*sql.DB]time.Time
+}
+
+var warningIndexHolds = &indexHoldsAsker{ask: indexHoldsChange, now: time.Now}
+
+// holds is indexHoldsChange within indexHoldsWait. After an error it answers
+// with an error at once for indexHoldsBackoff, so one statement in that time
+// waits, not every one. An error means "not known": the callers then keep
+// the warning's own reason, never less warning. A caller that was itself
+// cancelled is not an index that did not answer.
+//
+// The question runs on a goroutine of its own and is left behind when its
+// time is up: a read given up on is then stopped on the server
+// (internal/querykill), which dials a second connection and, with the index
+// silent, takes its own 5 s more. The statement does not wait for that. What
+// is left behind ends by itself within those two limits.
+func (a *indexHoldsAsker) holds(ctx context.Context, db *sql.DB) (bool, error) {
+	a.mu.Lock()
+	at, bad := a.failed[db]
+	if bad && a.now().Sub(at) < indexHoldsBackoff {
+		a.mu.Unlock()
+		return false, errIndexNotAsked
+	}
+	a.mu.Unlock()
+
+	wait := a.wait
+	if wait <= 0 {
+		wait = indexHoldsWait
+	}
+	type answer struct {
+		held bool
+		err  error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+		defer cancel()
+		held, err := a.ask(c, db)
+		got <- answer{held, err}
+	}()
+	timer := time.NewTimer(wait + wait/10)
+	defer timer.Stop()
+	var ans answer
+	select {
+	case ans = <-got:
+	case <-timer.C:
+		ans.err = errIndexSilent
+	case <-ctx.Done():
+		// The statement's own end, not the index's silence.
+		return false, ctx.Err()
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ans.err == nil {
+		delete(a.failed, db)
+		return ans.held, nil
+	}
+	if a.failed == nil {
+		a.failed = map[*sql.DB]time.Time{}
+	}
+	a.failed[db] = a.now()
+	return false, ans.err
+}
+
+// errIndexSilent: the index did not answer within indexHoldsWait.
+var errIndexSilent = errors.New("the index did not answer in time")
+
+// errIndexNotAsked: the index did not answer a moment ago, so it was not
+// asked again.
+var errIndexNotAsked = errors.New("the index did not answer a moment ago and was not asked again")
 
 // What a heavy PostgreSQL statement the copy answered with older data was
 // told, by kind (PGOlderKind), for the port's status (#3116).
