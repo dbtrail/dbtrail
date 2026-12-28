@@ -375,9 +375,10 @@ describe('Tab hints from real answers', () => {
       expect(text).toEqual(c.text);
       // The note DBTrail prints too (the backend's TestTabTextsMatchDBTrail).
       expect(text[text.length - 1]).toBe(fx.password_note);
-      // A sentence about placeholders only when the command has them.
-      const placeholders = /<namespace>|<release>/.test(c.dbtrail.port_password_command);
-      expect(text.some((s) => s?.startsWith('Replace '))).toBe(placeholders);
+      // One sentence about placeholders when the line or the command has
+      // them, none otherwise.
+      const placeholders = /<namespace>|<release>/.test(c.dbtrail.port_line + c.dbtrail.port_password_command);
+      expect(text.filter((s) => s?.startsWith('Replace ')).length).toBe(placeholders ? 1 : 0);
       // Both commands can be copied: the line, then the password's.
       const lines = Array.from(el.querySelectorAll('pre')).map((p) => p.textContent);
       expect(lines).toEqual([c.dbtrail.port_line, c.dbtrail.port_password_command]);
@@ -385,10 +386,10 @@ describe('Tab hints from real answers', () => {
     });
   }
 
-  it('names only the placeholders the command has', async () => {
+  it('names only the placeholders the line and the command have', async () => {
     const line = fx.port.postgres.dbtrail.port_line;
-    const said = async (command: string) => {
-      const el = await showCard('postgres', { port_line: line, port_password_command: command });
+    const said = async (command: string, portLine = line) => {
+      const el = await showCard('postgres', { port_line: portLine, port_password_command: command });
       const text = Array.from(el.querySelectorAll('[data-testid="port-password-text"]')).map((p) => p.textContent);
       await act(async () => root?.unmount());
       root = null;
@@ -402,6 +403,21 @@ describe('Tab hints from real answers', () => {
       "Replace <release> with the name of DBTrail's Helm release.",
     ]);
     expect(await said(fx.port.postgres.dbtrail.port_password_command)).toEqual([]);
+
+    // Only the line has a placeholder: it is named all the same. The backend
+    // never leaves one in the line that the command resolved (the line's
+    // release is the command's, and its namespace is known whenever the
+    // command's is), so this is not one of the fixture's port cases.
+    const resolved = fx.port.postgres_release_host.dbtrail;
+    expect(resolved.port_password_command).not.toMatch(/<namespace>|<release>/);
+    expect(await said(resolved.port_password_command, fx.port.line_release_unknown.dbtrail.port_line)).toEqual([
+      "Replace <release> with the name of DBTrail's Helm release.",
+    ]);
+    expect(
+      await said(resolved.port_password_command, resolved.port_line.replace('kubectl -n tools ', "kubectl -n '<namespace>' ")),
+    ).toEqual(["Replace <namespace> with DBTrail's namespace."]);
+    // Neither has one.
+    expect(await said(resolved.port_password_command, resolved.port_line)).toEqual([]);
   });
 
   it('says nothing of a password when an older backend sends no command', async () => {

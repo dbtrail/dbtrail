@@ -69,7 +69,9 @@ type server struct {
 	// secretNamespace and secretRelease name DBTrail's Secret in the command
 	// that prints the port's password, shown on every healthy tab: the
 	// settings, or what dbtrail.url says when it has the shape of a Service
-	// (secretNames); "" otherwise, so the command shows placeholders.
+	// (secretNames); "" otherwise, so the command shows placeholders. With
+	// no portHost, secretRelease also names the port's Service in the
+	// connection line (portLine).
 	secretNamespace, secretRelease string
 
 	// history reads change history with DBTrail's history token; nil when
@@ -697,7 +699,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 		return v
 	}
 	if showPortLine(cp) {
-		v.PortLine = portLine(family, s.namespace, s.portHost, only.Name)
+		v.PortLine = portLine(family, s.namespace, s.portHost, s.secretRelease, only.Name)
 		v.PortPasswordCommand = portPasswordCommand(s.secretNamespace, s.secretRelease)
 	}
 	return v

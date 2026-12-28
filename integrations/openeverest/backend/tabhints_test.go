@@ -162,12 +162,22 @@ func pgPortHarness(t *testing.T) *harness {
 // line, and only beside it, for both families, as the tab's fixture says.
 func TestStatusPortPasswordBesideLine(t *testing.T) {
 	fx := loadTabHints(t)
-	// What the plugin knows of DBTrail in each case of the fixture.
-	known := map[string]struct{ namespace, secretNamespace, secretRelease string }{
-		"postgres":        {"dbtrail", "dbtrail", "dbtrail"},
-		"mysql":           {"dbtrail", "dbtrail", "dbtrail"},
-		"placeholders":    {"", "", ""},
-		"release_unknown": {"dbtrail", "dbtrail", ""},
+	// What the plugin knows of DBTrail in each case of the fixture. noPortHost:
+	// dbtrail.portHost is empty, as in the chart's defaults. release: the
+	// release the rest of the plugin uses, guessed from any host of
+	// dbtrail.url, which the line must not use.
+	known := map[string]struct {
+		namespace, secretNamespace, secretRelease string
+		noPortHost                                bool
+		release                                   string
+	}{
+		"postgres":              {"dbtrail", "dbtrail", "dbtrail", false, ""},
+		"mysql":                 {"dbtrail", "dbtrail", "dbtrail", false, ""},
+		"placeholders":          {"", "", "", false, ""},
+		"release_unknown":       {"dbtrail", "dbtrail", "", false, ""},
+		"postgres_release_host": {"tools", "tools", "dbt", true, "dbt"},
+		"mysql_release_host":    {"tools", "tools", "dbt", true, "dbt"},
+		"line_release_unknown":  {"dbtrail", "dbtrail", "", true, "dbtrail"},
 	}
 	var names []string
 	for name := range fx.Port {
@@ -189,6 +199,10 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 				h = pgPortHarness(t)
 			}
 			h.srv.namespace, h.srv.secretNamespace, h.srv.secretRelease = k.namespace, k.secretNamespace, k.secretRelease
+			h.srv.release = k.release
+			if k.noPortHost {
+				h.srv.portHost = ""
+			}
 			_, _, body := h.status(t, "namespace=ns&instance=db", "tok")
 			d := answerBlock(t, body, "dbtrail")
 			want := c.DBTrail
@@ -221,11 +235,19 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortRefused == "" || resp.DBTrail.PortLine != "" || resp.DBTrail.PortPasswordCommand != "" {
 		t.Errorf("refused: %+v", resp.DBTrail)
 	}
-	// Two different names, so arguments swapped on the way would show.
+	// Two different names, so arguments swapped on the way would show. An
+	// explicit portHost wins over the release in the line, on both families.
 	h = pgPortHarness(t)
 	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
-	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortPasswordCommand != "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo" {
-		t.Errorf("tools/dbt: %q", resp.DBTrail.PortPasswordCommand)
+	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortPasswordCommand != "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo" ||
+		resp.DBTrail.PortLine != "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'" {
+		t.Errorf("tools/dbt: %q\n%q", resp.DBTrail.PortLine, resp.DBTrail.PortPasswordCommand)
+	}
+	h = newHarness(t, "percona-xtradb-cluster")
+	h.srv.portHost = "port.tools.svc"
+	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
+	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortLine != "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h port.tools.svc -P 3309 -u shop -p" {
+		t.Errorf("mysql portHost: %q", resp.DBTrail.PortLine)
 	}
 	// The password's command takes its own names, not the ones the
 	// connection line and the matching use.
@@ -539,4 +561,43 @@ func TestStatusPGDatabaseUnknownProbeFails(t *testing.T) {
 		t.Errorf("capture: %+v", resp.Capture)
 	}
 	t.Logf("capture: %s", mustJSON(t, got))
+}
+
+// The connection line names the port's Service <release>-postgres or
+// <release>-mysql when dbtrail.portHost is empty, on the port the line
+// dials. DBTrail's charts must still name that Service so: a change there
+// fails here (and the plugin's workflow runs on it). A text check of the
+// templates, one YAML document at a time.
+func TestPortServiceMatchesCharts(t *testing.T) {
+	for _, c := range []struct {
+		family, path, suffix, port string
+	}{
+		{familyPostgres, "../../../deploy/helm/dbtrail-postgres/templates/services.yaml", pgPortServiceSuffix, "5433"},
+		{familyMySQL, "../../../deploy/helm/dbtrail/templates/services.yaml", mysqlPortServiceSuffix, "3309"},
+	} {
+		raw, err := os.ReadFile(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := "\n  name: {{ .Release.Name }}" + c.suffix + "\n"
+		var docs []string
+		for _, doc := range strings.Split(string(raw), "\n---\n") {
+			if strings.Contains(doc, "\nkind: Service\n") && strings.Contains(doc, name) {
+				docs = append(docs, doc)
+			}
+		}
+		if len(docs) != 1 {
+			t.Errorf("%s: %d Services named {{ .Release.Name }}%s, want 1", c.path, len(docs), c.suffix)
+			continue
+		}
+		if !regexp.MustCompile(`(?m)^\s*- \{name: \w+, port: ` + c.port + `,`).MatchString(docs[0]) {
+			t.Errorf("%s: the Service {{ .Release.Name }}%s does not serve port %s:\n%s", c.path, c.suffix, c.port, docs[0])
+		}
+		// The line dials that Service on that port.
+		line := portLine(c.family, "ns", "", "rel", "shop")
+		want := map[string]string{familyPostgres: "host=rel" + c.suffix + " port=" + c.port + " ", familyMySQL: " -h rel" + c.suffix + " -P " + c.port + " "}[c.family]
+		if !strings.Contains(line, want) {
+			t.Errorf("%s line %q does not dial %q", c.family, line, want)
+		}
+	}
 }

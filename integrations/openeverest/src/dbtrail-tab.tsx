@@ -217,11 +217,12 @@ const CopyLine = ({ line }: { line: string }) => {
 const passwordNote =
   'The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.';
 
-// placeholderNote names the placeholders the backend puts in the password's
-// command for what the plugin does not know; "" when there are none.
-const placeholderNote = (command: string): string => {
-  const namespace = command.includes('<namespace>');
-  const release = command.includes('<release>');
+// placeholderNote names the placeholders the backend puts in the connection
+// line and in the password's command for what the plugin does not know, each
+// once even when both have it; "" when there are none.
+const placeholderNote = (...commands: string[]): string => {
+  const namespace = commands.some((c) => c.includes('<namespace>'));
+  const release = commands.some((c) => c.includes('<release>'));
   if (namespace && release) {
     return "Replace <namespace> with DBTrail's namespace and <release> with the name of DBTrail's Helm release.";
   }
@@ -246,9 +247,9 @@ export const PortLine = ({ line, passwordCommand }: { line: string; passwordComm
           DBTrail's release unless its chart sets existingSecret. To print it:
         </Typography>
         <CopyLine line={passwordCommand} />
-        {placeholderNote(passwordCommand) ? (
+        {placeholderNote(line, passwordCommand) ? (
           <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-password-text">
-            {placeholderNote(passwordCommand)}
+            {placeholderNote(line, passwordCommand)}
           </Typography>
         ) : null}
         <Typography variant="body2" sx={{ mt: 1 }} data-testid="port-password-text">

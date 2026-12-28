@@ -543,22 +543,36 @@ func conninfoValue(s string) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", `\'`) + "'"
 }
 
+// The suffixes DBTrail's charts give the Service of the port after the
+// release name (deploy/helm/dbtrail-postgres and deploy/helm/dbtrail,
+// templates/services.yaml; TestPortServiceMatchesCharts).
+const (
+	pgPortServiceSuffix    = "-postgres"
+	mysqlPortServiceSuffix = "-mysql"
+)
+
 // portLine is the client command that reaches DBTrail's port for server,
 // from a pod of the cluster, as the DBTrail docs print it for Kubernetes.
-func portLine(family, namespace, portHost, server string) string {
+// The host is portHost (dbtrail.portHost), which always wins; else the
+// port's Service of release, the release secretNames trusts; else a
+// placeholder.
+func portLine(family, namespace, portHost, release, server string) string {
 	if namespace == "" {
 		namespace = "<namespace>"
+	}
+	if release == "" {
+		release = "<release>"
 	}
 	switch family {
 	case familyPostgres:
 		if portHost == "" {
-			portHost = "<release>-postgres"
+			portHost = release + pgPortServiceSuffix
 		}
 		conninfo := fmt.Sprintf("host=%s port=5433 dbname=%s user=dbtrail_connect sslmode=require", conninfoValue(portHost), conninfoValue(server))
 		return fmt.Sprintf("kubectl -n %s run psql --rm -it --image=postgres:17 -- psql %s", shellWord(namespace), shellWord(conninfo))
 	case familyMySQL:
 		if portHost == "" {
-			portHost = "<release>-mysql"
+			portHost = release + mysqlPortServiceSuffix
 		}
 		return fmt.Sprintf("kubectl -n %s run client --rm -it --image=mysql:8.4.9 -- mysql -h %s -P 3309 -u %s -p",
 			shellWord(namespace), shellWord(portHost), shellWord(server))

@@ -473,7 +473,12 @@ command names DBTrail's namespace and release from `dbtrail.namespace` and
 `dbtrail.release`, else from `dbtrail.url` when its host is a Service name
 (`<release>.<namespace>.svc`, with or without `.cluster.local`, or a bare
 `<release>` in the plugin's namespace). With any other host it shows
-`<namespace>` and `<release>`, and the tab says to replace them. With
+`<namespace>` and `<release>`. When `dbtrail.portHost` is empty, as by
+default, the connection line reaches the port's Service of that same
+release, `<release>-postgres` (or `<release>-mysql` for a MySQL DBTrail), as
+DBTrail's charts name it; when the release is not known, the line shows
+`<release>` too. A `dbtrail.portHost` that is set is used as it is. The tab
+says which placeholders to replace, in the line or in the command. With
 DBTrail 0.175.0 and earlier the port stays off after **Turn on**, and the
 connection line is refused until someone runs `dbtrail port on` in the
 DBTrail pod. Upgrading does not change that for a DBTrail that already has
