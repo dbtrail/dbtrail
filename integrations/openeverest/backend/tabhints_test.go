@@ -186,7 +186,7 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 		// portHost and server, when set: dbtrail.portHost and the saved
 		// server's name.
 		portHost, server string
-		release                                   string
+		release          string
 	}{
 		"postgres":              {"dbtrail", "dbtrail", "dbtrail", false, "", "", ""},
 		"mysql":                 {"dbtrail", "dbtrail", "dbtrail", false, "", "", ""},
