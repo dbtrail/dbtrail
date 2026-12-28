@@ -1,6 +1,7 @@
 # Lints and renders the Helm charts (deploy/helm/dbtrail, and
 # deploy/helm/dbtrail-postgres for PostgreSQL servers), and checks that wrong
-# values are refused in words. It runs when a chart changes, and when
+# values are refused in words, and installs the MySQL chart with port.ownCopy
+# on a kind cluster (test-cluster-own-copy.sh). It runs when a chart changes, and when
 # docker-compose.yml does: each chart's history store must stay the same
 # MySQL, with the same options. And when docs/CHANGELOG.md does: each
 # Chart.yaml must name the newest release (check-version.sh). And when
@@ -38,3 +39,30 @@ jobs:
         run: bash deploy/helm/test.sh
       - name: The same for the PostgreSQL chart
         run: bash deploy/helm/test-postgres.sh
+
+  # port.ownCopy on a real cluster (kind, three worker nodes): the port goes
+  # on answering when dbtrail-0's node is lost, and then a read node and the
+  # history store (#3888). The image is built from this tree.
+  own-copy-cluster:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/dbtrail/bintrail-console:cluster-test
+      KIND_VERSION: v0.31.0
+      KIND_SHA256: eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.1
+      - name: Install kind
+        run: |
+          curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+      - name: Build the console image from this tree
+        run: docker build -f build/Dockerfile.bintrail-console --build-arg VERSION=cluster-test -t "$IMAGE" .
+      - name: The port stays open when nodes are lost
+        run: bash deploy/helm/test-cluster-own-copy.sh

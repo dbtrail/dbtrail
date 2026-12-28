@@ -179,7 +179,7 @@ console.log(JSON.stringify(out, null, 1));
 	const (
 		noRule    = "No rule in the bucket expires these snapshots"
 		unknown   = "it is not known whether old snapshots expire"
-		perm      = "s3:GetBucketLifecycleConfiguration"
+		perm      = "s3:GetLifecycleConfiguration"
 		limitless = "the bucket grows without limit"
 		gap       = "moments with no snapshot in S3"
 	)

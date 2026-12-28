@@ -57,6 +57,16 @@ import (
 // all that time, the gate found a machine with 113 GiB available full, and
 // the reports behind went to their source.
 //
+// A report let in from the line with a turn to take holds the line still
+// until it has that turn, or its place among those that wait for one
+// (placed, #3893): the one behind it was woken by its leaving, saw as many
+// reports in as there are turns, took the free turn before it and memory
+// beside it, and the first waited for a turn charged memory, one report
+// more charged than there are turns. And whether every turn is taken is
+// asked again at the moment a report is let in (try): one that looked while
+// a turn was free, and was let in after another took it, was charged memory
+// through its wait for a turn the same way.
+//
 // What it cannot see: memory taken after a report got in by something else
 // (an update that starts then). Another router on the machine is seen by
 // what it holds; two that admit at the same instant can be one report over.
@@ -159,6 +169,10 @@ type pgMemoryGate struct {
 	// longest waiting first: only the first may get in.
 	held int
 	line []*pgMemoryWaiter
+	// placing are the reports let in from the line that have not taken their
+	// place among the turns yet (placed): while there is one, none behind it
+	// gets in or leaves the line for a turn.
+	placing int
 	// changed is closed and replaced when a report ends or the line moves.
 	changed chan struct{}
 	// others are the statements that run without waiting here (short ones).
@@ -168,8 +182,10 @@ type pgMemoryGate struct {
 	admitted, waited, noMemory, ranWithoutSource, unread uint64
 }
 
-// pgMemoryWaiter is one report in line. Not empty: two of them must differ.
-type pgMemoryWaiter struct{ _ byte }
+// pgMemoryWaiter is one report in line. turns is set, under the gate's lock,
+// for one that takes one of that many turns once it has memory (awaitTurns);
+// 0 for one that takes none, and once it is placed.
+type pgMemoryWaiter struct{ turns int }
 
 // newPGMemoryGate is the gate for statements given memory each; nil (no
 // gate) with wait 0 or a memory that does not parse.
@@ -202,7 +218,8 @@ func (g *pgMemoryGate) enter(opts pgshim.RunOptions) (release func(), w *pgMemor
 		g.mu.Unlock()
 		return g.releaser(&g.held), nil
 	}
-	lined := len(g.line) > 0
+	// One on its way to its turn counts as a line: it is in front.
+	lined := len(g.line) > 0 || g.placing > 0
 	g.mu.Unlock()
 	// With nobody in line it asks for room as it is, beside any other that
 	// arrives at the same moment: one put in line while another looked would
@@ -237,6 +254,10 @@ func (g *pgMemoryGate) await(ctx context.Context, opts pgshim.RunOptions, w *pgM
 // for a turn behind others, and the line empties once the machine has room
 // (#3804).
 //
+// With turns over 0 and a release, the caller takes its turn and calls
+// placed once it has it or its place in the turns' line: until then nobody
+// behind it in this line moves (#3893).
+//
 // spent, when not nil, is what the report already waited in this line, added
 // to on return: the wait is bounded over all of its times in line.
 func (g *pgMemoryGate) awaitTurns(ctx context.Context, opts pgshim.RunOptions, w *pgMemoryWaiter, turns int, spent *time.Duration) (release func(), err error) {
@@ -250,6 +271,7 @@ func (g *pgMemoryGate) awaitTurns(ctx context.Context, opts pgshim.RunOptions, w
 	if before == 0 {
 		g.waited++
 	}
+	w.turns = max(turns, 0)
 	g.mu.Unlock()
 	// The wait counts in the client's statement_timeout and in the port's cap
 	// on a statement. One that can go to its source keeps half of its time
@@ -265,7 +287,9 @@ func (g *pgMemoryGate) awaitTurns(ctx context.Context, opts pgshim.RunOptions, w
 	for {
 		g.mu.Lock()
 		changed := g.changed
-		noTurn := turns > 0 && g.line[0] == w && g.held >= turns
+		// Not while one in front is on its way to its turn: it would be
+		// passed there.
+		noTurn := g.placing == 0 && g.line[0] == w && g.noTurnLocked(w)
 		if noTurn {
 			g.dropLocked(w)
 		}
@@ -282,6 +306,7 @@ func (g *pgMemoryGate) awaitTurns(ctx context.Context, opts pgshim.RunOptions, w
 			if ctx.Err() != nil {
 				// Let in as it left: given back, for the next.
 				g.releaser(&g.held)()
+				g.placed(w)
 				return nil, ctx.Err()
 			}
 			return g.releaser(&g.held), nil
@@ -327,7 +352,9 @@ func (g *pgMemoryGate) try(w *pgMemoryWaiter) bool {
 	g.mu.Lock()
 	// Still first: only w takes itself out of the line, and one not in line
 	// gets in only if nobody took a place in it meanwhile.
-	fits := g.firstLocked(w) && (g.held == 0 || err != nil || pgMemoryFits(now, max(g.held, min(max(running, g.held+g.others), others)), g.per, g.reserve))
+	// And not with every turn taken since awaitTurns looked: it would hold
+	// memory while it waits for one. It leaves for a turn on its next look.
+	fits := g.firstLocked(w) && !g.noTurnLocked(w) && (g.held == 0 || err != nil || pgMemoryFits(now, max(g.held, min(max(running, g.held+g.others), others)), g.per, g.reserve))
 	if err != nil {
 		g.unread++
 		if say = time.Since(g.unreadSaid) >= time.Minute; say {
@@ -345,20 +372,57 @@ func (g *pgMemoryGate) try(w *pgMemoryWaiter) bool {
 }
 
 // firstLocked reports whether w is the one that may get in now: the first in
-// line, or, for a nil w, anyone while the line is empty.
+// line, or, for a nil w, anyone while the line is empty. Nobody, while one
+// let in before is on its way to its turn.
 func (g *pgMemoryGate) firstLocked(w *pgMemoryWaiter) bool {
+	if g.placing > 0 {
+		return false
+	}
 	if w == nil {
 		return len(g.line) == 0
 	}
 	return len(g.line) > 0 && g.line[0] == w
 }
 
+// noTurnLocked reports whether w takes a turn and as many reports are in as
+// there are turns: memory now would be held through its wait for one.
+func (g *pgMemoryGate) noTurnLocked(w *pgMemoryWaiter) bool {
+	return w != nil && w.turns > 0 && g.held >= w.turns
+}
+
 // inLocked lets w in, out of the line when it was in it.
 func (g *pgMemoryGate) inLocked(w *pgMemoryWaiter) {
 	if w != nil {
+		g.placingLocked(w)
 		g.dropLocked(w)
 	}
 	g.takeLocked()
+}
+
+// placingLocked counts w, let in, as on its way to its turn when it takes
+// one.
+func (g *pgMemoryGate) placingLocked(w *pgMemoryWaiter) {
+	if w.turns > 0 {
+		g.placing++
+	}
+}
+
+// placed is called for a report awaitTurns let in with a turn to take, once
+// it has that turn or its place in the turns' line, or gave up on it: the
+// line moves again. Once per release awaitTurns gave; nothing for a report
+// that takes no turn.
+func (g *pgMemoryGate) placed(w *pgMemoryWaiter) {
+	if g == nil || w == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if w.turns == 0 {
+		return
+	}
+	w.turns = 0
+	g.placing--
+	g.moveLocked()
 }
 
 // leave takes w out of the line.
@@ -379,6 +443,7 @@ func (g *pgMemoryGate) giveUp(w *pgMemoryWaiter, toSource bool) (in bool) {
 		return false
 	}
 	g.ranWithoutSource++
+	g.placingLocked(w)
 	g.takeLocked()
 	return true
 }

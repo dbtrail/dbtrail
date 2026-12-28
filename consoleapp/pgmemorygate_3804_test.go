@@ -203,3 +203,137 @@ func TestPGCopyLanes_pastTheCeilingNoneWaitsForMemory_3804(t *testing.T) {
 		t.Errorf("%d reports charged memory at once, with %d turns", most.Load(), turns)
 	}
 }
+
+// pausedCtx is a context whose Err waits in pause first: a report stopped
+// where it asks whether its client left.
+type pausedCtx struct {
+	context.Context
+	pause func()
+}
+
+func (c pausedCtx) Err() error {
+	c.pause()
+	return c.Context.Err()
+}
+
+// A report that got memory and is on its way to its turn is not passed by
+// the one behind it in the memory's line (#3893): that one took the free
+// turn and memory beside it, and the first waited for a turn charged memory,
+// one report more charged than there are turns.
+func TestPGCopyLanes_onItsWayToATurnNotPassed_3893(t *testing.T) {
+	l := newTestLanes(3, sqlsandbox.NoMaxWait, 9) // two turns
+	g := newTestGate(time.Minute, 0)
+	l.memory = g.pgMemoryGate
+	a, err := l.place(context.Background(), reportRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// c stops once it has memory, before it asks for its turn again.
+	stopped, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cCtx := pausedCtx{context.Background(), func() {
+		if g.doc().RunningNow < 2 {
+			return
+		}
+		once.Do(func() { close(stopped) })
+		<-goOn
+	}}
+	placed := func(ctx context.Context) chan laneEntered {
+		ch := make(chan laneEntered, 1)
+		go func() {
+			r, err := l.place(ctx, reportRun)
+			ch <- laneEntered{r, err}
+		}()
+		return ch
+	}
+	c := placed(cCtx)
+	laneWaitFor(t, "one to wait for memory", func() bool { return g.doc().WaitingNow == 1 })
+	d := placed(context.Background())
+	laneWaitFor(t, "two to wait for memory", func() bool { return g.doc().WaitingNow == 2 && l.numbers().LongAdmitted == 1 })
+
+	g.mem.Store(&pgMemoryNow{Available: 1 << 40})
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first that waited was not given memory")
+	}
+	laneNotYet(t, "the second, the first on its way to the free turn", d)
+	if d, n := g.doc(), l.numbers(); d.RunningNow != 2 || n.LongAdmitted != 1 {
+		t.Fatalf("the second passed the first: %+v %+v", d, n)
+	}
+	close(goOn)
+	cDone := laneGotIn(t, "the first that waited", c)
+	laneWaitFor(t, "the second to wait for a turn", func() bool { return l.numbers().LongWaiting == 1 })
+	if d, n := g.doc(), l.numbers(); d.RunningNow != 2 || d.WaitingNow != 0 || n.LongAdmitted != 2 {
+		t.Fatalf("%+v %+v", d, n)
+	}
+	a()
+	dDone := laneGotIn(t, "the second, a turn free", d)
+	cDone()
+	dDone()
+	if d, n := g.doc(), l.numbers(); d.RunningNow != 0 || d.WaitingNow != 0 || d.NoMemory != 0 || n.LongAdmitted != 0 || n.LongWaiting != 0 {
+		t.Errorf("at the end: %+v %+v", d, n)
+	}
+}
+
+// A report that found a turn free, and is let in after another took it, is
+// not given memory (#3893): it leaves the memory's line for a turn as one
+// that found every turn taken does.
+func TestPGCopyLanes_turnTakenWhileItLooked_3893(t *testing.T) {
+	l := newTestLanes(3, sqlsandbox.NoMaxWait, 9) // two turns
+	g := newTestGate(time.Minute, 0)
+	l.memory = g.pgMemoryGate
+	a, err := l.place(context.Background(), reportRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The next look at the machine's memory, once armed, stops until goOn.
+	var armed atomic.Bool
+	looking, goOn := make(chan struct{}), make(chan struct{})
+	read := g.read
+	g.read = func() (pgMemoryNow, error) {
+		if armed.CompareAndSwap(true, false) {
+			close(looking)
+			<-goOn
+		}
+		return read()
+	}
+	d := make(chan laneEntered, 1)
+	go func() {
+		r, err := l.place(context.Background(), reportRun)
+		d <- laneEntered{r, err}
+	}()
+	laneWaitFor(t, "one to wait for memory", func() bool { return g.doc().WaitingNow == 1 && l.numbers().LongAdmitted == 1 })
+	armed.Store(true)
+	select {
+	case <-looking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the report that waits did not look at the memory")
+	}
+	// While it looks, with one turn free, another report gets in on that
+	// turn: one whose wait ran out, with no source to go to.
+	other, err := l.enter(context.Background(), reportRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.giveUp(g.lined(), false) {
+		t.Fatal("a report with no source was not let in")
+	}
+	g.mem.Store(&pgMemoryNow{Available: 1 << 40})
+	close(goOn)
+	laneWaitFor(t, "the report to wait for a turn", func() bool { return l.numbers().LongWaiting == 1 })
+	if d, n := g.doc(), l.numbers(); d.RunningNow != 2 || d.WaitingNow != 0 || n.LongAdmitted != 2 {
+		t.Fatalf("a report that waits for a turn is charged memory: %+v %+v", d, n)
+	}
+	a()
+	dDone := laneGotIn(t, "the report, a turn free", d)
+	if d := g.doc(); d.RunningNow != 2 {
+		t.Errorf("%+v", d)
+	}
+	dDone()
+	other()
+	g.releaser(&g.held)()
+	if d, n := g.doc(), l.numbers(); d.RunningNow != 0 || d.WaitingNow != 0 || d.NoMemory != 0 || n.LongAdmitted != 0 || n.LongWaiting != 0 {
+		t.Errorf("at the end: %+v %+v", d, n)
+	}
+}

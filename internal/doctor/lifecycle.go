@@ -307,7 +307,7 @@ func snapshotExpiryCheck(v SnapshotExpiry, every time.Duration) CheckResult {
 	if v.Prefix == "" {
 		where = "at the root of the bucket"
 	}
-	const readFix = "The check needs the s3:GetBucketLifecycleConfiguration permission on the bucket; it is optional,\n" +
+	const readFix = "The check needs the s3:GetLifecycleConfiguration permission on the bucket; it is optional,\n" +
 		"and nothing else needs it (docs/s3-iam-policy.md).\n" +
 		"A PermanentRedirect means the bucket lives in a different region: pass --baseline-s3-region.\n" +
 		"If the endpoint was unreachable, retry once before investigating further."

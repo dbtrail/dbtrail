@@ -1553,7 +1553,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				// change captured yet, the reason says so (#3421).
 				var holds func(context.Context) (bool, error)
 				if src, ok := tails.src.(*pgTailSource); ok {
-					holds = func(c context.Context) (bool, error) { return indexHoldsChange(c, src.b.db) }
+					holds = func(c context.Context) (bool, error) { return warningIndexHolds.holds(c, src.b.db) }
 				}
 				missing = pgTailsUnsaidReason(ctx, holds, tailsKnown, tailTables, readTables, allTailed, statement)
 				// Nothing captured, and capture known to have indexed every
@@ -1576,7 +1576,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 					unsaid = ""
 				}
 				// With no change captured at all, its own reason.
-				holds := func(c context.Context) (bool, error) { return indexHoldsChange(c, b.db) }
+				holds := func(c context.Context) (bool, error) { return warningIndexHolds.holds(c, b.db) }
 				unsaid = mysqlTailsUnsaidReason(ctx, holds, unsaid)
 				// Nothing captured, and capture known to be caught up with
 				// nothing changed since the snapshot: nothing is missing,
