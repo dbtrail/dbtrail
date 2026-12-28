@@ -8688,11 +8688,11 @@ function s3ExpiryWords(v, srv, per30) {
     const unknown = ", so it is not known whether old snapshots expire";
     if (v.reason === "unsupported") return { text: "This S3 store does not answer when asked for its rules" + unknown + ".", warn: false };
     if (v.reason === "denied") {
-      return { text: "Could not read this bucket's rules" + unknown + ". The likely reason is a missing permission: s3:GetBucketLifecycleConfiguration.", warn: false };
+      return { text: "Could not read this bucket's rules" + unknown + ". The likely reason is a missing permission: s3:GetLifecycleConfiguration.", warn: false };
     }
     const why = String(v.error || "").replace(/[.\s]+$/, "");
     return { text: "Could not read this bucket's rules" + unknown + (why ? ": " + why : "") +
-      ". If access was refused, the missing permission is s3:GetBucketLifecycleConfiguration.", warn: false };
+      ". If access was refused, the missing permission is s3:GetLifecycleConfiguration.", warn: false };
   }
   if (state === "none" && s3Cleaning(srv) && !(srv.s3_cleanup && srv.s3_cleanup.error)) {
     // DBTrail removes them itself (#2596): no rule is not unbounded growth.
