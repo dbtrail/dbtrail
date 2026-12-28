@@ -441,7 +441,7 @@ func TestSnapshotExpiryCheck(t *testing.T) {
 			name:       "unreadable for a missing permission is SKIP and names the permission",
 			v:          SnapshotExpiry{State: ExpiryUnreadable, Bucket: "b", Prefix: "backups", Reason: ReasonDenied, Error: "api error AccessDenied"},
 			wantStatus: StatusSkip, wantDetail: []string{"could not read the lifecycle rules of bucket \"b\"", "AccessDenied"},
-			wantFix: "s3:GetBucketLifecycleConfiguration",
+			wantFix: "s3:GetLifecycleConfiguration",
 		},
 		{
 			name:       "unreadable on a store without the call is SKIP",

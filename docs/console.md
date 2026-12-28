@@ -1823,7 +1823,7 @@ longer drawn on the page.
   longer than the schedule interval. No rule covers it: the line is red and
   says the bucket grows without limit, with the schedule's rate when there
   is one. The rules could not be read: the line says so, and that a missing
-  `s3:GetBucketLifecycleConfiguration` permission is the likely reason; it
+  `s3:GetLifecycleConfiguration` permission is the likely reason; it
   never reads as "no rule". A disabled rule, a rule on another prefix, and a
   rule that only moves objects to another storage class, expires old
   versions or aborts unfinished uploads do not count. A rule limited to

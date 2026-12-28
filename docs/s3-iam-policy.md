@@ -58,7 +58,7 @@ safe; add that action per the table below.
 without it that check reports SKIP and everything else works. Add it as a
 bucket-level action (alongside `s3:ListBucket`) if you use the check.
 
-**`s3:GetBucketLifecycleConfiguration`** is only needed to read whether a
+**`s3:GetLifecycleConfiguration`** is only needed to read whether a
 rule in the bucket expires old snapshots. DBTrail never sets a bucket rule:
 the web interface writes the rule and you apply it. It deletes snapshots from
 S3 only for a server with **Delete from S3 after** set (see
