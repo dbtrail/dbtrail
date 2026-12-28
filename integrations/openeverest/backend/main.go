@@ -98,6 +98,36 @@ func serviceNamespace(host string) string {
 	return m[2]
 }
 
+// secretNames are the namespace and release that name DBTrail's Secret in the
+// command that prints the port's password (namespace and release are the
+// settings, which always win). Else they are read from the host of
+// dbtrail.url only when it has the shape of a Service: name.namespace.svc,
+// with or without .cluster.local, or a bare name, which resolves in the
+// plugin's own namespace (podNamespace). Any other host names nothing for
+// certain: an IP address, another domain (dbtrail.acme.io), or name.namespace
+// with no .svc, which is also the shape of a host on a private domain
+// (dbtrail.corp). Then they stay "", and the command shows placeholders.
+func secretNames(host, namespace, release, podNamespace string) (string, string) {
+	h := strings.ToLower(host)
+	service := false
+	if m := serviceName.FindStringSubmatch(h); m != nil && m[4] != "" {
+		service = true
+		if namespace == "" {
+			namespace = m[2]
+		}
+	} else if h != "" && !strings.Contains(h, ".") && net.ParseIP(h) == nil {
+		service = true
+		if namespace == "" {
+			namespace = podNamespace
+		}
+	}
+	if service && release == "" {
+		// DBTrail's charts name its web interface's Service after the release.
+		release = strings.SplitN(h, ".", 2)[0]
+	}
+	return namespace, release
+}
+
 // config reads the environment the chart sets.
 func config() (*server, error) {
 	s := &server{
@@ -143,6 +173,8 @@ func config() (*server, error) {
 			// It would be logged and shown in errors.
 			return nil, errors.New("DBTRAIL_URL must not carry a login; the plugin reads DBTrail with the monitoring token in DBTRAIL_TOKEN")
 		}
+		// Before either is read from the URL: a setting always wins.
+		s.secretNamespace, s.secretRelease = secretNames(u.Hostname(), s.namespace, s.release, strings.TrimSpace(os.Getenv("POD_NAMESPACE")))
 		if s.namespace == "" {
 			s.namespace = serviceNamespace(u.Hostname())
 		}
