@@ -494,7 +494,7 @@ func TestStatusRegisteredAndReady(t *testing.T) {
 	if !d.Configured || !d.Registered || d.Server == nil || d.Server.Name != "shop" || d.Server.State != "running" {
 		t.Fatalf("dbtrail: %+v", d)
 	}
-	if d.PortLine != "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p" {
+	if d.PortLine != "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p" {
 		t.Errorf("port line: %s", d.PortLine)
 	}
 	for _, secret := range []string{"secret-pw", "mon-tok-1234"} {

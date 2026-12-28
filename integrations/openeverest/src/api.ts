@@ -159,6 +159,13 @@ export const copyChip = (c: CopyState): { label: string; color: 'success' | 'inf
   return { label: 'Not known', color: 'default' };
 };
 
+// runInWords is the full-read command said in words, for a backend that sent
+// none: it leaves the command out when a name the command needs holds a
+// character a terminal or a page does not show as itself (a line break, an
+// escape, a bidi override), so the words say why instead of naming it.
+const runInWords =
+  "dbtrail snapshot run with this server's name in the DBTrail pod. The server's name, DBTrail's namespace or its release holds a character the tab does not put in a command.";
+
 // CopyParagraph is one paragraph of the Reports row. command: the backend's
 // command (kubectl exec into DBTrail's pod) that the paragraph's words lead
 // to, drawn as the backend sent it in a box of its own with a Copy button.
@@ -179,11 +186,10 @@ export const copyText = (c: CopyState, portRefused = false): string[] => copyPar
 export const copyParagraphs = (c: CopyState, portRefused = false): CopyParagraph[] => {
   const t = (...texts: string[]): CopyParagraph[] => texts.map((text) => ({ text }));
   // lead ends in "run"; the backend's command follows it, and the names it
-  // could not know are said after it. A backend that sent none (it leaves
-  // the command out for names it cannot quote safely) gets the command as
-  // words, with a placeholder.
+  // could not know are said after it. A backend that sent none gets the
+  // command as words (runInWords).
   const run = (lead: string): CopyParagraph[] => {
-    if (!c.command) return t(`${lead} dbtrail snapshot run <server> in the DBTrail pod.`);
+    if (!c.command) return t(`${lead} ${runInWords}`);
     const note = placeholderNote(c.command);
     return [{ text: `${lead}:`, command: c.command }, ...(note ? t(note) : [])];
   };
@@ -923,7 +929,7 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
       (r.snapshot_command
         ? ' The copy that reports read needs a first full read, which this does not take. To take it, run:'
         : ' The copy that reports read needs a first full read, which this does not take: ' +
-          'run dbtrail snapshot run <server> in the DBTrail pod.')
+          `run ${runInWords}`)
     );
   }
   if (r.already_on) {

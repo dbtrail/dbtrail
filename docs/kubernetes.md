@@ -149,9 +149,11 @@ kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.port-password}' | base
 kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop@copy -p --default-character-set=utf8mb4
 ```
 
-The client asks for the password before kubectl shows its output: type it
-even when no question shows, then Enter. An Enter pressed to bring up the
-prompt is taken as an empty password.
+Nothing shows while the client's pod starts, and what you type then shows on
+screen. When kubectl prints "If you don't see a command prompt, try pressing
+enter.", do not press Enter: that sends an empty password and ends the
+session. Type the password, which does not show, then press Enter; the client
+never shows its own password question.
 
 Keep `--default-character-set=utf8mb4`. The `mysql` client takes its character
 set from the locale, and a pod, a container or a cron job usually has none: the

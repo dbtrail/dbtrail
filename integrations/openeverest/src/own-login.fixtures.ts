@@ -389,7 +389,7 @@ export const mysqlStatus = {
       "since": "2026-12-23T02:27:45Z"
     },
     "source_user": "root",
-    "port_line": "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u db.ns -p"
+    "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u db.ns -p"
   },
   "history": {
     "configured": true
@@ -471,7 +471,7 @@ export const mysqlStatusOwn = {
       "since": "2026-12-23T02:27:56Z"
     },
     "source_user": "dbtrail_db",
-    "port_line": "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u db.ns -p"
+    "port_line": "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u db.ns -p"
   },
   "history": {
     "configured": true

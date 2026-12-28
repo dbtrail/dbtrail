@@ -213,10 +213,12 @@ const CopyLine = ({ line }: { line: string }) => {
 };
 
 // passwordNote is DBTrail's own note under a client pod's line (dbtrail port
-// status prints it too): the client asks before kubectl is attached to the
-// terminal, so the question may not show.
+// status prints it too, k8sPasswordNote): the client asks for its password
+// before kubectl is attached to the terminal, so its question never shows;
+// what is typed before kubectl's notice is echoed, and an Enter pressed at
+// the notice is an empty password.
 const passwordNote =
-  'The client asks for the password before kubectl shows its output: type it even when no question shows, then Enter.';
+  "Nothing shows while the client's pod starts, and what you type then shows on screen. When kubectl prints \"If you don't see a command prompt, try pressing enter.\", do not press Enter: that sends an empty password and ends the session. Type the password, which does not show, then press Enter; the client never shows its own password question.";
 
 // PortLine is the line that reaches DBTrail's port and, when the backend
 // sends the command for it, where that line's password comes from. The tab

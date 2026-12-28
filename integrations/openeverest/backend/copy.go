@@ -135,7 +135,7 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	statusCmd := serverCommand("snapshot status", name)
+	statusCmd := statusCommand(name)
 	var notes []string
 	v, settled := copyView{}, false
 	b, berr := s.dbtrail.baseline(ctx, id)
@@ -184,6 +184,9 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 	}
 	if (v.State == copyNone && !v.ReadsOff) || v.State == copyFailed {
 		v.Command = snapshotRunCommand(s.secretNamespace, s.secretRelease, name)
+		if field := unshownField(s.secretNamespace, s.secretRelease, name); field != "" {
+			notes = append(notes, "no command to copy: the "+field+" holds a character the tab does not put in a command")
+		}
 	}
 	s.copyLog.note(id, strings.Join(append([]string{"state " + v.State}, notes...), "; "))
 	return v
@@ -191,17 +194,44 @@ func (s *server) readCopy(ctx context.Context, id, name string) copyView {
 
 // snapshotRunCommand takes a full read of server's copy, from a shell that
 // reaches the cluster: kubectl exec into DBTrail's pod (podCommand). It is ""
-// when the server's name, the namespace or the release holds a control
-// character (a line break, a carriage return, a tab, an escape): quoted, such
-// a command still runs as built, but a terminal or a page can show it as
-// something else, so the tab says it in words instead.
+// when the server's name, the namespace or the release holds a character a
+// terminal or a page does not show as itself (unshownField): quoted, such a
+// command still runs as built, but it can look like another one, so the tab
+// says it in words instead.
 func snapshotRunCommand(namespace, release, server string) string {
-	for _, s := range []string{namespace, release, server} {
-		if strings.IndexFunc(s, unicode.IsControl) >= 0 {
-			return ""
-		}
+	if unshownField(namespace, release, server) != "" {
+		return ""
 	}
 	return podCommand(namespace, release, serverCommand("snapshot run", server))
+}
+
+// unshownField names the first of namespace, release and server that holds
+// an unshown character (unshown), "" when none does.
+func unshownField(namespace, release, server string) string {
+	for _, f := range []struct{ name, value string }{{"namespace", namespace}, {"release", release}, {"server name", server}} {
+		if strings.IndexFunc(f.value, unshown) >= 0 {
+			return f.name
+		}
+	}
+	return ""
+}
+
+// unshown is a character a terminal or a page does not show as itself: a
+// control character (a line break, a tab, an escape, DEL, U+0085), a format
+// character (the bidi overrides U+202A to U+202E and U+2066 to U+2069, the
+// zero-width ones) or a line or paragraph separator (U+2028, U+2029).
+func unshown(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp)
+}
+
+// statusCommand is the command, said in a sentence, that shows the state of
+// server's full reads; in words without the name when the name holds an
+// unshown character, which the sentence would carry as is.
+func statusCommand(server string) string {
+	if strings.IndexFunc(server, unshown) >= 0 {
+		return "dbtrail snapshot status with this server's name"
+	}
+	return serverCommand("snapshot status", server)
 }
 
 // snapshotExists is what the first-run list's snapshot step says about

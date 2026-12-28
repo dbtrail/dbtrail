@@ -380,6 +380,7 @@ describe('Turn on DBTrail', () => {
     await act(async () => root?.render(<TurnOnResult result={result} />));
     return {
       alert: host.querySelector('.MuiAlert-standardSuccess')?.textContent,
+      warned: host.querySelector('.MuiAlert-standardWarning')?.textContent,
       boxes: [...host.querySelectorAll('pre[aria-label="Command to run"]')].map((p) => p.textContent),
     };
   };
@@ -402,6 +403,35 @@ describe('Turn on DBTrail', () => {
     expect(got.alert).toBe(c.text + (c.snapshot_command ? `${c.snapshot_command}Copy` : '') + c.note);
     expect(got.boxes).toEqual(c.snapshot_command ? [c.snapshot_command] : []);
     console.log(`turn on result: ${got.alert}`);
+  });
+
+  it('a start whose chosen databases went unused says so, then leads to the command in its box', async () => {
+    const command = 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns';
+    const result: TurnOnResponse = { started: true, added: false, server: 'db.ns', state: 'pending', choice_unused: true, snapshot_command: command };
+    const text =
+      "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. " +
+      'DBTrail had this database already, added by another click or by hand, so the databases chosen here were not used: it records the ones saved in it. ' +
+      'The copy that reports read needs a first full read, which this does not take. To take it, run:';
+    expect(turnOnResultText(result)).toBe(text);
+    const got = await drawTurnOn(result);
+    expect(got.alert).toBe(`${text}${command}Copy`);
+    expect(got.boxes).toEqual([command]);
+    console.log(`turn on, choice unused: ${got.alert}`);
+  });
+
+  it('a start with warnings still has the command box, in its yellow alert', async () => {
+    const command = 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns';
+    const warning = { name: 'Primary keys', detail: 'shop.log has no primary key', remediation: 'ALTER TABLE shop.log ADD PRIMARY KEY (id)' };
+    const result: TurnOnResponse = { started: true, added: true, server: 'db.ns', state: 'pending', warnings: [warning], snapshot_command: command };
+    const text =
+      'DBTrail is starting to record this database as db.ns, and its checks gave the warnings below: a table they name may be left out of the history. ' +
+      'The state above says how that goes. The copy that reports read needs a first full read, which this does not take. To take it, run:';
+    expect(turnOnResultText(result)).toBe(text);
+    const got = await drawTurnOn(result);
+    expect(got.alert).toBeUndefined();
+    expect(got.warned).toBe(`${text}${command}Copy`);
+    expect(got.boxes).toEqual([command]);
+    console.log(`turn on, warnings: ${got.warned}`);
   });
 
   it('PostgreSQL: the confirmation names the slot another address would share', async () => {

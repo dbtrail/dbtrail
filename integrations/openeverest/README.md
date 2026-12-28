@@ -196,11 +196,15 @@ one replica, whose default container has the `dbtrail` command. It names
 DBTrail's namespace and release as the command that prints the port's
 password does (see [Turn on DBTrail](#turn-on-dbtrail)); when they are
 not known it shows `<namespace>` and `<release>`, and the row says which to
-replace. When the server's name, the namespace or the release holds a control
-character (a line break, a carriage return, a tab, an escape), the plugin
-sends no command and the row names it in words. After **Turn on DBTrail**
-starts recording, its message shows the
-same command.
+replace. When the server's name, the namespace or the release holds a
+character a terminal or a page does not show as itself (a control character
+such as a line break or an escape, a format character such as a bidi
+override or a zero-width space, a line or paragraph separator), the plugin
+sends no command: the row says to run `dbtrail snapshot run` with the
+server's name and why there is no box, the sentence that points at
+`dbtrail snapshot status` leaves the name out too, and the plugin's log names
+which of the three holds it. After **Turn on DBTrail** starts recording, its
+message shows the same command, or the same words.
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
 DBTrail process ran, and, when that says nothing ran (as after a restart of
@@ -482,10 +486,11 @@ DBTrail turns its port on when the plugin adds the first database DBTrail
 has, unless someone turned the port on or off before; the password is the
 key `port-password` of DBTrail's Secret, and the plugin never gets it. Beside
 the connection line the tab shows the `kubectl` command that prints that key,
-and says to type the password even when the client shows no question. The
-line runs `kubectl run` with `--quiet`: without it kubectl prints "If you
-don't see a command prompt, try pressing enter.", and an Enter pressed then
-reaches the client as an empty password, which ends the session. The
+and says when to type the password: kubectl prints "If you don't see a
+command prompt, try pressing enter." while the client already waits for its
+password, whose question never shows. An Enter pressed then is an empty
+password and ends the session, and what is typed before that line shows on
+screen. The
 command names DBTrail's namespace and release from `dbtrail.namespace` and
 `dbtrail.release`, else from `dbtrail.url` when its host is a Service name
 (`<release>.<namespace>.svc`, with or without `.cluster.local`, or a bare

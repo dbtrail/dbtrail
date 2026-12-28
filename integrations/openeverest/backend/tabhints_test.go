@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -252,13 +254,13 @@ func TestStatusPortPasswordBesideLine(t *testing.T) {
 	h = pgPortHarness(t)
 	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
 	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortPasswordCommand != "kubectl -n tools get secret dbt -o jsonpath='{.data.port-password}' | base64 -d; echo" ||
-		resp.DBTrail.PortLine != "kubectl -n dbtrail run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'" {
+		resp.DBTrail.PortLine != "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'" {
 		t.Errorf("tools/dbt: %q\n%q", resp.DBTrail.PortLine, resp.DBTrail.PortPasswordCommand)
 	}
 	h = newHarness(t, "percona-xtradb-cluster")
 	h.srv.portHost = "port.tools.svc"
 	h.srv.secretNamespace, h.srv.secretRelease = "tools", "dbt"
-	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortLine != "kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h port.tools.svc -P 3309 -u shop -p" {
+	if _, resp, _ := h.status(t, "namespace=ns&instance=db", "tok"); resp.DBTrail.PortLine != "kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h port.tools.svc -P 3309 -u shop -p" {
 		t.Errorf("mysql portHost: %q", resp.DBTrail.PortLine)
 	}
 	// The password's command takes its own names, not the ones the
@@ -713,24 +715,40 @@ func TestSnapshotRunCommand(t *testing.T) {
 	}
 }
 
-// A control character in the server's name, the namespace or the release
-// leaves the command out: the tab then says it in words, so no box with a
-// Copy button can show a command other than the one built.
+// A character a terminal does not show as itself, in the server's name, the
+// namespace or the release, leaves the command out: the tab then says it in
+// words and says why, so no box with a Copy button can show a command other
+// than the one built.
 func TestSnapshotRunCommandRefusesControlCharacters(t *testing.T) {
-	for _, ch := range []string{"\n", "\r", "\t", "\x1b"} {
+	// Control characters (C0, DEL, C1 with U+0085), line and paragraph
+	// separators, a bidi override and a zero-width space: none shows as
+	// itself, so a command holding one can look like another.
+	for _, ch := range []string{"\n", "\r", "\t", "\x1b", "\x7f", "\u0085", "\u2028", "\u2029", "\u202e", "\u2066", "\u200b", "\ufeff"} {
 		for _, c := range []struct{ where, ns, rel, server string }{
-			{"server", "dbtrail", "dbtrail", "shop" + ch + "x"},
+			{"server name", "dbtrail", "dbtrail", "shop" + ch + "x"},
 			{"namespace", "dbtrail" + ch + "x", "dbtrail", "shop"},
 			{"release", "dbtrail", "dbtrail" + ch + "x", "shop"},
 		} {
 			if got := snapshotRunCommand(c.ns, c.rel, c.server); got != "" {
 				t.Errorf("%q in the %s: %q, want no command", ch, c.where, got)
 			}
+			if got := unshownField(c.ns, c.rel, c.server); got != c.where {
+				t.Errorf("%q in the %s: field %q", ch, c.where, got)
+			}
+			if got := statusCommand(c.server); strings.Contains(got, ch) {
+				t.Errorf("%q in the %s: the status command %q carries it", ch, c.where, got)
+			}
 		}
 	}
-	// A plain name still gets it: the check is not a blanket refusal.
-	if snapshotRunCommand("dbtrail", "dbtrail", "shop x") == "" {
-		t.Error("a name with a space lost its command")
+	// Names a terminal shows as they are keep their command: a space, a
+	// quote, letters outside ASCII.
+	for _, name := range []string{"shop x", "my shop's", "tienda-ñandú", "магазин", "店"} {
+		if snapshotRunCommand("dbtrail", "dbtrail", name) == "" {
+			t.Errorf("%q lost its command", name)
+		}
+		if got, want := statusCommand(name), serverCommand("snapshot status", name); got != want {
+			t.Errorf("%q: status command %q, want %q", name, got, want)
+		}
 	}
 }
 
@@ -746,12 +764,21 @@ func TestTurnOnSnapshotCommandMatchesTab(t *testing.T) {
 			h, core := turnOnHarness(t, "percona-xtradb-cluster")
 			core.servers = []map[string]any{{"id": "a", "name": c.Server, "flavor": "mysql", "has_source": true, "source_host": "db-haproxy.ns.svc", "source_port": "3306"}}
 			h.srv.secretNamespace, h.srv.secretRelease = c.DBTrailNames.Namespace, c.DBTrailNames.Release
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
 			code, resp, body := h.turnOn(t, instanceQuery, "tok", pickShop)
 			if code != 200 || !resp.Started {
 				t.Fatalf("%d %s", code, body)
 			}
 			if resp.SnapshotCommand != c.SnapshotCommand {
 				t.Errorf("snapshot_command = %s, want %s", resp.SnapshotCommand, c.SnapshotCommand)
+			}
+			// The click's log says why the command is left out, naming the
+			// field; with a command it says nothing of the kind.
+			leftOut := strings.Contains(logged.String(), "no command to copy: the server name holds a character the tab does not put in a command")
+			if leftOut != (c.SnapshotCommand == "") {
+				t.Errorf("log %q: says the command was left out %t, want %t", logged.String(), leftOut, c.SnapshotCommand == "")
 			}
 		})
 	}

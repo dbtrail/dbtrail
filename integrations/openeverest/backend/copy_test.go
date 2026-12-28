@@ -142,6 +142,9 @@ type copyFixture struct {
 		Release   string `json:"release"`
 	} `json:"dbtrail_names"`
 	Server string `json:"server"`
+	// CommandLeftOut: the field whose character left the full-read command
+	// out, as the copy log names it; "" when the command is there.
+	CommandLeftOut string `json:"command_left_out"`
 }
 
 func loadCopyFixtures(t *testing.T) map[string]copyFixture {
@@ -230,9 +233,10 @@ var copyCases = []copyCase{
 	{name: "no copy, a server name with a dot", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "no copy, a server name with a space and a quote", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "failed, a server name that starts with a dash", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
-	// A control character in a name: the backend sends no command, so no
-	// box can hold a command other than the one built (the row says it in
-	// words).
+	// A character a terminal does not show as itself in a name: the backend
+	// sends no command, so no box can hold a command other than the one
+	// built. The row says the command in words and why, without the name,
+	// and the copy log names the field (command_left_out in the fixture).
 	{name: "no copy, a server name with a newline", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "no copy, a server name with a carriage return", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "no copy, a server name with a tab", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
@@ -240,6 +244,11 @@ var copyCases = []copyCase{
 	{name: "no copy, DBTrail's namespace with a newline", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "no copy, DBTrail's release with an escape", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "failed, a server name with a newline", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
+	{name: "no copy, a server name with a bidi override", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, DBTrail's namespace with a line separator", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "failed, a server name with a zero-width space", baseline: baselineFailed, jobs: copyJobsNonePublished, wantFirstRun: true, wantJobs: true},
+	{name: "no copy, DBTrail's namespace unknown", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
+	{name: "no copy, a server name outside ASCII", baseline: baselineIdle, firstRun: firstRunWaiting, wantFirstRun: true},
 	{name: "a scheduled read failed over an earlier copy, DBTrail's names unknown", baseline: baselineFailedScheduled, jobs: copyJobsPublished, wantFirstRun: true, wantJobs: true},
 	// Reads from the web interface off: the baseline route answers 403, and
 	// `snapshot run` would be refused the same way.
@@ -338,6 +347,9 @@ func TestStatusCopyStates(t *testing.T) {
 				h.dt.baselineRaw, h.dt.baselineStatus = tc.baseline, tc.baselineStatus
 				h.dt.firstRunRaw, h.dt.firstRunStatus = tc.firstRun, tc.firstRunStatus
 				h.dt.copyJobsRaw, h.dt.copyJobsStatus = tc.jobs, tc.jobsSt
+				var logged bytes.Buffer
+				log.SetOutput(&logged)
+				t.Cleanup(func() { log.SetOutput(os.Stderr) })
 				code, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
 				if code != http.StatusOK {
 					t.Fatalf("code %d: %s", code, body)
@@ -346,6 +358,17 @@ func TestStatusCopyStates(t *testing.T) {
 				// The rest of the card draws whatever the copy's reads did.
 				if d.Server == nil || d.Server.State != "running" || d.Error != "" {
 					t.Fatalf("card: %s", body)
+				}
+				// The copy log says why the command is left out, naming the
+				// field, never its character.
+				leftOut := "no command to copy: the " + want.CommandLeftOut + " holds a character the tab does not put in a command"
+				switch {
+				case want.CommandLeftOut != "" && !strings.Contains(logged.String(), leftOut):
+					t.Errorf("log %q does not say %q", logged.String(), leftOut)
+				case want.CommandLeftOut == "" && strings.Contains(logged.String(), "no command to copy"):
+					t.Errorf("log %q says a command was left out", logged.String())
+				case want.CommandLeftOut != "" && strings.IndexFunc(logged.String(), func(r rune) bool { return r != '\n' && unshown(r) }) >= 0:
+					t.Errorf("log %q carries the character", logged.String())
 				}
 				got, raw := copyBlock(t, body)
 				if !reflect.DeepEqual(got, want.Copy) {

@@ -598,15 +598,12 @@ func podCommand(namespace, release, cmd string) string {
 }
 
 // portLine is the client command that reaches DBTrail's port for server,
-// from a pod of the cluster, as the DBTrail docs print it for Kubernetes,
-// with --quiet.
+// from a pod of the cluster, as the DBTrail docs print it for Kubernetes.
 // The host is portHost (dbtrail.portHost), which always wins; else the
 // port's Service of release, the release secretNames trusts; else a
-// placeholder. --quiet: without it kubectl prints "If you don't see a
-// command prompt, try pressing enter.", and an Enter pressed then is sent to
-// the client as an empty password, which ends the session (tried with
-// kubectl 1.34.2, psql 17 and mysql 8.4.9; with it kubectl prints nothing,
-// and the line connects as before).
+// placeholder. kubectl prints "If you don't see a command prompt, try
+// pressing enter." while the client waits for its password: the tab's note
+// says not to press Enter then (passwordNote in the tab).
 func portLine(family, namespace, portHost, release, server string) string {
 	if namespace == "" {
 		namespace = "<namespace>"
@@ -620,12 +617,12 @@ func portLine(family, namespace, portHost, release, server string) string {
 			portHost = release + pgPortServiceSuffix
 		}
 		conninfo := fmt.Sprintf("host=%s port=5433 dbname=%s user=dbtrail_connect sslmode=require", conninfoValue(portHost), conninfoValue(server))
-		return fmt.Sprintf("kubectl -n %s run psql --rm -it --quiet --image=postgres:17 -- psql %s", shellWord(namespace), shellWord(conninfo))
+		return fmt.Sprintf("kubectl -n %s run psql --rm -it --image=postgres:17 -- psql %s", shellWord(namespace), shellWord(conninfo))
 	case familyMySQL:
 		if portHost == "" {
 			portHost = release + mysqlPortServiceSuffix
 		}
-		return fmt.Sprintf("kubectl -n %s run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h %s -P 3309 -u %s -p",
+		return fmt.Sprintf("kubectl -n %s run client --rm -it --image=mysql:8.4.9 -- mysql -h %s -P 3309 -u %s -p",
 			shellWord(namespace), shellWord(portHost), shellWord(server))
 	}
 	return ""

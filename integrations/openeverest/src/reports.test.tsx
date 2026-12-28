@@ -39,9 +39,9 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-const mysqlLine = 'kubectl -n dbtrail run client --rm -it --quiet --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p';
+const mysqlLine = 'kubectl -n dbtrail run client --rm -it --image=mysql:8.4.9 -- mysql -h dbtrail-mysql -P 3309 -u shop -p';
 const pgLine =
-  "kubectl -n dbtrail run psql --rm -it --quiet --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'";
+  "kubectl -n dbtrail run psql --rm -it --image=postgres:17 -- psql 'host=dbtrail-postgres port=5433 dbname=shop user=dbtrail_connect sslmode=require'";
 
 const card = (family: 'mysql' | 'postgres', copy: CopyState | undefined, portLine: string | undefined): StatusResponse => ({
   provider: family === 'postgres' ? 'provider-percona-postgresql' : 'percona-xtradb-cluster',
@@ -141,13 +141,13 @@ describe('Reports row', () => {
     expect(copyText({ state: 'resting' })).toEqual(['The plugin could not tell whether reports are ready.']);
   });
 
-  it('with no command from the backend, names the command with a placeholder', () => {
+  it('with no command from the backend, says the command in words and why', () => {
     expect(copyText({ state: 'none' })).toEqual([
       "Reports need a first full read of this database into DBTrail's copy. It reads every table DBTrail records once, and loads the database while it runs.",
-      'In this version the tab does not start it. To start it, run dbtrail snapshot run <server> in the DBTrail pod.',
+      "In this version the tab does not start it. To start it, run dbtrail snapshot run with this server's name in the DBTrail pod. The server's name, DBTrail's namespace or its release holds a character the tab does not put in a command.",
     ]);
     expect(copyText({ state: 'failed' })).toEqual([
-      "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run <server> in the DBTrail pod.",
+      "DBTrail's last full read of this database failed. To try again, run dbtrail snapshot run with this server's name in the DBTrail pod. The server's name, DBTrail's namespace or its release holds a character the tab does not put in a command.",
       'If reports worked before this read, they still read the earlier copy.',
     ]);
   });
