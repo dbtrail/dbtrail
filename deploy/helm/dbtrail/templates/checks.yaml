@@ -86,3 +86,27 @@ helm template and Argo CD. */ -}}
 {{- fail "router.env: BINTRAIL_ROUTER_METRICS_ADDR is not set here with port.replicas: the router pods' readiness check and the web interface read it on port 9091" }}
 {{- end }}
 {{- end }}
+{{- /* port.ownCopy (#3888). */ -}}
+{{- if (.Values.port.ownCopy | default dict).enabled }}
+{{- if eq (include "dbtrail.portReplicas" .) "0" }}
+{{- fail "port.ownCopy.enabled needs port.replicas 1 or more: the copies of their own are the router pods' (2 or more for the port to stay open when a node is lost)" }}
+{{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_FOLLOW_LISTEN" "BINTRAIL_CONSOLE_FOLLOW_TOKEN" "BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE" "BINTRAIL_CONSOLE_FOLLOW_TLS_CERT" "BINTRAIL_CONSOLE_FOLLOW_TLS_KEY" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here with port.ownCopy: the chart sets it, from the keys follow-token, follow-tls.crt and follow-tls.key of the Secret (existingSecret for one of yours)" $k) }}
+{{- end }}
+{{- end }}
+{{- /* A Secret of yours without the three keys: dbtrail-0 and the router
+pods would wait for them (ContainerCreating). Seen only where helm reads the
+cluster. */ -}}
+{{- if .Values.existingSecret }}
+{{- $mine := (lookup "v1" "Secret" .Release.Namespace .Values.existingSecret).data }}
+{{- if $mine }}
+{{- range $k := list "follow-token" "follow-tls.crt" "follow-tls.key" }}
+{{- if not (index $mine $k) }}
+{{- fail (printf "existingSecret: the Secret %s has no key %s, which port.ownCopy needs: follow-token (a long random text), and follow-tls.crt and follow-tls.key, a certificate valid for the name %s-follow" $.Values.existingSecret $k $.Release.Name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

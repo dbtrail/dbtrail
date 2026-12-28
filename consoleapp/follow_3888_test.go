@@ -87,7 +87,7 @@ func TestCheckFollowFrom_3888(t *testing.T) {
 
 // The files that travel are the ones a router reads, and no login file.
 func TestFollowFiles_3888(t *testing.T) {
-	got := followFiles("/var/lib/bintrail/console-servers.yaml")
+	got := followFiles("/var/lib/bintrail/console-servers.yaml", "")
 	want := map[string]string{
 		followFileServers:     "/var/lib/bintrail/console-servers.yaml",
 		followFilePort:        "/var/lib/bintrail/console-mysql-port.yaml",
@@ -107,5 +107,10 @@ func TestFollowFiles_3888(t *testing.T) {
 		if strings.Contains(p, "auth") || strings.Contains(p, "mcp-token") || strings.Contains(p, "console-cli") {
 			t.Errorf("%s names %s: a login file must not travel", name, p)
 		}
+	}
+	// The router's status token travels only where a file is named for it.
+	with := followFiles("/var/lib/bintrail/console-servers.yaml", " /var/lib/bintrail/router-status-token ")
+	if with[followFileStatusToken] != "/var/lib/bintrail/router-status-token" || len(with) != len(want)+1 {
+		t.Errorf("with a status token file: %v", with)
 	}
 }

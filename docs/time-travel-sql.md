@@ -5031,6 +5031,13 @@ BINTRAIL_FOLLOW_TOKEN_FILE=/run/secret/follow_token \
 - **While the capturing machine is away.** The router keeps the snapshot and
   the saved files it has. Nothing new is captured, so answers stay as they
   were until capture is back.
+- **The router's status token.** When `watch` is given the file of the token
+  the router's status asks for (`BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE`), it
+  travels too, to the file `follow` is given with
+  `BINTRAIL_ROUTER_STATUS_TOKEN_FILE`: the same variable the router beside it
+  reads.
+- On Kubernetes the Helm chart sets all of this up:
+  [`port.ownCopy`](kubernetes.md#settings).
 - A server removed on the capturing machine leaves the server list here at
   the next round. Its snapshot folder stays on this machine's disk: remove it
   by hand.

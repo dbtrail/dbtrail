@@ -407,6 +407,54 @@ port:
 - Going from 0 to router pods (or back) is an upgrade that moves the port: it
   is closed until the new pods are ready.
 
+**The port on several nodes, each router pod with a copy of its own.** With
+`port.ownCopy.enabled` the router pods no longer read `dbtrail-0`'s volume:
+each has a volume of its own and runs on any node, so a node lost, `dbtrail-0`'s
+too, leaves the router pods of the other nodes answering
+([#3888](https://github.com/dbtrail/dbtrail/issues/3888)):
+
+```yaml
+port:
+  replicas: 2          # 2 or more, for the port to stay open when a node is lost
+  ownCopy:
+    enabled: true
+    size: 50Gi         # room for every server's snapshots
+```
+
+- The router pods are a StatefulSet (`dbtrail-router`), spread over the nodes
+  where the cluster can (`port.ownCopy.topologySpreadConstraints`,
+  `nodeSelector`, `tolerations` and `affinity` for a placement of yours).
+  Each pod has a volume of `port.ownCopy.size`, kept when the pod or the
+  release is deleted.
+- A second container in each router pod, `follow`, keeps that volume like
+  `dbtrail-0`'s: the server list, the port's settings and certificate, and
+  each server's newest snapshots. Every 15 seconds it asks `dbtrail-0`
+  (Service `dbtrail-follow`, port 8443, TLS, a token on every request). A
+  table a snapshot did not change is not moved again. How it works:
+  [A router on another machine](time-travel-sql.md#a-router-on-another-machine-with-a-copy-of-its-own).
+- What is served on 8443 holds each server's passwords. The token and the
+  certificate are in the chart's Secret (`follow-token`, `follow-tls.crt`,
+  `follow-tls.key`; the chart makes a certificate good for ten years). With a
+  Secret of yours (`existingSecret`), add the three keys: the certificate
+  must be valid for the name `<release>-follow`. With `helm template` or
+  Argo CD use a Secret of yours: the chart's would be made anew at every sync.
+- **While `dbtrail-0` is away**, the router pods answer from the snapshot
+  they have plus the changes already in the history store. Nothing new is
+  captured until `dbtrail-0` is back. **While the history store is away too**,
+  they answer from the snapshot alone, and `SHOW WARNINGS` says so.
+- The disk: each router pod holds a copy of every server's snapshots, so the
+  copy is on disk once on `dbtrail-0` and once per router pod.
+- A PodDisruptionBudget (`podDisruptionBudget.enabled`) covers the router
+  pods here, one at a time, with 2 or more.
+- With one router pod the port closes while that pod is replaced in an
+  upgrade. Use 2 or more.
+- A server whose snapshots are only in S3, and the PostgreSQL chart, are not
+  covered yet. A server removed in the web interface leaves the port of every
+  router pod, but its snapshot folder stays on their volumes.
+- Tested with the chart's rendered settings, Secret and certificate in
+  containers on one host, not yet on a cluster: see the issue for what was
+  run.
+
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
 on the pod). `/metrics` and `/readyz` ask for no password. The router's

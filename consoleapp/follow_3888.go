@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -58,23 +59,32 @@ const (
 	followFilePortCert     = "port-cert"
 	followFilePortKey      = "port-key"
 	followFileSQLSettings  = "sql-settings"
+	followFileStatusToken  = "router-status-token"
 	followHeaderTimeout    = 30 * time.Second
 	followShutdownGrace    = 5 * time.Second
 	followResponseHeaderTO = 60 * time.Second
 )
 
 // followFiles is where each saved file a router reads is kept, in the folder
-// of the server list.
-func followFiles(serversFile string) map[string]string {
+// of the server list. statusToken is the file of the token the router's
+// /status asks for, when this process is given one: on the capturing machine
+// the file the web interface reads (BINTRAIL_CONSOLE_ROUTER_TOKEN_FILE), on a
+// follower the one its router reads (BINTRAIL_ROUTER_STATUS_TOKEN_FILE). It
+// is a file of its own name on each side, so it travels by its logical name.
+func followFiles(serversFile, statusToken string) map[string]string {
 	dir := filepath.Dir(serversFile)
 	cert, key := console.PortCertPaths(dir)
-	return map[string]string{
+	files := map[string]string{
 		followFileServers:     serversFile,
 		followFilePort:        filepath.Join(dir, console.FlashbackFileName),
 		followFilePortCert:    cert,
 		followFilePortKey:     key,
 		followFileSQLSettings: filepath.Join(dir, console.SQLSettingsFileName),
 	}
+	if statusToken = strings.TrimSpace(statusToken); statusToken != "" {
+		files[followFileStatusToken] = statusToken
+	}
+	return files
 }
 
 // followExportConfig is the listener's settings, or why it is not served.
@@ -140,7 +150,7 @@ func startFollowExport(ctx context.Context, reg *console.Registry) {
 	}
 	exp := &statefollow.Export{
 		Token:   cfg.token,
-		Files:   func() map[string]string { return followFiles(reg.Path()) },
+		Files:   func() map[string]string { return followFiles(reg.Path(), os.Getenv(consoleRouterTokenFileEnv)) },
 		Servers: func() []statefollow.Server { return followServers(reg) },
 	}
 	srv := &http.Server{Addr: cfg.addr, Handler: exp.Handler(), ReadHeaderTimeout: followHeaderTimeout}
@@ -307,7 +317,7 @@ func runFollow(cmd *cobra.Command, _ []string) error {
 	}
 	fl := &statefollow.Follower{
 		Client:     &statefollow.Client{Base: st.from, Token: st.token, HTTP: hc},
-		Files:      followFiles(st.serversFile),
+		Files:      followFiles(st.serversFile, os.Getenv(routerStatusTokenFileEnv)),
 		CopyRoot:   filepath.Dir(st.serversFile),
 		Keep:       st.keep,
 		SourceName: st.from,

@@ -38,7 +38,21 @@
       "properties": {
         "replicas": {"type": "integer", "minimum": 0, "maximum": 10},
         "drainTimeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 3600},
-        "networkPolicy": {"type": "boolean"}
+        "networkPolicy": {"type": "boolean"},
+        "ownCopy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "size": {"$ref": "#/definitions/size"},
+            "storageClass": {"type": "string"},
+            "resources": {"$ref": "#/definitions/resources"},
+            "nodeSelector": {"$ref": "#/definitions/nodeSelector"},
+            "tolerations": {"$ref": "#/definitions/objects"},
+            "affinity": {"type": ["object", "null"]},
+            "topologySpreadConstraints": {"$ref": "#/definitions/objects"}
+          }
+        }
       }
     },
     "state": {
