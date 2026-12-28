@@ -774,6 +774,10 @@ func runUpConsoleOnly(cmd *cobra.Command) error {
 	// entry left with no folder), so SQL on the copy can read them (#2302).
 	startCopyMirrorLoop(ctx, registry, upConsoleBaselineDir, upConsoleBaselineS3)
 
+	// Serve the saved files and the snapshots to routers on other machines,
+	// when asked to (#3888).
+	startFollowExport(ctx, registry)
+
 	// Keep each server's newest snapshot moving forward from the index alone
 	// (#1171). Opt-in, and refused at startup when nothing can be refreshed.
 	if err := startBaselineRefreshLoop(ctx, registry, baselineSup, upIndexDSN, upConsoleBaselineDir, upBaselineRefreshEvery, upBaselineCarryForward); err != nil {
@@ -1140,6 +1144,10 @@ func runUpStreamWithConsole(cmd *cobra.Command, args []string) error {
 	// from S3 (the command-line server with no --baseline-dir, a registry
 	// entry left with no folder), so SQL on the copy can read them (#2302).
 	startCopyMirrorLoop(ctx, registry, upConsoleBaselineDir, upConsoleBaselineS3)
+
+	// Serve the saved files and the snapshots to routers on other machines,
+	// when asked to (#3888).
+	startFollowExport(ctx, registry)
 
 	// Keep each server's newest snapshot moving forward from the index alone
 	// (#1171). Opt-in, and refused at startup when nothing can be refreshed.

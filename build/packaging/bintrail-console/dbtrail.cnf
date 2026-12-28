@@ -1208,6 +1208,75 @@
 # Read by: router.
 #router-tls-key = /etc/dbtrail/tls/router.key
 
+# Address watch serves its saved files and each server's snapshots on,
+# read-only, for a MySQL router that runs on another machine with a copy of
+# its own (the follow command there asks it). It needs console-follow-token,
+# and on an address other machines reach also console-follow-tls-cert and
+# console-follow-tls-key: what it serves holds each server's passwords. Asked
+# for without them, nothing is served and the log says why; capture starts as
+# usual.
+# Default: none: nothing is served.
+# Read by: watch.
+#console-follow-listen = 0.0.0.0:8443
+
+# Token every request to console-follow-listen must carry, as a bearer token.
+# The follow command sends it (follow-token).
+# Default: none: console-follow-listen serves nothing without one.
+# Read by: watch.
+# It holds a secret: keep this file readable by DBTrail only.
+#console-follow-token = a long random string
+
+# File that holds console-follow-token, for a token kept out of the
+# environment (spaces and line ends around it are ignored). Set one of the
+# two, not both.
+# Default: none.
+# Read by: watch.
+#console-follow-token-file = /run/secret/follow_token
+
+# Certificate file (PEM) console-follow-listen serves, with
+# console-follow-tls-key. Required on an address other machines reach. The
+# follow command checks it against its --ca-file.
+# Default: none: served without TLS, on an address of this machine only.
+# Read by: watch.
+#console-follow-tls-cert = /run/secret/follow_tls.crt
+
+# Private key file (PEM, not encrypted) of console-follow-tls-cert.
+# Default: none.
+# Read by: watch.
+#console-follow-tls-key = /run/secret/follow_tls.key
+
+# Address of the capturing DBTrail's follower listener (console-follow-listen
+# there), which the follow command keeps this machine's copy from. https, or
+# http on an address of this machine.
+# Default: none: follow refuses to start.
+# Read by: follow.
+#follow-from = https://dbtrail:8443
+
+# Certificate file (PEM) the follow command checks the listener's certificate
+# against, when a public authority did not sign it.
+# Default: none: the system's authorities.
+# Read by: follow.
+#follow-ca = /run/secret/follow_ca.crt
+
+# How often the follow command asks for something new. A round with nothing
+# new is two small requests.
+# Default: 15s.
+# Read by: follow.
+#follow-every = 1m
+
+# Token the follow command sends: the capturing DBTrail's
+# console-follow-token.
+# Default: none: follow refuses to start.
+# Read by: follow.
+# It holds a secret: keep this file readable by DBTrail only.
+#follow-token = a long random string
+
+# File that holds follow-token, for a token kept out of the environment
+# (spaces and line ends around it are ignored). Set one of the two, not both.
+# Default: none.
+# Read by: follow.
+#follow-token-file = /run/secret/follow_token
+
 # ============================================================================
 # The PostgreSQL port (bintrail-console pg-router)
 # ============================================================================

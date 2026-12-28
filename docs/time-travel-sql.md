@@ -4974,6 +4974,67 @@ line, behind a firewall.
 of its own: it listens on `127.0.0.1` for ProxySQL, and ProxySQL is where
 clients' TLS is set up.
 
+### A router on another machine, with a copy of its own
+
+A router reads the server list, the port's settings and each server's
+snapshots from local disk. On the machine that captures, that is the capture
+service's own folder. On another machine, `bintrail-console follow` keeps a
+folder like it, and the router there reads that one: it answers from its own
+disk, and keeps answering while the capturing machine is away, from the last
+snapshot it has ([#3888](https://github.com/dbtrail/dbtrail/issues/3888)).
+
+On the machine that captures, tell `watch` to serve its folder. It serves the
+saved files a router reads (the server list, the port's settings and
+certificate, the SQL memory setting) and each server's snapshot folder,
+read-only. The server list holds each server's passwords, so the listener
+serves nothing without a token, and beyond its own machine nothing without a
+certificate:
+
+```
+BINTRAIL_CONSOLE_FOLLOW_LISTEN=0.0.0.0:8443
+BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE=/run/secret/follow_token
+BINTRAIL_CONSOLE_FOLLOW_TLS_CERT=/run/secret/follow_tls.crt
+BINTRAIL_CONSOLE_FOLLOW_TLS_KEY=/run/secret/follow_tls.key
+```
+
+Asked for without a token or a certificate, the listener is not served, the
+log says why, and capture starts as usual. The web interface's login, the MCP
+token and the terminal's access file are never served.
+
+On the other machine, run `follow` beside the router, both with the same
+`BINTRAIL_CONSOLE_SERVERS` path:
+
+```
+BINTRAIL_FOLLOW_TOKEN_FILE=/run/secret/follow_token \
+  bintrail-console follow --from https://dbtrail:8443 --ca-file /run/secret/follow_tls.crt
+```
+
+- **What a round moves.** Every 15 seconds (`--every`) it asks what is there.
+  A saved file that changed is brought. A new snapshot is brought through the
+  same mirror that keeps a local copy of an S3 snapshot root: a table the
+  snapshot did not change is linked to the file this folder already has, each
+  file is checked against the snapshot's manifest, and a snapshot is visible
+  to the router only once it is whole. A snapshot still being written on the
+  capturing machine is not brought.
+- **Where the snapshots go.** At the path the capturing machine keeps them
+  at, which the server list names. That path must be under the folder of
+  `BINTRAIL_CONSOLE_SERVERS` on this machine; a server whose folder is
+  anywhere else is not followed, and the log says so. A server that keeps no
+  local folder (S3 only) is not followed either.
+- **Before the router starts.** `follow --once` runs one round and exits 0
+  when it brought everything: run it first, so the router starts with a copy
+  for every server.
+- **Fresh mode.** The router reads the newest captured changes from the
+  history store, as on the capturing machine, and lays them over its own
+  snapshot. It needs to reach the history store and, for the statements the
+  copy does not answer, your MySQL.
+- **While the capturing machine is away.** The router keeps the snapshot and
+  the saved files it has. Nothing new is captured, so answers stay as they
+  were until capture is back.
+- A server removed on the capturing machine leaves the server list here at
+  the next round. Its snapshot folder stays on this machine's disk: remove it
+  by hand.
+
 ### Upgrading from a version with the port inside `watch`
 
 Earlier versions opened the MySQL port inside the capture process
