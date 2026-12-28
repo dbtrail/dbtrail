@@ -24,7 +24,7 @@ database. The plugin never changes a database's settings, and its pod holds
 no Kubernetes credentials.
 
 > Prototype for OpenEverest 2.0.0-alpha.1 and 2.0.0-alpha.2, whose plugin API can still change.
-> 2.0.0-alpha.2 needs a version of the plugin after 0.175.0.
+> 2.0.0-alpha.2 needs a version of the plugin after 0.176.0.
 
 ## Source
 
@@ -38,7 +38,7 @@ published with.
 ## What you need
 
 - OpenEverest 2.0.0-alpha.1, or 2.0.0-alpha.2 with a version of the plugin
-  after 0.175.0. On 2.0.0-alpha.2 with RBAC on, a user also needs `use` on
+  after 0.176.0. On 2.0.0-alpha.2 with RBAC on, a user also needs `use` on
   the plugin (`plugins`, `use`, `main/plugin-dbtrail`) to open the tab.
 - For the capture state: DBTrail 0.172.0 or later, installed with its Helm
   chart. Without it, the tab only checks the database's settings.
