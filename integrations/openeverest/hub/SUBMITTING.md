@@ -69,8 +69,8 @@ after them, `0.177.0`, works on both.
 
 The entry names no namespace: the hub's publishing guide asks for none in
 the formula (`spec.install.helm.namespace`) or the README, since OpenEverest
-runs in `openeverest-system` on fresh installs and in `everest-system` on
-installs migrated from v1. The README sets `OPENEVEREST_NAMESPACE` once and
+runs in `everest-system` on 2.0.0-alpha.1 and 2.0.0-alpha.2 and in
+`openeverest-system` on later installs. The README sets `OPENEVEREST_NAMESPACE` once and
 its commands use it. `0.177.0` works in either namespace on 2.0.0-alpha.1
 and 2.0.0-alpha.2, whose API Service is named `everest`.
 
