@@ -99,6 +99,20 @@ var (
 	captureLockSlowWarnEvery = time.Minute
 )
 
+// captureLockSilentHolderLimit is how long the session that holds the lock
+// may go without asking the index anything before a process that wants the
+// lock ends it (see endSilentCaptureLockHolder). A variable so tests can
+// shorten it.
+//
+// Above captureLockUnconfirmedLimit on purpose: a holder that is alive and
+// has been silent this long has already counted its lock as lost and stopped
+// writing. The releases that asked every 5 seconds are silent for 5 to 10
+// seconds between two questions, under it too.
+//
+// The index counts a session's idle time in whole seconds of its own clock,
+// so the session is ended between one second before the limit and the limit.
+var captureLockSilentHolderLimit = captureLockUnconfirmedLimit + 5*time.Second
+
 // captureLockOldestTakeoverDelay is the takeover delay of the releases that
 // had the lock before captureLockUnconfirmedLimit existed. During an upgrade
 // or a rollback one of them can be the process waiting beside this one, so
@@ -156,12 +170,132 @@ func tryCaptureLock(ctx context.Context, dsn, name string) (*captureLock, error)
 		return fail(fmt.Errorf("acquire the capture lock %s: the server returned NULL", name))
 	}
 	if got.Int64 != 1 {
+		endSilentCaptureLockHolder(ctx, conn, name)
 		return fail(nil)
 	}
 	l := newCaptureLock(name, db, conn, asked)
 	l.checkFn = l.check
 	go l.heartbeat()
 	return l, nil
+}
+
+// endSilentCaptureLockHolder ends the session that holds the lock when its
+// client has stopped asking (#3888).
+//
+// A holder asks whether it still owns the lock every captureLockHeartbeat.
+// When its machine goes away without closing the connection (a node lost,
+// the power, a cut network), the index gets no word of it: the session
+// stays, idle, and keeps the lock until TCP keepalive ends it, two hours
+// later with Linux's defaults. Measured with MySQL 8.4: 5 min 41 s after the
+// holder's packets stopped, the lock was still held. A process waiting to
+// take the capture over, on another machine, waited as long.
+//
+// So a process that finds the lock taken looks at the holder's session:
+// idle (Sleep), and for captureLockSilentHolderLimit or more, it is a holder
+// that is gone, or one that has itself given the lock up by now, and the
+// session is ended with KILL. The lock is free at the next attempt, which
+// then waits captureLockTakeoverDelay before writing, as after any wait.
+//
+// A holder whose question is being answered slowly is not idle (its session
+// runs a statement) and is left alone: the index is slow, not the holder.
+//
+// It is best effort and says nothing when it cannot tell: the holder's
+// session is visible, and can be ended, when it logs in with this process's
+// user (always, for two runs of one installation) or this user has the
+// PROCESS and CONNECTION_ADMIN privileges. Otherwise the wait is the one
+// there was before.
+func endSilentCaptureLockHolder(ctx context.Context, conn *sql.Conn, name string) {
+	var holder sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT IS_USED_LOCK(?)", name).Scan(&holder); err != nil || !holder.Valid {
+		return // let go meanwhile, or the index did not say
+	}
+	var (
+		command string
+		idle    sql.NullInt64
+	)
+	err := conn.QueryRowContext(ctx,
+		"SELECT COMMAND, TIME FROM information_schema.PROCESSLIST WHERE ID = ?", holder.Int64).Scan(&command, &idle)
+	if err != nil || command != "Sleep" || !idle.Valid {
+		return
+	}
+	silent := time.Duration(idle.Int64) * time.Second
+	if silent < captureLockSilentHolderLimit {
+		return
+	}
+	// Read before the session is ended: its attributes go with it.
+	process := captureLockHolderProcess(ctx, conn, holder.Int64)
+	// The id is the index's own answer, a number: KILL takes no placeholder.
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("KILL %d", holder.Int64)); err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("the session that holds the capture lock has stopped asking the index, and could not be ended; waiting for the index to end it",
+				"lock", name, "connection_id", holder.Int64, "silent_for", silent, "error", err)
+		}
+		return
+	}
+	others, known := endProcessSessions(ctx, conn, process)
+	args := []any{"lock", name, "connection_id", holder.Int64, "silent_for", silent, "limit", captureLockSilentHolderLimit}
+	if known {
+		args = append(args, "its_other_sessions_ended", others)
+	} else {
+		args = append(args, "its_other_sessions", "not found (performance_schema is off on the index, or that process is a release that does not name its sessions): a statement it had sent into a cut network can still reach the index")
+	}
+	slog.Warn("the session that held the capture lock had stopped asking the index (its process is gone, or cut off from the index): it was ended, so that this process can take the lock", args...)
+}
+
+// captureLockHolderProcess is the process id (config.ProcessAttr) of the
+// session id, "" when the index does not say.
+func captureLockHolderProcess(ctx context.Context, conn *sql.Conn, id int64) string {
+	var v sql.NullString
+	err := conn.QueryRowContext(ctx,
+		"SELECT ATTR_VALUE FROM performance_schema.session_account_connect_attrs WHERE PROCESSLIST_ID = ? AND ATTR_NAME = ?",
+		id, config.ProcessAttr).Scan(&v)
+	if err != nil {
+		return ""
+	}
+	return v.String
+}
+
+// endProcessSessions ends every session on the index that a process opened:
+// the ones of a holder that went silent, after its lock session.
+//
+// Why: that process may have a statement on its way that the index has not
+// seen. Cut off from the index, it kept reading its source, and the batch it
+// sent sits in its machine's network buffers; the lock it lost stops the
+// batches after that one, not that one. When the network is back the batch
+// arrives, on a session that is still there, and commits: rows the capture
+// that took over has indexed too, twice from then on. With the session
+// ended, the batch finds a closed connection.
+//
+// It never ends this process's own sessions: a lock session of its own that
+// the index has not finished closing is a holder too. known is false when
+// the process was not named or the index could not be asked.
+func endProcessSessions(ctx context.Context, conn *sql.Conn, process string) (ended int, known bool) {
+	if process == "" || process == config.ProcessID {
+		return 0, false
+	}
+	rows, err := conn.QueryContext(ctx,
+		"SELECT PROCESSLIST_ID FROM performance_schema.session_account_connect_attrs WHERE ATTR_NAME = ? AND ATTR_VALUE = ?",
+		config.ProcessAttr, process)
+	if err != nil {
+		return 0, false
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return 0, false
+	}
+	for _, id := range ids {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf("KILL %d", id)); err == nil {
+			ended++
+		}
+	}
+	return ended, true
 }
 
 func newCaptureLock(name string, db *sql.DB, conn *sql.Conn, taken time.Time) *captureLock {

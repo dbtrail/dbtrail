@@ -2,8 +2,10 @@ package config
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -369,7 +371,49 @@ func normalizeDSN(dsn string) (*mysql.Config, error) {
 	if cfg.MaxAllowedPacket == driverDefaultMaxAllowedPacket {
 		cfg.MaxAllowedPacket = 0
 	}
+	tagProcess(cfg)
 	return cfg, nil
+}
+
+// ProcessAttr is the connection attribute every connection of this process
+// carries, with ProcessID as its value (#3888). It is what lets a DBTrail
+// that takes a capture over from one that went silent end ALL of that one's
+// sessions on the index, not only the one that held the lock: a statement
+// the silent one had sent into a cut network would otherwise reach the index
+// when the network is back, and commit beside the new capture's rows.
+//
+// Connection attributes are client metadata the server keeps in
+// performance_schema; they change nothing on the server.
+const ProcessAttr = "_dbtrail_process"
+
+// ProcessID is this process's value of ProcessAttr: random, made once.
+var ProcessID = newProcessID()
+
+func newProcessID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// tagProcess adds ProcessAttr to cfg's connection attributes, unless the DSN
+// names it itself.
+func tagProcess(cfg *mysql.Config) {
+	if ProcessID == "" {
+		return
+	}
+	for _, kv := range strings.Split(cfg.ConnectionAttributes, ",") {
+		if k, _, _ := strings.Cut(kv, ":"); strings.TrimSpace(k) == ProcessAttr {
+			return
+		}
+	}
+	tag := ProcessAttr + ":" + ProcessID
+	if cfg.ConnectionAttributes == "" {
+		cfg.ConnectionAttributes = tag
+		return
+	}
+	cfg.ConnectionAttributes += "," + tag
 }
 
 // ConnectWithTLS opens and verifies a MySQL connection like Connect, but also

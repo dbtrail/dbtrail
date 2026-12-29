@@ -1089,6 +1089,22 @@ per-privilege breakdown, and what granting every database costs:
   answers in a row do not fit in 10 seconds, so an index that takes more than
   about 5 seconds for every answer still loses it
   ([deployment.md](deployment.md#when-the-host-dies)).
+  A holder whose machine is gone without closing its connection (a lost
+  node, a cut network) never tells the index, which would keep its session
+  and the lock for hours. So a daemon that waits looks at the holder's
+  session, and ends it once it has asked the index nothing for 15 seconds:
+  by then a holder that is still alive has given the lock up itself. The
+  waiting daemon then captures about 30 seconds after the holder went
+  silent. This needs both daemons to log in to the index with the same user,
+  or the waiting one's user to have `PROCESS` and `CONNECTION_ADMIN`.
+  It ends the holder's other sessions on the index too, so that a batch the
+  holder had sent into a cut network does not commit when the network is
+  back, beside the rows the new capture indexed. For that the index needs
+  `performance_schema` on (MySQL's default; some small managed instances
+  turn it off): every DBTrail connection carries a `_dbtrail_process`
+  connection attribute, which is how one process's sessions are told from
+  another's. Without it only the lock's session is ended, and the log line
+  says so.
 - **Stream states**: `PENDING` covers launch through the stream's first
   checkpoint (connecting, snapshotting, finding the start position) — the
   badge only says `RUNNING` once the stream has proven it is attached and
