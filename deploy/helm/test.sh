@@ -859,6 +859,58 @@ refused "the chart sets it" --set port.replicas=2,port.ownCopy.enabled=true,cons
 refused "/port/ownCopy/size" --set port.replicas=2,port.ownCopy.enabled=true,port.ownCopy.size=lots
 refused "/port/ownCopy" --set port.ownCopy.replicas=2
 
+# A second pod like dbtrail-0 that waits for its turn (server.standby, #3888).
+sbset=port.replicas=2,port.ownCopy.enabled=true,server.standby.enabled=true
+sb=$(helm template t "$chart" --set "$sbset")
+# Off, the default, renders as before, alone and with port.ownCopy.
+[ "$(nopw "$(helm template t "$chart" --set server.standby.enabled=false)")" = "$(nopw "$all")" ] || fail "server.standby.enabled=false does not render as the default"
+# (Less the follow listener's token and certificate, made anew at each render.)
+nofollow() { nopw "$1" | grep -v '^  follow-t'; }
+[ "$(nofollow "$(helm template t "$chart" --set port.replicas=2,port.ownCopy.enabled=true,server.standby.enabled=false)")" = "$(nofollow "$own")" ] || fail "server.standby.enabled=false changes port.ownCopy"
+for w in "t-standby" "BINTRAIL_CONSOLE_STANDBY" "/api/active" "podAntiAffinity"; do hasnot "$own" "$w"; done
+# dbtrail-0 keeps its name, its volume and its selector: turning this on
+# never replaces it. The second pod is a StatefulSet of its own, of one pod,
+# with a volume of its own.
+s0=$(doc "$sb" StatefulSet t)
+s1=$(doc "$sb" StatefulSet t-standby)
+[ -n "$s0" ] && [ -n "$s1" ] || fail "server.standby: the two StatefulSets are not both rendered"
+has "$s0" "claimName: t-state"
+hasnot "$s0" "claimName: t-state-standby"
+hasnot "$s0" 'dbtrail.io/standby: "true"'
+has "$s1" "claimName: t-state-standby"
+count "$s1" 'dbtrail.io/standby: "true"' 2
+[ -n "$(doc "$sb" PersistentVolumeClaim t-state-standby)" ] || fail "server.standby: no state volume for the second pod"
+for d in "$s0" "$s1"; do
+  count "$d" "replicas: 1" 1
+  # Both are given the same settings: which one waits is decided on the
+  # history store.
+  has "$d" "name: BINTRAIL_CONSOLE_STANDBY"
+  has "$d" 'value: "https://t-follow:8443"'
+  has "$d" 'value: "/run/follow/follow-tls.crt"'
+  has "$d" "name: BINTRAIL_CONSOLE_FOLLOW_LISTEN"
+  # Ready only with the turn; alive either way.
+  count "$d" "httpGet: {path: /api/active, port: http}" 1
+  count "$d" "httpGet: {path: /api/healthz, port: http}" 2
+  # Never both on one node.
+  has "$d" "podAntiAffinity:"
+  has "$d" "requiredDuringSchedulingIgnoredDuringExecution:"
+  has "$d" "topologyKey: kubernetes.io/hostname"
+done
+# The pod that waits serves nothing: the follow Service names only the one
+# that runs, and so does the web interface's (the default for a Service).
+has "$(doc "$sb" Service t-follow)" "publishNotReadyAddresses: false"
+hasnot "$(doc "$sb" Service t)" "publishNotReadyAddresses"
+# An affinity of yours replaces the chart's.
+sba=$(doc "$(helm template t "$chart" --set "$sbset" --set server.affinity.nodeAffinity.x=y)" StatefulSet t-standby)
+has "$sba" "nodeAffinity:"
+hasnot "$sba" "podAntiAffinity:"
+helm lint --strict "$chart" --set "$sbset" >/dev/null || fail "server.standby does not lint"
+refused "needs port.ownCopy.enabled" --set server.standby.enabled=true
+refused "needs port.ownCopy.enabled" --set port.replicas=2,server.standby.enabled=true
+refused "the chart sets it" --set "$sbset" --set-string console.env.BINTRAIL_CONSOLE_STANDBY=0
+refused "the chart sets it" --set "$sbset" --set console.env.BINTRAIL_FOLLOW_FROM=x
+refused "/server/standby" --set "$sbset" --set server.standby.replicas=2
+
 # The chart is the newest release (the release commit sets it), and the check
 # itself does what it says.
 bash check-version.sh || fail "Chart.yaml is not the newest release of docs/CHANGELOG.md"

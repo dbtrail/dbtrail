@@ -1105,6 +1105,24 @@ per-privilege breakdown, and what granting every database costs:
   connection attribute, which is how one process's sessions are told from
   another's. Without it only the lock's session is ended, and the log line
   says so.
+- **Two `watch` daemons that take turns**
+  ([#3888](https://github.com/dbtrail/dbtrail/issues/3888)): the lock above
+  is per stream, and a second daemon that waits on it still runs everything
+  else (the snapshots, the web interface). With `BINTRAIL_CONSOLE_STANDBY=1`
+  in two daemons that share an index, each on a machine and a state folder of
+  its own, the whole daemon takes a turn instead: one lock per index
+  database, taken before anything else. The one that finds it taken runs
+  nothing; it brings the other's state folder and snapshots to its own
+  (`BINTRAIL_FOLLOW_FROM`, with the token and certificate the `follow`
+  command takes; the daemon that has the turn serves them on
+  `BINTRAIL_CONSOLE_FOLLOW_LISTEN`), answers `/api/healthz` with
+  `{"status":"standby"}` and 503 on everything else, and starts as a normal
+  `watch` when the turn is free. A daemon that loses the turn while running
+  stops with an error, for whatever supervises it to start it again as the
+  one that waits. `GET /api/active` answers 200 only on the daemon that has
+  the turn: point a load balancer's or a readiness check at it. The Helm
+  chart sets all of this up with `server.standby.enabled`
+  ([kubernetes.md](kubernetes.md)).
 - **Stream states**: `PENDING` covers launch through the stream's first
   checkpoint (connecting, snapshotting, finding the start position) — the
   badge only says `RUNNING` once the stream has proven it is attached and

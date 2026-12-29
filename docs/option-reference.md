@@ -1242,6 +1242,15 @@ File that holds follow-token, for a token kept out of the environment (spaces an
 - Environment variable: `BINTRAIL_FOLLOW_TOKEN_FILE`
 - Read by: follow.
 
+### `console-standby`
+
+Set to 1 in two watch processes that share a history store, each on a machine and a state folder of its own: they take turns. The one that finds the turn free runs as usual. The other waits: it keeps its folder like the first one's (every saved file and each server's snapshots, from that one's console-follow-listen, at the address in follow-from, with follow-token and follow-ca), answers /api/healthz only, and starts when the first one stops or has been silent on the history store for 15 seconds. A process that loses the turn stops; started again, it waits. Both need console-follow-listen set, to be followed while they run.
+
+- Default: off: watch runs alone.
+- Example: `console-standby = 1`
+- Environment variable: `BINTRAIL_CONSOLE_STANDBY`
+- Read by: watch.
+
 ## The PostgreSQL port (bintrail-console pg-router)
 
 ### `pg-router-listen`

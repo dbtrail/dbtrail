@@ -19,6 +19,12 @@ spec:
       storage: {{ .values.size }}
 {{- end }}
 {{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-state" .Release.Name) "values" .Values.state) }}
+{{- if include "dbtrail.standby" . }}
+---
+{{- /* The state volume of the pod that waits for its turn (server.standby):
+the same room as dbtrail-0's, which it becomes. */}}
+{{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-state-standby" .Release.Name) "values" .Values.state) }}
+{{- end }}
 {{- if not .Values.historyStore.externalDsnSecret }}
 ---
 {{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-history" .Release.Name) "values" .Values.historyStore) }}

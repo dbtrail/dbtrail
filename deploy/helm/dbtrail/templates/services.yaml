@@ -65,9 +65,15 @@ metadata:
     {{- include "dbtrail.labels" . | nindent 4 }}
 spec:
   # dbtrail-0's saved files and snapshots, for the follow container of each
-  # router pod (port.ownCopy): TLS, and a token on every request. Also while
-  # capture is not ready: what is on the volume can still be read.
+  # router pod (port.ownCopy): TLS, and a token on every request.
+  {{- if include "dbtrail.standby" . }}
+  # With server.standby, only the pod that has the turn: the one that waits
+  # serves nothing, and asks this Service itself.
+  publishNotReadyAddresses: false
+  {{- else }}
+  # Also while capture is not ready: what is on the volume can still be read.
   publishNotReadyAddresses: true
+  {{- end }}
   selector:
     {{- include "dbtrail.selector" . | nindent 4 }}
     app.kubernetes.io/component: server

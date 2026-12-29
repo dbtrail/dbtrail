@@ -690,7 +690,17 @@ func TestPodCommandMatchesCharts(t *testing.T) {
 		}
 		var sets []string
 		for _, doc := range strings.Split(string(raw), "\n---\n") {
-			if strings.Contains(doc, "\nkind: StatefulSet\n") && strings.Contains(doc, "\n  name: {{ $name }}\n") {
+			if !strings.Contains(doc, "\nkind: StatefulSet\n") {
+				continue
+			}
+			// The MySQL chart writes its StatefulSet once for a list of
+			// name endings (#3888: a second pod that waits, "-standby").
+			// The first ending is empty, so the first one is still named
+			// after the release, and <release>-0 is still its pod.
+			suffixed := strings.Contains(doc, "\n  name: {{ $name }}{{ $set }}\n") &&
+				regexp.MustCompile(`(?m)^\{\{- \$sets := list "" \}\}$`).MatchString(string(raw)) &&
+				regexp.MustCompile(`(?m)^\{\{- \$sets = list "" "[^"]+" \}\}$`).MatchString(string(raw))
+			if suffixed || strings.Contains(doc, "\n  name: {{ $name }}\n") {
 				sets = append(sets, doc)
 			}
 		}

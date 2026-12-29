@@ -382,7 +382,7 @@ func init() {
 	rootCmd.AddCommand(watchCmd)
 }
 
-func runWatch(cmd *cobra.Command, args []string) error {
+func runWatch(cmd *cobra.Command, args []string) (retErr error) {
 	watchReached.Store(true)
 	// The index DSN first: everything after it needs the index, and a
 	// malformed one must not wait out the reachability retries below.
@@ -436,6 +436,45 @@ func runWatch(cmd *cobra.Command, args []string) error {
 	// Wait for the index instead of dying.
 	if err := waitForIndexMySQL(cmd.Context(), upIndexDSN, 90*time.Second); err != nil {
 		return fmt.Errorf("the history store did not become reachable: %w", err)
+	}
+
+	// Taking turns with another DBTrail (#3888): nothing below runs, and
+	// nothing is written to the history store or to this folder by the
+	// daemon, until this process has the turn.
+	turnLost, releaseTurn, err := takeWatchTurn(cmd.Context(), cmd, upIndexDSN)
+	if errors.Is(err, errStoppedWaitingForTurn) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer releaseTurn()
+	if turnLost != nil {
+		ctx, stop := context.WithCancelCause(cmd.Context())
+		defer stop(nil)
+		cmd.SetContext(ctx)
+		go func() {
+			select {
+			case <-turnLost:
+				slog.Error("standby: this DBTrail lost the turn (its session on the history store ended); it stops, and waits for the turn when it is started again")
+				stop(errWatchTurnLost)
+				// The orderly stop waits for what the daemon had in hand, and
+				// with the history store out of reach that can be a write that
+				// never returns (measured: still waiting 3 minutes later). The
+				// other DBTrail has the turn by now; this one must not stay
+				// half alive, holding its address and its folder.
+				time.AfterFunc(watchTurnLostGrace, func() {
+					slog.Error("standby: this DBTrail lost the turn and did not finish stopping in time; exiting now", "waited", watchTurnLostGrace.String())
+					watchTurnLostExit(1)
+				})
+			case <-ctx.Done():
+			}
+		}()
+		defer func() {
+			if chanClosed(turnLost) && retErr == nil {
+				retErr = errWatchTurnLost
+			}
+		}()
 	}
 
 	// ── Phase 1: Preflight ──────────────────────────────────────────────────

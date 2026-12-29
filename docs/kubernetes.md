@@ -484,6 +484,87 @@ port:
   three-node kind cluster and stops nodes
   (`deploy/helm/test-cluster-own-copy.sh`).
 
+**A second DBTrail pod that waits on another node.** With `port.ownCopy`
+alone, a lost node keeps the port answering, but nothing new is captured until
+`dbtrail-0` is up again, which takes minutes while its volume moves. With
+`server.standby.enabled` the chart runs a second pod like it, `dbtrail-standby-0`,
+on another node and with a state volume of its own
+([#3888](https://github.com/dbtrail/dbtrail/issues/3888)):
+
+```yaml
+port:
+  replicas: 2
+  ownCopy:
+    enabled: true
+server:
+  standby:
+    enabled: true
+```
+
+- One of the two pods has the turn: it captures, makes the snapshots and
+  serves the web interface. The turn is a lock in the history store. The
+  other pod waits: every 15 seconds it brings the first one's whole state
+  folder and each server's newest snapshots to its own volume, the way a
+  router pod's `follow` container does, and it runs nothing else.
+- When the pod that has the turn stops, or its node is lost, the other takes
+  the turn and starts on its own volume, from the last position saved in the
+  history store. A pod whose node went silent is not waited for: after 15
+  seconds without a word from it, the pod that waits ends its sessions on the
+  history store and takes the lock.
+- The pod that lost the turn stops by itself when it notices (within 10
+  seconds of not reaching the history store), is started again by
+  Kubernetes, and waits. Which of the two has the turn does not matter: the
+  chart gives both the same settings.
+- Only the pod that has the turn is ready (`/api/active`), so the Services
+  of the web interface, the port and `dbtrail-follow` reach that one. The
+  pod that waits shows `0/1` in `kubectl get pods`, as long as it waits:
+  that is how it should look. `kubectl logs dbtrail-standby-0` says which
+  one it is (`standby: this DBTrail has the turn`, or `another DBTrail has
+  the turn`).
+- The `dbtrail` command answers in the pod that has the turn. Where this
+  guide writes `kubectl exec dbtrail-0 -- dbtrail ...`, use the pod that
+  shows `1/1`: `dbtrail-0` or `dbtrail-standby-0`. In the other one the
+  command gets a 503. The OpenEverest tab's command to copy always names
+  `<release>-0`.
+- The state volume is there twice (`state.size` each), and each server's
+  snapshots with it.
+- The two pods never share a node, unless you set `server.affinity`
+  yourself. With one node they may run on, the second stays Pending.
+- **Measured in containers**, not on a cluster (MySQL 8.4 as the history
+  store, the network of the one that had the turn cut, five times): the
+  other one's web interface answered after 32 to 35 seconds and capture had
+  caught up after 43 to 48 seconds. Every change written at the source
+  during those cuts was in the history once. Add what your cluster takes to
+  see the pod as ready (the chart asks every 5 seconds).
+  On a three-node kind cluster (Kubernetes 1.35, one run, the node paused
+  so that it goes silent): the pod that waited was ready after 35 seconds,
+  the port had the changes made after that 46 seconds after the node went
+  silent, and the 800 changes of the run were in the history once each. Not
+  measured on a cloud cluster.
+- What is not covered:
+  - The history store is still one pod. While its node is lost capture
+    waits for it, with or without this option. A MySQL of yours that
+    survives a node (`historyStore.externalDsnSecret`) removes that.
+  - `helm upgrade` restarts both pods, one StatefulSet each, at the same
+    time: capture stops for as long as a restart takes, as without this
+    option.
+  - A file removed from the state folder of the pod that has the turn stays
+    on the other's volume.
+  - If both pods are down and the one that waited comes up first, it starts
+    with what it had brought until then: up to 15 seconds behind for the
+    saved settings, one refresh behind for the snapshots, which the next
+    refresh brings up to date. Capture's position is in the history store
+    and is not affected.
+  - With `performance_schema` off in the history store, only the lock's
+    session of a silent pod is ended, not its others: a batch that pod had
+    already sent can still be written after the other one started. The
+    chart's own history store has it on.
+  - The PostgreSQL chart, and a server whose snapshots are only in S3.
+- Every pull request that touches the chart installs it this way on a
+  three-node kind cluster, pauses the node of the pod that has the turn
+  (it goes silent with its connections open, as a lost node does), and
+  counts the changes in the history (`deploy/helm/test-cluster-standby.sh`).
+
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
 on the pod). `/metrics` and `/readyz` ask for no password. The router's

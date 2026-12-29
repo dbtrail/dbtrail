@@ -308,3 +308,26 @@ where it can (ScheduleAnyway: on one node they all still start). */}}
 {{- end }}
 {{- include "dbtrail.placement" (dict "nodeSelector" $v.nodeSelector "tolerations" $v.tolerations "affinity" $v.affinity "topologySpreadConstraints" $spread) }}
 {{- end }}
+
+{{/* server.standby: "true" when a second pod like dbtrail-0 waits on another
+node to take its place (#3888); empty otherwise. Only with port.ownCopy: it
+keeps its volume like dbtrail-0's through the same listener the router pods'
+follow containers ask. */}}
+{{- define "dbtrail.standby" -}}
+{{- if and (include "dbtrail.ownCopy" .) (((.Values.server | default dict).standby | default dict).enabled) }}true{{ end }}
+{{- end }}
+
+{{/* Where dbtrail-0 runs, and with server.standby the pod that waits for its
+turn: server's own placement. With server.standby and no affinity of yours,
+the chart's: never two of them on one node, which is the point of the second
+one (required: a second pod that cannot be placed stays Pending and says
+so). */}}
+{{- define "dbtrail.serverPlacement" -}}
+{{- $v := .Values.server }}
+{{- $affinity := $v.affinity }}
+{{- if and (include "dbtrail.standby" .) (not $affinity) }}
+{{- $selector := dict "matchLabels" (merge (include "dbtrail.selector" . | fromYaml) (dict "app.kubernetes.io/component" "server")) }}
+{{- $affinity = dict "podAntiAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list (dict "topologyKey" "kubernetes.io/hostname" "labelSelector" $selector))) }}
+{{- end }}
+{{- include "dbtrail.placement" (dict "nodeSelector" $v.nodeSelector "tolerations" $v.tolerations "affinity" $affinity "topologySpreadConstraints" $v.topologySpreadConstraints) }}
+{{- end }}

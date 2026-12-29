@@ -139,6 +139,14 @@ type Config struct {
 	// Headroom is the free space a download must leave. Zero is
 	// DefaultHeadroom; negative is none.
 	Headroom int64
+	// TakeOver lets this mirror take a directory that holds snapshots and
+	// names no source: a producer's own snapshot root, on a machine that
+	// has stopped producing and now follows the one that does (#3888). The
+	// snapshots there become the mirror's: a file the next snapshot did
+	// not change is linked from them, and they are removed as the mirror's
+	// own are. Without it such a directory is refused (ErrNotAMirror). A
+	// mirror of another source is refused either way.
+	TakeOver bool
 
 	// StallTimeout is how long the source may stay silent. Zero is
 	// DefaultStallTimeout.
@@ -500,8 +508,22 @@ func (m *mirror) claim() error {
 	if err != nil {
 		return err
 	}
-	if n := len(done) + len(undone); n > 0 {
+	if n := len(done) + len(undone); n > 0 && !m.cfg.TakeOver {
 		return fmt.Errorf("%w: %s holds %d and no %s", ErrNotAMirror, m.cfg.Dir, n, SourceFile)
+	}
+	// Taken over: what the producer left unfinished goes first. Past this
+	// point an unmarked snapshot is read as one this mirror renamed into
+	// place and did not get to mark (finishRenamed), and a producer's half
+	// written one must never be marked complete.
+	for _, u := range undone {
+		dir := filepath.Join(m.cfg.Dir, u.name)
+		aside := filepath.Join(m.cfg.Dir, "."+u.name+removingSuffix)
+		if err := os.Rename(dir, aside); err != nil {
+			return fmt.Errorf("set aside the unfinished snapshot %s before taking %s over: %w", u.name, m.cfg.Dir, err)
+		}
+		if err := os.RemoveAll(aside); err != nil {
+			m.note("the unfinished snapshot %s is out of the way but its files could not be deleted: %v", u.name, err)
+		}
 	}
 	// Whole or not at all: a name half written would read as another
 	// source's, and nothing would ever write it again.

@@ -137,6 +137,9 @@ func followServers(reg *console.Registry) []statefollow.Server {
 // the daemon: capture does not depend on it, so a listener that cannot be
 // served is an error in the log and nothing more.
 func startFollowExport(ctx context.Context, reg *console.Registry) {
+	if standbyOn() && reg != nil {
+		releaseStandbyMirrors(reg)
+	}
 	cfg, on, err := readFollowExportConfig()
 	if !on {
 		return
@@ -152,6 +155,10 @@ func startFollowExport(ctx context.Context, reg *console.Registry) {
 		Token:   cfg.token,
 		Files:   func() map[string]string { return followFiles(reg.Path(), os.Getenv(consoleRouterTokenFileEnv)) },
 		Servers: func() []statefollow.Server { return followServers(reg) },
+	}
+	if standbyOn() {
+		// The DBTrail that waits for this one's turn keeps the whole folder.
+		exp.Dir = func() string { return filepath.Dir(reg.Path()) }
 	}
 	srv := &http.Server{Addr: cfg.addr, Handler: exp.Handler(), ReadHeaderTimeout: followHeaderTimeout}
 	ln, err := net.Listen("tcp", cfg.addr)

@@ -66,3 +66,8 @@ jobs:
         run: docker build -f build/Dockerfile.bintrail-console --build-arg VERSION=cluster-test -t "$IMAGE" .
       - name: The port stays open when nodes are lost
         run: bash deploy/helm/test-cluster-own-copy.sh
+      # server.standby (#3888), on a cluster of its own, with the same image:
+      # the pod that waits takes the capture over when the other one's node
+      # is lost, and no change is recorded twice.
+      - name: Capture goes on when the capture pod's node is lost
+        run: bash deploy/helm/test-cluster-standby.sh

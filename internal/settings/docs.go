@@ -895,6 +895,13 @@ var docs = map[string]Doc{
 		Example: "/run/secret/follow_tls.key",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_CONSOLE_STANDBY": {
+		Group:   "router",
+		Text:    "Set to 1 in two watch processes that share a history store, each on a machine and a state folder of its own: they take turns. The one that finds the turn free runs as usual. The other waits: it keeps its folder like the first one's (every saved file and each server's snapshots, from that one's console-follow-listen, at the address in follow-from, with follow-token and follow-ca), answers /api/healthz only, and starts when the first one stops or has been silent on the history store for 15 seconds. A process that loses the turn stops; started again, it waits. Both need console-follow-listen set, to be followed while they run.",
+		Default: "off: watch runs alone",
+		Example: "1",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_FOLLOW_FROM": {
 		Group:   "router",
 		Text:    "Address of the capturing DBTrail's follower listener (console-follow-listen there), which the follow command keeps this machine's copy from. https, or http on an address of this machine.",

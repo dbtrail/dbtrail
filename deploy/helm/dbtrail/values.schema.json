@@ -91,7 +91,12 @@
         "nodeSelector": {"$ref": "#/definitions/nodeSelector"},
         "tolerations": {"$ref": "#/definitions/objects"},
         "affinity": {"type": ["object", "null"]},
-        "topologySpreadConstraints": {"$ref": "#/definitions/objects"}
+        "topologySpreadConstraints": {"$ref": "#/definitions/objects"},
+        "standby": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"enabled": {"type": "boolean"}}
+        }
       }
     },
     "podDisruptionBudget": {
