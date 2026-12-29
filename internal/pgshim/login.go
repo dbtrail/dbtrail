@@ -589,6 +589,9 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	// cold: the wait before the run had nothing to wait on, and is asked
 	// again after it (waitForCopyAgain, #3905).
 	var cold *coldCopy
+	// againWhy is why the wait asked again did not reach the position, and
+	// retried that it did: the copy then ran the statement twice.
+	againWhy, retried := "", false
 	// release ends what the copy's last run holds; the run's answer is read
 	// until the statement returns.
 	release := func() {}
@@ -666,7 +669,12 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 			if err == nil {
 				func() {
 					defer leave()
+					// A run that may be dropped (cold: its answer can be refused for
+					// want of a wait) does not mark its shape slow: the run after
+					// the wait would be tried in the order written for it.
+					s.noSlowMark = cold != nil
 					res, release, err = s.runRemembering(run, qstr, s.asPostgresTypes(text), opts, want)
+					s.noSlowMark = false
 				}()
 				ran = copyRan(err)
 			}
@@ -710,22 +718,43 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 			// The wait before the run had nothing to wait on: the run
 			// started the server's recent changes, and the wait is asked
 			// again (#3905). Reached, the copy runs the statement once more,
-			// its answer held to the wait as any other; this one is dropped.
+			// its answer held to the wait as any other.
 			cold = nil
+			// The first answer is dropped whatever the wait finds: its rows
+			// are not held through the wait, and nothing of its run is
+			// reported as the statement's. ran is false again: it marks an
+			// answer of the copy's, an error included, that the client got
+			// (#3256 records such an error), and the client never gets the
+			// first run's. The source's record, or the second run's, is the
+			// statement's one record.
+			release()
+			release, res = func() {}, sqlsandbox.Result{}
+			ran = false
+			s.joinCheck, s.oomRetry, s.writtenOrder = "", "", ""
 			var stop *pgErr
-			if waited, stop = s.waitForCopyAgain(ctx, again); stop != nil {
+			if waited, againWhy, stop = s.waitForCopyAgain(ctx, again); stop != nil {
 				return nil, nil, nil, "", stop
 			}
 			if waited {
-				release()
-				release, res = func() {}, sqlsandbox.Result{}
+				retried = true
 				continue
 			}
 		}
-		// Nothing of it was sent: the source answers instead (#2985).
-		logEveryMinute(s.logger, copyOlderLogKey, "pgshim: a statement went to the source: the copy could not show its answer was as new as what the source already answered its connection (said once a minute)", "why", why)
+		// Nothing of it was sent: the source answers instead (#2985), unless
+		// the statement already ended (endedError).
+		if perr := endedError(ctx); perr != nil {
+			return nil, nil, nil, "", perr
+		}
+		said := []any{"why", why}
+		if againWhy != "" {
+			said = []any{"why", againWhy, "answer", why}
+		}
+		logEveryMinute(s.logger, copyOlderLogKey, "pgshim: a statement went to the source: the copy could not show its answer was as new as what the source already answered its connection (said once a minute)", said...)
 		s.fallTo(ReasonCopyTooOld)
 		return nil, nil, nil, "", &pgErr{"55000", why}
+	}
+	if retried {
+		s.logger.Debug("pgshim: the copy ran the statement twice: its first run started the server's recent changes, and the wait asked again after it reached the source's position")
 	}
 	if res.Truncated {
 		// Refused, not returned short: a client would take the first rows

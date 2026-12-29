@@ -143,6 +143,9 @@ type session struct {
 	// copyFailure is the statement the copy ran and failed (runFree), until
 	// it is recorded or the source runs it (#3256).
 	copyFailure *copyFail
+	// noSlowMark: the run being made may be dropped (runFree, #3905), and
+	// does not mark its shape slow (markIfSlow).
+	noSlowMark bool
 	// notCapturedToldAll: every table the statement being run reads was
 	// named in a notice of tellNotCaptured, so the copy's note of the same
 	// (OlderTailsNotReady) is not sent too. Set for that statement alone.

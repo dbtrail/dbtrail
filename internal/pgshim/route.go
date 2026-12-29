@@ -741,7 +741,7 @@ func (s *session) waitForCopy(ctx context.Context, qstr string, apart bool) (wai
 		want, why = s.sourceWALPosition()
 	}
 	s.copyWant, s.copyWantAt = 0, time.Time{}
-	if perr := stoppedError(ctx); perr != nil {
+	if perr := endedError(ctx); perr != nil {
 		return false, nil, perr
 	}
 	if why != "" {
@@ -752,7 +752,7 @@ func (s *session) waitForCopy(ctx context.Context, qstr string, apart bool) (wai
 	wctx, cancel := context.WithDeadline(ctx, limit)
 	outcome, why := s.bound.CopyWait(wctx, want)
 	cancel()
-	if perr := stoppedError(ctx); perr != nil {
+	if perr := endedError(ctx); perr != nil {
 		return false, nil, perr
 	}
 	switch outcome {
@@ -766,16 +766,35 @@ func (s *session) waitForCopy(ctx context.Context, qstr string, apart bool) (wai
 	case CopyReached:
 		return true, nil, nil
 	}
-	logEveryMinute(s.logger, copyOlderLogKey, "pgshim: a statement went to the source: the copy did not reach what the source already answered its connection in time (said once a minute)", "why", why)
+	logEveryMinute(s.logger, copyNotReachedLogKey, "pgshim: a statement went to the source: the copy did not reach what the source already answered its connection in time (said once a minute)", "why", why)
 	s.fallTo(ReasonCopyTooOld)
 	return false, nil, &pgErr{"55000", "the copy did not reach what the source already answered this connection: " + why}
 }
 
-// copyOlderLogKey is the key of logEveryMinute's line for a statement that
-// went to the source because the copy could not show it held what the
-// source already answered the connection (ReasonCopyTooOld, #3905): one
-// line a minute for the process, whichever of its steps sent it there.
-const copyOlderLogKey = "copy_older_than_source"
+// The keys of logEveryMinute's lines for a statement that went to the source
+// because the copy could not show it held what the source already answered
+// the connection (ReasonCopyTooOld, #3905), one line a minute for the
+// process for each: the wait before the run did not reach the source's
+// position (copyNotReachedLogKey), or the copy's answer was refused after
+// the run (copyOlderLogKey). Two keys, so one does not hide the other.
+const (
+	copyNotReachedLogKey = "copy_not_reached_source"
+	copyOlderLogKey      = "copy_older_than_source"
+)
+
+// endedError is stoppedError, and for a statement whose context ended
+// otherwise (the client left, its connection closed) an error of its own,
+// which nobody reads: such a statement is not sent to the source, and
+// nothing is said of it at info level.
+func endedError(ctx context.Context) *pgErr {
+	if perr := stoppedError(ctx); perr != nil {
+		return perr
+	}
+	if err := ctx.Err(); err != nil {
+		return &pgErr{"57014", "the statement ended while it waited for the copy: " + err.Error()}
+	}
+	return nil
+}
 
 // coldCopy is a wait waitForCopy found nothing to wait on for (CopyNoWait):
 // the source's position it was for, and what was left of its limit then.
@@ -792,26 +811,31 @@ type coldCopy struct {
 // changes stopped being kept for want of statements. The run is what starts
 // them, so there may be now. Reached, the statement runs on the copy again,
 // and that answer is proven as any other is: the run before the wait proves
-// nothing. Anything else and the source answers, as before.
+// nothing. Anything else and the source answers, as before; why says why.
 //
 // It waits for what was left of the limit when the first wait ended, never
 // past the statement's own time: the run between the two is not counted.
-// stop not nil: the statement itself was stopped while it waited.
-func (s *session) waitForCopyAgain(ctx context.Context, cold *coldCopy) (waited bool, stop *pgErr) {
-	if cold == nil || cold.left <= 0 {
-		return false, nil
+// stop not nil: the statement itself was stopped while it waited, or its
+// client left (endedError); it is not sent to the source.
+func (s *session) waitForCopyAgain(ctx context.Context, cold *coldCopy) (waited bool, why string, stop *pgErr) {
+	if cold.left <= 0 {
+		return false, "nothing was left of the wait for the copy when the first one ended", nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, cold.left)
 	outcome, why := s.bound.CopyWait(wctx, cold.want)
 	cancel()
-	if perr := stoppedError(ctx); perr != nil {
-		return false, perr
+	if perr := endedError(ctx); perr != nil {
+		return false, "", perr
 	}
 	if outcome == CopyReached {
-		return true, nil
+		return true, "", nil
 	}
+	if why == "" {
+		why = "the copy did not reach the source's position"
+	}
+	why = "waited again after the copy's first run: " + why
 	s.logger.Debug("pgshim: the wait asked again after the copy's run did not reach the source's position either; the source answers", "why", why)
-	return false, nil
+	return false, why, nil
 }
 
 // sourceWALPosition reads where the source's WAL stands now, on this

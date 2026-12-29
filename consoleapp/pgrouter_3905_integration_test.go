@@ -118,9 +118,19 @@ func TestIntegrationPGRouterTheFirstReadAfterTheSource_3905(t *testing.T) {
 	}
 
 	c := pgClient(t, ctx, dsn, nil)
+	// A change right before the source's answer, which the copy's recent
+	// changes do not hold yet: the read for the copy after it must wait for
+	// capture to bring it, not only be answered by the copy.
+	exec1("UPDATE " + pgColdTable + " SET counter = 2 WHERE id = 1")
 	s := counter(sourceRead, one(ctx, c, sourceRead))
-	if s != 1 {
-		t.Fatalf("the source said %d, want 1", s)
+	if s != 2 {
+		t.Fatalf("the source said %d, want 2", s)
+	}
+	total := func(m map[string]uint64) (n uint64) {
+		for _, v := range m {
+			n += v
+		}
+		return n
 	}
 	before := reasons()
 	if before[pgshim.ReasonAnswersTheSame] != 0 {
@@ -130,11 +140,15 @@ func TestIntegrationPGRouterTheFirstReadAfterTheSource_3905(t *testing.T) {
 	got, byCopy := pgAnsweredByCopy(reasons, func() string { return one(ctx, c, copyRead) })
 	took := time.Since(start)
 	n := counter(copyRead, got)
-	t.Logf("the first read for the copy after the source answered: %d, by the copy %v, in %v; reasons %v", n, byCopy, took.Round(time.Millisecond), reasons())
+	after := reasons()
+	t.Logf("the first read for the copy after the source answered: %d, by the copy %v, in %v; reasons %v", n, byCopy, took.Round(time.Millisecond), after)
 	if n < s {
 		t.Fatalf("after the source showed %d, the read for the copy said %d: it went back", s, n)
 	}
+	if d := total(after) - total(before); d != 1 {
+		t.Errorf("one statement counted %d times in the port's status (%v, before %v), want once", d, after, before)
+	}
 	if !byCopy {
-		t.Errorf("the first read for the copy after the source answered went to the source (%v), want the copy", reasons())
+		t.Errorf("the first read for the copy after the source answered went to the source (%v), want the copy", after)
 	}
 }
