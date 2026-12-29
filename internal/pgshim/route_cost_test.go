@@ -636,6 +636,9 @@ type costLogin struct {
 	// copyNote, when set, is the note of every answer of the copy, as the
 	// host's copy gives one (sqlsandbox.Result.Note).
 	copyNote string
+	// elapsed, when set, is how long each answer of the copy says it took
+	// (sqlsandbox.Result.Elapsed).
+	elapsed time.Duration
 }
 
 // joinRun is one statement the copy was given, its RunOptions.JoinNDV and
@@ -728,6 +731,7 @@ func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandb
 	if l.olderThanSeen.Load() {
 		res.Note = olderThanSeenNote
 	}
+	res.Elapsed = l.elapsed
 	if l.copyNote != "" {
 		res.Note = l.copyNote
 	}
