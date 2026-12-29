@@ -181,6 +181,19 @@ server:
   tolerations: []
   affinity: {}
   topologySpreadConstraints: []
+  # A second pod like dbtrail-0, on another node, with a state volume of its
+  # own of the same size (state.size). One of the two runs (capture, the
+  # snapshots, the web interface); the other waits, keeps its volume like the
+  # first one's, and takes its place when that one stops or its node is lost:
+  # measured in containers, about 45 seconds until capture goes on, against
+  # the minutes a volume takes to move to another node. Needs
+  # port.ownCopy.enabled, and two nodes these pods may run on: with no
+  # affinity of yours above, the chart never places both on one node. The
+  # history store is still one pod: on its node being lost, capture waits
+  # for it (historyStore.externalDsnSecret for a MySQL of yours that
+  # survives that).
+  standby:
+    enabled: false
 
 # Off by default. On: a node drain (a cluster upgrade, for example) evicts the
 # two pods one at a time; the second waits until the first is ready again on

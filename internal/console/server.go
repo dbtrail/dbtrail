@@ -1550,6 +1550,10 @@ func (s *Server) buildHandler() http.Handler {
 
 	root := http.NewServeMux()
 	root.HandleFunc("GET /api/healthz", s.handleHealthz) // unauthenticated liveness
+	// The same answer, for a readiness check that must tell this daemon
+	// from one that waits for its turn (BINTRAIL_CONSOLE_STANDBY): that one
+	// answers /api/healthz too, and nothing here.
+	root.HandleFunc("GET /api/active", s.handleHealthz)
 	// Pre-auth surface (still behind hostGuard): the auth-mode probe the SPA
 	// boots from, and login itself.
 	root.HandleFunc("GET /api/auth", s.handleAuthInfo)

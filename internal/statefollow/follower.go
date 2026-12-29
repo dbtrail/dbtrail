@@ -20,6 +20,10 @@ type Follower struct {
 	// Files maps the export's logical names to where each file is kept
 	// here. A name the export lists and this does not is not brought.
 	Files map[string]string
+	// Dir, when set, is where the files of the export's own folder are
+	// kept (the names that start with StateFilePrefix): every one of them,
+	// for a process that waits to take the capturing one's place.
+	Dir string
 	// CopyRoot is the folder every server's snapshots must be kept under.
 	// A server whose folder on the export is anywhere else is not
 	// mirrored: the path comes from the other machine, and it is where
@@ -28,6 +32,10 @@ type Follower struct {
 	// Keep is how many snapshots stay per server. Zero is the mirror's own
 	// default.
 	Keep int
+	// TakeOver lets a server's folder that holds snapshots made on this
+	// machine become a mirror (copymirror.Config.TakeOver): for a process
+	// that captured, lost its place and now follows the one that has it.
+	TakeOver bool
 	// SourceName names the export in each mirror's own record and in
 	// messages: its address, never the token.
 	SourceName string
@@ -117,12 +125,29 @@ func (f *Follower) Once(ctx context.Context) (Round, error) {
 }
 
 func (f *Follower) hasAnyFile() bool {
+	if f.Dir != "" {
+		// A process that waits to capture starts the same with or without
+		// a server list: the small files first.
+		return true
+	}
 	for _, p := range f.Files {
 		if _, err := os.Stat(p); err == nil {
 			return true
 		}
 	}
 	return false
+}
+
+// dest is where the export's file name is kept here; ok is false for one
+// this follower does not keep.
+func (f *Follower) dest(name string) (string, bool) {
+	if p, ok := f.Files[name]; ok {
+		return p, true
+	}
+	if base, ok := strings.CutPrefix(name, StateFilePrefix); ok && f.Dir != "" && stateFileName(base) {
+		return filepath.Join(f.Dir, base), true
+	}
+	return "", false
 }
 
 // copyDir is where server s's snapshots are kept here, or why they are not.
@@ -149,6 +174,7 @@ func (f *Follower) syncOne(ctx context.Context, s Server, dir string) (copymirro
 		SourceName: strings.TrimSuffix(f.SourceName, "/") + "/" + s.ID,
 		Keep:       f.Keep,
 		Gone:       Gone,
+		TakeOver:   f.TakeOver,
 	})
 }
 
@@ -156,7 +182,7 @@ func (f *Follower) syncOne(ctx context.Context, s Server, dir string) (copymirro
 func (f *Follower) syncFiles(ctx context.Context, listed []File) (written []string, err error) {
 	var errs []error
 	for _, lf := range listed {
-		dst, ok := f.Files[lf.Name]
+		dst, ok := f.dest(lf.Name)
 		if !ok {
 			continue
 		}

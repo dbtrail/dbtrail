@@ -110,3 +110,14 @@ cluster. */ -}}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* server.standby (#3888). */ -}}
+{{- if ((.Values.server | default dict).standby | default dict).enabled }}
+{{- if not (include "dbtrail.ownCopy" .) }}
+{{- fail "server.standby.enabled needs port.ownCopy.enabled (and port.replicas 1 or more): the pod that waits keeps its volume like dbtrail-0's through the listener port.ownCopy turns on, and the router pods must have copies of their own to go on reading when dbtrail-0's node is lost" }}
+{{- end }}
+{{- range $k := list "BINTRAIL_CONSOLE_STANDBY" "BINTRAIL_FOLLOW_FROM" "BINTRAIL_FOLLOW_CA" "BINTRAIL_FOLLOW_TOKEN" "BINTRAIL_FOLLOW_TOKEN_FILE" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here with server.standby: the chart sets it, the same in both pods" $k) }}
+{{- end }}
+{{- end }}
+{{- end }}

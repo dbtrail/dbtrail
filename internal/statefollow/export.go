@@ -38,6 +38,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -92,6 +93,22 @@ type Export struct {
 	// Servers lists the servers whose snapshot folders are served, read at
 	// each request.
 	Servers func() []Server
+	// Dir, when set, names a folder whose own regular files are all
+	// served too, each under the name StateFilePrefix + its file name: for
+	// a second capture process that waits to take this one's place, which
+	// needs every saved file, not only what a router reads. Not its
+	// folders, nor a file whose name starts with a dot (a lock, a file
+	// half written), nor one larger than a saved file can be.
+	Dir func() string
+}
+
+// StateFilePrefix starts the logical name of a file served from Export.Dir.
+const StateFilePrefix = "state/"
+
+// stateFileName reports whether base can be the name of a file of
+// Export.Dir: a plain file name, not hidden.
+func stateFileName(base string) bool {
+	return base != "" && !strings.HasPrefix(base, ".") && !strings.ContainsAny(base, `/\`) && base == path.Base(base)
 }
 
 // Handler is the export's HTTP surface: GET /v1/state, /v1/file,
@@ -123,10 +140,35 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func (e *Export) files() map[string]string {
-	if e.Files == nil {
-		return nil
+	var out map[string]string
+	if e.Files != nil {
+		out = e.Files()
 	}
-	return e.Files()
+	if e.Dir == nil {
+		return out
+	}
+	dir := e.Dir()
+	if dir == "" {
+		return out
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
+	}
+	all := make(map[string]string, len(out)+len(entries))
+	for k, v := range out {
+		all[k] = v
+	}
+	for _, d := range entries {
+		if !d.Type().IsRegular() || !stateFileName(d.Name()) {
+			continue
+		}
+		if info, err := d.Info(); err != nil || info.Size() > maxStateFile {
+			continue
+		}
+		all[StateFilePrefix+d.Name()] = filepath.Join(dir, d.Name())
+	}
+	return all
 }
 
 func (e *Export) servers() []Server {

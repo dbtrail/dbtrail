@@ -1515,3 +1515,67 @@ func TestSizeText(t *testing.T) {
 		}
 	}
 }
+
+// A machine that produced snapshots and now follows the one that does
+// (#3888): with TakeOver its directory becomes the mirror, what it made stays
+// as the base of the next snapshot, and what it left half written is removed
+// instead of being marked complete.
+func TestSync_takesOverAProducersDirectory_3888(t *testing.T) {
+	src := newSource()
+	src.publish(t3, map[string]string{"shop/orders.parquet": "orders", "shop/items.parquet": "new items"})
+	cfg := testConfig(t, src)
+	cfg.TakeOver = true
+	for name, body := range map[string]string{"shop/orders.parquet": "orders", "shop/items.parquet": "old items"} {
+		p := filepath.Join(cfg.Dir, t1, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := baseline.WriteSuccessMarker(filepath.Join(cfg.Dir, t1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.Dir, t2, "shop"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Sync(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if res.Newest != t3 {
+		t.Fatalf("Newest = %q, want %q", res.Newest, t3)
+	}
+	if !exists(cfg.Dir, SourceFile) {
+		t.Error("the directory was not claimed")
+	}
+	if exists(cfg.Dir, t2) {
+		t.Error("the producer's unfinished snapshot is still there, and would be read as complete")
+	}
+	if !exists(cfg.Dir, t1, baseline.SuccessMarker) {
+		t.Error("the producer's complete snapshot was removed in the round that took the directory over")
+	}
+	if b, err := os.ReadFile(filepath.Join(cfg.Dir, t3, "shop", "items.parquet")); err != nil || string(b) != "new items" {
+		t.Errorf("items in the new snapshot = %q, %v", b, err)
+	}
+}
+
+// Taking over is for a producer's directory only: the mirror of another
+// source is still refused.
+func TestSync_takeOverStillRefusesAnotherSourcesMirror_3888(t *testing.T) {
+	src := newSource()
+	src.publish(t1, map[string]string{"shop/orders.parquet": "orders"})
+	cfg := testConfig(t, src)
+	cfg.TakeOver = true
+	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Dir, SourceFile), []byte("s3://another/place\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sync(context.Background(), cfg); !errors.Is(err, ErrOtherSource) {
+		t.Fatalf("err = %v, want ErrOtherSource", err)
+	}
+}

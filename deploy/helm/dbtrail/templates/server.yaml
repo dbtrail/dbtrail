@@ -57,16 +57,39 @@ cross the pod network in clear text. */ -}}
 {{- /* port.ownCopy: dbtrail-0 serves its saved files and snapshots to the
 follow container of each router pod, over TLS and with a token, both from
 the Secret (#3888). */ -}}
+{{- $standby := include "dbtrail.standby" . }}
+{{- $sets := list "" }}
+{{- if $standby }}
+{{- $sets = list "" "-standby" }}
+{{- /* Both pods are given the same: which one waits is decided on the history
+store, at start and again whenever one stops. The one that waits asks the
+Service <release>-follow, which names only the one that runs. */ -}}
+{{- $_ := set $console "BINTRAIL_CONSOLE_STANDBY" "1" }}
+{{- $_ := set $console "BINTRAIL_FOLLOW_FROM" (printf "https://%s-follow:8443" $name) }}
+{{- $_ := set $console "BINTRAIL_FOLLOW_CA" "/run/follow/follow-tls.crt" }}
+{{- $_ := set $console "BINTRAIL_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}
+{{- end }}
 {{- if $own }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_LISTEN" "0.0.0.0:8443" }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TLS_CERT" "/run/follow/follow-tls.crt" }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TLS_KEY" "/run/follow/follow-tls.key" }}
 {{- end }}
+{{- /* server.standby: a second pod like dbtrail-0, on another node, with a
+state volume of its own (#3888). Both take turns on the history store: one
+runs, the other waits, keeps its volume like the first one's through the
+follow listener, and takes its place when it stops or its node is lost. Two
+StatefulSets of one pod, not one of two: dbtrail-0 keeps its name, its
+volume and its selector, so turning this on or off never replaces it. */ -}}
+{{- range $set := $sets }}
+{{- with $ }}
+{{- if $set }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ $name }}
+  name: {{ $name }}{{ $set }}
   labels:
     {{- include "dbtrail.labels" . | nindent 4 }}
 spec:
@@ -83,11 +106,17 @@ spec:
     matchLabels:
       {{- include "dbtrail.selector" . | nindent 6 }}
       app.kubernetes.io/component: server
+      {{- if $set }}
+      dbtrail.io/standby: "true"
+      {{- end }}
   template:
     metadata:
       labels:
         {{- include "dbtrail.selector" . | nindent 8 }}
         app.kubernetes.io/component: server
+        {{- if $set }}
+        dbtrail.io/standby: "true"
+        {{- end }}
       annotations:
         kubectl.kubernetes.io/default-container: console
     spec:
@@ -98,7 +127,7 @@ spec:
       {{- if and $replicas (not $own) }}
       {{- include "dbtrail.portPlacement" (dict "root" . "router" false) | trim | nindent 6 }}
       {{- else }}
-      {{- with (include "dbtrail.placement" .Values.server | trim) }}
+      {{- with (include "dbtrail.serverPlacement" . | trim) }}
       {{- . | nindent 6 }}
       {{- end }}
       {{- end }}
@@ -185,11 +214,24 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 60
+          {{- if $standby }}
+          # Ready only while this pod has the turn (server.standby): the
+          # other one answers /api/healthz, so it is not restarted, and 503
+          # here, so the Services send it nothing. Asked often: a pod that
+          # takes the turn gets the web interface and the routers' follow
+          # containers within seconds.
+          readinessProbe:
+            httpGet: {path: /api/active, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 2
+          {{- else }}
           readinessProbe:
             httpGet: {path: /api/healthz, port: http}
             periodSeconds: 30
             timeoutSeconds: 10
             failureThreshold: 3
+          {{- end }}
           livenessProbe:
             httpGet: {path: /api/healthz, port: http}
             periodSeconds: 30
@@ -214,7 +256,7 @@ spec:
       volumes:
         - name: state
           persistentVolumeClaim:
-            claimName: {{ $name }}-state
+            claimName: {{ $name }}-state{{ $set }}
         - name: secret
           secret:
             secretName: {{ include "dbtrail.secret" . }}
@@ -263,6 +305,8 @@ spec:
               - {key: follow-tls.crt, path: follow-tls.crt}
               - {key: follow-tls.key, path: follow-tls.key}
         {{- end }}
+{{- end }}
+{{- end }}
 {{- if and $replicas (not $own) }}
 ---
 {{- /* The MySQL port in pods of their own (port.replicas): the port stays open
