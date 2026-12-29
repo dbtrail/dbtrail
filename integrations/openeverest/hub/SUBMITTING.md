@@ -53,7 +53,7 @@ It must print the chart, with `version: <X.Y.Z>` and `appVersion: <X.Y.Z>`.
 
 ## 4. Set the version in the entry
 
-The entry names `0.177.0`. Since `0.176.0` DBTrail's port answers
+The entry names `0.178.0`. Since `0.176.0` DBTrail's port answers
 after Turn on DBTrail with no command run for it, and
 the tab says which password the connection line asks for; `0.177.0` is the
 first that
