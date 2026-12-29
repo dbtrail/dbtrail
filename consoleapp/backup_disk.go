@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os/exec"
+	"runtime"
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/doctor"
+	"github.com/dbtrail/dbtrail/internal/mydumperlock"
 )
 
 // A full read (#1938) writes mydumper's whole dump, uncompressed, into the
@@ -132,7 +135,58 @@ func (s *baselineSupervisor) checkDumpDisk(req console.BaselineRequest) (check, 
 		// The totals the read's progress counts to (#3442).
 		s.readTrackerFor(req.ServerID).noteEstimate(est.Tables, est.Bytes, nil)
 	}
-	return dumpDiskVerdict(s.stagingDir, req.LocalDir, est, estErr)
+	return dumpDiskVerdictAt(s.stagingDir, req.LocalDir, est, estErr, fullReadPeakTenths(req.LocalDir))
+}
+
+// earlyPeakTenths is the peak the check sizes for, as tenths of the
+// estimate, on a host where the copy is written while mydumper dumps (#3822)
+// and that has earlyPeakMinCPUs or more: 10 = the tables' own size. Two real
+// tables were read that way on 16 CPUs (#3820). One of 1,003 GB, dumped at
+// about 7 GiB a minute, used 0.10x of the estimate, all of it the snapshot.
+// One of 480 GB, dumped at about 20 GB a minute, had 0.62x in the working
+// folder at its fullest and a snapshot of 0.15x. Neither came near 1.0x.
+//
+// What this gives up: data that Parquet cannot compress (the synthetic
+// random binary table's copy was 0.85x of the estimate), dumped faster than
+// this host converts it, can pass 1.0x, and between 1.0x and 1.8x such a
+// read now starts without the warning. It still fails cleanly on a full
+// disk. The refusal and the warning below the dump's own size are unchanged.
+const earlyPeakTenths = 10
+
+// earlyPeakMinCPUs is the fewest CPUs for which earlyPeakTenths was
+// measured. The early conversion parses during the dump from earlyMinCPUs
+// (8) up, but between 8 and 15 nothing was measured, so those hosts keep
+// dumpPeakTenths.
+const earlyPeakMinCPUs = 16
+
+// hostCPUsFn and mydumperNamesFilesFn are what fullReadPeakTenths asks about
+// this host; a test replaces them.
+var (
+	hostCPUsFn           = runtime.NumCPU
+	mydumperNamesFilesFn = mydumperNamesFiles
+)
+
+// mydumperNamesFiles reports whether the mydumper on PATH is one the early
+// conversion runs with (earlyConvertFloor). Anything it cannot tell is no.
+func mydumperNamesFiles() bool {
+	path, err := exec.LookPath("mydumper")
+	if err != nil {
+		return false
+	}
+	v, _, err := mydumperlock.ProbeBuild(path)
+	return err == nil && !v.Less(earlyConvertFloor)
+}
+
+// fullReadPeakTenths is the peak a full read into localDir is checked
+// against: earlyPeakTenths when this read gets the early conversion
+// (the same conditions startEarlyConversion and dumpFilesFrom apply, less
+// the snapshot folder being vacant, which is not known yet) on a host of
+// earlyPeakMinCPUs or more, dumpPeakTenths otherwise.
+func fullReadPeakTenths(localDir string) uint64 {
+	if !upConsoleBaselineEarlyConvert || localDir == "" || hostCPUsFn() < earlyPeakMinCPUs || !mydumperNamesFilesFn() {
+		return dumpPeakTenths
+	}
+	return earlyPeakTenths
 }
 
 // dumpDiskVerdict decides from the estimate and the free space where each
@@ -143,6 +197,13 @@ func (s *baselineSupervisor) checkDumpDisk(req console.BaselineRequest) (check, 
 // and the other disk gets a warning at most, since its share was measured
 // below the estimate in every case.
 func dumpDiskVerdict(stagingDir, localDir string, est dumpEstimate, estErr error) (check, note string, err error) {
+	return dumpDiskVerdictAt(stagingDir, localDir, est, estErr, dumpPeakTenths)
+}
+
+// dumpDiskVerdictAt is dumpDiskVerdict against a peak of peakTenths tenths
+// of the estimate: dumpPeakTenths, or earlyPeakTenths where
+// fullReadPeakTenths says so.
+func dumpDiskVerdictAt(stagingDir, localDir string, est dumpEstimate, estErr error, peakTenths uint64) (check, note string, err error) {
 	if estErr != nil {
 		return dumpDiskUnchecked, "Disk check did not run: the table sizes could not be read from the source (" +
 			firstLineOf(estErr.Error()) + "). The full read went ahead.", nil
@@ -164,7 +225,7 @@ func dumpDiskVerdict(stagingDir, localDir string, est dumpEstimate, estErr error
 		return dumpDiskUnchecked, fmt.Sprintf("Disk check cannot tell whether this read fits: the source gave no size for any of the %d table(s) to read. "+
 			"%s free at %s. The full read went ahead.", est.Unsized, humanSize(int64(stageFree)), stagingDir), nil
 	}
-	peak := need * dumpPeakTenths / 10
+	peak := need * peakTenths / 10
 	data := uint64(max(est.DataBytes, 0))
 	floor := data * dumpRefuseTenths / 10
 	shared, unknown := localDir == "", false
@@ -245,6 +306,13 @@ func dumpDiskVerdict(stagingDir, localDir string, est dumpEstimate, estErr error
 		return dumpDiskLow, fmt.Sprintf("Low disk: %s has %s free. The dump needs about %s, and with its Parquet copy "+
 			"%s it can reach about %s for data that does not compress. %s%s %s",
 			stagingDir, humanSize(int64(stageFree)), humanSize(int64(need)), where, humanSize(int64(peak)), diskRisk, short, moveStagingHint), nil
+	}
+	if peak <= need {
+		// The copy is written while the dump runs, so the two never add up
+		// to more than the dump alone was sized at: one number, not two.
+		return roomVerdict(est, fmt.Sprintf("Disk check: a full read can need up to about %s free at %s, its Parquet copy included; %s free. "+
+			"The copy is written while the dump runs, so a read usually needs less.%s",
+			humanSize(int64(need)), stagingDir, humanSize(int64(stageFree)), short))
 	}
 	return roomVerdict(est, fmt.Sprintf("Disk check: a full read needs about %s free at %s (up to %s with the Parquet copy); %s free.%s",
 		humanSize(int64(need)), stagingDir, humanSize(int64(peak)), humanSize(int64(stageFree)), short))
