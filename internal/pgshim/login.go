@@ -586,6 +586,16 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	}
 	var res sqlsandbox.Result
 	waited, apart, named := false, false, 0
+	// cold: the wait before the run had nothing to wait on, and is asked
+	// again after it (waitForCopyAgain, #3905).
+	var cold *coldCopy
+	// againWhy is why the wait asked again did not reach the position, and
+	// retried that it did: the copy then ran the statement twice.
+	againWhy, retried := "", false
+	// release ends what the copy's last run holds; the run's answer is read
+	// until the statement returns.
+	release := func() {}
+	defer func() { release() }()
 	text, err := s.copyText(qstr)
 	if err == nil {
 		// A table whose columns on the source are not its snapshot's (an
@@ -629,76 +639,130 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// nor is held back.
 		apart, named = s.apartFromSource(text)
 		var stop *pgErr
-		if waited, stop = s.waitForCopy(ctx, qstr, apart); stop != nil {
+		if waited, cold, stop = s.waitForCopy(ctx, qstr, apart); stop != nil {
 			return nil, nil, nil, "", stop
 		}
-		// Fresh mode's two refusals before running (#3086, #3116): which of
-		// them the copy is held to, by what the source's plan said of the
-		// statement (freshRefusals).
-		opts := s.runOptions()
-		opts.NeedTails, opts.NoOlderTails = s.freshRefusals(qstr, apart && named > 0)
-		opts.Trimmed = s.trimmedFor(text)
-		// The join check's counts (joinstats.go), for this statement's
-		// tables only.
-		var want string
-		opts.JoinNDV, want = s.joinNDVFor(text)
-		opts.MemoryWait, opts.MemoryToSource = s.memoryWaitFor(text)
-		// A shape that ran out of memory in the copy's join order and
-		// answered in the order written runs in the order written from the
-		// start, within half of the client's time (writtenorder.go); one
-		// slow in the copy's join order is tried in the order written
-		// (writtenorder_slow.go).
-		var release func()
-		run, leave := ctx, func() {}
-		if s.bound.Place != nil {
-			run, leave, err = s.bound.Place(ctx, opts)
-			opts.Placed = err == nil
-		}
+	}
+	for {
 		if err == nil {
-			func() {
-				defer leave()
-				res, release, err = s.runRemembering(run, qstr, s.asPostgresTypes(text), opts, want)
-			}()
-			ran = copyRan(err)
-			defer release()
+			// Fresh mode's two refusals before running (#3086, #3116): which of
+			// them the copy is held to, by what the source's plan said of the
+			// statement (freshRefusals).
+			opts := s.runOptions()
+			opts.NeedTails, opts.NoOlderTails = s.freshRefusals(qstr, apart && named > 0)
+			opts.Trimmed = s.trimmedFor(text)
+			// The join check's counts (joinstats.go), for this statement's
+			// tables only.
+			var want string
+			opts.JoinNDV, want = s.joinNDVFor(text)
+			opts.MemoryWait, opts.MemoryToSource = s.memoryWaitFor(text)
+			// A shape that ran out of memory in the copy's join order and
+			// answered in the order written runs in the order written from the
+			// start, within half of the client's time (writtenorder.go); one
+			// slow in the copy's join order is tried in the order written
+			// (writtenorder_slow.go).
+			run, leave := ctx, func() {}
+			if s.bound.Place != nil {
+				run, leave, err = s.bound.Place(ctx, opts)
+				opts.Placed = err == nil
+			}
+			if err == nil {
+				func() {
+					defer leave()
+					// A run that may be dropped (cold: its answer can be refused for
+					// want of a wait) teaches nothing: it does not mark its shape
+					// slow, nor take a trial in the order written.
+					s.runMayBeDropped = cold != nil
+					res, release, err = s.runRemembering(run, qstr, s.asPostgresTypes(text), opts, want)
+					s.runMayBeDropped = false
+				}()
+				ran = copyRan(err)
+			}
+			var noMemory *NoMemoryError
+			if errors.As(err, &noMemory) {
+				logEveryMinute(s.logger, ReasonCopyNoMemory, "pgshim: a report is to be answered by the source: the machine had no memory available for it beside the reports running on the copy (said once a minute)", "waited", noMemory.Waited.String())
+			}
+			var changed *sqlsandbox.MayHaveChangedError
+			if (opts.NeedTails || opts.NoOlderTails) && errors.As(err, &changed) {
+				// Said at info once a minute for the process (#3116): every
+				// such statement costs the source a run the copy was meant to
+				// take, and /status counts them only as copy_too_old.
+				logEveryMinute(s.logger, "copy_too_old", "pgshim: a statement went to the source in fresh mode: the copy's recent changes for it were not ready, or older than an earlier answer of the copy on its connection (said once a minute)", "why", changed.Reason)
+			}
 		}
-		var noMemory *NoMemoryError
-		if errors.As(err, &noMemory) {
-			logEveryMinute(s.logger, ReasonCopyNoMemory, "pgshim: a report is to be answered by the source: the machine had no memory available for it beside the reports running on the copy (said once a minute)", "waited", noMemory.Waited.String())
+		if res.Spool != nil {
+			// Only a bug gets here: this port asks for no result in a file.
+			_ = res.Spool.Close()
+			if err == nil {
+				err = &Error{Code: "XX000", Message: "the copy answered from a file this port did not ask for"}
+			}
 		}
-		var changed *sqlsandbox.MayHaveChangedError
-		if (opts.NeedTails || opts.NoOlderTails) && errors.As(err, &changed) {
-			// Said at info once a minute for the process (#3116): every
-			// such statement costs the source a run the copy was meant to
-			// take, and /status counts them only as copy_too_old.
-			logEveryMinute(s.logger, "copy_too_old", "pgshim: a statement went to the source in fresh mode: the copy's recent changes for it were not ready, or older than an earlier answer of the copy on its connection (said once a minute)", "why", changed.Reason)
+		if err != nil {
+			perr := s.statementError(ctx, err)
+			if errors.Is(err, sqlsandbox.ErrResultTooLarge) {
+				s.tooLarge = TooLargeBytes
+			}
+			if ctx.Err() == nil {
+				// To the source, or refused when the copy was busy (route.go).
+				perr = s.copyFailed(err, perr)
+			}
+			return nil, nil, nil, "", perr
 		}
-	}
-	if res.Spool != nil {
-		// Only a bug gets here: this port asks for no result in a file.
-		_ = res.Spool.Close()
-		if err == nil {
-			err = &Error{Code: "XX000", Message: "the copy answered from a file this port did not ask for"}
+		// A statement read as apart that names no table, when the copy says it
+		// read one, was read wrong: it is held back as any other.
+		why := s.copyOlderThanSource(waited, apart && named > 0)
+		if why == "" {
+			break
 		}
-	}
-	if err != nil {
-		perr := s.statementError(ctx, err)
-		if errors.Is(err, sqlsandbox.ErrResultTooLarge) {
-			s.tooLarge = TooLargeBytes
+		if again := cold; again != nil {
+			// The wait before the run had nothing to wait on: the run
+			// started the server's recent changes, and the wait is asked
+			// again (#3905). Reached, the copy runs the statement once more,
+			// its answer held to the wait as any other.
+			cold = nil
+			// The first answer is dropped whatever the wait finds: its rows
+			// are not held through the wait, and nothing of its run is
+			// reported as the statement's. ran is false again: it marks an
+			// answer of the copy's, an error included, that the client got
+			// (#3256 records such an error), and the client never gets the
+			// first run's. The source's record, or the second run's, is the
+			// statement's one record.
+			release()
+			release, res = func() {}, sqlsandbox.Result{}
+			ran = false
+			s.joinCheck, s.oomRetry, s.writtenOrder = "", "", ""
+			var stop *pgErr
+			if waited, againWhy, stop = s.waitForCopyAgain(ctx, again); stop != nil {
+				return nil, nil, nil, "", stop
+			}
+			if waited {
+				retried = true
+				continue
+			}
 		}
-		if ctx.Err() == nil {
-			// To the source, or refused when the copy was busy (route.go).
-			perr = s.copyFailed(err, perr)
+		// Nothing of it was sent: the source answers instead (#2985), unless
+		// the statement already ended (endedError).
+		if perr := endedError(ctx); perr != nil {
+			// The client never gets this answer: no record of it as the
+			// copy's failure, as when the wait asked again ends (ran).
+			ran = false
+			return nil, nil, nil, "", perr
 		}
-		return nil, nil, nil, "", perr
-	}
-	// A statement read as apart that names no table, when the copy says it
-	// read one, was read wrong: it is held back as any other.
-	if why := s.copyOlderThanSource(waited, apart && named > 0); why != "" {
-		// Nothing of it was sent: the source answers instead (#2985).
-		s.logger.Debug("pgshim: the copy's answer is older than the source's last one on this connection; the source answers", "why", why)
+		said := []any{"why", why}
+		if againWhy != "" {
+			said = []any{"why", againWhy, "answer", why}
+		}
+		if retried {
+			// The copy ran it twice: the second run's answer was not proven
+			// either.
+			said = append(said, "ran_twice", true)
+		}
+		logEveryMinute(s.logger, copyOlderLogKey, "pgshim: a statement went to the source: the copy could not show its answer was as new as what the source already answered its connection (said once a minute)", said...)
 		s.fallTo(ReasonCopyTooOld)
 		return nil, nil, nil, "", &pgErr{"55000", why}
+	}
+	if retried {
+		s.logger.Debug("pgshim: the copy ran the statement twice: its first run started the server's recent changes, and the wait asked again after it reached the source's position")
 	}
 	if res.Truncated {
 		// Refused, not returned short: a client would take the first rows
