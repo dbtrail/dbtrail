@@ -9,7 +9,7 @@
 #
 # 1. One of the two pods is ready (it has the turn); the other runs, is not
 #    ready, and keeps its volume like the first one's.
-# 2. The node of the pod with the turn is stopped: the other pod is ready
+# 2. The node of the pod with the turn goes silent (paused): the other pod is ready
 #    within two minutes, with no volume moved.
 # 3. Changes made on the source after that reach the port: capture went on.
 # 4. No change is in the history store twice.
@@ -177,29 +177,33 @@ until k logs "$second" -c console 2>/dev/null | grep -q 'standby: snapshot broug
 done
 k exec "$second" -c console -- test -s /var/lib/bintrail/console-servers.yaml || die "$second has no server list on its volume"
 
-say "2. the node of the pod with the turn is stopped ($first_node)"
-docker stop "$first_node" >/dev/null
+say "2. the node of the pod with the turn goes silent ($first_node)"
+# Paused, not stopped: a stopped node's processes end and close their
+# connections, which the history store sees at once. A paused one goes
+# silent with its connections open, as a node that lost power or its network
+# does, and the pod that waits has to take the turn from a silent holder.
+docker pause "$first_node" >/dev/null
 t0=$(date +%s)
 n=0
 until is_ready "$second"; do
   [ "$n" -lt 120 ] || die "$second was not ready 120 s after $first's node was lost"
   sleep 2; n=$((n + 2))
 done
-echo "$second is ready $(( $(date +%s) - t0 )) s after the node was stopped"
+echo "$second is ready $(( $(date +%s) - t0 )) s after the node went silent"
 [ "$(node_of "$second")" = "$second_node" ] || die "$second moved to another node"
 
 say "3. changes made after that reach the port"
 source_says "update shop.orders set total = total + 2 where id <= 500" || die "the update failed"
 want=$(source_says "$q")
 answers "$svc" "$want" 240 "$q" || die "the port did not get the changes made after $first's node was lost: capture did not go on in $second"
-echo "the port has them $(( $(date +%s) - t0 )) s after the node was stopped"
+echo "the port has them $(( $(date +%s) - t0 )) s after the node went silent"
 
 say "4. no change is in the history store twice"
 hist_pw=$(k get secret t -o jsonpath='{.data.index-password}' | base64 -d)
-hist() { k exec t-history-0 -- env MYSQL_PWD="$hist_pw" mysql -uroot -N -e "$1" 2>/dev/null; }
-db=$(hist "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1") || die "the history store could not be asked"
+hist() { k exec t-history-0 -c mysql -- env MYSQL_PWD="$hist_pw" mysql -h 127.0.0.1 -uroot -N -e "$1"; }
+db=$(hist "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1") || die "the history store could not be asked which database holds the server's events"
 [ -n "$db" ] || die "the history store has no events table for the server"
-counts=$(hist "select count(*), count(distinct gtid, pk_values, event_type) from \`$db\`.binlog_events where table_name = 'orders'") || die "the history store could not be asked"
+counts=$(hist "select count(*), count(distinct gtid, pk_values, event_type) from \`$db\`.binlog_events where table_name = 'orders'") || die "the history store could not be asked for the changes of shop.orders in $db"
 echo "changes of shop.orders in the history store, and distinct ones: $counts"
 # 300 rows changed before the node was lost and 500 after.
 [ "$counts" = "$(printf '800\t800')" ] || die "the history store holds \"$counts\" changes of shop.orders (all, distinct), not 800 and 800"

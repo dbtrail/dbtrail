@@ -556,7 +556,8 @@ server:
     chart's own history store has it on.
   - The PostgreSQL chart, and a server whose snapshots are only in S3.
 - Every pull request that touches the chart installs it this way on a
-  three-node kind cluster, stops the node of the pod that has the turn, and
+  three-node kind cluster, pauses the node of the pod that has the turn
+  (it goes silent with its connections open, as a lost node does), and
   counts the changes in the history (`deploy/helm/test-cluster-standby.sh`).
 
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
