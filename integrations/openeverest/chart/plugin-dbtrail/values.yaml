@@ -80,6 +80,20 @@ dbtrail:
     name: ""
     key: registration-token
 
+# Where OpenEverest's API is. Leave both empty when the plugin is installed
+# in the namespace OpenEverest runs in, which is where the hub installs it:
+# the plugin then uses OpenEverest's Service in its own namespace ("everest"
+# on 2.0.0-alpha.1 and 2.0.0-alpha.2, openeverest-server after them).
+openeverest:
+  # The API's address, when it is not that Service, e.g.
+  # http://everest.everest-system.svc.cluster.local:8080
+  url: ""
+  # The namespace OpenEverest runs in, when it is not the plugin's. The
+  # plugin then calls the Service openeverest-server there; on
+  # 2.0.0-alpha.1 and 2.0.0-alpha.2, whose Service is "everest", set url.
+  namespace: ""
+
+# The name openeverest.url had before. Still read, after openeverest.url.
 everestAPIURL: ""
 
 resources:

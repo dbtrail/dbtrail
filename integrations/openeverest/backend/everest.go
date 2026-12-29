@@ -19,11 +19,35 @@ import (
 var everestRequestTimeout = 5 * time.Second
 
 // everestAPIURL is the Everest API the backend calls with the user's token.
+// In order:
+//
+//   - OPENEVEREST_URL, the name OpenEverest's contract gives the API's
+//     address (the chart's openeverest.url), then EVEREST_API_URL, the
+//     plugin's own earlier name for it (the chart's everestAPIURL);
+//   - OPENEVEREST_NAMESPACE (the chart's openeverest.namespace), when it
+//     names another namespace than the plugin's: the Service
+//     openeverest-server there, the name OpenEverest's chart gives it after
+//     2.0.0-alpha.2;
+//   - the Service "everest" of the plugin's own namespace, the name of
+//     2.0.0-alpha.1 and 2.0.0-alpha.2, which Kubernetes announces to the pod
+//     as EVEREST_SERVICE_HOST;
+//   - the Service openeverest-server of the plugin's own namespace
+//     (POD_NAMESPACE).
+//
+// No namespace is assumed: the hub installs a plugin into the namespace
+// OpenEverest runs in, which is not the same on every installation. With
+// none of the above the address is the one before that rule, "everest" in
+// everest-system.
 func everestAPIURL() string {
-	if v := os.Getenv("EVEREST_API_URL"); v != "" {
-		return strings.TrimRight(v, "/")
+	for _, name := range []string{"OPENEVEREST_URL", "EVEREST_API_URL"} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return strings.TrimRight(v, "/")
+		}
 	}
-	// Set by Kubernetes when the plugin runs in the namespace of the "everest" Service.
+	own := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	if ns := strings.TrimSpace(os.Getenv("OPENEVEREST_NAMESPACE")); ns != "" && ns != own {
+		return serverServiceURL(ns)
+	}
 	if host := os.Getenv("EVEREST_SERVICE_HOST"); host != "" {
 		port := os.Getenv("EVEREST_SERVICE_PORT")
 		if port == "" {
@@ -31,7 +55,16 @@ func everestAPIURL() string {
 		}
 		return "http://" + host + ":" + port
 	}
+	if own != "" {
+		return serverServiceURL(own)
+	}
 	return "http://everest.everest-system.svc.cluster.local:8080"
+}
+
+// serverServiceURL is the default Service of OpenEverest's API in a
+// namespace, as its chart names it after 2.0.0-alpha.2.
+func serverServiceURL(namespace string) string {
+	return "http://openeverest-server." + namespace + ".svc.cluster.local:8080"
 }
 
 // statusError is an error with the HTTP status to answer with.

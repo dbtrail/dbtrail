@@ -76,12 +76,21 @@ published with.
 
 ## Install
 
-Copy DBTrail's monitoring token into `everest-system` (here DBTrail's release
+The plugin goes into the namespace OpenEverest runs in. Set it once; the
+commands below use it:
+
+```bash
+# The namespace OpenEverest runs in: openeverest-system on fresh installs,
+# everest-system on installs migrated from v1.
+OPENEVEREST_NAMESPACE=openeverest-system
+```
+
+Copy DBTrail's monitoring token into that namespace (here DBTrail's release
 and namespace are both `dbtrail`):
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-monitoring --from-file=monitoring-token=/dev/stdin
+  | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-monitoring --from-file=monitoring-token=/dev/stdin
 ```
 
 Then install the chart for the kind of database that DBTrail installation
@@ -97,7 +106,7 @@ tables.
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
   --version 0.177.0 \
-  --namespace everest-system \
+  --namespace "$OPENEVEREST_NAMESPACE" \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
   --set dbtrail.portHost=dbtrail-postgres.dbtrail.svc.cluster.local
@@ -111,7 +120,7 @@ For DBTrail installed with its `dbtrail` chart. The tab checks `log_bin`,
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
   --version 0.177.0 \
-  --namespace everest-system \
+  --namespace "$OPENEVEREST_NAMESPACE" \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
   --set dbtrail.portHost=dbtrail-mysql.dbtrail.svc.cluster.local
@@ -129,7 +138,7 @@ install:
 ```bash
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
   --version 0.177.0 \
-  --namespace everest-system \
+  --namespace "$OPENEVEREST_NAMESPACE" \
   --reuse-values \
   --set databaseTLS=encrypt
 ```
@@ -143,7 +152,7 @@ installation connects to.
 
 ## History, Turn on DBTrail and DBTrail's own login
 
-Each one is off until its token is in a Secret of `everest-system` and the
+Each one is off until its token is in a Secret of that namespace and the
 chart names that Secret. Copy the token through a pipe, so it never appears
 on a command line.
 
@@ -151,10 +160,10 @@ History:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
+  | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-history --from-file=history-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
   --version 0.177.0 \
-  --namespace everest-system --reuse-values \
+  --namespace "$OPENEVEREST_NAMESPACE" --reuse-values \
   --set dbtrail.historyTokenSecret.name=dbtrail-history
 ```
 
@@ -162,10 +171,10 @@ Turn on DBTrail and DBTrail's own login, which share the registration token:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
+  | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
   --version 0.177.0 \
-  --namespace everest-system --reuse-values \
+  --namespace "$OPENEVEREST_NAMESPACE" --reuse-values \
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```
 
