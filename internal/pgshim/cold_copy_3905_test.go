@@ -46,6 +46,8 @@ type coldWait struct {
 	coldAt  atomic.Int32
 	// blocked is told each time a blocking wait begins.
 	blocked chan struct{}
+	// unblocked is told each time a blocking wait sees its context end.
+	unblocked chan struct{}
 	// fail, when set, is what the copy's run of a statement answers, by its
 	// count (1 for the first); ages, when set, the age of that run's data.
 	fail func(n int32) error
@@ -76,6 +78,9 @@ func (w *coldWait) wait(ctx context.Context, lsn uint64) (CopyWaitOutcome, strin
 			w.blocked <- struct{}{}
 		}
 		<-ctx.Done()
+		if w.unblocked != nil {
+			w.unblocked <- struct{}{}
+		}
 		return CopyNotReached, "the wait ran out before capture reached the source's position"
 	}
 	return then, "capture is behind"
@@ -169,7 +174,8 @@ func TestColdCopy_3905_theFirstReportIsTheCopys(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	l, w, src := coldLogin(t, CopyReached)
-	c := costPortConn(t, ctx, l)
+	logs := &syncBuf{}
+	c := coldPortConn(t, ctx, l, logs)
 	wantLSN, _ := parseLSN(fakeWALPosition)
 
 	if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
@@ -207,6 +213,9 @@ func TestColdCopy_3905_theFirstReportIsTheCopys(t *testing.T) {
 	}
 	if n, _, _, _ := w.asked(); n != 3 || l.runs.Load() != 3 {
 		t.Errorf("the next report: %d waits and %d runs in all, want 3 and 3", n, l.runs.Load())
+	}
+	if n := strings.Count(logs.String(), "level=DEBUG msg=\"pgshim: the copy ran the statement twice"); n != 1 {
+		t.Errorf("the copy ran a statement twice %d times by the log, want once:\n%s", n, logs.String())
 	}
 }
 
@@ -362,7 +371,7 @@ func TestColdCopy_3905_stoppedWhileItWaitsAgain(t *testing.T) {
 	if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
 		t.Fatalf("the read by key: %+v", got)
 	}
-	if _, err := c.Exec(ctx, "SET statement_timeout = '500ms'").ReadAll(); err != nil {
+	if _, err := c.Exec(ctx, "SET statement_timeout = '2s'").ReadAll(); err != nil {
 		t.Fatal(err)
 	}
 	rec.Reset()
@@ -373,8 +382,8 @@ func TestColdCopy_3905_stoppedWhileItWaitsAgain(t *testing.T) {
 	// The first run's answer never reached the client: no record of it as the
 	// copy's failure (#3256).
 	wantRecords(t, "stopped while it waited again", rec)
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("answered after %v, past the statement's 500ms", took)
+	if took := time.Since(start); took < 1900*time.Millisecond || took > 4*time.Second {
+		t.Errorf("answered after %v, want about the statement's 2s", took)
 	}
 	if n, nowait, _, _ := w.asked(); n != 2 || nowait != 1 || l.runs.Load() != 1 {
 		t.Errorf("%d waits (%d with nothing), %d runs; want 2, 1, 1", n, nowait, l.runs.Load())
@@ -473,7 +482,10 @@ func TestColdCopy_3905_theSecondRunIsUnproven(t *testing.T) {
 			defer cancel()
 			l, w, _ := coldLogin(t, CopyReached)
 			w.ages = tc.ages
-			c := costPortConn(t, ctx, l)
+			forgetCopyOlderLine()
+			t.Cleanup(forgetCopyOlderLine)
+			logs := &syncBuf{}
+			c := coldPortConn(t, ctx, l, logs)
 			if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
 				t.Fatalf("the read by key: %+v", got)
 			}
@@ -482,6 +494,10 @@ func TestColdCopy_3905_theSecondRunIsUnproven(t *testing.T) {
 			}
 			if n, nowait, _, _ := w.asked(); n != 2 || nowait != 1 || w.reports.Load() != 2 {
 				t.Errorf("%d waits (%d with nothing), %d runs; want 2, 1, 2", n, nowait, w.reports.Load())
+			}
+			// The line says the copy ran it twice, the second answer unproven too.
+			if out := logs.String(); !strings.Contains(out, "level=INFO msg=\"pgshim: a statement went to the source: the copy could not show its answer was as new as what the source already answered its connection (said once a minute)\" why=") || !strings.Contains(out, "ran_twice=true") {
+				t.Errorf("the line does not say the copy ran it twice:\n%s", out)
 			}
 		})
 	}
@@ -618,16 +634,20 @@ func TestColdCopy_3905_theSecondRunIsRefused(t *testing.T) {
 func TestColdCopy_3905_theClientLeavesWhileItWaitsAgain(t *testing.T) {
 	forgetCopyOlderLine()
 	t.Cleanup(forgetCopyOlderLine)
+	rec := audittest.Install(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	l, w, src := coldLogin(t, CopyReached)
 	w.block = true
 	w.blocked = make(chan struct{}, 1)
+	w.unblocked = make(chan struct{}, 1)
 	logs := &syncBuf{}
 	c := coldPortConn(t, ctx, l, logs)
 	if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
 		t.Fatalf("the read by key: %+v", got)
 	}
+	rec.Reset()
+	notes := l.noteCount()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -640,12 +660,19 @@ func TestColdCopy_3905_theClientLeavesWhileItWaitsAgain(t *testing.T) {
 	}
 	_ = c.Conn().Close()
 	<-done
-	// The port's side ends once the wait sees its context end.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && !strings.Contains(logs.String(), "pgshim: the copy did not answer") && l.noteCount() < 2 {
-		time.Sleep(10 * time.Millisecond)
+	// The port's side: its wait sees its context end, then the statement
+	// ends with its route note.
+	select {
+	case <-w.unblocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second wait did not see its client leave within 5s")
 	}
-	time.Sleep(200 * time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); l.noteCount() == notes && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if l.noteCount() == notes {
+		t.Fatal("the statement did not end within 5s of its wait")
+	}
 	if ranOnSource(src, coldReport) {
 		t.Errorf("the source ran the statement of a client that left: %q", src.ran())
 	}
@@ -656,6 +683,8 @@ func TestColdCopy_3905_theClientLeavesWhileItWaitsAgain(t *testing.T) {
 	if n, _, _, _ := w.asked(); n != 2 || w.reports.Load() != 1 {
 		t.Errorf("%d waits, %d runs; want 2 and 1", n, w.reports.Load())
 	}
+	// The first run's answer never reached the client: no record of it.
+	wantRecords(t, "a client that left", rec)
 }
 
 // The two ways a statement goes to the source here are said at info each on
@@ -689,4 +718,128 @@ func TestColdCopy_3905_twoLinesNotOne(t *testing.T) {
 			t.Errorf("%q said at info %d times, want once:\n%s", line, n, out)
 		}
 	}
+}
+
+// The run between the two waits is not counted against the limit: a first
+// run that takes longer than the whole limit still leaves the second wait
+// what was left when the first one ended.
+func TestColdCopy_3905_theRunBetweenIsNotCounted(t *testing.T) {
+	was := copyWaitLimit
+	copyWaitLimit = 300 * time.Millisecond
+	t.Cleanup(func() { copyWaitLimit = was })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	l, w, _ := coldLogin(t, CopyReached)
+	w.fail = func(n int32) error {
+		if n == 1 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		return nil
+	}
+	c := costPortConn(t, ctx, l)
+	if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
+		t.Fatalf("the read by key: %+v", got)
+	}
+	if got := costSimple(ctx, c, l, coldReport); got != tablesOnCopy {
+		t.Errorf("a first run of 500ms under a limit of 300ms: %+v, want %+v", got, tablesOnCopy)
+	}
+	_, _, _, left := w.asked()
+	if len(left) != 2 || left[1] <= 0 || left[1] > 300*time.Millisecond {
+		t.Errorf("the waits were given %v, the second want more than 0 and at most 300ms", left)
+	}
+}
+
+// Nothing left of the limit when the first wait ended: no second wait, the
+// source answers, and the line says why.
+func TestColdCopy_3905_nothingWasLeft(t *testing.T) {
+	forgetCopyOlderLine()
+	t.Cleanup(forgetCopyOlderLine)
+	was := copyWaitLimit
+	copyWaitLimit = 100 * time.Millisecond
+	t.Cleanup(func() { copyWaitLimit = was })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	l, w, src := coldLogin(t, CopyReached)
+	w.firstDelay = 150 * time.Millisecond
+	logs := &syncBuf{}
+	c := coldPortConn(t, ctx, l, logs)
+	if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
+		t.Fatalf("the read by key: %+v", got)
+	}
+	tooOld := costOutcome{"42", "", RouteSource, ReasonCopyTooOld}
+	if got := costSimple(ctx, c, l, coldReport); got != tooOld {
+		t.Errorf("%+v, want %+v", got, tooOld)
+	}
+	if n, _, _, _ := w.asked(); n != 1 || w.reports.Load() != 1 {
+		t.Errorf("%d waits, %d runs; want 1 and 1", n, w.reports.Load())
+	}
+	if !ranOnSource(src, coldReport) {
+		t.Errorf("the source did not run the report: %q", src.ran())
+	}
+	if out := logs.String(); !strings.Contains(out, `level=INFO msg="pgshim: a statement went to the source: the copy could not show its answer was as new as what the source already answered its connection (said once a minute)" why="nothing was left of the wait for the copy when the first one ended" answer=`) {
+		t.Errorf("the line does not say nothing was left:\n%s", out)
+	}
+}
+
+// A run that may be dropped teaches nothing of its shape: a slow first run
+// neither marks it slow nor is a trial in the order written, and the run
+// after the wait, the one answered, marks it (#3905).
+func TestColdCopy_3905_aDroppedRunTeachesNothing(t *testing.T) {
+	setup := func(t *testing.T, ctx context.Context) (*costLogin, *coldWait, *pgconn.PgConn) {
+		l, w, _ := coldLogin(t, CopyReached)
+		l.orders = &WrittenOrders{SlowAfter: 10 * time.Millisecond}
+		l.elapsed = 50 * time.Millisecond
+		c := costPortConn(t, ctx, l)
+		if got := costSimple(ctx, c, l, "SELECT n FROM t WHERE id = 1"); got.side != RouteSource {
+			t.Fatalf("the read by key: %+v", got)
+		}
+		return l, w, c
+	}
+	order := func(l *costLogin) []bool {
+		var out []bool
+		for _, r := range l.joinRuns() {
+			out = append(out, r.keepOrder)
+		}
+		return out
+	}
+
+	t.Run("a slow first run does not mark its shape", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		l, _, c := setup(t, ctx)
+		if got := costSimple(ctx, c, l, coldReport); got != tablesOnCopy {
+			t.Fatalf("cold: %+v, want %+v", got, tablesOnCopy)
+		}
+		// Both runs in the copy's own order: the first did not mark the
+		// shape, so the second was not tried in the order written.
+		if o := order(l); len(o) != 2 || o[0] || o[1] {
+			t.Fatalf("the runs in the order written: %v, want [false false]", o)
+		}
+		// The second run marked it: the next is the trial.
+		if got := costSimple(ctx, c, l, coldReport); got.side != RouteCopy {
+			t.Fatalf("warm: %+v, want the copy", got)
+		}
+		if o := order(l); len(o) < 3 || !o[2] {
+			t.Errorf("the runs in the order written: %v, want the third a trial: the second run marks the shape", o)
+		}
+	})
+
+	t.Run("a pending trial is not taken by a run that may be dropped", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		l, w, c := setup(t, ctx)
+		// Cold, answered by the second run, which marks the shape slow.
+		if got := costSimple(ctx, c, l, coldReport); got != tablesOnCopy {
+			t.Fatalf("cold: %+v, want %+v", got, tablesOnCopy)
+		}
+		w.goCold()
+		if got := costSimple(ctx, c, l, coldReport); got.side != RouteCopy {
+			t.Fatalf("cold again: %+v, want the copy", got)
+		}
+		// Runs 3 and 4 are that statement's: the dropped one in the copy's
+		// own order, the trial after the wait.
+		if o := order(l); len(o) < 4 || o[2] || !o[3] {
+			t.Errorf("the runs in the order written: %v, want the third false and the fourth a trial", o)
+		}
+	})
 }

@@ -670,11 +670,11 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 				func() {
 					defer leave()
 					// A run that may be dropped (cold: its answer can be refused for
-					// want of a wait) does not mark its shape slow: the run after
-					// the wait would be tried in the order written for it.
-					s.noSlowMark = cold != nil
+					// want of a wait) teaches nothing: it does not mark its shape
+					// slow, nor take a trial in the order written.
+					s.runMayBeDropped = cold != nil
 					res, release, err = s.runRemembering(run, qstr, s.asPostgresTypes(text), opts, want)
-					s.noSlowMark = false
+					s.runMayBeDropped = false
 				}()
 				ran = copyRan(err)
 			}
@@ -743,11 +743,19 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 		// Nothing of it was sent: the source answers instead (#2985), unless
 		// the statement already ended (endedError).
 		if perr := endedError(ctx); perr != nil {
+			// The client never gets this answer: no record of it as the
+			// copy's failure, as when the wait asked again ends (ran).
+			ran = false
 			return nil, nil, nil, "", perr
 		}
 		said := []any{"why", why}
 		if againWhy != "" {
 			said = []any{"why", againWhy, "answer", why}
+		}
+		if retried {
+			// The copy ran it twice: the second run's answer was not proven
+			// either.
+			said = append(said, "ran_twice", true)
 		}
 		logEveryMinute(s.logger, copyOlderLogKey, "pgshim: a statement went to the source: the copy could not show its answer was as new as what the source already answered its connection (said once a minute)", said...)
 		s.fallTo(ReasonCopyTooOld)
