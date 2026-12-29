@@ -76,13 +76,14 @@ published with.
 
 ## Install
 
-The plugin goes into the namespace OpenEverest runs in. Set it once; the
-commands below use it:
+The plugin goes into the namespace OpenEverest runs in. Set it once, and run
+the commands below in that same shell, since they use it:
 
 ```bash
-# The namespace OpenEverest runs in: openeverest-system on fresh installs,
-# everest-system on installs migrated from v1.
-OPENEVEREST_NAMESPACE=openeverest-system
+# The namespace OpenEverest runs in: everest-system on 2.0.0-alpha.1 and
+# 2.0.0-alpha.2, openeverest-system on later installs. This prints it:
+#   kubectl get deploy -A | grep everest-server
+OPENEVEREST_NAMESPACE=everest-system
 ```
 
 Copy DBTrail's monitoring token into that namespace (here DBTrail's release
