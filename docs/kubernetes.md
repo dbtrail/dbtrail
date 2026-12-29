@@ -536,6 +536,11 @@ server:
   caught up after 43 to 48 seconds. Every change written at the source
   during those cuts was in the history once. Add what your cluster takes to
   see the pod as ready (the chart asks every 5 seconds).
+  On a three-node kind cluster (Kubernetes 1.35, one run, the node paused
+  so that it goes silent): the pod that waited was ready after 35 seconds,
+  the port had the changes made after that 46 seconds after the node went
+  silent, and the 800 changes of the run were in the history once each. Not
+  measured on a cloud cluster.
 - What is not covered:
   - The history store is still one pod. While its node is lost capture
     waits for it, with or without this option. A MySQL of yours that
