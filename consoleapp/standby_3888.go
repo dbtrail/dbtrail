@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -241,6 +242,10 @@ func waitForWatchTurn(ctx context.Context, st standbySettings, indexDSN, name, i
 	return lock, nil
 }
 
+// standbyWaitingMessage is what a waiting process answers to everything but
+// the health check: a browser, and the dbtrail command run on its machine.
+const standbyWaitingMessage = "This DBTrail waits for its turn: another one, started with the same history store, is running, and commands and the web interface are that one's. On Kubernetes, run the command in the pod that is ready (1/1): kubectl get pods"
+
 // standbyAliveBody is what a waiting process answers on /api/healthz.
 const standbyAliveBody = `{"status":"standby"}` + "\n"
 
@@ -258,8 +263,15 @@ func serveStandbyAlive(listen string) (stop func(), err error) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(standbyAliveBody))
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "This DBTrail waits for its turn: another one, started with the same history store, is running. The web interface is that one's.", http.StatusServiceUnavailable)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			// The dbtrail command asks here and prints "error" as it is.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": standbyWaitingMessage})
+			return
+		}
+		http.Error(w, standbyWaitingMessage, http.StatusServiceUnavailable)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan struct{})

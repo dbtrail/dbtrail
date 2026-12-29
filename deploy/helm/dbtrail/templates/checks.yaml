@@ -121,3 +121,13 @@ cluster. */ -}}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* A StatefulSet's podManagementPolicy cannot be changed, and it is Parallel
+with server.standby and the default without (server.yaml). Turning the
+option on or off in a release that exists is said here, with the way out, in
+place of the API server's "updates to statefulset spec ... are forbidden".
+helm template and Argo CD read nothing with lookup and get that message. */ -}}
+{{- $want := ternary "Parallel" "OrderedReady" (ne (include "dbtrail.standby" .) "") }}
+{{- $sts := lookup "apps/v1" "StatefulSet" .Release.Namespace .Release.Name }}
+{{- if and $sts (ne (($sts.spec | default dict).podManagementPolicy | default "OrderedReady") $want) }}
+{{- fail (printf "server.standby.enabled was changed, and Kubernetes does not let the part of the StatefulSet %s that goes with it change. Remove the StatefulSet and leave its pod running, then run this upgrade again: kubectl -n %s delete statefulset %s --cascade=orphan" .Release.Name .Release.Namespace .Release.Name) }}
+{{- end }}

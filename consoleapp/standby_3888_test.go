@@ -1,6 +1,7 @@
 package consoleapp
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -93,6 +94,15 @@ func TestServeStandbyAlive_3888(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != want {
 			t.Errorf("%s = %d, want %d (%s)", path, resp.StatusCode, want, body)
+		}
+		// The dbtrail command prints "error" of a JSON answer as it is.
+		if path == "/api/auth" {
+			var e struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(body, &e); err != nil || !strings.Contains(e.Error, "waits for its turn") {
+				t.Errorf("%s answered %q, which the dbtrail command cannot show: %v", path, body, err)
+			}
 		}
 	}
 	stop()
