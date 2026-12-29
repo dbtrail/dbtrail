@@ -521,6 +521,11 @@ server:
   that is how it should look. `kubectl logs dbtrail-standby-0` says which
   one it is (`standby: this DBTrail has the turn`, or `another DBTrail has
   the turn`).
+- The `dbtrail` command answers in the pod that has the turn. Where this
+  guide writes `kubectl exec dbtrail-0 -- dbtrail ...`, use the pod that
+  shows `1/1`: `dbtrail-0` or `dbtrail-standby-0`. In the other one the
+  command gets a 503. The OpenEverest tab's command to copy always names
+  `<release>-0`.
 - The state volume is there twice (`state.size` each), and each server's
   snapshots with it.
 - The two pods never share a node, unless you set `server.affinity`
