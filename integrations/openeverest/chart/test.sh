@@ -146,6 +146,24 @@ hasnot "$old" "DBTRAIL_REGISTRATION_TOKEN"
 empty_key=$(helm template t "$chart" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-registration --set dbtrail.registrationTokenSecret.key=) || fail "an empty registration key does not render"
 hasblock "$empty_key" "$reg_block"
 
+# Where OpenEverest is: nothing by default, so the plugin uses the Service of
+# its own namespace; the hub installs it into the namespace OpenEverest runs
+# in, and the chart names no namespace anywhere.
+for r in "$plain" "$all"; do
+  hasnot "$r" "OPENEVEREST_URL"
+  hasnot "$r" "OPENEVEREST_NAMESPACE"
+  hasnot "$r" "EVEREST_API_URL"
+  hasnot "$r" "everest-system"
+done
+has "$plain" "            - name: POD_NAMESPACE"
+where=$(helm template t "$chart" --set openeverest.url=https://oe.example.com --set openeverest.namespace=oe)
+has "$where" '            - {name: OPENEVEREST_URL, value: "https://oe.example.com"}'
+has "$where" '            - {name: OPENEVEREST_NAMESPACE, value: "oe"}'
+has "$(helm template t "$chart" --set everestAPIURL=http://everest.x.svc:8080)" '            - {name: EVEREST_API_URL, value: "http://everest.x.svc:8080"}'
+# From a chart without the value (--reuse-values).
+helm template t "$chart" --set openeverest=null >/dev/null || fail "no openeverest value does not render"
+[ "$(helm template t "$chart" -n somewhere-else | grep -c 'namespace: somewhere-else')" -ge 1 ] || fail "the Plugin's backend does not point at the release's namespace"
+
 # Values that are gone refuse to render, and say where to look.
 refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.user=admin
 refused "dbtrail.passwordSecret and dbtrail.user are gone" "${url[@]}" --set dbtrail.passwordSecret.name=dbtrail-web

@@ -68,6 +68,12 @@ spec:
           ports:
             - {name: http, containerPort: 8080}
           env:
+            {{- with (.Values.openeverest | default dict).url }}
+            - {name: OPENEVEREST_URL, value: {{ . | quote }}}
+            {{- end }}
+            {{- with (.Values.openeverest | default dict).namespace }}
+            - {name: OPENEVEREST_NAMESPACE, value: {{ . | quote }}}
+            {{- end }}
             {{- with .Values.everestAPIURL }}
             - {name: EVEREST_API_URL, value: {{ . | quote }}}
             {{- end }}

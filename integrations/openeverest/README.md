@@ -87,13 +87,22 @@ come from the DBTrail release that adds the web interface's monitoring token
 to the chart (dbtrail/dbtrail#3685): that chart makes the token in its Secret
 (named after its release) under the key `monitoring-token` and hands it to the
 web interface, and that image reads it. A newer image under an older chart has
-no token to read, and DBTrail 0.171.0 and earlier have neither. Copy the token
-into the plugin's namespace, through a pipe so it never appears on a command
-line:
+no token to read, and DBTrail 0.171.0 and earlier have neither. The plugin
+goes into the namespace OpenEverest runs in; set it once, and the commands
+of this page use it:
+
+```bash
+# The namespace OpenEverest runs in: openeverest-system on fresh installs,
+# everest-system on installs migrated from v1.
+OPENEVEREST_NAMESPACE=openeverest-system
+```
+
+Copy the token into that namespace, through a pipe so it never appears on a
+command line:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.monitoring-token}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-monitoring --from-file=monitoring-token=/dev/stdin
+  | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-monitoring --from-file=monitoring-token=/dev/stdin
 ```
 
 If the first command prints nothing, DBTrail's Secret has no
@@ -138,7 +147,7 @@ the whole server are still checked, and the publication and `REPLICA
 IDENTITY` rows say they were not.
 
 ```bash
-helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
+helm install plugin-dbtrail chart/plugin-dbtrail -n "$OPENEVEREST_NAMESPACE" \
   --set image.repository=<registry>/openeverest-plugin \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
@@ -152,7 +161,7 @@ DBTrail installed with `deploy/helm/dbtrail`. The tab checks `log_bin`,
 `binlog_expire_logs_seconds`.
 
 ```bash
-helm install plugin-dbtrail chart/plugin-dbtrail -n everest-system \
+helm install plugin-dbtrail chart/plugin-dbtrail -n "$OPENEVEREST_NAMESPACE" \
   --set image.repository=<registry>/openeverest-plugin \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
@@ -328,14 +337,14 @@ through a pipe, so it never appears on a command line:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
+  | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-history --from-file=history-token=/dev/stdin
 ```
 
 Then set `dbtrail.historyTokenSecret.name` (the key defaults to
 `history-token`):
 
 ```bash
-helm upgrade plugin-dbtrail chart/plugin-dbtrail -n everest-system --reuse-values \
+helm upgrade plugin-dbtrail chart/plugin-dbtrail -n "$OPENEVEREST_NAMESPACE" --reuse-values \
   --set dbtrail.historyTokenSecret.name=dbtrail-history
 ```
 
@@ -524,8 +533,8 @@ the copy:
 
 ```bash
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
-  | kubectl -n everest-system create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
-helm upgrade plugin-dbtrail chart/plugin-dbtrail -n everest-system --reuse-values \
+  | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
+helm upgrade plugin-dbtrail chart/plugin-dbtrail -n "$OPENEVEREST_NAMESPACE" --reuse-values \
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```
 
@@ -771,6 +780,31 @@ serve both.
   `use` on the plugin as well (`p, <user>, plugins, use, main/plugin-dbtrail`
   in OpenEverest's policy), or OpenEverest answers 403 before the plugin is
   reached.
+
+- **Where OpenEverest is.** The hub installs a plugin into the namespace
+  OpenEverest runs in, and names none: `openeverest-system` on fresh
+  installs, `everest-system` on installs migrated from v1. The chart names
+  no namespace either. The plugin calls OpenEverest's Service in its own
+  namespace: `everest`, the name on 2.0.0-alpha.1 and 2.0.0-alpha.2, and
+  when there is none, `openeverest-server`, the name OpenEverest's chart
+  gives it after 2.0.0-alpha.2. Plugin versions up to 0.177.0 know the
+  first name only: beside a Service of the other name their tab says "the
+  OpenEverest API does not answer", until the chart is given the address
+  (`everestAPIURL`). For an OpenEverest that is somewhere else, set
+  `openeverest.url` to its address, or `openeverest.namespace` to its
+  namespace (the plugin then calls `openeverest-server` there). These are
+  the names OpenEverest's contract gives them, and the pod gets them as
+  `OPENEVEREST_URL` and `OPENEVEREST_NAMESPACE`.
+
+Run on 2.0.0-alpha.2 installed in `openeverest-system` (2026-12-29, one-node
+k3s, one PostgreSQL instance with pgBouncer, DBTrail 0.177.0, RBAC off): with
+the published plugin 0.177.0, the status, Turn on DBTrail and History; with
+this change, the status with the Service named `everest` and, after renaming
+it with the core chart's `server.service.name`, with `openeverest-server`,
+where 0.177.0 does not reach the API. Not run: an OpenEverest release after
+2.0.0-alpha.2 (there is none yet), and `openeverest.url` and
+`openeverest.namespace` on a cluster (the chart's and the backend's tests
+cover them).
 
 Run on 2.0.0-alpha.2 (2026-12-26, one-node k3s, `provider-percona-postgresql`
 0.8.0, one PostgreSQL 18 instance with pgBouncer, DBTrail 0.175.0, RBAC on):
