@@ -53,17 +53,16 @@ It must print the chart, with `version: <X.Y.Z>` and `appVersion: <X.Y.Z>`.
 
 ## 4. Set the version in the entry
 
-The entry names `0.176.0`, the first release where DBTrail's port answers
-after Turn on DBTrail with no command run for it, and where the tab says
-which password the connection line asks for. If the
+The entry names `0.177.0`, the first release whose plugin works on
+OpenEverest 2.0.0-alpha.2 as well as 2.0.0-alpha.1. If the
 published version is another one, change it in `formula.yaml`
 (`spec.artifacts.chart.channels.stable.version`) and in every `--version`
 line of `README.md`. It must be a version that exists in the registry: the
 hub's `verify-charts` check runs `helm show chart` on it.
 
-The charts at `0.175.0` and `0.176.0` work on OpenEverest 2.0.0-alpha.1
-only: on 2.0.0-alpha.2 their tab cannot read a database. The first release
-after `0.176.0` works on both, so for a hub that serves 2.0.0-alpha.2 set that version.
+The charts before `0.177.0` work on OpenEverest 2.0.0-alpha.1 only: on
+2.0.0-alpha.2 their tab cannot read a database. Do not set an earlier
+version for a hub that serves 2.0.0-alpha.2.
 
 ## 5. Open the pull request
 

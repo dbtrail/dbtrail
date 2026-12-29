@@ -25,7 +25,7 @@ database. The plugin never changes a database's settings, and its pod holds
 no Kubernetes credentials.
 
 > Prototype for OpenEverest 2.0.0-alpha.1 and 2.0.0-alpha.2, whose plugin API can still change.
-> 2.0.0-alpha.2 needs a version of the plugin after 0.176.0.
+> 2.0.0-alpha.2 needs the plugin at 0.177.0 or later.
 
 ## Source
 
@@ -38,8 +38,8 @@ published with.
 
 ## What you need
 
-- OpenEverest 2.0.0-alpha.1, or 2.0.0-alpha.2 with a version of the plugin
-  after 0.176.0. On 2.0.0-alpha.2 with RBAC on, a user also needs `use` on
+- OpenEverest 2.0.0-alpha.1, or 2.0.0-alpha.2 with the plugin at 0.177.0
+  or later. On 2.0.0-alpha.2 with RBAC on, a user also needs `use` on
   the plugin (`plugins`, `use`, `main/plugin-dbtrail`) to open the tab.
 - For the capture state: DBTrail 0.172.0 or later, installed with its Helm
   chart. Without it, the tab only checks the database's settings.
@@ -96,7 +96,7 @@ tables.
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.176.0 \
+  --version 0.177.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
@@ -110,7 +110,7 @@ For DBTrail installed with its `dbtrail` chart. The tab checks `log_bin`,
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.176.0 \
+  --version 0.177.0 \
   --namespace everest-system \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
@@ -128,7 +128,7 @@ install:
 
 ```bash
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.176.0 \
+  --version 0.177.0 \
   --namespace everest-system \
   --reuse-values \
   --set databaseTLS=encrypt
@@ -153,7 +153,7 @@ History:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-history --from-file=history-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.176.0 \
+  --version 0.177.0 \
   --namespace everest-system --reuse-values \
   --set dbtrail.historyTokenSecret.name=dbtrail-history
 ```
@@ -164,7 +164,7 @@ Turn on DBTrail and DBTrail's own login, which share the registration token:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
   | kubectl -n everest-system create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.176.0 \
+  --version 0.177.0 \
   --namespace everest-system --reuse-values \
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```
