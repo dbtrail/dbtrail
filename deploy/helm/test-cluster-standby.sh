@@ -9,6 +9,7 @@
 #
 # 1. One of the two pods is ready (it has the turn); the other runs, is not
 #    ready, and keeps its volume like the first one's.
+# 1b. helm upgrade replaces both pods, the one that waits too.
 # 2. The node of the pod with the turn goes silent (paused): the other pod is ready
 #    within two minutes, with no volume moved.
 # 3. Changes made on the source after that reach the port: capture went on.
@@ -176,6 +177,42 @@ until k logs "$second" -c console 2>/dev/null | grep -q 'standby: snapshot broug
   sleep 3; n=$((n + 3))
 done
 k exec "$second" -c console -- test -s /var/lib/bintrail/console-servers.yaml || die "$second has no server list on its volume"
+
+say "1b. an upgrade replaces both pods, the one that waits too"
+# The pod that waits is never ready, and a StatefulSet that manages its pods
+# in order would leave it as it was (seen on EKS).
+rev_of() { k get pod "$1" -o jsonpath='{.metadata.labels.controller-revision-hash}' 2>/dev/null; }
+old_first=$(rev_of "$first"); old_second=$(rev_of "$second")
+helm --kube-context "kind-$cluster" -n "$ns" upgrade t dbtrail --reuse-values \
+  --set console.resources.limits.memory=2001M || die "helm upgrade failed"
+replaced() {
+  local want have
+  want=$(k get statefulset "${1%-0}" -o jsonpath='{.status.updateRevision}')
+  have=$(rev_of "$1")
+  [ -n "$have" ] && [ "$have" = "$want" ] && [ "$have" != "$2" ] \
+    && [ "$(k get pod "$1" -o jsonpath='{.status.phase}')" = Running ] \
+    && [ "$(k get pod "$1" -o jsonpath='{.spec.containers[?(@.name=="console")].resources.limits.memory}')" = 2001M ]
+}
+n=0
+until replaced "$first" "$old_first" && replaced "$second" "$old_second"; do
+  [ "$n" -lt 300 ] || { k get pods -o wide; die "an upgrade did not replace both $first and $second"; }
+  sleep 3; n=$((n + 3))
+done
+first=$(with_turn 300) || die "no pod has the turn after the upgrade"
+if [ "$first" = t-0 ]; then second=t-standby-0; else second=t-0; fi
+first_node=$(node_of "$first"); second_node=$(node_of "$second")
+echo "after the upgrade $first has the turn, on $first_node; $second waits, on $second_node"
+sleep 15
+is_ready "$second" && die "$second is ready while $first has the turn, after the upgrade"
+want=$(source_says "$q")
+answers "$svc" "$want" 120 "$q" || die "the port does not answer like the source after the upgrade"
+# The pod that waits follows again before its node, or the other's, is lost.
+n=0
+until k logs "$second" -c console 2>/dev/null | grep -q 'standby: another DBTrail has the turn'; do
+  [ "$n" -lt 120 ] || die "$second does not wait for the turn after the upgrade"
+  sleep 3; n=$((n + 3))
+done
+sleep 20
 
 say "2. the node of the pod with the turn goes silent ($first_node)"
 # Paused, not stopped: a stopped node's processes end and close their

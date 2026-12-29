@@ -528,6 +528,14 @@ server:
   `<release>-0`.
 - The state volume is there twice (`state.size` each), and each server's
   snapshots with it.
+- **Turning the option on, or off, in a release that exists** needs one
+  command first, which removes the StatefulSet and leaves its pod running
+  (the upgrade says so, and names it):
+  `kubectl delete statefulset dbtrail --cascade=orphan`. With the option
+  the two StatefulSets replace a pod that is not ready, which Kubernetes
+  does only for a StatefulSet made that way (`podManagementPolicy:
+  Parallel`), and that part of a StatefulSet cannot be changed. Without it
+  an upgrade would leave the pod that waits as it was.
 - The two pods never share a node, unless you set `server.affinity`
   yourself. With one node they may run on, the second stays Pending.
 - **Measured in containers**, not on a cluster (MySQL 8.4 as the history
@@ -536,18 +544,38 @@ server:
   caught up after 43 to 48 seconds. Every change written at the source
   during those cuts was in the history once. Add what your cluster takes to
   see the pod as ready (the chart asks every 5 seconds).
-  On a three-node kind cluster (Kubernetes 1.35, one run, the node paused
-  so that it goes silent): the pod that waited was ready after 35 seconds,
-  the port had the changes made after that 46 seconds after the node went
-  silent, and the 800 changes of the run were in the history once each. Not
-  measured on a cloud cluster.
+  On a three-node kind cluster (Kubernetes 1.35, the node paused so that
+  it goes silent): the pod that waited was ready after 35 seconds, the port
+  had the changes made after that 46 seconds after the node went silent,
+  and the 800 changes of the run were in the history once each.
+- **Measured on EKS 1.37** (three nodes, one per zone, gp3 volumes, a MySQL
+  8.4 source with one table of 5 million rows and 93 rows updated a second,
+  a client asking the port's Service once a second; one run of each):
+  - The node of the pod that had the turn stopped (the EC2 instance, no
+    cordon, no drain), once in each direction: the other pod was ready
+    after 21 and 16 seconds, the port answered with changes made after the
+    stop after 19 and 17 seconds, the web interface after 27 and 17
+    seconds. The client got no error and no slower answer. Without the
+    option the same loss stopped capture for 6 min 18 s.
+  - The pod of the stopped node ran again about 6 min 12 s later, almost
+    all of it its volume leaving the stopped instance, and waited. **For
+    those minutes there is no pod that waits.** It then had the newest
+    snapshot within 2 seconds of each one.
+  - The 142,400 changes written during the run, with both stops in it,
+    were in the history once each.
+  - Not measured there: a node that goes silent without stopping, the
+    history store's node lost, a replacement in another zone, both pods
+    down.
+- The pod that waits fails its readiness check on purpose, so the cluster's
+  events list `Readiness probe failed: HTTP probe failed with statuscode:
+  503` for it, for as long as it waits.
 - What is not covered:
   - The history store is still one pod. While its node is lost capture
     waits for it, with or without this option. A MySQL of yours that
     survives a node (`historyStore.externalDsnSecret`) removes that.
   - `helm upgrade` restarts both pods, one StatefulSet each, at the same
     time: capture stops for as long as a restart takes, as without this
-    option.
+    option (about 8 seconds on EKS).
   - A file removed from the state folder of the pod that has the turn stays
     on the other's volume.
   - If both pods are down and the one that waited comes up first, it starts

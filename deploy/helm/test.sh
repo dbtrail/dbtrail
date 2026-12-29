@@ -875,6 +875,10 @@ s0=$(doc "$sb" StatefulSet t)
 s1=$(doc "$sb" StatefulSet t-standby)
 [ -n "$s0" ] && [ -n "$s1" ] || fail "server.standby: the two StatefulSets are not both rendered"
 has "$s0" "claimName: t-state"
+# An upgrade replaces the pod that waits, which is never ready.
+has "$s0" "podManagementPolicy: Parallel"
+has "$s1" "podManagementPolicy: Parallel"
+hasnot "$(doc "$own" StatefulSet t)" "podManagementPolicy"
 hasnot "$s0" "claimName: t-state-standby"
 hasnot "$s0" 'dbtrail.io/standby: "true"'
 has "$s1" "claimName: t-state-standby"
