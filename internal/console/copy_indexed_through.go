@@ -259,6 +259,8 @@ type copyAnswer struct {
 	// tailThroughID is the least id of the index's event the tails it read
 	// hold every event through (#2556), 0 when unknown or none.
 	tailThroughID uint64
+	// unchangedThrough: sqlOutcome.UnchangedThrough.
+	unchangedThrough time.Time
 	// readCopy says it read at least one table of the copy (sqlOutcome.
 	// ReadCopyTables): with files unknown, it tells an answer whose data
 	// cannot be placed from one that read no table.
@@ -319,6 +321,7 @@ func (q *SQLOnCopy) notePendingRun(out sqlOutcome, ranAt time.Time) {
 	q.last.mu.Lock()
 	if q.last.pending != nil {
 		q.last.pending.readCopy = out.ReadCopyTables
+		q.last.pending.unchangedThrough = out.UnchangedThrough
 		q.last.pending.joinOrder = out.Result.JoinOrderByShape
 	}
 	q.last.mu.Unlock()

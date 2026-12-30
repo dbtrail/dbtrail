@@ -248,40 +248,35 @@ func (q *SQLOnCopy) WaitPGTailsPast(ctx context.Context, want uint64) (PGCopyWai
 	none := k.pub.views == nil
 	k.pub.mu.Unlock()
 	if none {
-		return PGCopyNoWait, "no version of the recent changes is published yet"
-	}
-	w := pgCopyWaitFor(q.id)
-	read := pgSavedPosition(q.b)
-	var since time.Time
-	for {
-		saved, seenAt, err := w.saved(ctx, read, k.now)
-		switch {
-		case ctx.Err() != nil:
-			return PGCopyNotReached, "the wait ran out before capture reached the source's position"
-		case err != nil:
-			w.warnRead(q.id, err)
-			return PGCopyNotReached, "capture's saved position could not be read: " + err.Error()
-		case !saved.ok:
-			return PGCopyNotReached, "capture saved no position yet"
+		// No version is published while the index holds no change of the
+		// database: there is nothing to lay over a snapshot. Then capture's
+		// saved position is the whole proof (#3915): once it reaches want
+		// with the index still empty, no published table changed up to
+		// want, and the statement's run decides, table by table, whether
+		// its snapshots hold the source as of then (pgNothingMissing,
+		// which RunAge reports). Before, this was "nothing to wait on": on
+		// a database nobody wrote to, every statement after an answer of
+		// the source ran on the copy and then went to the source.
+		//
+		// With a change in the index and no version yet (the copy's first
+		// run for the server in this process starts them, #3905), or an
+		// index that cannot say, there is nothing to wait on, as before.
+		if held, err := q.nothingCaptured(ctx); err != nil || held {
+			return PGCopyNoWait, "no version of the recent changes is published yet"
 		}
-		if saved.lsn >= want {
-			since = seenAt
-			break
-		}
-		left := time.Duration(1<<63 - 1)
-		if d, ok := ctx.Deadline(); ok {
-			left = time.Until(d)
-		}
-		if why := pgCopyWaitHopeless(want, w.recent(), left); why != "" {
+		if _, why := q.waitSavedPast(ctx, k, want); why != "" {
 			return PGCopyNotReached, why
 		}
-		t := time.NewTimer(pgCopyWaitPoll)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
-			return PGCopyNotReached, "the wait ran out before capture reached the source's position"
+		// Asked again after the position was read: a change indexed
+		// between the two is below that position.
+		if held, err := q.nothingCaptured(ctx); err != nil || held {
+			return PGCopyNoWait, "a change was captured while the statement waited, and no version of the recent changes is published yet"
 		}
+		return PGCopyReached, ""
+	}
+	since, why := q.waitSavedPast(ctx, k, want)
+	if why != "" {
+		return PGCopyNotReached, why
 	}
 	if !k.publishedSince(since) {
 		k.wakeFollower()
@@ -290,4 +285,51 @@ func (q *SQLOnCopy) WaitPGTailsPast(ctx context.Context, want uint64) (PGCopyWai
 		return PGCopyNotReached, "the wait ran out before the copy's recent changes were brought up to the source's position"
 	}
 	return PGCopyReached, ""
+}
+
+// nothingCaptured asks whether the index holds any captured change, within
+// indexHoldsWait: held true when it does. An index that does not answer is an
+// error, never "none".
+func (q *SQLOnCopy) nothingCaptured(ctx context.Context) (held bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, indexHoldsWait)
+	defer cancel()
+	return indexHoldsChange(ctx, q.b.db)
+}
+
+// waitSavedPast waits, within ctx, until capture's saved position reaches
+// want: since is when that position was first read, and why, when not empty,
+// is why it did not (the wait ran out, the position cannot be read, capture
+// saved none, or it is not moving fast enough for the time left).
+func (q *SQLOnCopy) waitSavedPast(ctx context.Context, k *tailKeeper, want uint64) (since time.Time, why string) {
+	w := pgCopyWaitFor(q.id)
+	read := pgSavedPosition(q.b)
+	for {
+		saved, seenAt, err := w.saved(ctx, read, k.now)
+		switch {
+		case ctx.Err() != nil:
+			return time.Time{}, "the wait ran out before capture reached the source's position"
+		case err != nil:
+			w.warnRead(q.id, err)
+			return time.Time{}, "capture's saved position could not be read: " + err.Error()
+		case !saved.ok:
+			return time.Time{}, "capture saved no position yet"
+		}
+		if saved.lsn >= want {
+			return seenAt, ""
+		}
+		left := time.Duration(1<<63 - 1)
+		if d, ok := ctx.Deadline(); ok {
+			left = time.Until(d)
+		}
+		if why := pgCopyWaitHopeless(want, w.recent(), left); why != "" {
+			return time.Time{}, why
+		}
+		t := time.NewTimer(pgCopyWaitPoll)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return time.Time{}, "the wait ran out before capture reached the source's position"
+		}
+	}
 }
