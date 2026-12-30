@@ -17,7 +17,7 @@ func writable(addr, uuid string, gen uint64) serverState {
 
 func replica(addr, uuid, of string, gen uint64, src string) serverState {
 	return serverState{Addr: addr, Reachable: true, UUID: uuid, HasRole: true, Generation: gen, RolePrimary: of, HasData: true,
-		ReadOnly: true, SourceHost: src, SourcePort: 3306, IOState: "ON", ApplierOn: true}
+		ReadOnly: true, SourceHost: src, SourcePort: 3306, IOState: "ON", ApplierOn: true, NetTimeout: replicaNetTimeout}
 }
 
 func down(addr string) serverState { return serverState{Addr: addr} }
@@ -49,6 +49,7 @@ func TestDecide_3888(t *testing.T) {
 		{"a replica that retries its connection is left alone", [2]serverState{writable(addrA, "ua", 1), connecting(replica(addrB, "ub", "ua", 1, "a"))}, actNone, 0, "in step"},
 		{"a replica that follows another address is attached again", [2]serverState{writable(addrA, "ua", 1), replica(addrB, "ub", "ua", 1, "elsewhere")}, actAttach, 1, ""},
 		{"a replica open for writes is attached again (and closed)", [2]serverState{writable(addrA, "ua", 1), func() serverState { s := replica(addrB, "ub", "ua", 1, "a"); s.ReadOnly = false; return s }()}, actAttach, 1, ""},
+		{"a replica started again, with MySQL's long wait for a silent source, is set up again", [2]serverState{writable(addrA, "ua", 1), func() serverState { s := replica(addrB, "ub", "ua", 1, "a"); s.NetTimeout = 60; return s }()}, actAttach, 1, ""},
 		{"a replica whose applier broke is attached again", [2]serverState{writable(addrA, "ua", 1), func() serverState {
 			s := replica(addrB, "ub", "ua", 1, "a")
 			s.ApplierOn, s.NeedsReseed = false, true

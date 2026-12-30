@@ -265,7 +265,10 @@ type serverState struct {
 	IOState     string // ON, CONNECTING, OFF, or "" when it replicates from nothing
 	ApplierOn   bool
 	NeedsReseed bool // an error that only a fresh copy of the source fixes
-	ReplError   string
+	// NetTimeout is replica_net_timeout, which a restart of the server
+	// puts back to MySQL's minute.
+	NetTimeout int
+	ReplError  string
 }
 
 // claims: this server's own record says it is the writable one.
@@ -309,7 +312,7 @@ func (k *Keeper) observe(ctx context.Context, i int) serverState {
 		return serverState{Addr: k.cfg.Servers[i], Err: k.scrub(err)}
 	}
 	var ro int
-	if err := db.QueryRowContext(ctx, "SELECT @@server_uuid, @@global.super_read_only, @@global.gtid_executed").Scan(&s.UUID, &ro, &s.Executed); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT @@server_uuid, @@global.super_read_only, @@global.gtid_executed, @@global.replica_net_timeout").Scan(&s.UUID, &ro, &s.Executed, &s.NetTimeout); err != nil {
 		return fail(err)
 	}
 	s.ReadOnly = ro != 0
@@ -525,5 +528,5 @@ func decideBoth(st [2]serverState) action {
 // replicating: r follows p and nothing is wrong with it. A connection that
 // is being made again counts: the replica retries by itself.
 func replicating(r, p serverState) bool {
-	return r.SourceHost != "" && net.JoinHostPort(r.SourceHost, strconv.Itoa(r.SourcePort)) == p.Addr && r.ApplierOn && !r.NeedsReseed && (r.IOState == "ON" || r.IOState == "CONNECTING")
+	return r.NetTimeout == replicaNetTimeout && r.SourceHost != "" && net.JoinHostPort(r.SourceHost, strconv.Itoa(r.SourcePort)) == p.Addr && r.ApplierOn && !r.NeedsReseed && (r.IOState == "ON" || r.IOState == "CONNECTING")
 }

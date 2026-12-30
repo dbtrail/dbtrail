@@ -150,7 +150,14 @@ func (k *Keeper) attach(ctx context.Context, conn *sql.Conn, r, p serverState) e
 	}
 	sameSource := r.SourceHost == host && fmt.Sprint(r.SourcePort) == port
 	if sameSource && !r.NeedsReseed {
-		// Stopped, with nothing wrong: started again.
+		// Stopped, with nothing wrong: started again. And after a restart
+		// of the server, the short wait for a silent source is set again,
+		// which the connection takes up when it is made anew.
+		if r.NetTimeout != replicaNetTimeout {
+			if err := execAll(short, conn, fmt.Sprintf("SET GLOBAL replica_net_timeout = %d", replicaNetTimeout), "STOP REPLICA IO_THREAD"); err != nil {
+				return err
+			}
+		}
 		return execAll(short, conn, "START REPLICA")
 	}
 	subset := false
