@@ -46,6 +46,16 @@ state() {
   for p in t-history-0 t-history-b-0; do
     k logs "$p" -c mysql --tail=40 2>/dev/null | sed "s|^|$p: |" || true
   done
+  # Everything each DBTrail pod said last, and what each of its goroutines
+  # is waiting on: a Go program that gets SIGQUIT writes them all and ends.
+  for p in t-0 t-standby-0; do
+    echo "---- the last lines of $p"
+    k logs "$p" -c console --tail=120 2>/dev/null | cut -c1-600 | sed "s|^|$p: |" || true
+    k exec "$p" -c console --request-timeout=20s -- sh -c 'kill -QUIT 1' >/dev/null 2>&1 || continue
+    sleep 8
+    echo "---- the goroutines of $p"
+    k logs "$p" -c console --previous --tail=3000 2>/dev/null | sed -n '/^SIGQUIT: quit/,$p' | cut -c1-300 | head -1500 | sed "s|^|$p: |" || true
+  done
 }
 die() { echo "FAIL: $*" >&2; state; exit 1; }
 
