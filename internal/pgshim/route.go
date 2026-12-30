@@ -818,24 +818,33 @@ type coldCopy struct {
 // stop not nil: the statement itself was stopped while it waited, or its
 // client left (endedError); it is not sent to the source.
 func (s *session) waitForCopyAgain(ctx context.Context, cold *coldCopy) (waited bool, why string, stop *pgErr) {
+	waited, _, why, stop = s.waitForCopyAfter(ctx, cold)
+	if stop == nil && !waited {
+		s.logger.Debug("pgshim: the wait asked again after the copy's run did not reach the source's position either; the source answers", "why", why)
+	}
+	return waited, why, stop
+}
+
+// waitForCopyAfter is waitForCopyAgain that also says whether there was
+// still nothing to wait on (nothing), and logs nothing: after a statement
+// that was only started (#3923), the statement then runs as it did before.
+func (s *session) waitForCopyAfter(ctx context.Context, cold *coldCopy) (waited, nothing bool, why string, stop *pgErr) {
 	if cold.left <= 0 {
-		return false, "nothing was left of the wait for the copy when the first one ended", nil
+		return false, false, "nothing was left of the wait for the copy when the first one ended", nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, cold.left)
 	outcome, why := s.bound.CopyWait(wctx, cold.want)
 	cancel()
 	if perr := endedError(ctx); perr != nil {
-		return false, "", perr
+		return false, false, "", perr
 	}
 	if outcome == CopyReached {
-		return true, "", nil
+		return true, false, "", nil
 	}
 	if why == "" {
 		why = "the copy did not reach the source's position"
 	}
-	why = "waited again after the copy's first run: " + why
-	s.logger.Debug("pgshim: the wait asked again after the copy's run did not reach the source's position either; the source answers", "why", why)
-	return false, why, nil
+	return false, outcome == CopyNoWait, "waited again after the copy's first run: " + why, nil
 }
 
 // sourceWALPosition reads where the source's WAL stands now, on this

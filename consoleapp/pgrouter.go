@@ -1451,6 +1451,9 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			}
 			return pgshim.CopyNoWait, why
 		}
+		// A statement the copy has nothing to wait on for yet has its
+		// recent changes started without being run (#3923).
+		bound.CopyStarts = true
 		lane := &pgConnLane{lanes: lanes}
 		// The waits before a client's statement runs, and the port's cap on it,
 		// which counts them.
@@ -1584,6 +1587,9 @@ func pgRunContext(ctx context.Context, opts pgshim.RunOptions) context.Context {
 	}
 	if opts.NoOlderTails {
 		ctx = console.WithPGNoOlderTails(ctx)
+	}
+	if opts.StartOnly {
+		ctx = console.WithPGStartOnly(ctx)
 	}
 	if !opts.Probe {
 		// An answer to the client: never read without its recent changes
