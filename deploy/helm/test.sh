@@ -878,6 +878,8 @@ has "$s0" "claimName: t-state"
 # An upgrade replaces the pod that waits, which is never ready.
 has "$s0" "podManagementPolicy: Parallel"
 has "$s1" "podManagementPolicy: Parallel"
+has "$s0" "rollingUpdate: {maxUnavailable: 2}"
+has "$s1" "rollingUpdate: {maxUnavailable: 2}"
 hasnot "$(doc "$own" StatefulSet t)" "podManagementPolicy"
 hasnot "$s0" "claimName: t-state-standby"
 hasnot "$s0" 'dbtrail.io/standby: "true"'
