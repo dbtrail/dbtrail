@@ -11,6 +11,7 @@
 #    runs, is not ready, is read-only and replicates from the first.
 # 1b. helm upgrade replaces both history servers, the replica too, and the
 #     pair is whole again after it.
+# Then twice, the second time with the server that took over the first time:
 # 2. The node of the writable server goes silent (paused): the other server
 #    is ready (writable) within two minutes, with no volume moved.
 # 3. Changes made on the source after that reach the port: capture went on,
@@ -242,58 +243,74 @@ want=$(source_says "$q")
 answers "$svc" "$want" 240 "$q" || die "the port does not answer like the source after the upgrade"
 sleep 10
 
-say "2. the node of the writable history server goes silent ($w_node)"
-# Paused, not stopped: a paused node goes silent with its connections open,
-# as a node that lost power or its network does.
-docker pause "$w_node" >/dev/null
-t0=$(date +%s)
-n=0
-until is_ready "$r"; do
-  [ "$n" -lt 120 ] || die "$r was not the writable server 120 s after $w's node was lost"
-  sleep 1; n=$((n + 1))
-done
-echo "$r is the writable server $(( $(date +%s) - t0 )) s after the node went silent"
-[ "$(node_of "$r")" = "$r_node" ] || die "$r moved to another node"
+# The node of the writable server is lost and comes back, twice: the second
+# time the server that took over is the one that is lost, and which of the
+# two DBTrail pods has the turn, and which address the Service gives a new
+# connection while the lost server is still listed, differ between runs.
+# 300 rows changed before the upgrade and 100 after it.
+base=400
+for round in "first loss" "second loss"; do
+  w=$(writable 120) || die "$round: no history server is the writable one"
+  r=$(other_of "$w")
+  w_node=$(node_of "$w"); r_node=$(node_of "$r")
+  is_replica "$r" 120 || die "$round: $r is not the replica of $w"
+  with_turn 180 >/dev/null || die "$round: no DBTrail pod has the turn"
+  sleep 10
+  say "$round: 2. the node of the writable history server goes silent ($w_node)"
+  # Paused, not stopped: a paused node goes silent with its connections open,
+  # as a node that lost power or its network does.
+  docker pause "$w_node" >/dev/null
+  t0=$(date +%s)
+  n=0
+  until is_ready "$r"; do
+    [ "$n" -lt 120 ] || die "$r was not the writable server 120 s after $w's node was lost"
+    sleep 1; n=$((n + 1))
+  done
+  echo "$r is the writable server $(( $(date +%s) - t0 )) s after the node went silent"
+  [ "$(node_of "$r")" = "$r_node" ] || die "$r moved to another node"
 
-say "3. changes made after that reach the port"
-source_says "update shop.orders set total = total + 2 where id <= 500" || die "the update failed"
-# First in the history store (capture went on), then at the port.
-n=0
-until [ "$(hist "$r" "select count(*) from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%'" 2>/dev/null)" = 1 ] \
-  && [ "$(hist "$r" "select count(*) >= 900 from \`$(hist "$r" "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1")\`.binlog_events where table_name = 'orders'" 2>/dev/null)" = 1 ]; do
-  [ "$n" -lt 180 ] || die "the changes made after $w's node was lost are not in the history store on $r after 180 s: capture did not go on"
-  sleep 2; n=$((n + 2))
-done
-echo "the history store has them $(( $(date +%s) - t0 )) s after the node went silent"
-want=$(source_says "$q")
-answers "$svc" "$want" 180 "$q" || die "the port did not get the changes made after $w's node was lost"
-echo "the port has them $(( $(date +%s) - t0 )) s after the node went silent"
+  say "$round: 3. changes made after that reach the port"
+  source_says "update shop.orders set total = total + 2 where id <= 500" || die "the update failed"
+  # First in the history store (capture went on), then at the port.
+  n=0
+  until [ "$(hist "$r" "select count(*) from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%'" 2>/dev/null)" = 1 ] \
+    && [ "$(hist "$r" "select count(*) >= $((base + 500)) from \`$(hist "$r" "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1")\`.binlog_events where table_name = 'orders'" 2>/dev/null)" = 1 ]; do
+    [ "$n" -lt 180 ] || die "the changes made after $w's node was lost are not in the history store on $r after 180 s: capture did not go on"
+    sleep 2; n=$((n + 2))
+  done
+  echo "the history store has them $(( $(date +%s) - t0 )) s after the node went silent"
+  want=$(source_says "$q")
+  answers "$svc" "$want" 180 "$q" || die "the port did not get the changes made after $w's node was lost"
+  echo "the port has them $(( $(date +%s) - t0 )) s after the node went silent"
 
-say "4. no change is in the history store twice, and none is missing"
-db=$(hist "$r" "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1") || die "the history store could not be asked which database holds the server's events"
-[ -n "$db" ] || die "the history store has no events table for the server"
-count_q="select count(*), count(distinct gtid, pk_values, event_type) from \`$db\`.binlog_events where table_name = 'orders'"
-counts=$(hist "$r" "$count_q") || die "the history store could not be asked for the changes of shop.orders in $db"
-echo "changes of shop.orders in the history store, and distinct ones: $counts"
-# 300 rows changed before the upgrade, 100 after it and 500 after the node was lost.
-[ "$counts" = "$(printf '900\t900')" ] || die "the history store holds \"$counts\" changes of shop.orders (all, distinct), not 900 and 900"
+  say "$round: 4. no change is in the history store twice, and none is missing"
+  db=$(hist "$r" "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1") || die "the history store could not be asked which database holds the server's events"
+  [ -n "$db" ] || die "the history store has no events table for the server"
+  count_q="select count(*), count(distinct gtid, pk_values, event_type) from \`$db\`.binlog_events where table_name = 'orders'"
+  counts=$(hist "$r" "$count_q") || die "the history store could not be asked for the changes of shop.orders in $db"
+  echo "changes of shop.orders in the history store, and distinct ones: $counts"
+  # $base changes before this round, and 500 after the node was lost.
+  [ "$counts" = "$(printf '%s\t%s' $((base + 500)) $((base + 500)))" ] || die "the history store holds \"$counts\" changes of shop.orders (all, distinct), not $((base + 500)) and $((base + 500))"
 
-say "5. the node comes back, and its server becomes the replica"
-docker unpause "$w_node" >/dev/null
-t1=$(date +%s)
-is_replica "$w" 300 || die "$w did not become the replica of $r after its node came back"
-echo "$w is the replica of $r $(( $(date +%s) - t1 )) s after its node came back"
-is_ready "$w" && die "$w is ready after it came back: the Service t-history would send it writes"
-is_ready "$r" || die "$r is no longer the writable server after $w came back"
-source_says "update shop.orders set total = total + 4 where id <= 50" || die "the update failed"
-want=$(source_says "$q")
-answers "$svc" "$want" 240 "$q" || die "the port did not get the changes made after $w came back"
-n=0
-until [ "$(hist "$w" "$count_q" 2>/dev/null)" = "$(printf '950\t950')" ]; do
-  [ "$n" -lt 120 ] || die "the replica $w holds \"$(hist "$w" "$count_q" 2>&1)\" changes of shop.orders, not 950 and 950 like $r"
-  sleep 3; n=$((n + 3))
+  say "$round: 5. the node comes back, and its server becomes the replica"
+  docker unpause "$w_node" >/dev/null
+  t1=$(date +%s)
+  is_replica "$w" 300 || die "$w did not become the replica of $r after its node came back"
+  echo "$w is the replica of $r $(( $(date +%s) - t1 )) s after its node came back"
+  is_ready "$w" && die "$w is ready after it came back: the Service t-history would send it writes"
+  is_ready "$r" || die "$r is no longer the writable server after $w came back"
+  source_says "update shop.orders set total = total + 4 where id <= 50" || die "the update failed"
+  want=$(source_says "$q")
+  answers "$svc" "$want" 240 "$q" || die "the port did not get the changes made after $w came back"
+  n=0
+  until [ "$(hist "$w" "$count_q" 2>/dev/null)" = "$(printf '%s\t%s' $((base + 550)) $((base + 550)))" ]; do
+    [ "$n" -lt 120 ] || die "the replica $w holds \"$(hist "$w" "$count_q" 2>&1)\" changes of shop.orders, not $((base + 550)) and $((base + 550)) like $r"
+    sleep 3; n=$((n + 3))
+  done
+  echo "both history servers hold the $((base + 550)) changes, each once"
+
+  base=$((base + 550))
 done
-echo "both history servers hold the 950 changes, each once"
 
 # What each DBTrail pod said about the pair and about its turn.
 for p in t-0 t-standby-0; do

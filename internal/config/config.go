@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -202,7 +203,7 @@ func Connect(dsn string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("mysql", cfg.FormatDSN())
+	db, err := openBounded(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MySQL connection: %w", err)
 	}
@@ -223,7 +224,7 @@ func Open(dsn string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("mysql", cfg.FormatDSN())
+	db, err := openBounded(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open MySQL connection: %w", err)
 	}
@@ -263,7 +264,45 @@ func openKillingAbandoned(dsn string) (*sql.DB, *mysql.Config, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open MySQL connection: %w", err)
 	}
-	return sql.OpenDB(querykill.New(conn)), cfg, nil
+	return sql.OpenDB(querykill.New(boundConnect(conn, cfg.Timeout))), cfg, nil
+}
+
+// boundedConnector gives every new connection of a pool a limit for the
+// whole of its making: the dial, the server's greeting and the login. The
+// driver's own timeout covers the dial alone, and a query on a context with
+// no deadline then waits for ever on a server that takes the TCP connection
+// and never greets: a mysqld that is stopped but not gone, or a machine
+// whose kernel still answers while its processes stand still (#3888: a
+// daemon that had just taken its turn hung there for good, on the one
+// connection that reached such a server). A query's own time is not
+// limited here.
+type boundedConnector struct {
+	driver.Connector
+	limit time.Duration
+}
+
+func (c boundedConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.limit)
+	defer cancel()
+	return c.Connector.Connect(ctx)
+}
+
+// boundConnect wraps a connector. The limit is twice the dial timeout: the
+// dial may take all of it, and the greeting and login get as much again.
+func boundConnect(c driver.Connector, dial time.Duration) driver.Connector {
+	if dial <= 0 {
+		dial = defaultTimeout
+	}
+	return boundedConnector{Connector: c, limit: 2 * dial}
+}
+
+// openBounded is sql.Open for cfg, with boundConnect.
+func openBounded(cfg *mysql.Config) (*sql.DB, error) {
+	conn, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(boundConnect(conn, cfg.Timeout)), nil
 }
 
 // pingBounded verifies a freshly opened connection within the DSN's own connect
@@ -328,7 +367,11 @@ func ForbidLocalFiles(cfg *mysql.Config) { cfg.AllowAllFiles = false }
 // server-level connections that create the index database. cfg itself is
 // left as the caller passed it.
 func OpenMySQL(cfg *mysql.Config) (*sql.DB, error) {
-	return sql.Open("mysql", openDSN(cfg))
+	parsed, err := mysql.ParseDSN(openDSN(cfg))
+	if err != nil {
+		return nil, err
+	}
+	return openBounded(parsed)
 }
 
 func openDSN(cfg *mysql.Config) string {
@@ -447,7 +490,7 @@ func ConnectWithTLS(dsn string, tlsCfg *tls.Config) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create MySQL connector: %w", err)
 	}
-	db := sql.OpenDB(connector)
+	db := sql.OpenDB(boundConnect(connector, cfg.Timeout))
 	if err := pingBounded(db, cfg.Timeout); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to ping MySQL: %w", err)
