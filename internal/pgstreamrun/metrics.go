@@ -196,6 +196,16 @@ func (m *pgMetrics) checkpointSaved(commitLSN uint64, caughtUpAt time.Time) {
 	}
 }
 
+// firstRunSaved records a save by a run with no position to save
+// (firstRunSave, #3915), and the caught-up moment it stamped when it stamped
+// one.
+func (m *pgMetrics) firstRunSaved(caughtUpAt time.Time) {
+	if m == nil || caughtUpAt.IsZero() {
+		return
+	}
+	m.caughtUpAt.Set(float64(caughtUpAt.UnixMicro()) / 1e6)
+}
+
 // slotRead records a reading of the source's health taken at now. A reading
 // that did not find the slot changes nothing: it has no retained WAL to
 // report, and leaving the timestamp where it was is what makes the reading

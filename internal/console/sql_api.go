@@ -987,6 +987,13 @@ type sqlOutcome struct {
 	// TailThroughID is the least id of the index's event the tails it read
 	// hold every event through (#2556), 0 when unknown or none.
 	TailThroughID uint64
+	// UnchangedThrough, for a PostgreSQL statement that read its tables from
+	// their snapshots alone because no change of the database has been
+	// captured: the moment capture was caught up at which those snapshots
+	// were proven to hold the source (pgNothingMissing, #3566). Zero when
+	// that was not proven, or not asked. The PostgreSQL port takes it for
+	// how far the answer reaches (#3915).
+	UnchangedThrough time.Time
 	// ReadCopyTables says the statement read at least one table of the copy
 	// (its views, not only the change log or nothing at all).
 	ReadCopyTables bool
@@ -1366,6 +1373,8 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	}
 	var tailThrough time.Time
 	var tailThroughID uint64
+	// unchangedThrough: sqlOutcome.UnchangedThrough.
+	var unchangedThrough time.Time
 	var allTailed bool
 	// printNote is the warning the MySQL port without routing sends with
 	// the answer (sqlFixedPrintNote, #2829); "" when none.
@@ -1560,8 +1569,10 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				// commit from each snapshot up to a moment it was caught up:
 				// nothing is missing, nothing to say or refuse (#3566, #3547's
 				// PostgreSQL side). Not known: the warning stays.
-				if missing == pgNothingCapturedReason && s.pgNothingMissing(ctx, b, tails, tailTables) {
-					missing = ""
+				if missing == pgNothingCapturedReason {
+					if through, ok := s.pgNothingMissing(ctx, b, tails, tailTables); ok {
+						missing, unchangedThrough = "", through
+					}
 				}
 			}
 			// The MySQL port's statement read without tails for the same
@@ -1835,7 +1846,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	res.DateScales = dateScales
 	res.Waived = waived
 	return sqlOutcome{Result: res, CopyUpdatedAt: copyUpdatedAt, Phases: parent,
-		ReadFrom: readFrom, ReadFromOK: readFromOK, TailThrough: tailThrough, TailThroughID: tailThroughID, AllTailed: allTailed,
+		ReadFrom: readFrom, ReadFromOK: readFromOK, TailThrough: tailThrough, TailThroughID: tailThroughID, AllTailed: allTailed, UnchangedThrough: unchangedThrough,
 		ReadCopyTables: len(readTables) > 0, PrintNote: printNote, OlderCopyNote: freshNote, UncapturedNote: uncapturedNote}, nil
 }
 

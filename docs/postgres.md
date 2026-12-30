@@ -3107,7 +3107,17 @@ What this costs and where it can go wrong:
   the log says so once a minute: no clock of the source is compared with
   the router's. A table read from its snapshot alone (fast mode, a table
   with no recent changes) says nothing of how far it reaches, so on such a
-  connection the source answers it. Until a statement has read the
+  connection the source answers it. The one exception is a database
+  nobody has written to since capture began: its history holds no change,
+  so there are no recent changes to lay over any table. The copy then
+  waits the same way for capture's saved position to reach the source's,
+  and answers from the snapshot once it has, when capture is also known to
+  have been caught up in the last minute and to have started reading the
+  source no later than each table's snapshot. Capture saves that position
+  and that moment about every 30 seconds while it has captured nothing, so
+  on a new server the copy answers such statements from about a minute
+  after capture starts; until then, and whenever capture is stopped or
+  behind, the source answers them (`copy_too_old`). Until a statement has read the
   server's copy in fresh mode there is nothing to wait on: the copy runs to
   start its recent changes, and the source answers. This holds for
   every connection with a forwarding user, routing by plan or not: one that
