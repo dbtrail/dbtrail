@@ -73,6 +73,15 @@
       "additionalProperties": false,
       "properties": {
         "externalDsnSecret": {"type": "string"},
+        "replica": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "takeoverAfter": {"type": "string", "pattern": "^[1-9][0-9]*(s|m)$"},
+            "binlogHours": {"type": "integer", "minimum": 1}
+          }
+        },
         "image": {"type": "string", "minLength": 1},
         "bufferPool": {"type": "string", "pattern": "^[1-9][0-9]*[MG]$"},
         "resources": {"$ref": "#/definitions/resources"},

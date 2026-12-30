@@ -1251,6 +1251,24 @@ Set to 1 in two watch processes that share a history store, each on a machine an
 - Environment variable: `BINTRAIL_CONSOLE_STANDBY`
 - Read by: watch.
 
+### `index-pair`
+
+The own addresses of two MySQL servers that are the history store together, one writable and the other its replica. watch keeps them so, with SQL only: it makes the second a replica of the first (by a full copy when it must, after which that server restarts), puts the replica in the writable server's place when that one is out of reach, and makes a server that comes back the replica of the one that took over. The history store's DSN stays one address, which must lead only to the writable server; its user and password are used on both servers. Both servers need gtid_mode=ON, enforce_gtid_consistency=ON, the binary log, a server_id each, and something that starts them again when they stop. When the writable server changes, watch stops, to be started again.
+
+- Default: none: the history store is one server.
+- Example: `index-pair = history-0:3306,history-1:3306`
+- Environment variable: `BINTRAIL_INDEX_PAIR`
+- Read by: watch.
+
+### `index-pair-takeover-after`
+
+How long the writable server of index-pair must be out of reach before its replica takes its place. The replica must also have lost it, which it notices after 10 silent seconds. At least 12s.
+
+- Default: 20s.
+- Example: `index-pair-takeover-after = 30s`
+- Environment variable: `BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER`
+- Read by: watch.
+
 ## The PostgreSQL port (bintrail-console pg-router)
 
 ### `pg-router-listen`

@@ -429,6 +429,19 @@ func runWatch(cmd *cobra.Command, args []string) (retErr error) {
 		return err
 	}
 
+	// A history store of two servers (#3888): kept from here on, before the
+	// first connection through the one address, which answers only once
+	// one of the two is the writable server.
+	stopIndexPair, err := startIndexPair(cmd, upIndexDSN)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := stopIndexPair(); err != nil && (retErr == nil || errors.Is(retErr, context.Canceled)) {
+			retErr = err
+		}
+	}()
+
 	// Containerized installs start the daemon and the index MySQL together,
 	// and the official mysql image briefly accepts-then-drops connections
 	// during its first initialization — a single connect attempt turns first

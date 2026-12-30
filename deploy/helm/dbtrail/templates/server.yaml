@@ -69,6 +69,12 @@ Service <release>-follow, which names only the one that runs. */ -}}
 {{- $_ := set $console "BINTRAIL_FOLLOW_CA" "/run/follow/follow-tls.crt" }}
 {{- $_ := set $console "BINTRAIL_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}
 {{- end }}
+{{- /* historyStore.replica: this pod keeps the two history servers, each at
+its own address (#3888). With server.standby, both pods do. */ -}}
+{{- if include "dbtrail.historyPair" . }}
+{{- $_ := set $console "BINTRAIL_INDEX_PAIR" (printf "%s-history-a:3306,%s-history-b:3306" $name $name) }}
+{{- $_ := set $console "BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER" .Values.historyStore.replica.takeoverAfter }}
+{{- end }}
 {{- if $own }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_LISTEN" "0.0.0.0:8443" }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}

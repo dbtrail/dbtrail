@@ -71,3 +71,9 @@ jobs:
       # is lost, and no change is recorded twice.
       - name: Capture goes on when the capture pod's node is lost
         run: bash deploy/helm/test-cluster-standby.sh
+      # historyStore.replica (#3888), on a cluster of its own, with the same
+      # image: the replica takes the writes when the writable history
+      # server's node is lost, capture goes on, and no change is recorded
+      # twice or lost.
+      - name: The history store goes on when its node is lost
+        run: bash deploy/helm/test-cluster-replica.sh

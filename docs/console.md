@@ -1123,6 +1123,26 @@ per-privilege breakdown, and what granting every database costs:
   the turn: point a load balancer's or a readiness check at it. The Helm
   chart sets all of this up with `server.standby.enabled`
   ([kubernetes.md](kubernetes.md)).
+- **An index of two MySQL servers, one writable and one its replica**
+  ([#3888](https://github.com/dbtrail/dbtrail/issues/3888)): with
+  `BINTRAIL_INDEX_PAIR` set to the two servers' own addresses
+  (`host:port,host:port`), `watch` keeps them as a pair, with SQL statements
+  only. It makes the second a replica of the first (a whole copy with
+  MySQL's `CLONE` when it must, after which that server stops, to be started
+  again by whatever runs it), puts the replica in the writable server's
+  place when that one has been out of reach for
+  `BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER` (20 seconds; the replica must have
+  lost it too), and makes a server that comes back the replica of the one
+  that took over. `--index-dsn` stays one address, which must lead only to
+  the writable server, and its user and password are used on both servers,
+  for replication and for the copy. Both servers need `gtid_mode=ON`,
+  `enforce_gtid_consistency=ON`, the binary log and a `server_id` each.
+  When the writable server changes, `watch` stops with an error, for
+  whatever supervises it to start it again: capture then goes on from the
+  position the new server holds. The pair's own record is one row,
+  `dbtrail_ha.role`. The Helm chart sets all of this up with
+  `historyStore.replica.enabled`, and its guide says what this does not
+  cover ([kubernetes.md](kubernetes.md)).
 - **Stream states**: `PENDING` covers launch through the stream's first
   checkpoint (connecting, snapshotting, finding the start position) — the
   badge only says `RUNNING` once the stream has proven it is attached and

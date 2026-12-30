@@ -331,3 +331,23 @@ so). */}}
 {{- end }}
 {{- include "dbtrail.placement" (dict "nodeSelector" $v.nodeSelector "tolerations" $v.tolerations "affinity" $affinity "topologySpreadConstraints" $v.topologySpreadConstraints) }}
 {{- end }}
+
+{{/* historyStore.replica: "true" when the chart runs two MySQL servers for
+the history, one writable and one its replica (#3888); empty otherwise. */}}
+{{- define "dbtrail.historyPair" -}}
+{{- if and (not .Values.historyStore.externalDsnSecret) ((.Values.historyStore.replica | default dict).enabled) }}true{{ end }}
+{{- end }}
+
+{{/* Where the history store's pods run: historyStore's own placement. With
+historyStore.replica and no affinity of yours, the chart's: never the two
+servers on one node, which is the point of the second one (required: a
+second pod that cannot be placed stays Pending and says so). */}}
+{{- define "dbtrail.historyPlacement" -}}
+{{- $v := .Values.historyStore }}
+{{- $affinity := $v.affinity }}
+{{- if and (include "dbtrail.historyPair" .) (not $affinity) }}
+{{- $selector := dict "matchLabels" (merge (include "dbtrail.selector" . | fromYaml) (dict "app.kubernetes.io/component" "history")) }}
+{{- $affinity = dict "podAntiAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list (dict "topologyKey" "kubernetes.io/hostname" "labelSelector" $selector))) }}
+{{- end }}
+{{- include "dbtrail.placement" (dict "nodeSelector" $v.nodeSelector "tolerations" $v.tolerations "affinity" $affinity "topologySpreadConstraints" $v.topologySpreadConstraints) }}
+{{- end }}

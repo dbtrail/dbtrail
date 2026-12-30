@@ -337,6 +337,9 @@ var table = []Entry{
 	{Env: "BINTRAIL_FOLLOW_TOKEN_FILE"},
 	// A second watch that waits to take the first one's place (#3888).
 	{Env: "BINTRAIL_CONSOLE_STANDBY"},
+	// A history store of two servers kept by watch (#3888).
+	{Env: "BINTRAIL_INDEX_PAIR"},
+	{Env: "BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER"},
 	// The PostgreSQL router: a process of its own (pg-router).
 	{Env: "BINTRAIL_PG_ROUTER_LISTEN"},
 	{Env: "BINTRAIL_PG_ROUTER_TLS_CERT"},

@@ -94,4 +94,27 @@ spec:
     app.kubernetes.io/component: history
   ports:
     - {name: mysql, port: 3306, targetPort: mysql}
+{{- if include "dbtrail.historyPair" . }}
+{{- /* historyStore.replica: each server by itself, ready or not. DBTrail's
+server pod keeps the pair through these two, and each server replicates from
+the other through them. Nothing else uses them: <release>-history above
+names only the writable server. */}}
+{{- range $letter, $pod := dict "a" (printf "%s-history-0" .Release.Name) "b" (printf "%s-history-b-0" .Release.Name) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-history-{{ $letter }}
+  labels:
+    {{- include "dbtrail.labels" $ | nindent 4 }}
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "dbtrail.selector" $ | nindent 4 }}
+    app.kubernetes.io/component: history
+    statefulset.kubernetes.io/pod-name: {{ $pod }}
+  ports:
+    - {name: mysql, port: 3306, targetPort: mysql}
+{{- end }}
+{{- end }}
 {{- end }}

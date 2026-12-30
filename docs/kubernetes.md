@@ -571,8 +571,9 @@ server:
   503` for it, for as long as it waits.
 - What is not covered:
   - The history store is still one pod. While its node is lost capture
-    waits for it, with or without this option. A MySQL of yours that
-    survives a node (`historyStore.externalDsnSecret`) removes that.
+    waits for it, with or without this option. `historyStore.replica`
+    (below) or a MySQL of yours that survives a node
+    (`historyStore.externalDsnSecret`) removes that.
   - `helm upgrade` restarts both pods, one StatefulSet each, at the same
     time: capture stops for as long as a restart takes, as without this
     option (about 8 seconds on EKS).
@@ -592,6 +593,102 @@ server:
   three-node kind cluster, pauses the node of the pod that has the turn
   (it goes silent with its connections open, as a lost node does), and
   counts the changes in the history (`deploy/helm/test-cluster-standby.sh`).
+
+**A second history server on another node.** The history store is one MySQL
+pod on one volume: while its node is lost nothing is captured and nothing new
+is answered. With `historyStore.replica.enabled` the chart runs a second one
+like it, `dbtrail-history-b-0`, on another node and with a volume of its own,
+and DBTrail keeps one of the two as the server that takes the writes and the
+other as its replica ([#3888](https://github.com/dbtrail/dbtrail/issues/3888)):
+
+```yaml
+historyStore:
+  replica:
+    enabled: true
+    takeoverAfter: 20s   # the default
+    binlogHours: 24      # the default
+server:
+  standby:
+    enabled: true        # with port.ownCopy, above
+```
+
+- DBTrail's server pod does it, with SQL statements and nothing else: it
+  never starts, stops or installs a MySQL. Kubernetes runs the two servers,
+  and starts one again when it stops. With `server.standby` both DBTrail
+  pods do it, and either one is enough.
+- At first the server that holds the history is the writable one, and the
+  other is made from it: a whole copy (MySQL's `CLONE`), after which that
+  server restarts and replicates. On a history store that exists this takes
+  as long as copying it does.
+- When the writable server has been out of reach for `takeoverAfter`, and
+  its replica has lost it too (it notices after 10 silent seconds), the
+  replica first applies what it had received and then takes the writes.
+  DBTrail's pods then stop and are started again by Kubernetes, and capture
+  goes on from the position the new server holds. Capture writes its
+  position and the changes it stands for in one transaction, so wherever
+  the replica had got to, no change is lost and none is there twice.
+- The server that comes back becomes the replica of the one that took over.
+  If it had written something the other never got, it is replaced by a
+  whole copy of the other, and what it alone had is gone: the changes
+  captured are not among that, because capture reads them again from the
+  source, from the position the new server holds.
+- Only the writable server is ready, so the Service `dbtrail-history`
+  reaches that one. The replica shows `0/1` in `kubectl get pods`, as long
+  as it is the replica: that is how it should look. `kubectl logs
+  dbtrail-0 | grep "history store pair"` says which is which and every
+  change made.
+- The history store writes a binary log, which replication needs: writes
+  were 10 to 12% slower with it in a container test, and the volume holds
+  `binlogHours` of that log besides the history. A replica that was away
+  for longer than that is made again from a whole copy. The history is
+  there twice (`historyStore.size` each).
+- The two servers never share a node, unless you set
+  `historyStore.affinity` yourself. With one node they may run on, the
+  second stays Pending. A history store that already held the history
+  works alone meanwhile; a new, empty one waits for the second.
+- **Turning the option on, or off, in a release that exists** needs one
+  command first, as `server.standby` does and for the same reason (the
+  upgrade says so, and names it):
+  `kubectl delete statefulset dbtrail-history --cascade=orphan`. Before
+  turning it off, see that `dbtrail-history-0` is the writable server
+  (`1/1`): the other one and its volume are what goes away. The volume
+  `dbtrail-history-b` is kept, as every volume of the chart is.
+- **What it does not cover.** Read this before turning it on:
+  - Replication is not synchronous. What the writable server had written
+    in its last moment and not yet sent is not on the replica. For captured
+    changes that does not matter (see above). A setting changed, a server
+    added or a schema change recorded in that moment can be missing after
+    the change.
+  - **A cluster cut in two**, with a DBTrail pod and a history server on
+    each side, ends with both servers taking writes, each from its side's
+    DBTrail, until the two sides see each other again. Then the server that
+    took over last is kept and the other is replaced by a copy of it.
+    Captured changes survive that (both sides read the same source); what
+    else was written on the side that is replaced does not. Nothing here
+    prevents it: there is no third party to break the tie.
+  - If the lost node also had the only DBTrail pod, nothing makes the
+    change until that pod runs again somewhere. Use `server.standby`, and
+    keep the four pods on at least two nodes so that no node has both
+    DBTrail pods or both history servers.
+  - Without something that starts a stopped MySQL again, the whole copy
+    leaves that server stopped. Kubernetes does it.
+  - A MySQL of yours (`historyStore.externalDsnSecret`) is not kept this
+    way: its replica and its change of server are yours, or your
+    provider's (RDS Multi-AZ, below).
+  - The PostgreSQL chart.
+- **Measured in containers**, not on a cluster (two DBTrail that take
+  turns, two MySQL 8.4 history servers, a source written to five times a
+  second, the network of the writable server cut, four times): the other
+  server took the writes about 30 seconds after the cut (read from the log
+  of one cut), and capture had caught up on it 42 to 59 seconds after the
+  cut (three of the four timed). The server that came back was the replica
+  again within 2 seconds; when it had a row of its own, in a test of the
+  two servers alone, the whole copy of a small history took 7 seconds. The
+  3,072 changes written at the source were in both servers once each.
+- Every pull request that touches the chart installs it this way on a kind
+  cluster, pauses the node of the writable history server, counts the
+  changes in the history, and brings the node back
+  (`deploy/helm/test-cluster-replica.sh`).
 
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091

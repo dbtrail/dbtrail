@@ -121,6 +121,17 @@ cluster. */ -}}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* historyStore.replica (#3888). */ -}}
+{{- if (.Values.historyStore.replica | default dict).enabled }}
+{{- if .Values.historyStore.externalDsnSecret }}
+{{- fail "historyStore.replica.enabled is for the history store the chart runs: with historyStore.externalDsnSecret the MySQL is yours, and so is its replica" }}
+{{- end }}
+{{- end }}
+{{- range $k := list "BINTRAIL_INDEX_PAIR" "BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER" }}
+{{- if hasKey ($.Values.console.env | default dict) $k }}
+{{- fail (printf "console.env: %s is not set here: historyStore.replica sets it" $k) }}
+{{- end }}
+{{- end }}
 {{- /* A StatefulSet's podManagementPolicy cannot be changed, and it is Parallel
 with server.standby and the default without (server.yaml). Turning the
 option on or off in a release that exists is said here, with the way out, in
@@ -130,4 +141,14 @@ helm template and Argo CD read nothing with lookup and get that message. */ -}}
 {{- $sts := lookup "apps/v1" "StatefulSet" .Release.Namespace .Release.Name }}
 {{- if and $sts (ne (($sts.spec | default dict).podManagementPolicy | default "OrderedReady") $want) }}
 {{- fail (printf "server.standby.enabled was changed, and Kubernetes does not let the part of the StatefulSet %s that goes with it change. Remove the StatefulSet and leave its pod running, then run this upgrade again: kubectl -n %s delete statefulset %s --cascade=orphan" .Release.Name .Release.Namespace .Release.Name) }}
+{{- end }}
+{{- /* The same for the history store's StatefulSet, Parallel with
+historyStore.replica (history.yaml). */ -}}
+{{- if not .Values.historyStore.externalDsnSecret }}
+{{- $want := ternary "Parallel" "OrderedReady" (ne (include "dbtrail.historyPair" .) "") }}
+{{- $name := printf "%s-history" .Release.Name }}
+{{- $sts := lookup "apps/v1" "StatefulSet" .Release.Namespace $name }}
+{{- if and $sts (ne (($sts.spec | default dict).podManagementPolicy | default "OrderedReady") $want) }}
+{{- fail (printf "historyStore.replica.enabled was changed, and Kubernetes does not let the part of the StatefulSet %s that goes with it change. Remove the StatefulSet and leave its pod running, then run this upgrade again: kubectl -n %s delete statefulset %s --cascade=orphan" $name .Release.Namespace $name) }}
+{{- end }}
 {{- end }}
