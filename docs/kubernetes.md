@@ -624,8 +624,9 @@ server:
   its replica has lost it too (it notices after 10 silent seconds), the
   replica first applies what it had received and then takes the writes.
   The DBTrail pod that had the turn then stops and is started again by
-  Kubernetes, the one that waited takes the turn on the new server, and
-  capture goes on from the position that server holds. (With one DBTrail
+  Kubernetes, and whichever of the two asks first takes the turn on the
+  new server (the one that waited, or the same pod started again). Capture
+  goes on from the position that server holds. (With one DBTrail
   pod, it is that pod that starts again. Kubernetes waits longer before
   each restart of a container that stopped several times in ten minutes,
   up to five minutes.) Capture writes its
@@ -641,6 +642,14 @@ server:
   as it is the replica: that is how it should look. `kubectl logs
   dbtrail-0 | grep "history store pair"` says which is which and every
   change made.
+- A history server that starts takes writes for a few seconds, until
+  DBTrail makes it read-only (1 to 7 seconds on EKS). It is not ready in
+  that time, so the Service sends it nothing; a client that connects to
+  that pod by its own address could write there, and such a write is lost
+  when the server is made the replica.
+- `helm upgrade` restarts both history servers together with the DBTrail
+  pods: capture stopped for 19 to 20 seconds on EKS, with no change of
+  writable server.
 - The history store writes a binary log, which replication needs: writes
   were 10 to 12% slower with it in a container test, and the volume holds
   `binlogHours` of that log besides the history. A replica that was away
@@ -670,6 +679,11 @@ server:
     Captured changes survive that (both sides read the same source); what
     else was written on the side that is replaced does not. Nothing here
     prevents it: there is no third party to break the tie.
+  - **While no history server takes writes, the port answers from the
+    last snapshot alone**, as it does whenever the history store is out of
+    reach: rows as they were at that snapshot, up to one refresh interval
+    old, and no error. On EKS that lasted 22 and 24 seconds, with answers
+    about 3 minutes old.
   - If the lost node also had the only DBTrail pod, nothing makes the
     change until that pod runs again somewhere. Use `server.standby`, and
     keep the four pods on at least two nodes so that no node has both
@@ -698,6 +712,25 @@ server:
   1,450 changes of each run were in the history once each. The
   server of the node that came back was the replica again within a second,
   and both then held the same changes.
+- **Measured on EKS** (one run, commit f6f156b; EBS volumes, a source that
+  changed 20 rows a second, the EC2 instance of the node force-stopped). The node of the writable history server, twice,
+  the second time the server that had taken over: the other server took
+  the writes after 24 and 23 seconds, new changes were in the history
+  after 31 and 37 seconds, and the port answered with rows changed after
+  the stop after 30 and 37 seconds. A client that read through the port
+  once a second got no error. The lost server was the replica again 6
+  minutes 26 and 6 minutes 24 seconds after the stop, nearly all of it
+  the wait for its EBS volume to leave the stopped machine, and it went on
+  from where it was, with no whole copy; until then there is no second
+  server. The node of the DBTrail pod with the turn: capture went on
+  after 20 seconds. Both nodes at once: after 41 seconds. At the end the
+  46,660 rows changed at the source were in each history server once
+  each, through four stopped nodes and two upgrades. The pair formed 40
+  seconds after `helm install`, on an empty history store. Not measured:
+  a whole copy of a history store that holds history, a replica away for
+  longer than `binlogHours`, a server that comes back with writes of its
+  own, a node cut off from the network without stopping, a second loss
+  before the first server is back.
 - Every pull request that touches the chart installs it this way on a kind
   cluster, pauses the node of the writable history server, counts the
   changes in the history, brings the node back, and does it once more
