@@ -22,14 +22,15 @@ func TestStartIndexPair_3888(t *testing.T) {
 	t.Setenv(indexPairEnv, "")
 	cmd := newCmd()
 	before := cmd.Context()
-	stop, err := startIndexPair(cmd, dsn)
+	pair, err := startIndexPair(cmd, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cmd.Context() != before {
 		t.Fatal("the context was replaced with no pair set")
 	}
-	if err := stop(); err != nil {
+	pair.arm()
+	if err := pair.stop(); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 
@@ -56,11 +57,13 @@ func TestStartIndexPair_3888(t *testing.T) {
 	t.Setenv(indexPairEnv, "127.0.0.1:1,127.0.0.1:2")
 	t.Setenv(indexPairTakeoverEnv, "30s")
 	cmd = newCmd()
-	stop, err = startIndexPair(cmd, dsn)
+	pair, err = startIndexPair(cmd, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stop(); err != nil {
+	pair.arm()
+	pair.arm()
+	if err := pair.stop(); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
 	if cmd.Context().Err() == nil {

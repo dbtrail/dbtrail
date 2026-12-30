@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -26,8 +28,11 @@ import (
 //
 // The history store's DSN stays one address, which must lead only to the
 // writable server (the chart's Service does). When the writable server
-// changes, this process stops, so that what supervises it starts it again:
-// every connection, lock and position it held was the earlier server's.
+// changes, a process that has the turn (or runs alone) stops, so that what
+// supervises it starts it again: every connection, lock and position it
+// held was the earlier server's. One that waits for its turn
+// (BINTRAIL_CONSOLE_STANDBY) goes on waiting, and finds the turn free on
+// the new server.
 const (
 	indexPairEnv          = "BINTRAIL_INDEX_PAIR"
 	indexPairTakeoverEnv  = "BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER"
@@ -43,13 +48,23 @@ var errIndexPairSwitched = errors.New(indexPairSwitchedText)
 // goes on from the position the new one holds.
 var indexPairSwitchGrace = 5 * time.Second
 
+// indexPair is the running keeper, as watch holds it.
+type indexPair struct {
+	// arm is called once this process has the turn (or runs alone): from
+	// then on a change of the writable server stops it. A process that
+	// still waits for its turn holds nothing of the earlier server's, and
+	// goes on waiting, on the new one.
+	arm func()
+	// stop ends the keeper and reports errIndexPairSwitched when the
+	// writable server changed while this process ran armed.
+	stop func() error
+}
+
 // startIndexPair starts the pair's keeper when BINTRAIL_INDEX_PAIR is set.
-// The returned stop ends the keeper and reports errIndexPairSwitched when
-// the writable server changed while this process ran.
-func startIndexPair(cmd *cobra.Command, indexDSN string) (stop func() error, err error) {
+func startIndexPair(cmd *cobra.Command, indexDSN string) (*indexPair, error) {
 	raw := strings.TrimSpace(os.Getenv(indexPairEnv))
 	if raw == "" {
-		return func() error { return nil }, nil
+		return &indexPair{arm: func() {}, stop: func() error { return nil }}, nil
 	}
 	cfg := indexha.Config{DSN: indexDSN, Servers: strings.Split(raw, ",")}
 	if v := strings.TrimSpace(os.Getenv(indexPairTakeoverEnv)); v != "" {
@@ -80,28 +95,39 @@ func startIndexPair(cmd *cobra.Command, indexDSN string) (stop func() error, err
 
 	ctx, cancel := context.WithCancelCause(cmd.Context())
 	cmd.SetContext(ctx)
-	go func() {
-		select {
-		case <-k.Switched():
-			slog.Error("history store pair: " + indexPairSwitchedText)
-			cancel(errIndexPairSwitched)
-			// As for a lost turn: an orderly stop can wait on a write to
-			// the server that is gone.
-			time.AfterFunc(indexPairSwitchGrace, func() {
-				slog.Error("history store pair: this DBTrail did not finish stopping in time; exiting now", "waited", indexPairSwitchGrace.String())
-				watchTurnLostExit(1)
-			})
-		case <-keeperCtx.Done():
-		}
-	}()
-	return func() error {
+	var (
+		once     sync.Once
+		switched atomic.Bool
+	)
+	arm := func() {
+		once.Do(func() {
+			changed := k.Watch()
+			go func() {
+				select {
+				case <-changed:
+					switched.Store(true)
+					slog.Error("history store pair: " + indexPairSwitchedText)
+					cancel(errIndexPairSwitched)
+					// As for a lost turn: an orderly stop can wait on a
+					// write to the server that is gone.
+					time.AfterFunc(indexPairSwitchGrace, func() {
+						slog.Error("history store pair: this DBTrail did not finish stopping in time; exiting now", "waited", indexPairSwitchGrace.String())
+						watchTurnLostExit(1)
+					})
+				case <-keeperCtx.Done():
+				}
+			}()
+		})
+	}
+	stop := func() error {
 		stopKeeper()
 		<-done
 		k.Close()
 		cancel(nil)
-		if chanClosed(k.Switched()) {
+		if switched.Load() {
 			return errIndexPairSwitched
 		}
 		return nil
-	}, nil
+	}
+	return &indexPair{arm: arm, stop: stop}, nil
 }

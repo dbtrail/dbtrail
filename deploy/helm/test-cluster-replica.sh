@@ -257,8 +257,16 @@ echo "$r is the writable server $(( $(date +%s) - t0 )) s after the node went si
 
 say "3. changes made after that reach the port"
 source_says "update shop.orders set total = total + 2 where id <= 500" || die "the update failed"
+# First in the history store (capture went on), then at the port.
+n=0
+until [ "$(hist "$r" "select count(*) from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%'" 2>/dev/null)" = 1 ] \
+  && [ "$(hist "$r" "select count(*) >= 900 from \`$(hist "$r" "select table_schema from information_schema.tables where table_name = 'binlog_events' and table_schema like 'bintrail_idx_%' limit 1")\`.binlog_events where table_name = 'orders'" 2>/dev/null)" = 1 ]; do
+  [ "$n" -lt 180 ] || die "the changes made after $w's node was lost are not in the history store on $r after 180 s: capture did not go on"
+  sleep 2; n=$((n + 2))
+done
+echo "the history store has them $(( $(date +%s) - t0 )) s after the node went silent"
 want=$(source_says "$q")
-answers "$svc" "$want" 300 "$q" || die "the port did not get the changes made after $w's node was lost: capture did not go on with $r"
+answers "$svc" "$want" 180 "$q" || die "the port did not get the changes made after $w's node was lost"
 echo "the port has them $(( $(date +%s) - t0 )) s after the node went silent"
 
 say "4. no change is in the history store twice, and none is missing"
@@ -287,5 +295,11 @@ until [ "$(hist "$w" "$count_q" 2>/dev/null)" = "$(printf '950\t950')" ]; do
 done
 echo "both history servers hold the 950 changes, each once"
 
+# What each DBTrail pod said about the pair and about its turn.
+for p in t-0 t-standby-0; do
+  for prev in --previous ""; do
+    k logs "$p" -c console $prev 2>/dev/null | grep 'history store pair: \|standby: this DBTrail\|standby: another DBTrail' | cut -c1-200 | sed "s|^|$p${prev:+ (before its restart)}: |" || true
+  done
+done
 say "cluster test OK"
 kind delete cluster --name "$cluster" >/dev/null 2>&1 || true

@@ -623,8 +623,12 @@ server:
 - When the writable server has been out of reach for `takeoverAfter`, and
   its replica has lost it too (it notices after 10 silent seconds), the
   replica first applies what it had received and then takes the writes.
-  DBTrail's pods then stop and are started again by Kubernetes, and capture
-  goes on from the position the new server holds. Capture writes its
+  The DBTrail pod that had the turn then stops and is started again by
+  Kubernetes, the one that waited takes the turn on the new server, and
+  capture goes on from the position that server holds. (With one DBTrail
+  pod, it is that pod that starts again. Kubernetes waits longer before
+  each restart of a container that stopped several times in ten minutes,
+  up to five minutes.) Capture writes its
   position and the changes it stands for in one transaction, so wherever
   the replica had got to, no change is lost and none is there twice.
 - The server that comes back becomes the replica of the one that took over.

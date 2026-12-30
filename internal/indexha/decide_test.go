@@ -146,3 +146,47 @@ func TestNew_3888(t *testing.T) {
 		t.Fatalf("quote = %s", got)
 	}
 }
+
+// A watcher is told when the writable server is another than the one it
+// started with, and one that starts later starts with the later server.
+func TestWatch_3888(t *testing.T) {
+	k, err := New(Config{DSN: "root:secret@tcp(x:3306)/bintrail_index", Servers: []string{"a:3306", "b:3306"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	closed := func(c <-chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		default:
+			return false
+		}
+	}
+	early := k.Watch() // before any server was seen
+	gen1 := [2]serverState{writable(addrA, "ua", 1), replica(addrB, "ub", "ua", 1, "a")}
+	k.noteWritable(gen1)
+	k.noteWritable(gen1)
+	if closed(early) {
+		t.Fatal("told of a change with the first server seen")
+	}
+	// Neither writable for a while: not a change.
+	k.noteWritable([2]serverState{down(addrA), replica(addrB, "ub", "ua", 1, "a")})
+	if closed(early) {
+		t.Fatal("told of a change while no server was writable")
+	}
+	gen2 := [2]serverState{down(addrA), writable(addrB, "ub", 2)}
+	k.noteWritable(gen2)
+	if !closed(early) {
+		t.Fatal("not told that another server took the writes")
+	}
+	late := k.Watch() // starts with generation 2
+	k.noteWritable(gen2)
+	if closed(late) {
+		t.Fatal("a watcher that started after the change was told of it")
+	}
+	k.noteWritable([2]serverState{writable(addrA, "ua", 3), down(addrB)})
+	if !closed(late) {
+		t.Fatal("the later watcher was not told of the next change")
+	}
+}

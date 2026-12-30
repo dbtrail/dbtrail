@@ -81,8 +81,8 @@ type Keeper struct {
 	mem memory
 
 	mu        sync.Mutex
-	seen      string // "<uuid>/<generation>" of the first writable server seen
-	switched  chan struct{}
+	current   string // "<uuid>/<generation>" of the writable server last seen
+	watchers  []*watcher
 	lastState string
 }
 
@@ -101,7 +101,7 @@ func New(cfg Config) (*Keeper, error) {
 	if cfg.Interval <= 0 {
 		cfg.Interval = DefaultInterval
 	}
-	k := &Keeper{cfg: cfg, user: base.User, password: base.Passwd, log: cfg.Logger, switched: make(chan struct{})}
+	k := &Keeper{cfg: cfg, user: base.User, password: base.Passwd, log: cfg.Logger}
 	if k.log == nil {
 		k.log = slog.Default()
 	}
@@ -144,10 +144,23 @@ func (k *Keeper) Close() {
 // TakeoverAfter is the delay in use.
 func (k *Keeper) TakeoverAfter() time.Duration { return k.cfg.FailoverAfter }
 
-// Switched is closed when the writable server is no longer the one this
-// keeper first saw. A process that holds connections and state made against
-// the earlier one should stop and start again.
-func (k *Keeper) Switched() <-chan struct{} { return k.switched }
+// Watch returns a channel that is closed when the writable server is no
+// longer the one it is now (or, when none is known yet, the first one
+// seen). A process that holds connections, locks and state made against
+// that server should then stop and start again.
+func (k *Keeper) Watch() <-chan struct{} {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	w := &watcher{base: k.current, ch: make(chan struct{})}
+	k.watchers = append(k.watchers, w)
+	return w.ch
+}
+
+type watcher struct {
+	base   string // "<uuid>/<generation>"
+	ch     chan struct{}
+	closed bool
+}
 
 // Run looks at the pair every Interval, and acts, until ctx ends.
 func (k *Keeper) Run(ctx context.Context) {
@@ -189,8 +202,8 @@ func (k *Keeper) Once(ctx context.Context) {
 	}
 }
 
-// noteWritable remembers the first writable server seen and closes Switched
-// when another one takes its place.
+// noteWritable remembers which server is the writable one and tells the
+// watchers when it is another than the one they started with.
 func (k *Keeper) noteWritable(st [2]serverState) {
 	var id string
 	n := 0
@@ -205,15 +218,17 @@ func (k *Keeper) noteWritable(st [2]serverState) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	switch {
-	case k.seen == "":
-		k.seen = id
-	case k.seen != id:
-		select {
-		case <-k.switched:
-		default:
-			k.log.Warn("history store pair: the writable server changed", "was", k.seen, "now", id)
-			close(k.switched)
+	if k.current != "" && k.current != id {
+		k.log.Warn("history store pair: the writable server changed", "was", k.current, "now", id)
+	}
+	k.current = id
+	for _, w := range k.watchers {
+		switch {
+		case w.base == "":
+			w.base = id
+		case w.base != id && !w.closed:
+			w.closed = true
+			close(w.ch)
 		}
 	}
 }
