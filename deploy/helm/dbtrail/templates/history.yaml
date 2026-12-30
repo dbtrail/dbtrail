@@ -27,14 +27,22 @@ spec:
   # One, always. A StatefulSet never starts a second one beside the first.
   replicas: 1
   # The old pod ends before the new one starts. Not OnDelete, which waits for
-  # a pod deleted by hand, nor maxUnavailable, which could run two at once.
-  updateStrategy: {type: RollingUpdate}
+  # a pod deleted by hand.
   {{- if $pair }}
-  # With historyStore.replica the replica is never ready, and a StatefulSet
-  # that manages its pods in order does not replace a pod that is not ready:
-  # an upgrade would leave that server as it was. Parallel replaces it. There
-  # is one pod per StatefulSet, so nothing runs in parallel.
+  # With historyStore.replica the replica is never ready, and an upgrade
+  # must replace it all the same. Two things stop that otherwise. A
+  # StatefulSet that manages its pods in order does not replace a pod that
+  # is not ready: Parallel does (there is one pod per StatefulSet, so
+  # nothing runs in parallel). And a rolling update replaces nothing while
+  # as many pods as maxUnavailable are not ready, which with the default of
+  # 1 is the replica itself (seen on Kubernetes 1.35): 2 lets it through.
+  # There is still one pod, so one is the most that is ever away.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 2}
   podManagementPolicy: Parallel
+  {{- else }}
+  updateStrategy: {type: RollingUpdate}
   {{- end }}
   serviceName: {{ .Release.Name }}-history
   selector:

@@ -926,6 +926,7 @@ h1=$(doc "$pair" StatefulSet t-history-b)
 for h in "$h0" "$h1"; do
   # An upgrade must replace the replica too, which is never ready.
   has "$h" "podManagementPolicy: Parallel"
+  has "$h" "rollingUpdate: {maxUnavailable: 2}"
   has "$h" "--gtid-mode=ON"
   has "$h" "--enforce-gtid-consistency=ON"
   has "$h" "--log-bin=binlog"
