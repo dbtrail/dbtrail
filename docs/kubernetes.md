@@ -691,11 +691,14 @@ server:
   3,072 changes written at the source were in both servers once each.
   On a kind cluster of five worker nodes (Kubernetes 1.35, with
   `server.standby`, the node of the writable server paused so that it goes
-  silent, then the same to the server that took over; three losses in two
+  silent, then the same to the server that took over; four losses in two
   runs): the other server took the writes 30 to 31 seconds after the node
-  went silent, and the changes made after it were in the history store 60
-  to 66 seconds after it and at the port 62 to 66 seconds after it. The
-  1,450 changes of the longer run were in the history once each. The
+  went silent, and the changes made after it were in the history store 48
+  to 81 seconds after it and at the port 50 to 83 seconds after it. The
+  longer times are the runs where the DBTrail pod that took the turn
+  started while the lost server was still listed by its Service, and had
+  to start the capture a second time. The 1,450 changes of each run were
+  in the history once each. The
   server of the node that came back was the replica again within a second,
   and both then held the same changes.
 - Every pull request that touches the chart installs it this way on a kind

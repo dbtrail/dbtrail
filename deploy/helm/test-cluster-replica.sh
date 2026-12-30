@@ -325,7 +325,7 @@ done
 # What each DBTrail pod said about the pair and about its turn.
 for p in t-0 t-standby-0; do
   for prev in --previous ""; do
-    k logs "$p" -c console $prev 2>/dev/null | grep 'history store pair: \|standby: this DBTrail\|standby: another DBTrail' | cut -c1-200 | sed "s|^|$p${prev:+ (before its restart)}: |" || true
+    k logs "$p" -c console $prev 2>/dev/null | grep 'history store pair: \|standby: this DBTrail\|standby: another DBTrail\|boot reconcile' | cut -c1-200 | sed "s|^|$p${prev:+ (before its restart)}: |" || true
   done
 done
 say "cluster test OK"
