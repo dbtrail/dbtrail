@@ -443,7 +443,7 @@ describe('Tab hints from real answers', () => {
     expect(el.querySelector('.MuiAlert-standardWarning')?.textContent).toBe(why);
   });
 
-  for (const name of ['database_unknown', 'database_unknown_failing']) {
+  for (const name of ['database_unknown', 'database_unknown_failing', 'database_unsaid']) {
     it(`draws the checks DBTrail's database is needed for as not checked (${name})`, async () => {
       const c = fx.capture[name];
       const el = await showCapture(c.capture);
@@ -452,7 +452,9 @@ describe('Tab hints from real answers', () => {
       expect(el.querySelector('[data-testid="database-unknown"]')?.textContent).toBe(c.text);
       // Not checked is not a failure: no red chip for those rows.
       const red = el.querySelectorAll('.MuiChip-colorError').length;
-      expect(red).toBe(name === 'database_unknown' ? 0 : 2);
+      expect(red).toBe(name === 'database_unknown_failing' ? 2 : 0);
+      // No CREATE advice for a database the plugin does not know (#3887).
+      expect(el.textContent).not.toContain('CREATE PUBLICATION');
     });
   }
 

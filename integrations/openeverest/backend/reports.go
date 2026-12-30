@@ -39,19 +39,36 @@ type reportsView struct {
 	// connects with another account than its own login, so the plugin does
 	// not turn forwarding on: DBTrail's own login comes first.
 	NeedsOwnLogin bool `json:"needs_own_login,omitempty"`
+	// PublishedAccount, with NeedsOwnLogin: that other account is the one
+	// OpenEverest publishes for the instance. Left out for an account made by
+	// hand, so the tab names the published account only when DBTrail
+	// connects with it.
+	PublishedAccount bool `json:"published_account,omitempty"`
+}
+
+// publishedAccount says whether srv connects with the account OpenEverest
+// publishes in conn. False when either does not name one.
+func publishedAccount(conn *connection, srv dbtrailServer) bool {
+	if conn == nil {
+		return false
+	}
+	user := strings.TrimSpace(srv.SourceUser)
+	return user != "" && user == strings.TrimSpace(conn.Username)
 }
 
 // reportsNeeds is what is left for srv before DBTrail's PostgreSQL port
 // serves it, from why the port does not. A server with a forwarding account
 // of its own is left alone: the port forwards with that one, whatever is
-// said about the capture account.
-func reportsNeeds(family, instance string, srv dbtrailServer) reportsView {
+// said about the capture account. conn is what OpenEverest publishes for the
+// instance.
+func reportsNeeds(family, instance string, srv dbtrailServer, conn *connection) reportsView {
 	var v reportsView
 	switch forwardStep(family, instance, srv) {
 	case forwardAllow:
 		v.Forward = true
 	case forwardNeedsOwnLogin:
 		v.NeedsOwnLogin = true
+		v.PublishedAccount = publishedAccount(conn, srv)
 	}
 	return v
 }
@@ -108,6 +125,9 @@ type reportsResult struct {
 	Forward        string `json:"forward"`
 	ForwardNote    string `json:"forward_note,omitempty"`
 	ForwardWarning string `json:"forward_warning,omitempty"`
+	// PublishedAccount, with Forward needs_own_login: the account DBTrail
+	// connects with is the one OpenEverest publishes (reportsView).
+	PublishedAccount bool `json:"published_account,omitempty"`
 }
 
 // logLine is the result for the plugin's log: the word, never a note.
@@ -252,6 +272,7 @@ func (s *server) allowForwarding(ctx context.Context, token string, ref instance
 		res.Forward, res.ForwardNote, res.ForwardWarning = s.allowForward(ctx, *saved, clean)
 	case forwardNeedsOwnLogin:
 		res.Forward = reportsNeedsOwnLogin
+		res.PublishedAccount = publishedAccount(t.conn, *saved)
 	}
 	return res, nil
 }

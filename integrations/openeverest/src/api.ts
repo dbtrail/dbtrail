@@ -52,6 +52,10 @@ export interface StatusResponse {
     // its servers records the instance (its list could not be read, or several
     // may): the checks that live in one database were not judged.
     database_unknown?: boolean;
+    // With database_unknown: the one DBTrail server that records the instance
+    // and does not say which database it records. Left out when DBTrail did
+    // not say which server records it.
+    database_unsaid_by?: string;
     ready: boolean;
     // Not ready only because of checks that were not judged.
     incomplete?: boolean;
@@ -249,6 +253,19 @@ export const copyParagraphs = (c: CopyState, portRefused = false): CopyParagraph
   }
   return t(`The plugin could not tell whether reports are ready.${reason}`);
 };
+
+// databaseUnknownText is the notice over the PostgreSQL checks when the
+// database DBTrail records is not known (database_unknown). unsaidBy: the one
+// DBTrail server that records the instance and does not say its database;
+// without it, DBTrail did not say which of its servers records the instance.
+export const databaseUnknownText = (unsaidBy?: string): string =>
+  'OpenEverest publishes no database name for this instance, and ' +
+  (unsaidBy
+    ? `DBTrail's server ${unsaidBy}, which records it, does not say which database it records, `
+    : 'DBTrail did not say which of its servers records it (the DBTrail card says why), ') +
+  'so the plugin does not know which database DBTrail records. ' +
+  'The publication and the REPLICA IDENTITY of its tables live in one database, so they were not checked. ' +
+  'The settings of the whole server were.';
 
 // clusterOf is the OpenEverest cluster an instance lives in, read the way the
 // host passes the Instance to a tab: clusterName, else spec.clusterName,
@@ -917,8 +934,27 @@ export const turnOnIsOn = (r: TurnOnResponse): boolean => r.state === 'running' 
 const choiceUnusedText =
   ' DBTrail had this database already, added by another click or by hand, so the databases chosen here were not used: it records the ones saved in it.';
 
+// captureRoleWarning is the name of DBTrail's warning about the rights of the
+// account it connects with on PostgreSQL (captureRoleCheck in the core's
+// internal/pgstreamrun, whose test pins it). Its remedy creates a role by
+// hand, which DBTrail's own login does from this tab.
+export const captureRoleWarning = 'Power of the user DBTrail connects with';
+
+// ownLoginFirstText goes before DBTrail's warnings when one of them is about
+// the account DBTrail connects with and the tab offers DBTrail's own login:
+// the tab's own way comes before the commands the warning offers for it.
+export const ownLoginFirstText =
+  "For the warning about the user DBTrail connects with, use DBTrail's own login, below on this tab: it creates a login with only " +
+  'what DBTrail reads and makes DBTrail connect with it. The commands in that warning do the same by hand, and are not needed then.';
+
+// ownLoginFirst: whether ownLoginFirstText is said for these warnings.
+export const ownLoginFirst = (warnings: FailedCheck[], ownLogin: boolean): boolean =>
+  ownLogin && warnings.some((w) => w.name === captureRoleWarning);
+
 // turnOnResultText says how a click ended, for the three ways it can.
-export const turnOnResultText = (r: TurnOnResponse): string => {
+// commandAbove: the Reports row above the result shows the same full-read
+// command now, so the result points at it and does not show it a second time.
+export const turnOnResultText = (r: TurnOnResponse, commandAbove = false): string => {
   if (r.started) {
     return (
       (r.warnings?.length
@@ -930,7 +966,9 @@ export const turnOnResultText = (r: TurnOnResponse): string => {
       // The command itself is not in these words: TurnOnResult draws
       // r.snapshot_command after them, in a box of its own, as the Reports
       // row does.
-      (r.snapshot_command
+      (r.snapshot_command && commandAbove
+        ? ' The copy that reports read needs a first full read, which this does not take: the Reports row above has the command for it.'
+        : r.snapshot_command
         ? ' The copy that reports read needs a first full read, which this does not take. To take it, run:'
         : ' The copy that reports read needs a first full read, which this does not take: ' +
           `run ${runInWords}`)
@@ -967,6 +1005,9 @@ export interface ForwardOffer {
   button?: boolean;
   forward?: boolean;
   needs_own_login?: boolean;
+  // With needs_own_login: that other account is the one OpenEverest
+  // publishes. Left out for an account made by hand.
+  published_account?: boolean;
 }
 
 // ForwardResult is how a click of Allow forwarding went. forward is one of
@@ -976,6 +1017,9 @@ export interface ForwardResult {
   forward?: string;
   forward_note?: string;
   forward_warning?: string;
+  // With forward needs_own_login: DBTrail connected with the account
+  // OpenEverest publishes.
+  published_account?: boolean;
 }
 
 const asSentence = (s: string): string =>
@@ -1000,7 +1044,10 @@ export const forwardResultText = (r: ForwardResult): string => {
       return "There was nothing to allow: DBTrail's port answered for this database already, or forwarded with an account of the server's own.";
     case "needs_own_login":
       return (
-        "DBTrail connected with the account OpenEverest publishes, which can do everything, so the plugin did not let the port use it. " +
+        (r.published_account
+          ? "DBTrail connected with the account OpenEverest publishes, which can do everything, so the plugin did not let the port use it. "
+          : "DBTrail connected with an account that is not the login the plugin created, so the plugin did not let the port use it: " +
+            "from this tab it allows that only for the login it created. ") +
         "Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer."
       );
     case "old_dbtrail":
@@ -1036,7 +1083,10 @@ export const forwardPortText = (o?: ForwardOffer): string => {
   if (o?.needs_own_login) {
     return (
       "From this tab: create DBTrail's own login below first. The plugin then lets the port send to the database, as that login, " +
-      "what the copy does not answer. It does not allow that for the account OpenEverest publishes, which can do everything."
+      "what the copy does not answer. " +
+      (o.published_account
+        ? "It does not allow that for the account OpenEverest publishes, which can do everything."
+        : "From this tab it allows that only for the login the plugin created, not for the account DBTrail connects with now.")
     );
   }
   if (o?.forward && o.button)

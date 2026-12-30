@@ -9,6 +9,16 @@ import (
 
 // The warning about a capture role with more power than a forwarding user
 // needs (0.140.0): the port forwards as that role by default.
+// The OpenEverest plugin's tab finds this warning by its name
+// (integrations/openeverest/src/api.ts, captureRoleWarning). It is a separate
+// package in another language, so a rename here breaks it with no error: the
+// tab then stops saying its own login before this warning's commands.
+func TestCaptureRoleCheckNameIsThePluginS(t *testing.T) {
+	if captureRoleCheck != "Power of the user DBTrail connects with" {
+		t.Fatalf("captureRoleCheck is %q: change captureRoleWarning in integrations/openeverest/src/api.ts with it", captureRoleCheck)
+	}
+}
+
 func TestCaptureRoleResult(t *testing.T) {
 	for _, c := range []struct {
 		name          string

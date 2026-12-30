@@ -42,6 +42,18 @@ import {
 
 type PluginFetch = (path: string, init?: RequestInit) => Promise<Response>;
 
+// commandBox is the layout of a box that shows text to copy, beside its Copy
+// button: it takes the width left in the row and no more (minWidth 0: a pre
+// in a row is otherwise as wide as its longest line, past the card's edge,
+// where the card cuts it), and a line wider than that wraps, so the whole
+// text can be read and selected by hand. Line breaks of the text stay.
+export const commandBox = {
+  flex: 1,
+  minWidth: 0,
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
+} as const;
+
 // CopyBox is read-only text with a Copy button.
 export const CopyBox = ({ text, label }: { text: string; label: string }) => {
   const [copied, setCopied] = useState<'no' | 'yes' | 'failed'>('no');
@@ -64,7 +76,7 @@ export const CopyBox = ({ text, label }: { text: string; label: string }) => {
           sx={{
             m: 0,
             p: 1,
-            flex: 1,
+            ...commandBox,
             maxHeight: 400,
             overflow: 'auto',
             bgcolor: 'action.hover',

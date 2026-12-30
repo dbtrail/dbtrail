@@ -112,11 +112,11 @@ func TestAllowForwardingPostgresForwarding(t *testing.T) {
 	h, c = turnOnHarness(t, "provider-cloudnative-pg")
 	c.servers = []map[string]any{pgSaved("postgres")}
 	_, st, body = h.status(t, instanceQuery, "tok")
-	if rp := st.DBTrail.Reports; rp == nil || rp.Button || rp.Forward || !rp.NeedsOwnLogin {
+	if rp := st.DBTrail.Reports; rp == nil || rp.Button || rp.Forward || !rp.NeedsOwnLogin || !rp.PublishedAccount {
 		t.Fatalf("status: %s", body)
 	}
 	code, res, body = h.allowForwarding(t, instanceQuery, "tok")
-	if code != http.StatusOK || res.Forward != reportsNeedsOwnLogin {
+	if code != http.StatusOK || res.Forward != reportsNeedsOwnLogin || !res.PublishedAccount {
 		t.Fatalf("%d %s", code, body)
 	}
 	if routes := c.sent(); len(routes) != 0 {
@@ -126,6 +126,53 @@ func TestAllowForwardingPostgresForwarding(t *testing.T) {
 	defer c.mu.Unlock()
 	if len(c.misuse) != 0 {
 		t.Errorf("sent %v", c.misuse)
+	}
+}
+
+// An account made by hand, neither the one OpenEverest publishes nor the
+// login the plugin creates (#3906): DBTrail's own login still comes first,
+// and nothing says DBTrail connects with the published account.
+func TestAllowForwardingHandMadeAccount(t *testing.T) {
+	h, c := turnOnHarness(t, "provider-cloudnative-pg")
+	if h.ev.conn["username"] == "dbtrail_p3" || h.ev.conn["username"] == "" {
+		t.Fatalf("the harness publishes %q", h.ev.conn["username"])
+	}
+	c.servers = []map[string]any{pgSaved("dbtrail_p3")}
+	_, st, body := h.status(t, instanceQuery, "tok")
+	if rp := st.DBTrail.Reports; rp == nil || rp.Button || rp.Forward || !rp.NeedsOwnLogin || rp.PublishedAccount {
+		t.Fatalf("status: %s", body)
+	}
+	if strings.Contains(body, "published_account") {
+		t.Errorf("status names the published account: %s", body)
+	}
+	code, res, body := h.allowForwarding(t, instanceQuery, "tok")
+	if code != http.StatusOK || res.Forward != reportsNeedsOwnLogin || res.PublishedAccount || strings.Contains(body, "published_account") {
+		t.Fatalf("%d %s", code, body)
+	}
+	if routes := c.sent(); len(routes) != 0 {
+		t.Errorf("sent routes %v", routes)
+	}
+}
+
+func TestPublishedAccount(t *testing.T) {
+	cases := []struct {
+		name string
+		conn *connection
+		user string
+		want bool
+	}{
+		{"the published one", &connection{Username: "postgres"}, "postgres", true},
+		{"spaces around either", &connection{Username: " postgres "}, "postgres\n", true},
+		{"made by hand", &connection{Username: "postgres"}, "dbtrail_p3", false},
+		{"other case is another role", &connection{Username: "postgres"}, "Postgres", false},
+		{"DBTrail names none", &connection{Username: "postgres"}, "", false},
+		{"neither names one", &connection{}, "", false},
+		{"no connection details", nil, "postgres", false},
+	}
+	for _, c := range cases {
+		if got := publishedAccount(c.conn, dbtrailServer{SourceUser: c.user}); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
