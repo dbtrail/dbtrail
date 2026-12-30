@@ -516,7 +516,7 @@ leave out is asked for.
 | `-p`, `--password` | Ask for the password. It takes no value: a password on the command line stays in the shell history and in `ps` |
 | `--password-stdin` | Read the password from the first line of stdin, for scripts |
 | `--defaults-file` | Read host, port, user and password from a MySQL option file. `-` reads it from standard input |
-| `--name` | What to call the server (default: made from its address). SQL clients give it to DBTrail's port: `psql` as the database, `mysql` as the user |
+| `--name` | What to call the server (default: made from its address). SQL clients give it to DBTrail's port: `psql` as the database, `mysql` as the user. It cannot hold a control character (a line break, a tab), an invisible format character (a zero-width space, a text-direction override) or a line or paragraph separator; letters of any script are fine |
 | `--schemas` | Comma-separated schemas to record (default: the ones DBTrail's user can read; see below) |
 | `--flavor` | `mysql`, `mariadb` or `postgres` (default: asked of the server; a PostgreSQL has to be named) |
 | `-d`, `--database` | PostgreSQL: the database to record |

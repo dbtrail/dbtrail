@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 
 	yaml "go.yaml.in/yaml/v2"
 
@@ -48,6 +49,9 @@ var (
 	// or two application logins, would be the same username on the
 	// MySQL-protocol port, which selects a server by username.
 	ErrPortLoginConflict = errors.New("the name is already a username on the MySQL-protocol port")
+	// ErrNameCharacter: a server name holds a character that is not shown
+	// as itself (NameCharRefusal, #3899).
+	ErrNameCharacter = errors.New("the server name holds a character that does not show")
 )
 
 // ServerEntry is one named index connection in the registry. DSN holds the
@@ -1222,6 +1226,20 @@ func (r *Registry) checkName(name, selfID string) error {
 	if name == bootServerID {
 		return fmt.Errorf("%q is reserved for the command-line server", bootServerID)
 	}
+	// A name saved before #3899 may hold a character NameCharRefusal
+	// refuses: its server still takes every other edit, and a rename to a
+	// name without one. Only a name that is new to the entry is checked.
+	kept := false
+	for _, e := range r.file.Servers {
+		if selfID != "" && e.ID == selfID && e.Name == name {
+			kept = true
+		}
+	}
+	if !kept {
+		if err := NameCharRefusal(name); err != nil {
+			return err
+		}
+	}
 	// The monitor login's username, checked only when the name changes: a
 	// server already called that (a hand edit) must still take other edits,
 	// such as starting its capture. The port refuses the collision itself.
@@ -1251,6 +1269,50 @@ func (r *Registry) checkName(name, selfID string) error {
 		if e.ID != selfID && e.PortUser != "" && strings.EqualFold(e.PortUser, name) {
 			return fmt.Errorf("%w: %q is the application login of server %q", ErrPortLoginConflict, name, e.Name)
 		}
+	}
+	return nil
+}
+
+// NameCharRefusal is why name cannot be a server's name for a character it
+// holds, nil when it holds none (#3899): a control character (a line break,
+// a tab, an escape), a format character (Unicode category Cf: the direction
+// overrides, the zero-width ones) or a line or paragraph separator (U+2028,
+// U+2029). The name is printed in commands people copy, in the web
+// interface and in log lines, and such a character makes a line look like
+// something other than what it is. Letters of any script are allowed.
+//
+// The error says which kind of character, its code point and where it is,
+// counting characters from 1; it never prints the character itself.
+func NameCharRefusal(name string) error {
+	pos := 0
+	for _, c := range name {
+		pos++
+		kind := ""
+		switch {
+		case unicode.IsControl(c):
+			kind = "a control character"
+			switch c {
+			case '\n', '\r':
+				kind = "a line break"
+			case '\t':
+				kind = "a tab"
+			}
+		case unicode.Is(unicode.Zl, c):
+			kind = "a line separator"
+		case unicode.Is(unicode.Zp, c):
+			kind = "a paragraph separator"
+		case unicode.Is(unicode.Cf, c):
+			kind = "an invisible format character"
+			switch {
+			case c >= 0x202A && c <= 0x202E, c >= 0x2066 && c <= 0x2069, c == 0x200E, c == 0x200F, c == 0x061C:
+				kind = "an invisible text-direction character"
+			case c == 0x200B, c == 0x200C, c == 0x200D, c == 0x2060, c == 0xFEFF:
+				kind = "an invisible zero-width character"
+			}
+		default:
+			continue
+		}
+		return fmt.Errorf("%w: %s (U+%04X) is character %d of the name. Type the name again without it", ErrNameCharacter, kind, c, pos)
 	}
 	return nil
 }
