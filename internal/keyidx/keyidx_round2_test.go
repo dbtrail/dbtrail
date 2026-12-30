@@ -119,7 +119,7 @@ func TestBuild_diskGuardCountsTheSpill(t *testing.T) {
 	prev, prevSame, prevSpill := diskSpace, sameFilesystem, spillDir
 	t.Cleanup(func() { diskSpace, sameFilesystem, spillDir = prev, prevSame, prevSpill })
 	spill := t.TempDir()
-	spillDir = func() string { return spill }
+	spillDir = func(context.Context) string { return spill }
 	index := uint64(ExpectedSize(100, []string{"id"}, 4))
 	records := uint64(2 * 100 * 12)
 	free := map[string]uint64{}

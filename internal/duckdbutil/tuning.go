@@ -129,8 +129,119 @@ func (t Tuning) Statements() []string {
 // can read the spilled rows or plant the directory first. What a killed
 // process leaves behind is removed when a later process starts its first
 // session (removeDeadSpillDirs).
+//
+// A context from WithScratchParent puts the session's directory under that
+// folder's process directory, not the OS temp dir's (#3913).
 func SetTempDirectory(ctx context.Context, db *sql.DB) {
-	applyTuningStmt(ctx, db, "SET temp_directory = '"+strings.ReplaceAll(sessionSpillDir(), "'", "''")+"'")
+	dir := sessionSpillDir()
+	if root := scratchRootIn(scratchParent(ctx)); root != "" {
+		dir = filepath.Join(root, strconv.FormatUint(spillSeq.Add(1), 10))
+	}
+	applyTuningStmt(ctx, db, "SET temp_directory = '"+strings.ReplaceAll(dir, "'", "''")+"'")
+}
+
+type scratchParentKey struct{}
+
+// WithScratchParent returns a context whose DuckDB sessions (SetTempDirectory)
+// and working files (ScratchDirFor) go under parent, in a directory of this
+// process's own, where they would go under the OS temp dir (#3913). A full
+// read passes its working folder: the key index of a table of 1.3 billion
+// rows wrote 16.5 GB of sort files under the OS temp dir, on the system disk,
+// while the working folder the operator had put on a disk with room stood
+// empty. An empty parent changes nothing.
+func WithScratchParent(ctx context.Context, parent string) context.Context {
+	if parent == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, scratchParentKey{}, parent)
+}
+
+func scratchParent(ctx context.Context) string {
+	p, _ := ctx.Value(scratchParentKey{}).(string)
+	return p
+}
+
+// ScratchDirFor is ScratchDir for work done under ctx: this process's
+// directory under the folder WithScratchParent named, or ScratchDir when
+// ctx names none or that directory cannot be made.
+func ScratchDirFor(ctx context.Context) string {
+	if root := scratchRootIn(scratchParent(ctx)); root != "" {
+		return root
+	}
+	return ScratchDir()
+}
+
+var (
+	scratchMu    sync.Mutex
+	scratchRoots = map[string]string{} // parent folder -> this process's directory in it
+	scratchHolds = map[string]int{}    // parent folder -> runs using it now
+)
+
+// HoldScratchParent says a run is about to work under parent
+// (WithScratchParent) and returns what the run calls when it ends. When the
+// last run holding parent ends, this process's directory there is removed if
+// it is empty, so a run leaves nothing of its own in the folder it was lent;
+// a directory that still holds something is left for the sessions that own
+// it. Runs that overlap share the directory, and it stays until the last one
+// ends. An empty parent is held by nothing.
+func HoldScratchParent(parent string) (release func()) {
+	if parent == "" {
+		return func() {}
+	}
+	scratchMu.Lock()
+	scratchHolds[parent]++
+	scratchMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			scratchMu.Lock()
+			defer scratchMu.Unlock()
+			scratchHolds[parent]--
+			if scratchHolds[parent] > 0 {
+				return
+			}
+			delete(scratchHolds, parent)
+			dir, ok := scratchRoots[parent]
+			if !ok {
+				return
+			}
+			// Not RemoveAll: a session that has not closed owns what is there.
+			if err := os.Remove(dir); err == nil || os.IsNotExist(err) {
+				delete(scratchRoots, parent)
+			}
+		})
+	}
+}
+
+// scratchRootIn makes this process's spill directory under parent once,
+// removing first those dead processes of this host left there, and returns
+// it. "" for an empty parent, or when the directory cannot be made: the
+// caller then uses the OS temp dir, as it did before. A failure is logged
+// and tried again at the next call, since a working folder can be created
+// after the first one.
+func scratchRootIn(parent string) string {
+	if parent == "" {
+		return ""
+	}
+	scratchMu.Lock()
+	defer scratchMu.Unlock()
+	if dir, ok := scratchRoots[parent]; ok {
+		if _, err := os.Stat(dir); err == nil {
+			return dir
+		}
+		// Removed under us (a sweep of the folder, an operator): make it again.
+		delete(scratchRoots, parent)
+	}
+	host := spillHost()
+	removeDeadSpillDirs(parent, host)
+	dir, err := os.MkdirTemp(parent, fmt.Sprintf("%s%s-%d-", spillDirPrefix, host, os.Getpid()))
+	if err != nil {
+		slog.Warn("could not create the DuckDB spill directory in the folder named for it; using the OS temp dir",
+			"folder", parent, "error", err)
+		return ""
+	}
+	scratchRoots[parent] = dir
+	return dir
 }
 
 // spillDirPrefix starts the name of a process's spill directory under the OS

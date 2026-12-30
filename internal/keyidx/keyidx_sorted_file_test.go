@@ -29,7 +29,7 @@ func TestBuild_sortedFileIsRemoved(t *testing.T) {
 	prev := spillDir
 	t.Cleanup(func() { spillDir = prev })
 	spill := t.TempDir()
-	spillDir = func() string { return spill }
+	spillDir = func(context.Context) string { return spill }
 
 	base := writeBase(t, "SELECT (i * 7919 % 10007)::INTEGER AS id FROM range(10000) r(i) ORDER BY hash(i)", 1000)
 	seen := 0

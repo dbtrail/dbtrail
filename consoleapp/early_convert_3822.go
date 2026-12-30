@@ -157,7 +157,7 @@ func (s *baselineSupervisor) startEarlyConversion(req console.BaselineRequest, d
 	}
 	journalDir(req, req.LocalDir, name)
 	// The same codec dumpBaselineConfig gives baseline.Run.
-	e, err := baseline.StartEarlyConversion(soloLaneCtx(s.ctx, laneSnapshot), baseline.EarlyConfig{
+	e, err := baseline.StartEarlyConversion(s.fullReadCtx(), baseline.EarlyConfig{
 		InputDir: dumpDir, SnapDir: snapDir, Compression: "zstd", DumpWorkers: earlyDumpWorkers(runtime.NumCPU())})
 	if err != nil {
 		slog.Warn("console snapshot: could not start writing the copy while the dump runs; it is written after the dump",

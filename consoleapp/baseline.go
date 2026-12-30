@@ -23,6 +23,7 @@ import (
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/doctor"
+	"github.com/dbtrail/dbtrail/internal/duckdbutil"
 	"github.com/dbtrail/dbtrail/internal/mydumperlock"
 	"github.com/dbtrail/dbtrail/internal/notify"
 	"github.com/dbtrail/dbtrail/internal/pgbaseline"
@@ -1107,6 +1108,17 @@ var s3ObjectPresent = func(ctx context.Context, url string) (bool, error) {
 	return storage.S3ObjectExists(ctx, client, bucket, key)
 }
 
+// fullReadCtx is the context a full read's conversion runs under: the
+// snapshot lane's solo budget, with the working folder named as where its
+// DuckDB sessions spill and where the key index build keeps its sorted
+// working file (#3913). Without that they go under the OS temp dir, on the
+// system disk: 16.5 GB for a table of 1.3 billion rows, while the working
+// folder, the one an operator is told to put on a disk with room, held
+// almost nothing.
+func (s *baselineSupervisor) fullReadCtx() context.Context {
+	return duckdbutil.WithScratchParent(soloLaneCtx(s.ctx, laneSnapshot), s.stagingDir)
+}
+
 // execute runs the production half of a full backup: mydumper → baseline.Run.
 // The Parquet is written into the server's local directory, which every
 // server that is written has (#2431); the upload is completeDump's.
@@ -1117,6 +1129,10 @@ func (s *baselineSupervisor) execute(req console.BaselineRequest) (dumpOutcome, 
 	if err := os.MkdirAll(s.stagingDir, 0o755); err != nil {
 		return dumpOutcome{}, fmt.Errorf("create the working folder %s: %w", s.stagingDir, err)
 	}
+	// The conversion's DuckDB working files go in the working folder
+	// (fullReadCtx, #3913); the directory they share is removed when the
+	// last full read using it ends.
+	defer duckdbutil.HoldScratchParent(s.stagingDir)()
 	// Before anything is created or dumped (#1938): the whole dump lands in
 	// the staging folder before it becomes Parquet. The verdict goes on the
 	// job's status now, so the run's history record and the schedule card
@@ -1177,7 +1193,7 @@ func (s *baselineSupervisor) execute(req console.BaselineRequest) (dumpOutcome, 
 	// build one at a time (keyidx.buildSlots), so a build gets the solo
 	// budget, as PostgreSQL's do. On a bare daemon context each sort fell
 	// back to DefaultTuning's 4 GB, whatever the container's ceiling.
-	stats, err := baselineRun(soloLaneCtx(s.ctx, laneSnapshot), cfg)
+	stats, err := baselineRun(s.fullReadCtx(), cfg)
 	if err != nil {
 		convErr := err
 		err = fmt.Errorf("convert: %w", err)
