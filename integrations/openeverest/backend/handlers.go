@@ -120,7 +120,13 @@ type captureView struct {
 	// known. The settings of the whole server were checked; the checks
 	// that live in one database say they were not (pgDatabaseUnknown).
 	DatabaseUnknown bool `json:"database_unknown,omitempty"`
-	Ready           bool `json:"ready"`
+	// DatabaseUnsaidBy, with DatabaseUnknown: the name of the one DBTrail
+	// server that records the instance and does not say which database it
+	// records (no source_database in DBTrail's list). Left out when the
+	// database is unknown because DBTrail did not say which server records
+	// the instance.
+	DatabaseUnsaidBy string `json:"database_unsaid_by,omitempty"`
+	Ready            bool   `json:"ready"`
 	// Incomplete: not Ready only because of checks that were not judged
 	// (onlyUnchecked), with no judged one failing.
 	Incomplete bool    `json:"incomplete,omitempty"`
@@ -335,6 +341,10 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		c, unknown := checksConn(resp.Family, conn, resp.DBTrail)
 		resp.Capture = s.capture(ctx, ref, resp.Family, resp.Provider, c, unknown)
+		if resp.Capture.DatabaseUnknown && resp.DBTrail.Server != nil {
+			// One server, and it does not say its database (checksConn).
+			resp.Capture.DatabaseUnsaidBy = resp.DBTrail.Server.Name
+		}
 	case isStatus(err, http.StatusForbidden):
 		// The one reason that is not a problem: the user's own permissions.
 		resp.Capture.Reason = "you may not read this database's connection details, so its settings were not checked"
@@ -513,10 +523,12 @@ func isStatus(err error, status int) bool {
 // PostgreSQL with no published database name and one server that records
 // the instance, that server's database (the one Turn on DBTrail added), as
 // the own-login button does. postgres is assumed when DBTrail's list says no
-// server records the instance. When the list could not be read, or more than
+// server records the instance. When the list could not be read, more than
 // one server may record the instance (Ambiguous: several, or one matched by a
-// guess), which database DBTrail records is not known: unknown is true, and
-// the checks that live in one database are not judged (pgDatabaseUnknown).
+// guess), or the one server that records it does not say its database
+// (source_database is optional in DBTrail's list), which database DBTrail
+// records is not known: unknown is true, and the checks that live in one
+// database are not judged (pgDatabaseUnknown).
 func checksConn(family string, conn *connection, d dbtrailView) (c *connection, unknown bool) {
 	if conn == nil || family != familyPostgres || publishedDatabase(conn) != "" {
 		return conn, false
@@ -524,8 +536,13 @@ func checksConn(family string, conn *connection, d dbtrailView) (c *connection, 
 	if d.serversUnread || d.Ambiguous {
 		return conn, true
 	}
-	if d.Server == nil || d.sourceDatabase == "" {
+	if d.Server == nil {
 		return conn, false
+	}
+	if strings.TrimSpace(d.sourceDatabase) == "" {
+		// Not postgres by default: the publication would be judged, and its
+		// CREATE advised, in a database DBTrail may not record.
+		return conn, true
 	}
 	cc := *conn
 	cc.Database = d.sourceDatabase
@@ -694,7 +711,7 @@ func (s *server) dbtrailState(ctx context.Context, ref instanceRef, family strin
 	st, err := s.dbtrail.monitor(ctx, only.ID)
 	wg.Wait()
 	v.Copy = &cp
-	if needs := reportsNeeds(family, ref.name, only); needs != (reportsView{}) {
+	if needs := reportsNeeds(family, ref.name, only, conn); needs != (reportsView{}) {
 		v.Reports = &needs
 	}
 	if err != nil {

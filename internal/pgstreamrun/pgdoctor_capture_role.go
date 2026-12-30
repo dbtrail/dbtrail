@@ -10,7 +10,10 @@ import (
 	"github.com/dbtrail/dbtrail/internal/doctor"
 )
 
-// captureRoleCheck is the name of the check below.
+// captureRoleCheck is the name of the check below. The OpenEverest plugin's
+// tab reads it (captureRoleWarning in integrations/openeverest/src/api.ts)
+// to say its own login before this check's commands: a change here goes
+// with the same change there (the test pins the words).
 const captureRoleCheck = "Power of the user DBTrail connects with"
 
 // The PostgreSQL port forwards as the user DBTrail connects with when the

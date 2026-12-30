@@ -4,7 +4,7 @@ import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UseMutationResult } from '@tanstack/react-query';
 import type { LeftOutDatabase, StatusResponse, TurnOnResponse } from './api';
-import { turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
+import { captureRoleWarning, ownLoginFirstText, turnOnDeniedText, turnOnLostText, turnOnOffer, turnOnResultText } from './api';
 import { DBTrailCard, DBTrailTab } from './dbtrail-tab';
 import { TurnOn, TurnOnResult } from './turn-on';
 // The same file the backend's TestTurnOnSnapshotCommandMatchesTab checks the
@@ -432,6 +432,90 @@ describe('Turn on DBTrail', () => {
     expect(got.warned).toBe(`${text}${command}Copy`);
     expect(got.boxes).toEqual([command]);
     console.log(`turn on, warnings: ${got.warned}`);
+  });
+
+  // #3907: after Turn on DBTrail the full read's command showed twice, in the
+  // Reports row and in the result under it.
+  describe('one next step after a click (#3907)', () => {
+    const command = 'kubectl -n dbtrail exec dbtrail-0 -- dbtrail snapshot run db.ns';
+    const boxes = (el: HTMLElement) => [...el.querySelectorAll('pre[aria-label="Command to run"]')].map((p) => p.textContent);
+    const after = (copy: StatusResponse['dbtrail']['copy']): StatusResponse => {
+      const s = present('pending');
+      return { ...s, dbtrail: { ...s.dbtrail, copy } };
+    };
+
+    it('shows the full read command once: in the Reports row, which the result points to', async () => {
+      const t = await open([absent(), after({ state: 'none', command })], { ...started, snapshot_command: command });
+      await press(t);
+      expect(boxes(t.el)).toEqual([command]);
+      expect(t.el.querySelector('[data-testid="reports-row"] pre')?.textContent).toBe(command);
+      const result = t.el.querySelector('.MuiAlert-standardSuccess')?.textContent ?? '';
+      expect(result).toBe(
+        "DBTrail's checks passed and it is starting to record this database as db.ns. The state above says how that goes. " +
+          'The copy that reports read needs a first full read, which this does not take: the Reports row above has the command for it.'
+      );
+      console.log(`one command: ${result}`);
+    });
+
+    it.each<[string, StatusResponse['dbtrail']['copy']]>([
+      ['the Reports row does not say (an older DBTrail)', { state: 'unknown' }],
+      ['a read already runs', { state: 'reading' }],
+      ['the Reports row has another command', { state: 'none', command: `${command}-other` }],
+      ['full reads are turned off', { state: 'none', reads_off: true }],
+      ['no Reports row', undefined],
+    ])('keeps the command in the result when %s', async (_, copy) => {
+      const t = await open([absent(), after(copy)], { ...started, snapshot_command: command });
+      await press(t);
+      expect(boxes(t.el).filter((b) => b === command)).toEqual([command]);
+      expect(t.el.querySelector('.MuiAlert-standardSuccess pre')?.textContent).toBe(command);
+      expect(t.el.querySelector('.MuiAlert-standardSuccess')?.textContent).toContain('To take it, run:');
+    });
+
+    it('the result keeps its command while the status cannot be read again', async () => {
+      const t = await open([absent(), new Error('DBTrail is away')], { ...started, snapshot_command: command });
+      await press(t);
+      expect(boxes(t.el)).toEqual([command]);
+      expect(t.el.querySelector('.MuiAlert-standardSuccess pre')?.textContent).toBe(command);
+    });
+
+    const role = {
+      name: captureRoleWarning,
+      detail: 'The role "postgres" is a superuser',
+      remediation: "give DBTrail a role that can only replicate:\n\n  CREATE ROLE dbtrail_repl LOGIN REPLICATION PASSWORD '<password>';\n\nThis does not stop the server from being added or started.",
+    };
+
+    it("says DBTrail's own login before the warning whose commands create a role by hand", async () => {
+      const t = await open([absent('postgres'), { ...absent('postgres'), dbtrail: { configured: true, registered: true, server: { id: '1', name: 'db.ns', state: 'pending' }, copy: { state: 'none', command } } }], {
+        ...started,
+        snapshot_command: command,
+        warnings: [noKey, role],
+      });
+      await press(t);
+      const first = t.el.querySelector('[data-testid="own-login-first"]');
+      expect(first?.textContent).toBe(ownLoginFirstText);
+      const text = t.el.textContent ?? '';
+      expect(text.indexOf(ownLoginFirstText)).toBeGreaterThan(-1);
+      expect(text.indexOf(ownLoginFirstText)).toBeLessThan(text.indexOf(role.detail));
+      expect(text.indexOf(ownLoginFirstText)).toBeLessThan(text.indexOf('CREATE ROLE dbtrail_repl'));
+      // The warning itself stays whole, after it.
+      expect(text).toContain(role.detail);
+      expect(text).toContain('CREATE ROLE dbtrail_repl');
+      console.log(`own login first: ${text}`);
+    });
+
+    it('says nothing of it for other warnings, or when the tab does not offer the login', async () => {
+      let t = await open([absent(), after({ state: 'none', command })], { ...started, warnings: [noKey] });
+      await press(t);
+      expect(t.el.querySelector('[data-testid="own-login-first"]')).toBeNull();
+      await act(async () => root?.unmount());
+      host?.remove();
+      // The status could not be read again: the card still says the database
+      // is not recorded, and the section with the login is not on screen.
+      t = await open([absent('postgres'), new Error('DBTrail is away')], { ...started, warnings: [role] });
+      await press(t);
+      expect(t.el.querySelector('[data-testid="own-login-first"]')).toBeNull();
+      expect(t.el.textContent).toContain(role.detail);
+    });
   });
 
   it('PostgreSQL: the confirmation names the slot another address would share', async () => {

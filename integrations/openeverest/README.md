@@ -141,11 +141,14 @@ DBTrail installed with `deploy/helm/dbtrail-postgres`. The tab checks
 `max_slot_wal_keep_size`, the publication (`dbtrail.publication`, default
 `bintrail_pub`) and the `REPLICA IDENTITY` of its tables, in the database the
 instance publishes. When it publishes none, they are checked in the database of
-the one DBTrail server that records the instance, else in `postgres`. When
-DBTrail's list of servers cannot be read, or more than one of its servers may
-record the instance, the plugin does not know that database: the settings of
-the whole server are still checked, and the publication and `REPLICA
-IDENTITY` rows say they were not.
+the one DBTrail server that records the instance, and in `postgres` when no
+DBTrail server records it. When DBTrail's list of servers cannot be read,
+more than one of its servers may record the instance, or the one server that
+records it does not say which database it records (its entry in DBTrail's
+list has no `source_database`), the plugin does not know that database: the
+settings of the whole server are still checked, the publication and `REPLICA
+IDENTITY` rows say they were not, with no statement to run, and the notice
+over them says why.
 
 ```bash
 helm install plugin-dbtrail chart/plugin-dbtrail -n "$OPENEVEREST_NAMESPACE" \
@@ -216,9 +219,13 @@ server's name and why there is no box, the sentence that points at
 which of the three holds it. The connection line to the port and the command
 that prints its password follow the same rule, over the server's name,
 DBTrail's namespace and release and `dbtrail.portHost`: when one holds such a
-character, the tab says why it shows neither. After **Turn on DBTrail**
-starts recording, its
-message shows the same command, or the same words.
+character, the tab says why it shows neither. A command wider than its box
+wraps inside it, so the whole line can be read and selected by hand. After
+**Turn on DBTrail** starts recording, its message points at the command in
+the Reports row; it shows the command itself, or the same words, only when
+the row does not show it. When DBTrail's checks warn about the rights of the
+account it connects with, the tab says **DBTrail's own login** before that
+warning, whose commands create a role by hand.
 
 The plugin reads `GET /api/servers/{id}/baseline`, the last full read this
 DBTrail process ran, and, when that says nothing ran (as after a restart of
@@ -259,7 +266,10 @@ plugin gives that answer for the account DBTrail captures with (`PUT
 /api/servers/{id}/route` with `{"capture_account": true}`), and only when
 that account is DBTrail's own login, the one **DBTrail's own login** creates.
 It never does for the account OpenEverest publishes, which can do
-everything: the notice then says to create DBTrail's own login first. A
+everything, nor for an account made by hand: the notice then says to create
+DBTrail's own login first, and names the published account only when DBTrail
+connects with it. That sentence comes first in the notice, and DBTrail's own
+message, with the commands that do the same by hand, is folded under it. A
 server with a forwarding user of its own is left as it is. The port sends, as
 that login, reads only, and only of tables of the copy. On MySQL and MariaDB
 there is nothing to allow: DBTrail's MySQL port does not forward with the
