@@ -283,9 +283,12 @@ var diskSpace = doctor.DiskSpace
 // sameFilesystem is sameDevice, a seam for the free-space test.
 var sameFilesystem = sameDevice
 
-// spillDir is where the build's DuckDB session spills its sort, for the
-// free-space guard; a seam for the test.
-var spillDir = duckdbutil.ScratchDir
+// spillDir is where the build's DuckDB session spills its sort and where
+// its sorted working file goes, for a build under ctx: the folder the
+// caller named with duckdbutil.WithScratchParent (a full read's working
+// folder, #3913), the process's own under the OS temp dir without one. A
+// seam for the test.
+var spillDir = duckdbutil.ScratchDirFor
 
 // headerSize is the header's size for the key columns names.
 func headerSize(names []string) int64 {
@@ -457,7 +460,7 @@ func Build(ctx context.Context, basePath string, keyCols []string, tuning duckdb
 		keyWidth += keyBytes(t)
 	}
 	expected := ExpectedSize(numRows, names, keyWidth)
-	if reason := freeSpaceShort(filepath.Dir(basePath), spillDir(), expected, 2*numRows*int64(keyWidth+rowWidth)); reason != "" {
+	if reason := freeSpaceShort(filepath.Dir(basePath), spillDir(ctx), expected, 2*numRows*int64(keyWidth+rowWidth)); reason != "" {
 		res.Skipped = reason
 		res.Warn = true
 		return res, nil
@@ -471,7 +474,7 @@ func Build(ctx context.Context, basePath string, keyCols []string, tuning duckdb
 	// per million rows measured, 6.4 GB for 200 million under a 4 GB limit.
 	// A COPY streams under the limit, and reading whole columns of a group is
 	// faster than scanning a result row by row.
-	sortedPath := filepath.Join(spillDir(), fmt.Sprintf("keyidx-sorted-%d-%d.parquet", os.Getpid(), sortedSeq.Add(1)))
+	sortedPath := filepath.Join(spillDir(ctx), fmt.Sprintf("keyidx-sorted-%d-%d.parquet", os.Getpid(), sortedSeq.Add(1)))
 	defer os.Remove(sortedPath)
 	// Ordered by position: a key column may be named as one of the aliases.
 	var sel, order strings.Builder
