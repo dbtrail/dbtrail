@@ -85,6 +85,10 @@ func TestIntegrationPGRouterTheFirstReadAfterTheSource_3905(t *testing.T) {
 	}
 	// A change after the snapshot: only the copy's recent changes hold it.
 	exec1("UPDATE " + pgColdTable + " SET counter = 1 WHERE id = 1")
+	// In the index before the port starts (#3923): with an empty index and a
+	// capture that saved no position yet, its first moments, the source
+	// answers the read below, which is right and not what is tested here.
+	pgTestIndexed(t, e, 1)
 
 	f.savePortFile(t, true, "tok")
 	srv, runner, err := newPGRouterConsole(f.settings(""), console.SQLPool{Workers: 2, Threads: 2})

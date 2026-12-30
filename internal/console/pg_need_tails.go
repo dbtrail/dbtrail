@@ -70,6 +70,24 @@ func pgNoOlderTails(ctx context.Context) bool {
 // the host that marks it.
 func PGNoOlderTails(ctx context.Context) bool { return pgNoOlderTails(ctx) }
 
+type pgStartOnlyKey struct{}
+
+// WithPGStartOnly marks ctx for a PostgreSQL statement that is not run: its
+// tables' recent changes are started as its run would start them, every
+// refusal before a run is given as for a run, and where the statement would
+// run SQLOnCopy.Run returns sqlsandbox.ErrStartedOnly instead (#3923). A
+// statement that reads no table of the copy, and one on a server that keeps
+// no recent changes (fast mode), is run: nothing was started.
+func WithPGStartOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pgStartOnlyKey{}, true)
+}
+
+// pgStartOnly reports whether ctx was marked by WithPGStartOnly.
+func pgStartOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(pgStartOnlyKey{}).(bool)
+	return v
+}
+
 type pgPortStatementKey struct{}
 
 // WithPGPortStatement marks ctx for a statement the PostgreSQL port answers a

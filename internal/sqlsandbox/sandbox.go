@@ -720,6 +720,12 @@ type MayHaveChangedError struct{ Reason string }
 
 func (e *MayHaveChangedError) Error() string { return e.Reason }
 
+// ErrStartedOnly: the statement was not run because the caller asked only
+// for what it reads to be made ready, and it was (#3923): the PostgreSQL
+// port's first statement for a server whose recent changes are not kept yet.
+// Not a refusal and not a fault of the copy: the caller runs it after.
+var ErrStartedOnly = errors.New("the statement's tables were made ready and the statement was not run")
+
 // JoinCounts is what the join check reads (Session.JoinNDV): NDV, the
 // source's count of distinct values of each column by lowercased name. Not
 // changed once given to a Session.
