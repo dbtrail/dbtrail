@@ -171,6 +171,21 @@ historyStore:
   tolerations: []
   affinity: {}
   topologySpreadConstraints: []
+  # Off by default. On: a second MySQL like the first, on another node (there
+  # must be one), with a volume of its own of the same size. One of the two
+  # takes the writes and the other is its replica. DBTrail's server pod keeps
+  # them so: when the writable server has been out of reach for
+  # takeoverAfter, the replica takes its place, and the server that comes
+  # back becomes the replica. The history store then writes a binary log,
+  # kept for binlogHours: writes are somewhat slower and the volume holds
+  # that log too. A replica away for longer than binlogHours is made again
+  # from a whole copy. docs/kubernetes.md has what this does and does not
+  # cover; use it with server.standby, so that a DBTrail is left to make the
+  # change when the lost node was also dbtrail-0's.
+  replica:
+    enabled: false
+    takeoverAfter: 20s
+    binlogHours: 24
 
 # Where the server pod (capture, the web interface and the port) may run.
 # Kubernetes' own fields, copied into the pod as written. Empty = any node, as

@@ -1,34 +1,70 @@
 {{- if not .Values.historyStore.externalDsnSecret }}
+{{- $pair := include "dbtrail.historyPair" . }}
+{{- $sets := list "" }}
+{{- if $pair }}
+{{- $sets = list "" "-b" }}
+{{- end }}
+{{- /* historyStore.replica: a second MySQL like the first, on another node,
+with a volume of its own (#3888). One is the writable server and the other
+its replica; DBTrail's server pod keeps them so and puts the replica in the
+first one's place when its node is lost (BINTRAIL_INDEX_PAIR). Two
+StatefulSets of one pod, not one of two: the first keeps its name, its volume
+and its selector, so turning this on never replaces it. */ -}}
 {{- /* The history store. Its options are docker-compose.yml's index-mysql, and
 the reason for each is there. Kubernetes runs this MySQL; DBTrail does not. */ -}}
+{{- range $i, $set := $sets }}
+{{- with $ }}
+{{- if $set }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ .Release.Name }}-history
+  name: {{ .Release.Name }}-history{{ $set }}
   labels:
     {{- include "dbtrail.labels" . | nindent 4 }}
 spec:
   # One, always. A StatefulSet never starts a second one beside the first.
   replicas: 1
   # The old pod ends before the new one starts. Not OnDelete, which waits for
-  # a pod deleted by hand, nor Parallel or maxUnavailable, which could run
-  # two at once.
+  # a pod deleted by hand.
+  {{- if $pair }}
+  # With historyStore.replica the replica is never ready, and an upgrade
+  # must replace it all the same. Two things stop that otherwise. A
+  # StatefulSet that manages its pods in order does not replace a pod that
+  # is not ready: Parallel does (there is one pod per StatefulSet, so
+  # nothing runs in parallel). And a rolling update replaces nothing while
+  # as many pods as maxUnavailable are not ready, which with the default of
+  # 1 is the replica itself (seen on Kubernetes 1.35): 2 lets it through.
+  # There is still one pod, so one is the most that is ever away.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 2}
+  podManagementPolicy: Parallel
+  {{- else }}
   updateStrategy: {type: RollingUpdate}
+  {{- end }}
   serviceName: {{ .Release.Name }}-history
   selector:
     matchLabels:
       {{- include "dbtrail.selector" . | nindent 6 }}
       app.kubernetes.io/component: history
+      {{- if $set }}
+      dbtrail.io/history-second: "true"
+      {{- end }}
   template:
     metadata:
       labels:
         {{- include "dbtrail.selector" . | nindent 8 }}
         app.kubernetes.io/component: history
+        {{- if $set }}
+        dbtrail.io/history-second: "true"
+        {{- end }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 120
-      {{- with (include "dbtrail.placement" .Values.historyStore | trim) }}
+      {{- with (include "dbtrail.historyPlacement" . | trim) }}
       {{- . | nindent 6 }}
       {{- end }}
       securityContext:
@@ -47,7 +83,19 @@ spec:
             - --innodb-flush-log-at-trx-commit=2
             - --sort-buffer-size=4M
             - --max-allowed-packet=1G
+            {{- if $pair }}
+            # What replication between the two needs: the binary log, kept
+            # for historyStore.replica.binlogHours, and a number each. The
+            # copy plugin is how one server is made from the other.
+            - --gtid-mode=ON
+            - --enforce-gtid-consistency=ON
+            - --log-bin=binlog
+            - --server-id={{ add $i 1 }}
+            - --binlog-expire-logs-seconds={{ mul (.Values.historyStore.replica.binlogHours | int) 3600 }}
+            - --plugin-load-add=mysql_clone.so
+            {{- else }}
             - --skip-log-bin
+            {{- end }}
             - --innodb-redo-log-capacity=2147483648
             - --innodb-flush-method=O_DIRECT
             - --innodb-buffer-pool-size={{ .Values.historyStore.bufferPool }}
@@ -61,10 +109,31 @@ spec:
           # Over TCP, which MySQL opens only once its first start is complete.
           # No liveness probe: a recovery that takes long must not be cut.
           readinessProbe:
+            {{- if $pair }}
+            # Ready only while this is the writable server: the Service
+            # <release>-history names that one alone. It is the writable
+            # server when its own record of the pair names it, it takes
+            # writes, and the other server, if it answers, has not taken
+            # over since (a higher generation). The replica is never ready.
+            exec:
+              command:
+                - sh
+                - -c
+                - |
+                  export MYSQL_PWD="$(cat /run/secret/index-password)"
+                  me=$(mysql -h 127.0.0.1 -u root -N -B --connect-timeout=3 -e "SELECT generation FROM dbtrail_ha.role WHERE id = 1 AND primary_uuid = @@server_uuid AND @@global.super_read_only = 0" 2>/dev/null)
+                  [ -n "$me" ] || exit 1
+                  other=$(mysql -h {{ .Release.Name }}-history-{{ ternary "a" "b" (ne $set "") }} -u root -N -B --connect-timeout=2 -e "SELECT generation FROM dbtrail_ha.role WHERE id = 1 AND primary_uuid = @@server_uuid" 2>/dev/null)
+                  [ -z "$other" ] || [ "$other" -le "$me" ]
+            periodSeconds: 2
+            timeoutSeconds: 8
+            failureThreshold: 1
+            {{- else }}
             exec:
               command: [mysqladmin, ping, -h, 127.0.0.1, --silent]
             periodSeconds: 10
             timeoutSeconds: 5
+            {{- end }}
           securityContext:
             {{- include "dbtrail.containerSecurity" . | nindent 12 }}
           resources:
@@ -77,11 +146,13 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: {{ .Release.Name }}-history
+            claimName: {{ .Release.Name }}-history{{ $set }}
         - name: secret
           secret:
             secretName: {{ include "dbtrail.secret" . }}
             defaultMode: 0440
             items:
               - {key: index-password, path: index-password}
+{{- end }}
+{{- end }}
 {{- end }}

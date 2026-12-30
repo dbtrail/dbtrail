@@ -1776,14 +1776,66 @@ func (m *monitorSupervisor) Status(entryID string) console.MonitorStatus {
 // operator had running (streams pick up from their stream_state checkpoints).
 // Failures are recorded on the job (visible in the UI) and logged, never
 // fatal to the daemon.
+//
+// A start that fails here is tried again (#3888). Nobody pressed anything:
+// the daemon was asked to capture this server and the history store, or the
+// source, did not answer in the moment it started. That moment is exactly
+// the one after a history store changed places: the daemon that takes the
+// turn starts while connections can still land on the server that went
+// silent, and a capture left "failed" there stayed so until someone pressed
+// Start (measured on the test cluster: nothing captured 180 s on).
 func (m *monitorSupervisor) Reconcile(reg *console.Registry) {
 	for _, e := range reg.List() {
 		if !e.MonitorDesired || e.SourceDSN == "" {
 			continue
 		}
-		if err := m.Start(m.baseCtx, e); err != nil {
-			slog.Warn("boot reconcile: could not start monitoring", "server", e.Name, "entry", e.ID, "error", err)
+		var job *monitorJob
+		err := m.start(m.baseCtx, e, nil, &job)
+		if err == nil {
+			continue
 		}
+		slog.Warn("boot reconcile: could not start monitoring; trying again", "server", e.Name, "entry", e.ID, "error", err)
+		if job != nil {
+			go m.retryBootStart(reg.Get, e.ID, job, err)
+		}
+	}
+}
+
+// retryBootStart starts entry id again until it starts, with the stream's
+// own backoff and for as long as a crash-looping stream is retried. failed
+// is the job the last attempt left: each attempt replaces that one only, so
+// an operator's Stop or Start in between ends this (errNotCurrent). The
+// entry is read again each time: its addresses may have been edited.
+func (m *monitorSupervisor) retryBootStart(entry func(string) (console.ServerEntry, bool), id string, failed *monitorJob, lastErr error) {
+	began := time.Now()
+	delay := monitorBackoffBase
+	for {
+		if time.Since(began) >= monitorGiveUpAfter {
+			slog.Error("boot reconcile: monitoring did not start; giving up, press Start to try again", "entry", id, "error", lastErr, "tried_for", time.Since(began).Round(time.Second).String())
+			return
+		}
+		failed.setRetrying(lastErr.Error())
+		select {
+		case <-time.After(delay):
+		case <-m.baseCtx.Done():
+			return
+		}
+		delay = min(2*delay, monitorBackoffCap)
+		e, ok := entry(id)
+		if !ok || !e.MonitorDesired || e.SourceDSN == "" {
+			return
+		}
+		var next *monitorJob
+		err := m.start(m.baseCtx, e, failed, &next)
+		if err == nil {
+			slog.Info("boot reconcile: monitoring started", "server", e.Name, "entry", id, "after", time.Since(began).Round(time.Second).String())
+			return
+		}
+		if errors.Is(err, errNotCurrent) || next == nil {
+			return
+		}
+		slog.Warn("boot reconcile: could not start monitoring; trying again", "server", e.Name, "entry", id, "error", err)
+		failed, lastErr = next, err
 	}
 }
 

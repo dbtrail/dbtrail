@@ -28,4 +28,10 @@ the same room as dbtrail-0's, which it becomes. */}}
 {{- if not .Values.historyStore.externalDsnSecret }}
 ---
 {{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-history" .Release.Name) "values" .Values.historyStore) }}
+{{- if include "dbtrail.historyPair" . }}
+---
+{{- /* The second history server's volume (historyStore.replica): the same
+room as the first one's, which it holds a whole copy of. */}}
+{{- include "dbtrail.claim" (dict "root" . "name" (printf "%s-history-b" .Release.Name) "values" .Values.historyStore) }}
+{{- end }}
 {{- end }}

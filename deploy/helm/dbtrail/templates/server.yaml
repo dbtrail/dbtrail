@@ -69,6 +69,12 @@ Service <release>-follow, which names only the one that runs. */ -}}
 {{- $_ := set $console "BINTRAIL_FOLLOW_CA" "/run/follow/follow-tls.crt" }}
 {{- $_ := set $console "BINTRAIL_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}
 {{- end }}
+{{- /* historyStore.replica: this pod keeps the two history servers, each at
+its own address (#3888). With server.standby, both pods do. */ -}}
+{{- if include "dbtrail.historyPair" . }}
+{{- $_ := set $console "BINTRAIL_INDEX_PAIR" (printf "%s-history-a:3306,%s-history-b:3306" $name $name) }}
+{{- $_ := set $console "BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER" .Values.historyStore.replica.takeoverAfter }}
+{{- end }}
 {{- if $own }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_LISTEN" "0.0.0.0:8443" }}
 {{- $_ := set $console "BINTRAIL_CONSOLE_FOLLOW_TOKEN_FILE" "/run/follow/follow-token" }}
@@ -97,15 +103,24 @@ spec:
   # A StatefulSet starts the new pod after the old one has ended, also when
   # the pod is deleted by hand; a Deployment does not.
   replicas: 1
-  # The old pod ends before the new one starts. Not OnDelete, which waits for
-  # a pod deleted by hand, nor maxUnavailable, which could run two at once.
-  updateStrategy: {type: RollingUpdate}
   {{- if $standby }}
   # With server.standby the pod that waits is never ready, and a StatefulSet
   # that manages its pods in order does not replace a pod that is not ready:
   # an upgrade would leave that pod as it was. Parallel replaces it. There is
-  # one pod per StatefulSet, so nothing runs in parallel.
+  # one pod per StatefulSet, so nothing runs in parallel. And a rolling
+  # update replaces nothing while as many pods as maxUnavailable are not
+  # ready, which with the default of 1 is the waiting pod itself (seen on
+  # Kubernetes 1.35, when the upgraded pod got the turn back before the
+  # waiting one took it): 2 lets it through. There is still one pod, so one
+  # is the most that is ever away, and the turn keeps two from capturing.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 2}
   podManagementPolicy: Parallel
+  {{- else }}
+  # The old pod ends before the new one starts. Not OnDelete, which waits for
+  # a pod deleted by hand, nor maxUnavailable, which could run two at once.
+  updateStrategy: {type: RollingUpdate}
   {{- end }}
   serviceName: {{ $name }}
   selector:

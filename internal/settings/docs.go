@@ -902,6 +902,20 @@ var docs = map[string]Doc{
 		Example: "1",
 		ReadBy:  "watch",
 	},
+	"BINTRAIL_INDEX_PAIR": {
+		Group:   "router",
+		Text:    "The own addresses of two MySQL servers that are the history store together, one writable and the other its replica. watch keeps them so, with SQL only: it makes the second a replica of the first (by a full copy when it must, after which that server restarts), puts the replica in the writable server's place when that one is out of reach, and makes a server that comes back the replica of the one that took over. The history store's DSN stays one address, which must lead only to the writable server; its user and password are used on both servers. Both servers need gtid_mode=ON, enforce_gtid_consistency=ON, the binary log, a server_id each, and something that starts them again when they stop. When the writable server changes, a watch that has the turn (or runs alone) stops, to be started again; one that waits for its turn (console-standby) goes on waiting.",
+		Default: "none: the history store is one server",
+		Example: "history-0:3306,history-1:3306",
+		ReadBy:  "watch",
+	},
+	"BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER": {
+		Group:   "router",
+		Text:    "How long the writable server of index-pair must be out of reach before its replica takes its place. The replica must also have lost it, which it notices after 10 silent seconds. At least 12s.",
+		Default: "20s",
+		Example: "30s",
+		ReadBy:  "watch",
+	},
 	"BINTRAIL_FOLLOW_FROM": {
 		Group:   "router",
 		Text:    "Address of the capturing DBTrail's follower listener (console-follow-listen there), which the follow command keeps this machine's copy from. https, or http on an address of this machine.",

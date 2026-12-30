@@ -56,7 +56,13 @@ Shipping it is not operating it. All of it is yours:
   in [Capacity Planning](./capacity.md); running the numbers and the
   disk is yours.
 - Backups and restore of the index server, and replication of the index
-  itself.
+  itself. One case is the exception, on Kubernetes only: with the Helm
+  chart's `historyStore.replica`, the chart runs a second history server and
+  DBTrail keeps it as a replica of the first and puts it in its place when
+  the first one's node is lost ([Kubernetes](./kubernetes.md), which also
+  says what that does not cover). DBTrail does this with SQL statements
+  only; it still never installs, starts or stops a MySQL. Everything else
+  in this list stays yours for both servers.
 - Disk-full conditions, corruption, and crash recovery of the server.
 - Executing MySQL version upgrades (including the bundled 8.0→8.4 path; the
   8.4 datadir is non-downgradable), and distribution/managed-flavor quirks

@@ -878,6 +878,8 @@ has "$s0" "claimName: t-state"
 # An upgrade replaces the pod that waits, which is never ready.
 has "$s0" "podManagementPolicy: Parallel"
 has "$s1" "podManagementPolicy: Parallel"
+has "$s0" "rollingUpdate: {maxUnavailable: 2}"
+has "$s1" "rollingUpdate: {maxUnavailable: 2}"
 hasnot "$(doc "$own" StatefulSet t)" "podManagementPolicy"
 hasnot "$s0" "claimName: t-state-standby"
 hasnot "$s0" 'dbtrail.io/standby: "true"'
@@ -914,6 +916,71 @@ refused "needs port.ownCopy.enabled" --set port.replicas=2,server.standby.enable
 refused "the chart sets it" --set "$sbset" --set-string console.env.BINTRAIL_CONSOLE_STANDBY=0
 refused "the chart sets it" --set "$sbset" --set console.env.BINTRAIL_FOLLOW_FROM=x
 refused "/server/standby" --set "$sbset" --set server.standby.replicas=2
+
+# Two history servers, one writable and one its replica (historyStore.replica,
+# #3888).
+[ "$(nopw "$(helm template t "$chart" --set historyStore.replica.enabled=false)")" = "$(nopw "$all")" ] || fail "historyStore.replica.enabled=false does not render as the default"
+for w in "t-history-b" "t-history-a" "BINTRAIL_INDEX_PAIR" "gtid-mode" "dbtrail_ha"; do hasnot "$all" "$w"; done
+pair=$(helm template t "$chart" --set historyStore.replica.enabled=true)
+h0=$(doc "$pair" StatefulSet t-history)
+h1=$(doc "$pair" StatefulSet t-history-b)
+[ -n "$h0" ] && [ -n "$h1" ] || fail "historyStore.replica: the two StatefulSets are not both rendered"
+for h in "$h0" "$h1"; do
+  # An upgrade must replace the replica too, which is never ready.
+  has "$h" "podManagementPolicy: Parallel"
+  has "$h" "rollingUpdate: {maxUnavailable: 2}"
+  has "$h" "--gtid-mode=ON"
+  has "$h" "--enforce-gtid-consistency=ON"
+  has "$h" "--log-bin=binlog"
+  has "$h" "--binlog-expire-logs-seconds=86400"
+  has "$h" "--plugin-load-add=mysql_clone.so"
+  hasnot "$h" "--skip-log-bin"
+  hasnot "$h" "mysqladmin"
+  # Ready only as the writable server: its own record names it, it takes
+  # writes, and the other has not taken over since.
+  has "$h" "primary_uuid = @@server_uuid AND @@global.super_read_only = 0"
+  has "$h" '[ -z "$other" ] || [ "$other" -le "$me" ]'
+  # Never both on one node.
+  has "$h" "podAntiAffinity"
+  has "$h" "topologyKey: kubernetes.io/hostname"
+done
+has "$h0" "--server-id=1"
+has "$h1" "--server-id=2"
+has "$h0" "claimName: t-history"
+hasnot "$h0" "claimName: t-history-b"
+has "$h1" "claimName: t-history-b"
+hasnot "$h0" 'dbtrail.io/history-second: "true"'
+count "$h1" 'dbtrail.io/history-second: "true"' 2
+# Each asks the other one.
+has "$h0" "mysql -h t-history-b -u root"
+has "$h1" "mysql -h t-history-a -u root"
+[ -n "$(doc "$pair" PersistentVolumeClaim t-history-b)" ] || fail "historyStore.replica: no volume for the second server"
+# Each server by itself, ready or not; the one address keeps its selector.
+for l in a b; do
+  svc=$(doc "$pair" Service "t-history-$l")
+  has "$svc" "publishNotReadyAddresses: true"
+done
+has "$(doc "$pair" Service t-history-a)" "statefulset.kubernetes.io/pod-name: t-history-0"
+has "$(doc "$pair" Service t-history-b)" "statefulset.kubernetes.io/pod-name: t-history-b-0"
+hasnot "$(doc "$pair" Service t-history)" "publishNotReadyAddresses"
+hasnot "$(doc "$pair" Service t-history)" "pod-name"
+# The server pod keeps the pair, through the two addresses, and still writes
+# through the one.
+ps=$(doc "$pair" StatefulSet t)
+has "$ps" 'value: "t-history-a:3306,t-history-b:3306"'
+has "$ps" "name: BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER"
+has "$ps" "@tcp(t-history:3306)/bintrail_index"
+has "$(doc "$(helm template t "$chart" --set historyStore.replica.enabled=true,historyStore.replica.takeoverAfter=45s,historyStore.replica.binlogHours=2)" StatefulSet t-history-b)" "--binlog-expire-logs-seconds=7200"
+# With server.standby, both DBTrail pods keep it.
+count "$(helm template t "$chart" --set "$sbset" --set historyStore.replica.enabled=true)" 'value: "t-history-a:3306,t-history-b:3306"' 2
+# An affinity of yours replaces the chart's.
+hasnot "$(doc "$(helm template t "$chart" --set historyStore.replica.enabled=true --set historyStore.affinity.nodeAffinity.x=y)" StatefulSet t-history-b)" "podAntiAffinity"
+helm lint --strict "$chart" --set historyStore.replica.enabled=true >/dev/null || fail "historyStore.replica does not lint"
+refused "the MySQL is yours, and so is its replica" --set historyStore.replica.enabled=true,historyStore.externalDsnSecret=dsn
+refused "historyStore.replica sets it" --set historyStore.replica.enabled=true --set console.env.BINTRAIL_INDEX_PAIR=x
+refused "historyStore.replica sets it" --set console.env.BINTRAIL_INDEX_PAIR_TAKEOVER_AFTER=30s
+refused "/historyStore/replica" --set historyStore.replica.enabled=true,historyStore.replica.takeoverAfter=soon
+refused "/historyStore/replica" --set historyStore.replica.replicas=2
 
 # The chart is the newest release (the release commit sets it), and the check
 # itself does what it says.
