@@ -636,6 +636,18 @@ func postgresInstall(servers []ctlServer, err error) bool {
 	return found
 }
 
+// postgresInstallFor is postgresInstall for a list read with its family
+// (listServersFamily). With no server at all the family the installation was
+// made for decides (#3892): a new PostgreSQL installation was told about
+// "the MySQL port" until its first server was added. A list with servers is
+// read as postgresInstall reads it, whatever family is given.
+func postgresInstallFor(servers []ctlServer, family string, err error) bool {
+	if err == nil && len(servers) == 0 {
+		return family == console.FamilyPostgres
+	}
+	return postgresInstall(servers, err)
+}
+
 // postgresOnlyRefusal is why a setting of the MySQL port has nothing to act
 // on for a PostgreSQL server.
 const postgresOnlyRefusal = "its port decides statement by statement whether the copy or the source answers, when the server has a forwarding user (bintrail-console server forward-user), and no lag limit is set for it from here yet"
@@ -719,8 +731,8 @@ func runPortSet(ctx context.Context, c *ctlClient, on bool, out io.Writer) error
 	if *p.Enabled != on {
 		return fmt.Errorf("DBTrail took the request and the MySQL port is still %s", map[bool]string{true: "on", false: "off"}[*p.Enabled])
 	}
-	servers, listErr := listServers(ctx, c)
-	pg := postgresInstall(servers, listErr)
+	servers, family, listErr := listServersFamily(ctx, c)
+	pg := postgresInstallFor(servers, family, listErr)
 	user := ""
 	if on {
 		user = portUserOf(servers, listErr)
@@ -762,12 +774,12 @@ func runPortStatus(ctx context.Context, c *ctlClient, out io.Writer) error {
 	}
 	// One read of the list serves the mysql line and the lag limits
 	// (#2783). It not loading never hides whether the port is on.
-	servers, listErr := listServers(ctx, c)
+	servers, family, listErr := listServersFamily(ctx, c)
 	user := ""
 	if *p.Enabled {
 		user = portUserOf(servers, listErr)
 	}
-	if postgresInstall(servers, listErr) {
+	if postgresInstallFor(servers, family, listErr) {
 		printPortPG(out, p, user)
 		return nil
 	}
@@ -786,13 +798,13 @@ func runPortNewPassword(ctx context.Context, c *ctlClient, out io.Writer) error 
 	}
 	fmt.Fprintf(out, "New password (shown only now, keep it): %s\nThe port takes it within a few seconds; the old one stops working.\n", p.Password)
 	// Saved for port connect; for PostgreSQL servers it is only read back.
-	servers, lerr := listServers(ctx, c)
+	servers, family, lerr := listServersFamily(ctx, c)
 	line := portConnectLine(portUserOf(servers, lerr))
 	if inKubernetes() {
 		// port connect does not run in a pod (#3556): port status says what does.
 		line = ""
 	}
-	if postgresInstall(servers, lerr) {
+	if postgresInstallFor(servers, family, lerr) {
 		printPortSaved(out, checkPortPasswordPG(c, &p), line)
 	} else {
 		printPortSaved(out, savePortClientFile(c, &p), line)
@@ -818,8 +830,12 @@ func runPortRouting(ctx context.Context, c *ctlClient, on bool, out io.Writer) e
 	// Before anything is changed: Engine Routing forwards to a MySQL or
 	// MariaDB source, and a PostgreSQL has none to forward to.
 	if on {
-		if servers, lerr := listServers(ctx, c); postgresInstall(servers, lerr) {
-			return errors.New("Engine Routing sends what the copy cannot answer to a MySQL or MariaDB source. The servers here are PostgreSQL: " + postgresOnlyRefusal)
+		if servers, family, lerr := listServersFamily(ctx, c); postgresInstallFor(servers, family, lerr) {
+			whose := "The servers here are PostgreSQL"
+			if len(servers) == 0 {
+				whose = "This installation is for PostgreSQL servers"
+			}
+			return errors.New("Engine Routing sends what the copy cannot answer to a MySQL or MariaDB source. " + whose + ": " + postgresOnlyRefusal)
 		}
 	}
 	p, err := portAnswer(ctx, c, http.MethodPut, "/api/flashback", map[string]bool{"routing": on})

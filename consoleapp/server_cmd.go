@@ -593,6 +593,10 @@ func resolveAddInput(f addFlags, ask asker, stdin io.Reader) (addInput, error) {
 		Name: strings.TrimSpace(f.Name), Schemas: strings.TrimSpace(f.Schemas),
 		Flavor: strings.ToLower(strings.TrimSpace(f.Flavor)),
 	}
+	// Before anything is asked: the daemon refuses the same name (#3899).
+	if err := console.NameCharRefusal(in.Name); err != nil {
+		return addInput{}, err
+	}
 	switch in.Flavor {
 	case "", doctor.FlavorMySQL, doctor.FlavorMariaDB:
 	case console.FlavorPostgres, "postgresql":
@@ -1494,16 +1498,27 @@ func plural(n int, word string) string {
 // listServers reads the list. An answer with no list in it is an error: a
 // 200 from something that is not DBTrail must not read as "no servers".
 func listServers(ctx context.Context, c *ctlClient) ([]ctlServer, error) {
+	servers, _, err := listServersFamily(ctx, c)
+	return servers, err
+}
+
+// listServersFamily is listServers with the family the daemon says this
+// installation serves ("postgres", "mysql", or "" when it does not say or
+// holds both). With no server yet that is the family the installation was
+// made for (console.FamilySettingEnv, #3870), which nothing in the list
+// itself can tell.
+func listServersFamily(ctx context.Context, c *ctlClient) ([]ctlServer, string, error) {
 	var res struct {
 		Servers *[]ctlServer `json:"servers"`
+		Family  string       `json:"family"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/api/servers", nil, &res); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if res.Servers == nil {
-		return nil, fmt.Errorf("%s answered, and not with a list of servers. Is that address DBTrail's?", c.base)
+		return nil, "", fmt.Errorf("%s answered, and not with a list of servers. Is that address DBTrail's?", c.base)
 	}
-	return *res.Servers, nil
+	return *res.Servers, res.Family, nil
 }
 
 // emptyServerListHint is what `server list` prints with no servers.

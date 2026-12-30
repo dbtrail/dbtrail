@@ -2322,7 +2322,7 @@ func registryErrStatus(err error) int {
 		return http.StatusConflict
 	case errors.Is(err, ErrUnknownServer):
 		return http.StatusNotFound
-	case errors.Is(err, storage.ErrBucketStoreConfig):
+	case errors.Is(err, storage.ErrBucketStoreConfig), errors.Is(err, ErrNameCharacter):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrS3StoreConflict):
 		return http.StatusUnprocessableEntity
