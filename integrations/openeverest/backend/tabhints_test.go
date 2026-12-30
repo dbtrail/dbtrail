@@ -393,7 +393,12 @@ func TestChecksConn(t *testing.T) {
 		{"mysql, several", familyMySQL, "", dbtrailView{Registered: true, Ambiguous: true}, "postgres", false},
 		{"pg, DBTrail answered, one", familyPostgres, "", one, "shopdb", false},
 		{"pg, spaces only, one", familyPostgres, " \t", one, "shopdb", false},
-		{"pg, one with no database saved", familyPostgres, "", dbtrailView{Server: &serverView{Name: "shop"}}, "postgres", false},
+		// Changed on purpose (#3887): one server that does not say its
+		// database does not make postgres the database DBTrail records.
+		{"pg, one with no database saved", familyPostgres, "", dbtrailView{Server: &serverView{Name: "shop"}}, "postgres", true},
+		{"pg, one with spaces for a database", familyPostgres, "", dbtrailView{Server: &serverView{Name: "shop"}, sourceDatabase: "  "}, "postgres", true},
+		{"pg, published, one with no database saved", familyPostgres, "billing", dbtrailView{Server: &serverView{Name: "shop"}}, "billing", false},
+		{"mysql, one with no database saved", familyMySQL, "", dbtrailView{Server: &serverView{Name: "shop"}}, "postgres", false},
 		{"pg, published wins over one", familyPostgres, "billing", one, "billing", false},
 		{"mysql, DBTrail did not answer", familyMySQL, "", dbtrailView{serversUnread: true}, "postgres", false},
 	}
@@ -610,6 +615,48 @@ func TestStatusPGAmbiguousDatabaseUnknown(t *testing.T) {
 			t.Errorf("one sure: %+v, checked %q", c, *checked)
 		}
 	})
+}
+
+// One server records the instance and its entry in DBTrail's list carries no
+// source_database (#3887): postgres is not taken for the database DBTrail
+// records. The server-wide settings are judged, the publication and REPLICA
+// IDENTITY are not, with no CREATE advice, and the answer names the server.
+func TestStatusPGServerWithoutDatabase(t *testing.T) {
+	fx := loadTabHints(t)
+	for _, saved := range []string{"", "  "} {
+		h, checked := pgNoDatabase(t)
+		h.dt.servers = []dbtrailServer{{ID: "s", Name: "shop", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432", SourceDatabase: saved}}
+		_, resp, body := h.status(t, "namespace=ns&instance=db", "tok")
+		if d := resp.DBTrail; !d.Registered || d.Ambiguous || d.Server == nil || d.Server.Name != "shop" {
+			t.Fatalf("%q: dbtrail: %+v", saved, d)
+		}
+		got := answerBlock(t, body, "capture")
+		if want := fx.Capture["database_unsaid"].Capture; !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: capture\n got %s\nwant %v", saved, mustJSON(t, got), want)
+		}
+		if strings.Join(*checked, ",") != "postgres" {
+			t.Errorf("%q: the server's settings were read in %q", saved, *checked)
+		}
+		if strings.Contains(body, "CREATE PUBLICATION") || strings.Contains(body, `"missing"`) {
+			t.Errorf("%q: advice judged in another database: %s", saved, body)
+		}
+		t.Logf("%q: %s", saved, mustJSON(t, got))
+	}
+
+	// The other causes name no server: the DBTrail card says why.
+	h, _ := pgNoDatabase(t)
+	dbtrailDown(h)
+	if _, resp, body := h.status(t, "namespace=ns&instance=db", "tok"); !resp.Capture.DatabaseUnknown || resp.Capture.DatabaseUnsaidBy != "" {
+		t.Errorf("DBTrail down: %s", body)
+	}
+	// A published name is checked as before, whatever the server says.
+	h = pgHarness(t, nil)
+	h.ev.conn["host"] = "db-primary.ns.svc"
+	h.dt.servers = []dbtrailServer{{ID: "s", Name: "shop", HasSource: true, SourceHost: "db-primary.ns.svc", SourcePort: "5432"}}
+	h.srv.probePostgres = func(context.Context, *connection, string, bool) (pgProbe, error) { return pgProbe{vars: goodPG()}, nil }
+	if _, resp, body := h.status(t, "namespace=ns&instance=db", "tok"); resp.Capture.DatabaseUnknown || resp.Capture.DatabaseUnsaidBy != "" || resp.Capture.Database != "shop" {
+		t.Errorf("published: %s", body)
+	}
 }
 
 // The settings cannot be read while the database is unknown: the answer says
