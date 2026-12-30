@@ -1393,12 +1393,17 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 		// How far the copy's last answer on this connection reaches, so one
 		// older than what the source already answered it is not given
 		// (#2985): the instant of its tails when every table it read had
-		// them, none when it read a snapshot alone.
+		// them, none when it read a snapshot alone. Except a snapshot read
+		// alone because no change of the database has been captured, and
+		// proven to hold the source at a moment capture was caught up
+		// (#3915): that moment.
 		bound.RunAge = func() pgshim.CopyAge {
 			a := copySQL.LastRunAge()
 			age := pgshim.CopyAge{Read: a.Read()}
 			if a.Tailed {
 				age.Through = a.Through
+			} else if a.Read() {
+				age.Through = copySQL.LastRunUnchangedThrough()
 			}
 			return age
 		}

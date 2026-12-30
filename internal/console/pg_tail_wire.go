@@ -158,6 +158,24 @@ func (q *SQLOnCopy) LastRunAge() CopyRunAge {
 	return CopyRunAge{Ran: p.ranAt, Unknown: true}
 }
 
+// LastRunUnchangedThrough is, for the copy's last successful run on this
+// connection, the moment its tables' snapshots were proven to hold the
+// source at, when it read them alone because no change of the database has
+// been captured (sqlOutcome.UnchangedThrough, #3915); zero otherwise. Such a
+// run is a Snapshot one in LastRunAge: no recent changes were laid over it,
+// since there are none.
+func (q *SQLOnCopy) LastRunUnchangedThrough() time.Time {
+	if q == nil {
+		return time.Time{}
+	}
+	q.last.mu.Lock()
+	defer q.last.mu.Unlock()
+	if q.last.pending == nil || !q.last.pending.readCopy {
+		return time.Time{}
+	}
+	return q.last.pending.unchangedThrough
+}
+
 // pgTailDefaultMaxKeys is BINTRAIL_SQL_TAIL_MAX_KEYS for a PostgreSQL server
 // when it is not set and the tails' memory is bounded: the memory bound
 // (BINTRAIL_SQL_TAIL_MAX_BYTES, a fifth of the process's memory unless set)

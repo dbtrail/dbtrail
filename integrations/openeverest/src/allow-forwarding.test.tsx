@@ -125,7 +125,9 @@ const waiting = recorded('postgres', {
 // served: the port answers for the database now.
 const served = recorded('postgres', { copy: { state: 'ready' }, port_line: 'kubectl run psql', source_user: 'dbtrail_db' });
 
-const BLUE = "Reports cannot read the copy through DBTrail's port yet:";
+// With a way of the tab's own the notice ends its first sentence there, and
+// DBTrail's words follow, folded; without one they follow a colon.
+const BLUE = "Reports cannot read the copy through DBTrail's port yet";
 
 describe('forwardResultText', () => {
   // Every text says what happened at the click, never what the port does
@@ -164,8 +166,15 @@ describe('forwardResultText', () => {
     ],
     [
       'the published account',
-      { server: 'db.ns', forward: 'needs_own_login' },
+      { server: 'db.ns', forward: 'needs_own_login', published_account: true },
       "DBTrail connected with the account OpenEverest publishes, which can do everything, so the plugin did not let the port use it. Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer.",
+      false,
+    ],
+    [
+      // #3906: an account made by hand is not called the published one.
+      'an account made by hand',
+      { server: 'db.ns', forward: 'needs_own_login' },
+      "DBTrail connected with an account that is not the login the plugin created, so the plugin did not let the port use it: from this tab it allows that only for the login it created. Create DBTrail's own login below: the plugin then lets the port send to the database, as that login, what the copy does not answer.",
       false,
     ],
     [
@@ -214,6 +223,14 @@ describe('what the tab says before a click', () => {
     expect(forwardPortText({ needs_own_login: true })).toContain("create DBTrail's own login below first");
     expect(forwardPortText({ needs_own_login: true, button: true, forward: true })).toContain("create DBTrail's own login below first");
     expect(forwardPortText({ forward: true, button: true })).toBe("From this tab: Allow forwarding below allows it for DBTrail's own login.");
+    // #3906: the published account is named only when DBTrail connects with it.
+    expect(forwardPortText({ needs_own_login: true, published_account: true })).toBe(
+      "From this tab: create DBTrail's own login below first. The plugin then lets the port send to the database, as that login, what the copy does not answer. It does not allow that for the account OpenEverest publishes, which can do everything."
+    );
+    expect(forwardPortText({ needs_own_login: true })).toBe(
+      "From this tab: create DBTrail's own login below first. The plugin then lets the port send to the database, as that login, what the copy does not answer. From this tab it allows that only for the login the plugin created, not for the account DBTrail connects with now."
+    );
+    expect(forwardPortText({ needs_own_login: true })).not.toContain('OpenEverest publishes');
     // Without the button (no registration token, or a user who may not
     // update the database) the tab promises nothing.
     expect(forwardPortText({ forward: true })).toBe('');
@@ -268,6 +285,59 @@ describe('the Allow forwarding button', () => {
       recorded('postgres', { copy: { state: 'ready' }, port_refused: portRefused, source_user: 'postgres', reports: { needs_own_login: true } }),
     ]);
     expect(t.button('Allow forwarding')).toBeUndefined();
+    expect(t.el.querySelector('[data-testid="forward-port-text"]')?.textContent).toContain("create DBTrail's own login below first");
+  });
+
+  it('names the published account only when DBTrail connects with it (#3906)', async () => {
+    const withAccount = (user: string, published?: boolean) =>
+      recorded('postgres', {
+        copy: { state: 'ready' },
+        port_refused: portRefused,
+        source_user: user,
+        reports: { needs_own_login: true, ...(published ? { published_account: true } : {}) },
+      });
+    let t = await open([withAccount('dbtrail_p3')]);
+    const hand = t.el.querySelector('[data-testid="forward-port-text"]')?.textContent ?? '';
+    expect(hand).toContain('only for the login the plugin created');
+    expect(hand).not.toContain('OpenEverest publishes');
+    console.log(`made by hand: ${hand}`);
+    await act(async () => root?.unmount());
+    host?.remove();
+    t = await open([withAccount('postgres', true)]);
+    const published = t.el.querySelector('[data-testid="forward-port-text"]')?.textContent ?? '';
+    expect(published).toContain('the account OpenEverest publishes, which can do everything');
+    console.log(`published: ${published}`);
+  });
+
+  it("puts the tab's own way first and folds DBTrail's words, with their commands, under it (#3907)", async () => {
+    const t = await open([
+      recorded('postgres', { copy: { state: 'ready' }, port_refused: portRefused, source_user: 'postgres', reports: { needs_own_login: true, published_account: true } }),
+    ]);
+    const notice = [...t.el.querySelectorAll('.MuiAlert-root')].find((a) => a.textContent?.startsWith(BLUE));
+    const text = notice?.textContent ?? '';
+    expect(text.startsWith("Reports cannot read the copy through DBTrail's port yet.From this tab: create DBTrail's own login below first.")).toBe(true);
+    const details = notice?.querySelector('details[data-testid="port-refused-detail"]') as HTMLDetailsElement | null;
+    expect(details?.open).toBe(false);
+    expect(details?.querySelector('summary')?.textContent).toBe('What DBTrail says about it, with the commands that do the same by hand');
+    expect(details?.textContent).toContain(portRefused);
+    // DBTrail's words are only inside the folded part.
+    expect(text.indexOf(portRefused)).toBeGreaterThan(text.indexOf('From this tab'));
+    expect(text.split(portRefused).length).toBe(2);
+    console.log(`own way first: ${text}`);
+  });
+
+  it("keeps DBTrail's words in the open when the tab has no way of its own, or the port is off", async () => {
+    let t = await open([recorded('postgres', { copy: { state: 'ready' }, port_refused: portRefused, reports: { forward: true } })]);
+    expect(t.el.querySelector('[data-testid="port-refused-detail"]')).toBeNull();
+    expect(t.el.textContent).toContain(`Reports cannot read the copy through DBTrail's port yet: ${portRefused}`);
+    await act(async () => root?.unmount());
+    host?.remove();
+    const off = `DBTrail's PostgreSQL port is turned off. ${portRefused}`;
+    t = await open([
+      recorded('postgres', { copy: { state: 'ready' }, port_off: true, port_refused: off, source_user: 'postgres', reports: { needs_own_login: true, published_account: true } }),
+    ]);
+    expect(t.el.querySelector('[data-testid="port-refused-detail"]')).toBeNull();
+    expect(t.el.textContent).toContain(`Reports cannot read the copy through DBTrail's port yet: ${off}`);
     expect(t.el.querySelector('[data-testid="forward-port-text"]')?.textContent).toContain("create DBTrail's own login below first");
   });
 

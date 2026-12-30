@@ -17,6 +17,9 @@ import {
 import {
   FailedCheck,
   OfferedDatabase,
+  ownLoginFirst,
+  ownLoginFirstText,
+  ownLoginOffered,
   placeholderNote,
   StatusResponse,
   turnOnConfirmText,
@@ -57,9 +60,25 @@ export const CheckList = ({ checks }: { checks: FailedCheck[] }) => (
 );
 
 // TurnOnResult is how the last click ended. The checks are DBTrail's own
-// words; nothing they suggest was run.
-export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
+// words; nothing they suggest was run. commandAbove: the Reports row above
+// shows the same full-read command now, so it is not drawn a second time.
+// ownLogin: the tab offers DBTrail's own login, which is said before a
+// warning whose commands do the same by hand.
+export const TurnOnResult = ({
+  result,
+  commandAbove = false,
+  ownLogin = false,
+}: {
+  result: TurnOnResponse;
+  commandAbove?: boolean;
+  ownLogin?: boolean;
+}) => {
   const warnings = result.warnings ?? [];
+  const ownFirst = ownLoginFirst(warnings, ownLogin) ? (
+    <Alert severity="info" data-testid="own-login-first">
+      {ownLoginFirstText}
+    </Alert>
+  ) : null;
   if (result.already_on) {
     return <Alert severity={turnOnIsOn(result) ? 'info' : 'warning'}>{turnOnResultText(result)}</Alert>;
   }
@@ -70,11 +89,14 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
           {/* The first full read's command is the backend's own field, drawn
               as sent in a box of its own, never read back out of the words. */}
           <Stack spacing={1}>
-            <Box>{turnOnResultText(result)}</Box>
-            {result.snapshot_command ? <CopyBox text={result.snapshot_command} label="Command to run" /> : null}
-            {result.snapshot_command && placeholderNote(result.snapshot_command) ? <Box>{placeholderNote(result.snapshot_command)}</Box> : null}
+            <Box>{turnOnResultText(result, commandAbove)}</Box>
+            {result.snapshot_command && !commandAbove ? <CopyBox text={result.snapshot_command} label="Command to run" /> : null}
+            {result.snapshot_command && !commandAbove && placeholderNote(result.snapshot_command) ? (
+              <Box>{placeholderNote(result.snapshot_command)}</Box>
+            ) : null}
           </Stack>
         </Alert>
+        {ownFirst}
         <CheckList checks={warnings} />
       </Stack>
     );
@@ -99,6 +121,7 @@ export const TurnOnResult = ({ result }: { result: TurnOnResponse }) => {
       {warnings.length ? (
         <>
           <Alert severity="warning">DBTrail's checks also gave these warnings, which do not stop it from recording:</Alert>
+          {ownFirst}
           <CheckList checks={warnings} />
         </>
       ) : null}
@@ -257,7 +280,16 @@ export const TurnOn = ({ status, click, reading }: Props) => {
       {click.isError && !recording ? <Alert severity="error" sx={pre}>
           <Said text={click.error.message} bare />
         </Alert> : null}
-      {click.isSuccess && !(recording && notRecorded(click.data)) ? <TurnOnResult result={click.data} /> : null}
+      {click.isSuccess && !(recording && notRecorded(click.data)) ? (
+        <TurnOnResult
+          result={click.data}
+          // The Reports row, drawn above this result, shows the full-read
+          // command only for some states of the copy: the result keeps its
+          // own box unless that very command is on screen there.
+          commandAbove={!!click.data.snapshot_command && status.dbtrail.copy?.command === click.data.snapshot_command}
+          ownLogin={ownLoginOffered(status)}
+        />
+      ) : null}
       {action ? <Box>{action}</Box> : null}
     </Stack>
   );

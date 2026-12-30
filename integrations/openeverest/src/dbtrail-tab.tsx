@@ -25,6 +25,7 @@ import {
   copyChip,
   CopyState,
   copyParagraphs,
+  databaseUnknownText,
   getStatus,
   forwardPortText,
   noProviderText,
@@ -41,7 +42,7 @@ import {
   turnOn,
   unsupportedText,
 } from './api';
-import { CopyBox, HistoryView } from './history-view';
+import { commandBox, CopyBox, HistoryView } from './history-view';
 import { OwnLogin, useOwnLogin } from './own-login';
 import { AllowForwarding } from './reports';
 import { TurnOn } from './turn-on';
@@ -141,11 +142,7 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
             ) : null}
             {capture.database_unknown ? (
               <Alert severity="info" sx={{ mb: 1 }} data-testid="database-unknown">
-                OpenEverest publishes no database name for this instance, and DBTrail did not say which of its
-                servers records it (the DBTrail card says why), so the plugin does not know which database DBTrail
-                records.
-                The publication and the REPLICA IDENTITY of its tables live in one database, so they were not
-                checked. The settings of the whole server were.
+                {databaseUnknownText(capture.database_unsaid_by)}
               </Alert>
             ) : null}
             <Table size="small">
@@ -171,7 +168,8 @@ export const CaptureCard = ({ status }: { status: StatusResponse }) => {
   );
 };
 
-// CopyLine is one command with a Copy button.
+// CopyLine is one command with a Copy button. The whole line shows: a line
+// wider than the card wraps inside its box (commandBox).
 const CopyLine = ({ line }: { line: string }) => {
   const [copied, setCopied] = useState<'no' | 'yes' | 'failed'>('no');
   const copy = async () => {
@@ -189,7 +187,7 @@ const CopyLine = ({ line }: { line: string }) => {
       <Stack direction="row" spacing={1} alignItems="flex-start">
         <Box
           component="pre"
-          sx={{ m: 0, p: 1, flex: 1, overflowX: 'auto', bgcolor: 'action.hover', borderRadius: 1, fontSize: 13 }}
+          sx={{ m: 0, p: 1, bgcolor: 'action.hover', borderRadius: 1, fontSize: 13, ...commandBox }}
         >
           {line}
         </Box>
@@ -359,7 +357,20 @@ export const DBTrailCard = ({ status, action, forward }: { status: StatusRespons
             {portLineLeftOut}
           </Typography>
         ) : null}
-        {d.port_refused ? (
+        {d.port_refused && !d.port_off && forwardPortText(d.reports) ? (
+          // The tab has a way of its own: it comes first, and DBTrail's own
+          // words, which offer commands for the same, are folded under it.
+          <Alert severity="info" sx={{ mt: 1 }}>
+            Reports cannot read the copy through DBTrail's port yet.
+            <Box sx={{ mt: 1 }} data-testid="forward-port-text">
+              {forwardPortText(d.reports)}
+            </Box>
+            <Box component="details" sx={{ mt: 1 }} data-testid="port-refused-detail">
+              <summary>What DBTrail says about it, with the commands that do the same by hand</summary>
+              <Box sx={{ mt: 0.5 }}>{d.port_refused}</Box>
+            </Box>
+          </Alert>
+        ) : d.port_refused ? (
           <Alert severity="info" sx={{ mt: 1 }}>
             Reports cannot read the copy through DBTrail's port yet: {d.port_refused}
             {forwardPortText(d.reports) ? (
