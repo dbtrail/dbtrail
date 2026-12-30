@@ -156,8 +156,8 @@ spec:
 Y
 
 say "the chart, with historyStore.replica and server.standby"
-install() {
-  helm --kube-context "kind-$cluster" -n "$ns" "$@" t dbtrail \
+install() { # install <history memory limit> <install|upgrade>
+  helm --kube-context "kind-$cluster" -n "$ns" "$2" t dbtrail \
     --set image.repository="${IMAGE%:*}",image.tag="${IMAGE##*:}" \
     --set port.replicas=1,port.ownCopy.enabled=true,port.ownCopy.size=1Gi \
     --set server.standby.enabled=true \
