@@ -188,6 +188,10 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		maxRows = math.MaxInt32
 	}
 	out, err := q.s.runSQLVouched(withAloneSince(withSeenFloor(withTailsFor(ctx, q.id), q.seen.Load()), q.alone.Load()), q.b, q.user, statement, schema, maxRows, sess, unchanged)
+	if errors.Is(err, errSQLStartedOnly) {
+		// Not a refusal of the copy's, and not counted as one (#3923).
+		return sqlsandbox.Result{}, sqlsandbox.ErrStartedOnly
+	}
 	if err != nil {
 		q.noteCopyRefused()
 		var werr *sqlsandbox.WorkerError

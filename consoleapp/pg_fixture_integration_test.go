@@ -5,6 +5,7 @@ package consoleapp
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -112,6 +113,25 @@ func pgTestMonitor(t *testing.T, ctx context.Context, checkpoint time.Duration) 
 		return pgstreamrun.One(c, cfg)
 	}
 	return mon, bootDSN
+}
+
+// pgTestIndexed waits until e's index holds at least n captured changes: a
+// test whose statement must find the index with a change in it, and a
+// capture past its first moments, says so with this.
+func pgTestIndexed(t *testing.T, e console.ServerEntry, n int) {
+	t.Helper()
+	db, err := sql.Open("mysql", e.DSN)
+	if err != nil {
+		t.Fatalf("open the index: %v", err)
+	}
+	defer db.Close()
+	pgTestWait(t, fmt.Sprintf("the index to hold %d changes", n), time.Minute, func() (bool, string) {
+		var got int
+		if err := db.QueryRow("SELECT COUNT(*) FROM binlog_events").Scan(&got); err != nil {
+			return false, err.Error()
+		}
+		return got >= n, fmt.Sprint(got)
+	})
 }
 
 // pgTestStart starts capture of e (whose index DSN is derived already) and

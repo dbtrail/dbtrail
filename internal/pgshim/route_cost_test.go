@@ -571,6 +571,10 @@ type costLogin struct {
 	age  func() CopyAge
 	wait func(ctx context.Context, lsn uint64) (CopyWaitOutcome, string)
 	runs atomic.Int32
+	// starts makes the host take RunOptions.StartOnly (Binding.CopyStarts,
+	// #3923); startedOnly counts the statements it started and did not run.
+	starts      bool
+	startedOnly atomic.Int32
 	// catalog, when set, is the copy's tables (Binding.Catalog).
 	catalog func() []CatalogTable
 	// copyErr, when set, is what the copy answers a statement with instead
@@ -715,6 +719,10 @@ func (l *costLogin) run(_ context.Context, st string, opts RunOptions) (sqlsandb
 	if opts.NoOlderTails && l.olderThanSeen.Load() {
 		return sqlsandbox.Result{}, &sqlsandbox.MayHaveChangedError{Reason: "fresh mode: " + olderThanSeenReason}
 	}
+	if opts.StartOnly && !strings.Contains(st, "dbtrail_describe") {
+		l.startedOnly.Add(1)
+		return sqlsandbox.Result{}, sqlsandbox.ErrStartedOnly
+	}
 	l.runs.Add(1)
 	if l.copyErr != nil {
 		if err := l.copyErr(st); err != nil {
@@ -797,6 +805,7 @@ func (l *costLogin) login(_ context.Context, _, _ string, password *Password, _ 
 	if l.wait != nil {
 		b.CopyWait = l.wait
 	}
+	b.CopyStarts = l.starts
 	b.NotCaptured = l.notCaptured
 	b.CaptureState = l.captureState
 	b.SourceShapes = l.shapes

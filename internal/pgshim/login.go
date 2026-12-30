@@ -155,6 +155,12 @@ type Binding struct {
 	// of the source before lsn, a WAL position, and says whether it does, or
 	// why not (waitForCopy). nil: nothing waits, and RunAge alone decides.
 	CopyWait func(ctx context.Context, lsn uint64) (CopyWaitOutcome, string)
+	// CopyStarts says the host's Run takes RunOptions.StartOnly. A statement
+	// CopyWait had nothing to wait on for (CopyNoWait) is then started and
+	// not run, the wait is asked again, and it runs once (#3923). Without
+	// it the statement runs, and runs again when the wait asked again
+	// reaches the source's position (#3905).
+	CopyStarts bool
 	// NotCaptured, when set, lists the copy's tables whose capture lost or
 	// dropped changes since their snapshot's rows were read from the source,
 	// or that have no primary key (TableNotCaptured.NoKey), asked before a
@@ -267,6 +273,13 @@ type RunOptions struct {
 	// two cases a routed MySQL statement is refused in
 	// (sqlsandbox.Session.StrictStar).
 	NoOlderTails bool
+	// StartOnly says the statement is not to be run: the host starts the
+	// recent changes of the tables it reads, as its run would, gives every
+	// refusal it would give before running it, and where it would run it
+	// answers sqlsandbox.ErrStartedOnly (#3923). A statement for which it
+	// has nothing to start (it reads no table of the copy, or the server
+	// keeps no recent changes) is run. Set only when Binding.CopyStarts is.
+	StartOnly bool
 	// Trimmed are the names (lowercased) of the char(n) columns the screen
 	// took as read without their padding (trimmed.go): the host refuses the
 	// statement before running it, with a *sqlsandbox.MayHaveChangedError,
@@ -592,6 +605,9 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 	// againWhy is why the wait asked again did not reach the position, and
 	// retried that it did: the copy then ran the statement twice.
 	againWhy, retried := "", false
+	// startedOnly: the statement was started without being run (#3923) and
+	// there was still nothing to wait on; it is not started again.
+	startedOnly := false
 	// release ends what the copy's last run holds; the run's answer is read
 	// until the statement returns.
 	release := func() {}
@@ -656,6 +672,10 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 			var want string
 			opts.JoinNDV, want = s.joinNDVFor(text)
 			opts.MemoryWait, opts.MemoryToSource = s.memoryWaitFor(text)
+			// Nothing to wait on before the run (cold): where the host can,
+			// the statement's recent changes are started without running it
+			// (#3923), and the wait is asked again below.
+			opts.StartOnly = cold != nil && s.bound.CopyStarts && !startedOnly
 			// A shape that ran out of memory in the copy's join order and
 			// answered in the order written runs in the order written from the
 			// start, within half of the client's time (writtenorder.go); one
@@ -677,6 +697,43 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 					s.runMayBeDropped = false
 				}()
 				ran = copyRan(err)
+			}
+			if cold != nil && opts.StartOnly && errors.Is(err, sqlsandbox.ErrStartedOnly) {
+				// The statement's recent changes were started and it was
+				// not run (#3923): the wait is asked again, and reached, the
+				// copy runs the statement, once, its answer held to the wait
+				// as any other. Not reached, the source answers, as when the
+				// wait before a run does not reach the position. Still
+				// nothing to wait on (a capture in its first moments, whose
+				// change was not indexed when they were started): the
+				// statement runs as it did before, and the wait is asked
+				// once more after that run (#3905), within what is left.
+				again := cold
+				cold, err, ran = nil, nil, false
+				release()
+				release, res = func() {}, sqlsandbox.Result{}
+				s.joinCheck, s.oomRetry, s.writtenOrder = "", "", ""
+				asked := time.Now()
+				var nothing bool
+				var stop *pgErr
+				if waited, nothing, againWhy, stop = s.waitForCopyAfter(ctx, again); stop != nil {
+					return nil, nil, nil, "", stop
+				}
+				switch {
+				case waited:
+					s.logger.Debug("pgshim: the copy started the server's recent changes before it ran the statement, and waited for the source's position")
+					continue
+				case nothing:
+					startedOnly, againWhy = true, ""
+					cold = &coldCopy{want: again.want, left: again.left - time.Since(asked)}
+					continue
+				}
+				if perr := endedError(ctx); perr != nil {
+					return nil, nil, nil, "", perr
+				}
+				logEveryMinute(s.logger, copyNotReachedLogKey, "pgshim: a statement went to the source: the copy did not reach what the source already answered its connection in time (said once a minute)", "why", againWhy)
+				s.fallTo(ReasonCopyTooOld)
+				return nil, nil, nil, "", &pgErr{"55000", "the copy did not reach what the source already answered this connection: " + againWhy}
 			}
 			var noMemory *NoMemoryError
 			if errors.As(err, &noMemory) {
@@ -904,7 +961,7 @@ func copyRan(err error) bool {
 		return true
 	case errors.As(err, &refused), errors.As(err, &unavailable), errors.As(err, &differ), errors.As(err, &changed),
 		errors.As(err, &tooBig), errors.As(err, &behind), errors.As(err, &busy), errors.As(err, &noMemory),
-		errors.Is(err, sqlsandbox.ErrBusy), errors.Is(err, sqlsandbox.ErrCopyNotLocal):
+		errors.Is(err, sqlsandbox.ErrBusy), errors.Is(err, sqlsandbox.ErrCopyNotLocal), errors.Is(err, sqlsandbox.ErrStartedOnly):
 		return false
 	}
 	return true

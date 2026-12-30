@@ -1758,6 +1758,17 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			var textDecline string
 			textPlan, textDecline = s.sqlTextMemo.plan(narrowed, script, textGuards, sess.PostgresRules)
 			viewsSQL = script + textDecline
+			if pgStartOnly(ctx) && parent.TailsRan && len(readTables) > 0 {
+				// The PostgreSQL port asked only for the statement's
+				// recent changes to be started (#3923): they are, nothing
+				// refused it, and it is not run. Last, so every refusal
+				// above is the one a run would have got. Not where the
+				// tails' step did not run (fast mode, a statement whose
+				// tables the parse could not tell): nothing was started,
+				// and the statement runs, as before.
+				viewsRefusal = errSQLStartedOnly
+				return "", viewsRefusal
+			}
 			return viewsSQL, nil
 		},
 		SQL:     statement,
@@ -1951,6 +1962,10 @@ type sqlStarRefusal struct{ Message string }
 type sqlChangedRefusal struct{ Message string }
 
 func (e *sqlChangedRefusal) Error() string { return e.Message }
+
+// errSQLStartedOnly ends a statement marked WithPGStartOnly where it would
+// have run: SQLOnCopy.Run gives it as sqlsandbox.ErrStartedOnly.
+var errSQLStartedOnly = errors.New("sql: the statement's recent changes were started and the statement was not run")
 
 // sqlNotVouched says why a statement's answer on the copy cannot be vouched
 // for as the source's, or "": narrowed is the views input the statement will
