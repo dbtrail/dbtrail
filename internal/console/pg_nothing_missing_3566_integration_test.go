@@ -89,6 +89,10 @@ func TestIntegrationPGNothingMissingKeeps_3566(t *testing.T) {
 			r.pgCaughtUp(0x400, 5*time.Second)
 			return restamp
 		}, want: "before the snapshot of"},
+		{name: "capture started after the snapshot (#3915)", apply: func() func() {
+			testutil.MustExec(r.t, r.db, "UPDATE stream_state SET pg_capture_from_lsn = ? WHERE id = 1", 0x5F0)
+			return func() { testutil.MustExec(r.t, r.db, "UPDATE stream_state SET pg_capture_from_lsn = NULL WHERE id = 1") }
+		}, want: "capture started reading the source at 0/5F0, after the snapshot of"},
 		{name: "full read past what capture indexed", tables: []views.BaselineTable{tbl, anchored}, want: "was read at 0/700"},
 		{name: "table outside what capture records", keeper: outside, want: "outside what capture records"},
 		{name: "table entered capture after its snapshot", apply: func() func() {

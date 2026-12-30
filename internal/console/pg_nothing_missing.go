@@ -33,6 +33,8 @@ import (
 //     position below which every commit is in the index
 //     (reconstruct.PGSentThrough) is at or past the file's floor and, for a
 //     full read, past the position its rows are as of (PGAnchorLSN);
+//   - capture did not start reading the source after a table's snapshot
+//     (stream_state.pg_capture_from_lsn, when the index records it);
 //   - every table is one capture records, its snapshot has a cut a tail
 //     could start from (pgTailSource.cut), it did not enter capture after
 //     that cut, no loss of capture or dropped change is on record since its
@@ -52,37 +54,73 @@ import (
 // message, so nothing in the index records it; a tail over the same table
 // has the same blind spot. The source's publication is what capture records:
 // a table outside it is outside capture (Captures), never silently empty.
-func (s *Server) pgNothingMissing(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) bool {
-	why := s.pgNothingMissingWhy(ctx, b, k, tables)
+//
+// through, when nothing is missing, is the moment capture was caught up that
+// the answer rests on: the tables' snapshots hold the source as of it, which
+// is what the PostgreSQL port reports as how far such an answer reaches
+// (sqlOutcome.UnchangedThrough, #3915).
+func (s *Server) pgNothingMissing(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) (through time.Time, ok bool) {
+	through, why := s.pgNothingMissingAt(ctx, b, k, tables)
 	if why != "" {
 		slog.Debug("console: fresh mode keeps the nothing-captured warning", "reason", why)
+		return time.Time{}, false
 	}
-	return why == ""
+	return through, true
 }
 
 // pgNothingMissingWhy is why pgNothingMissing is false, "" when it is true.
 func (s *Server) pgNothingMissingWhy(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) string {
+	_, why := s.pgNothingMissingAt(ctx, b, k, tables)
+	return why
+}
+
+// pgNothingMissingAt is pgNothingMissingWhy with the caught-up moment the
+// answer rests on, zero when why is not empty.
+func (s *Server) pgNothingMissingAt(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) (through time.Time, why string) {
+	wm, why := s.pgCaughtUpFor(ctx, b, k, tables)
+	if why != "" {
+		return time.Time{}, why
+	}
+	if why := s.pgUnchangedSinceSnapshots(ctx, b, k, tables); why != "" {
+		return time.Time{}, why
+	}
+	return wm, ""
+}
+
+// pgCaughtUpFor is pgNothingMissing's first part: what must be there before
+// the index is asked anything, and the caught-up stamp.
+func (s *Server) pgCaughtUpFor(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) (through time.Time, why string) {
 	id, ok := tailsFor(ctx)
 	switch {
 	case !ok:
-		return "the statement names no server"
+		return time.Time{}, "the statement names no server"
 	case b == nil || b.db == nil:
-		return "no index connection"
+		return time.Time{}, "no index connection"
 	case k == nil:
-		return "no tails"
+		return time.Time{}, "no tails"
 	case len(tables) == 0:
-		return "no table"
+		return time.Time{}, "no table"
 	}
 	src, ok := k.src.(*pgTailSource)
 	if !ok || src.capturesUnknown {
-		return "which tables capture records is not known here"
+		return time.Time{}, "which tables capture records is not known here"
 	}
 	sample, have := s.captureSampleFor(ctx, b, id)
 	// now AFTER the sample is read: a sample read just now is not after it.
 	now := time.Now()
-	if wm := caughtUpWatermark(now, sample, have); wm.Through.IsZero() {
-		return "capture is not known to be caught up now"
+	wm := caughtUpWatermark(now, sample, have)
+	if wm.Through.IsZero() {
+		return time.Time{}, "capture is not known to be caught up now"
 	}
+	return wm.Through, ""
+}
+
+// pgUnchangedSinceSnapshots is pgNothingMissing's second part, asked of the
+// index once pgCaughtUpFor passed: "" when the index, holding no captured
+// change, vouches that each table is unchanged since its snapshot.
+func (s *Server) pgUnchangedSinceSnapshots(ctx context.Context, b *bundle, k *tailKeeper, tables []views.BaselineTable) string {
+	id, _ := tailsFor(ctx)
+	src := k.src.(*pgTailSource)
 	ctx, cancel := context.WithTimeout(ctx, copyUnchangedTimeout)
 	defer cancel()
 	unreadable := func(what string, err error) string {
@@ -112,7 +150,23 @@ func (s *Server) pgNothingMissingWhy(ctx context.Context, b *bundle, k *tailKeep
 	if err := pgReadLedgerStrict(ctx, b.db, st); err != nil {
 		return unreadable("the capture's record of dropped changes", err)
 	}
+	// Where capture started reading the source (#3078), read once for every
+	// table: a snapshot whose changes start before it misses what was
+	// committed between the two, which an empty index does not show. A
+	// capture that has saved no position yet records it too (#3915). A read
+	// that fails keeps the warning; a start that is not recorded (an index
+	// from before #2843) leaves the checks below to answer, as before.
+	start, startKnown, err := query.PGCaptureStartRead(ctx, b.db)
+	if err != nil {
+		return unreadable("where capture started reading the source", err)
+	}
 	for _, t := range tables {
+		if startKnown {
+			if c := src.cut(t); c.refusal == "" && c.floor != 0 && start > c.floor {
+				return fmt.Sprintf("capture started reading the source at %s, after the snapshot of %s.%s (%s)",
+					reconstruct.PGLSNText(start), t.Schema, t.Table, reconstruct.PGLSNText(c.floor))
+			}
+		}
 		if why, err := src.unchangedSinceCut(ctx, t, sent, st); err != nil {
 			return unreadable(t.Schema+"."+t.Table, err)
 		} else if why != "" {
