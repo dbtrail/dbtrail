@@ -689,6 +689,14 @@ server:
   again within 2 seconds; when it had a row of its own, in a test of the
   two servers alone, the whole copy of a small history took 7 seconds. The
   3,072 changes written at the source were in both servers once each.
+  On a kind cluster of five worker nodes (Kubernetes 1.35, with
+  `server.standby`, the node of the writable server paused so that it goes
+  silent, one run): the other server took the writes 30 seconds after the
+  node went silent, the DBTrail pod that waited took the turn 60 seconds
+  after it, and the changes made after it were in the history store and at
+  the port 63 seconds after it. The 900 changes of the run were in the
+  history once each. The server of the node that came back was the replica
+  again 1 second later, and both held the same 950 changes.
 - Every pull request that touches the chart installs it this way on a kind
   cluster, pauses the node of the writable history server, counts the
   changes in the history, and brings the node back
