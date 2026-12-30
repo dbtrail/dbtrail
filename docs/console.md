@@ -1137,8 +1137,9 @@ per-privilege breakdown, and what granting every database costs:
   the writable server, and its user and password are used on both servers,
   for replication and for the copy. Both servers need `gtid_mode=ON`,
   `enforce_gtid_consistency=ON`, the binary log and a `server_id` each.
-  When the writable server changes, `watch` stops with an error, for
-  whatever supervises it to start it again: capture then goes on from the
+  When the writable server changes, a `watch` that has the turn (or runs
+  alone) stops with an error, for whatever supervises it to start it again,
+  and one that waits for its turn goes on waiting: capture then goes on from the
   position the new server holds. The pair's own record is one row,
   `dbtrail_ha.role`. The Helm chart sets all of this up with
   `historyStore.replica.enabled`, and its guide says what this does not

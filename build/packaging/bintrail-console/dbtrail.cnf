@@ -1299,8 +1299,9 @@
 # address, which must lead only to the writable server; its user and password
 # are used on both servers. Both servers need gtid_mode=ON,
 # enforce_gtid_consistency=ON, the binary log, a server_id each, and something
-# that starts them again when they stop. When the writable server changes,
-# watch stops, to be started again.
+# that starts them again when they stop. When the writable server changes, a
+# watch that has the turn (or runs alone) stops, to be started again; one that
+# waits for its turn (console-standby) goes on waiting.
 # Default: none: the history store is one server.
 # Read by: watch.
 #index-pair = history-0:3306,history-1:3306
