@@ -3,6 +3,7 @@ package baseline
 import (
 	"context"
 	"fmt"
+	"github.com/dbtrail/dbtrail/internal/carrystore"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -1094,6 +1095,24 @@ func removePlanned(opts PruneOptions, now time.Time, pruneNames []string, res Pr
 		slog.Info("baseline prune: removed redundant local snapshot",
 			"snapshot", name, "bytes", size, "reason", why)
 		res.ReclaimedBytes += size
+	}
+	if !opts.DryRun && len(res.Pruned) > 0 {
+		// Files carried forward through the store (carrystore, #3747) that
+		// no snapshot names any more: their bytes come back here, not when
+		// a snapshot's link to them was removed above. Only after a
+		// removal, which is what leaves a stored file without a name, so a
+		// cycle that removes nothing does not walk the folder. A folder
+		// with no store costs one failed directory read.
+		if n, bytes, err := carrystore.Sweep(opts.LocalDir); n > 0 || err != nil {
+			res.ReclaimedBytes += bytes
+			if err != nil {
+				slog.Warn("baseline prune: could not finish removing stored files that no snapshot names any more; retried next cycle",
+					"dir", opts.LocalDir, "removed", n, "error", err)
+			} else {
+				slog.Info("baseline prune: removed stored files that no snapshot names any more",
+					"dir", opts.LocalDir, "files", n, "bytes", bytes)
+			}
+		}
 	}
 	if !opts.DryRun && len(res.Pruned) > 0 {
 		if err := writeRecord(opts.LocalDir, LastPrune{At: now, Removed: len(res.Pruned)}); err != nil {

@@ -1130,3 +1130,39 @@ func TestSlot_keptForAnotherRun(t *testing.T) {
 		t.Fatal("a slot not asked for was kept")
 	}
 }
+
+// A table carried forward through the store is a symbolic link to a file in
+// <snapshots>/.store/<schema> (#3747), and DuckDB checks the folder a link
+// leads to: the store's folder for an admitted schema folder of a snapshot is
+// admitted with it, there yet or not, and nothing wider: not the store of
+// another schema, and no store for a folder that is in no snapshot.
+func TestAllowedDirs_admitsTheStoreOfCarriedFiles_3747(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := filepath.Join(root, "2026-12-26T16-45-19Z", "shop")
+	if err := os.MkdirAll(schema, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(root, ".store", "shop")
+	if got := allowedDirs([]string{schema}); len(got) != 2 || got[0] != schema || got[1] != store {
+		t.Errorf("allowedDirs(%s) = %v, want it and %s", schema, got, store)
+	}
+	// Through the pointer to the newest snapshot too.
+	if err := os.Symlink("2026-12-26T16-45-19Z", filepath.Join(root, "current")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "current", "shop")
+	if got := allowedDirs([]string{link}); len(got) != 3 || got[0] != link || got[1] != schema || got[2] != store {
+		t.Errorf("allowedDirs(%s) = %v, want it, %s and %s", link, got, schema, store)
+	}
+	// A folder in no snapshot gets nothing more.
+	other := filepath.Join(root, "archive")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := allowedDirs([]string{other}); len(got) != 1 || got[0] != other {
+		t.Errorf("allowedDirs(%s) = %v, want only it", other, got)
+	}
+}

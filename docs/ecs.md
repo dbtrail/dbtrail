@@ -112,6 +112,40 @@ Everything under `/var/lib/bintrail` goes on EFS:
 The folder also keeps the history of full reads and checks, and a server
 being added that was not finished.
 
+### Tables that did not change are kept once, under `snapshots/<server>/.store`
+
+Every refresh publishes a new snapshot folder, and a table that did not
+change is the same file in both. On a local disk that file gets one more
+name (a hard link). On EFS that is costly: a new name changes the file's
+link count, the NFS client takes the file for changed and drops what it had
+of it, and the next report reads the whole file from EFS again. Measured with
+one 3.4 GB table that never changed and a refresh every five minutes: the
+MySQL port read about 2.4 GB again after every refresh, and the refresh
+itself 450 MB, about 34 GB an hour of EFS reads for nothing.
+
+So when the snapshots folder is on NFS, DBTrail keeps such a file once, in
+`.store` inside the server's snapshots folder, and each snapshot holds a
+symbolic link to it. Nothing about the file changes when a snapshot is added
+or removed. In the same test the port read under 4 MB after a refresh and the
+refresh under 1 MB. DBTrail's log says so once for each server, in a line
+that starts with `carry forward:`.
+
+- It is chosen by the folder: on NFS, `.store`; anywhere else, hard links as
+  before. `BINTRAIL_BASELINE_CARRY_FORWARD_LINKS=hard` goes back to hard
+  links, `=store` uses `.store` on any file system.
+- The first refresh after a table was read or rewritten still moves that
+  table's file into `.store`, and readers read it once more. After that they
+  do not.
+- The snapshot cleanup removes a file from `.store` when no snapshot left
+  names it. Do not remove files there by hand: a snapshot that names one
+  would lose its table.
+- A copy of the folder must keep symbolic links as links and bring `.store`
+  with it (`cp -a`, `rsync -a`). The upload to S3 and the download of a
+  snapshot from the web interface follow the links and need nothing.
+- Going back to a version of DBTrail older than this one: its SQL panel and
+  ports cannot read a table that is a link into `.store`. Run a full read
+  with the older version first, or keep the newer one.
+
 Create the service only once the EFS mount targets are `available`. A task
 started before that fails with `failed to resolve "fs-....efs..."`; the service
 starts another one.

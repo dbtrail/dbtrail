@@ -83,11 +83,21 @@ func (r *rig) write(rel, content string) {
 // does: the files, the manifest, then _SUCCESS.
 func (r *rig) snapshot(at time.Time, files map[string]string) string {
 	r.t.Helper()
+	return r.snapshotWith(at, files, nil)
+}
+
+// snapshotWith is snapshot with a step between the files and the manifest,
+// for what a refresh puts in the folder besides files it writes.
+func (r *rig) snapshotWith(at time.Time, files map[string]string, more func(dir string)) string {
+	r.t.Helper()
 	name := snapshotdir.Name(at)
 	for rel, content := range files {
 		r.write(filepath.Join(copyRel, name, rel), content)
 	}
 	dir := filepath.Join(r.src, copyRel, name)
+	if more != nil {
+		more(dir)
+	}
 	if err := baselineintegrity.WriteManifest(dir); err != nil {
 		r.t.Fatal(err)
 	}

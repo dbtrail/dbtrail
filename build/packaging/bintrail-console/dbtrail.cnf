@@ -333,6 +333,20 @@
 # Read by: watch.
 #baseline-carry-forward-unchanged = false
 
+# How a refresh gives the new snapshot a file that did not change. hard: a
+# hard link, as on a local disk. store: the file is kept once under .store in
+# the snapshots folder and each snapshot holds a symbolic link to it. auto
+# uses store when the snapshots folder is on NFS (Amazon EFS included) and
+# hard everywhere else: on NFS a hard link changes the file's link count, and
+# every client then reads the whole file from the server again after each
+# refresh although it did not change. A snapshots folder with files under
+# .store must not be read by a DBTrail older than the one that first had this
+# setting.
+# Default: auto.
+# Read by: watch; bintrail (baseline refresh, reconstruct); bintrail-pg
+# (reconstruct).
+#baseline-carry-forward-links = hard
+
 # When a scheduled snapshot update is refused for tables changed by a
 # statement that leaves no row changes to apply (a TRUNCATE, a table dropped
 # and created again, a change of its columns), watch reads only those tables

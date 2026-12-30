@@ -74,6 +74,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/dbtrail/dbtrail/internal/carrystore"
 	"io"
 	"log/slog"
 	"math"
@@ -2846,8 +2847,20 @@ func allowedDirs(dirs []string) []string {
 	}
 	for _, d := range dirs {
 		add(d)
-		if real, err := filepath.EvalSymlinks(d); err == nil {
-			add(real)
+		real, err := filepath.EvalSymlinks(d)
+		if err != nil {
+			continue
+		}
+		add(real)
+		// A table carried forward through the store (carrystore, #3747) is
+		// a symbolic link in its snapshot to a file in the store of the
+		// snapshots folder, and DuckDB checks the path a link leads to. So
+		// the store's folder for this one (the same schema, of the same
+		// server) is admitted with it, and nothing wider. It is admitted
+		// whether or not it is there yet: the first carry makes it, and a
+		// statement may start before that and read after.
+		if st, ok := carrystore.DirFor(real); ok {
+			add(st)
 		}
 	}
 	return out

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/dbtrail/dbtrail/internal/carrystore"
 	"io"
 	"log/slog"
 	"os"
@@ -121,7 +122,16 @@ import (
 // published a snapshot MISSING the table's Parquet file and passed both tiers.
 // A missing file is not caught until a later reconstruct, verify or drill trips
 // over it, which is a long way from here.
-var linkFile = os.Link
+var linkFile = carryLink
+
+// carryLink gives src the name dst without copying it: a hard link, or on a
+// network file system a symbolic link to the one stored file (carrystore,
+// #3747), which leaves the file's link count, and so its change time, alone.
+// Either way dst is the file src names, which is all a caller here relies on.
+func carryLink(src, dst string) error {
+	_, err := carrystore.Carry(src, dst)
+	return err
+}
 
 // carryForward reports HOW it published as well as whether it did: linked is
 // true only when the destination shares the source's inode, which is the only

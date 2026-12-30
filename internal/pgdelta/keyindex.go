@@ -93,6 +93,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/dbtrail/dbtrail/internal/carrystore"
 	"hash/crc32"
 	"io"
 	"log/slog"
@@ -1287,7 +1288,7 @@ func CarryKeyIndex(srcBase, dstBase string, linked bool, schema, table string) {
 		slog.Debug("carry forward: the PostgreSQL key index beside the previous file is not bound to it and is not carried", "schema", schema, "table", table, "path", src)
 		return
 	}
-	if err := os.Link(src, out); err != nil {
+	if _, err := carrystore.Carry(src, out); err != nil {
 		slog.Debug("carry forward: could not link the PostgreSQL key index beside the carried file", "schema", schema, "table", table, "src", src, "dst", out, "error", err)
 	}
 }

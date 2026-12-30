@@ -319,6 +319,15 @@ When watch refreshes a snapshot and a table had no changes, the new snapshot reu
 - Environment variable: `BINTRAIL_BASELINE_CARRY_FORWARD_UNCHANGED`
 - Read by: watch.
 
+### `baseline-carry-forward-links`
+
+How a refresh gives the new snapshot a file that did not change. hard: a hard link, as on a local disk. store: the file is kept once under .store in the snapshots folder and each snapshot holds a symbolic link to it. auto uses store when the snapshots folder is on NFS (Amazon EFS included) and hard everywhere else: on NFS a hard link changes the file's link count, and every client then reads the whole file from the server again after each refresh although it did not change. A snapshots folder with files under .store must not be read by a DBTrail older than the one that first had this setting.
+
+- Default: auto.
+- Example: `baseline-carry-forward-links = hard`
+- Environment variable: `BINTRAIL_BASELINE_CARRY_FORWARD_LINKS`
+- Read by: watch; bintrail (baseline refresh, reconstruct); bintrail-pg (reconstruct).
+
 ### `baseline-reread-refused-tables`
 
 When a scheduled snapshot update is refused for tables changed by a statement that leaves no row changes to apply (a TRUNCATE, a table dropped and created again, a change of its columns), watch reads only those tables again from the source and brings every table to one point, instead of reading the whole server. A table refused again before an update goes through, and a read that ends without a snapshot, take the full read as before, at most once a day, except a read that ran out of disk space, since a full read needs that space too. Set false to always take the full read.
