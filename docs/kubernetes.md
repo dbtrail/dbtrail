@@ -691,16 +691,17 @@ server:
   3,072 changes written at the source were in both servers once each.
   On a kind cluster of five worker nodes (Kubernetes 1.35, with
   `server.standby`, the node of the writable server paused so that it goes
-  silent, one run): the other server took the writes 30 seconds after the
-  node went silent, the DBTrail pod that waited took the turn 60 seconds
-  after it, and the changes made after it were in the history store and at
-  the port 63 seconds after it. The 900 changes of the run were in the
-  history once each. The server of the node that came back was the replica
-  again 1 second later, and both held the same 950 changes.
+  silent, then the same to the server that took over; three losses in two
+  runs): the other server took the writes 30 to 31 seconds after the node
+  went silent, and the changes made after it were in the history store 60
+  to 66 seconds after it and at the port 62 to 66 seconds after it. The
+  1,450 changes of the longer run were in the history once each. The
+  server of the node that came back was the replica again within a second,
+  and both then held the same changes.
 - Every pull request that touches the chart installs it this way on a kind
   cluster, pauses the node of the writable history server, counts the
-  changes in the history, and brings the node back
-  (`deploy/helm/test-cluster-replica.sh`).
+  changes in the history, brings the node back, and does it once more
+  with the server that took over (`deploy/helm/test-cluster-replica.sh`).
 
 **Who reaches it.** The Services are ClusterIP: nothing is open outside the
 cluster, and every pod inside reaches 8090, 3309, and the metrics (9090 and 9091
