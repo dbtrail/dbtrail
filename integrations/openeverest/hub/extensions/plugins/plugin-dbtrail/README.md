@@ -76,13 +76,14 @@ published with.
 
 ## Install
 
-The plugin goes into the namespace OpenEverest runs in. Set it once; the
-commands below use it:
+The plugin goes into the namespace OpenEverest runs in. Set it once, and run
+the commands below in that same shell, since they use it:
 
 ```bash
-# The namespace OpenEverest runs in: openeverest-system on fresh installs,
-# everest-system on installs migrated from v1.
-OPENEVEREST_NAMESPACE=openeverest-system
+# The namespace OpenEverest runs in: everest-system on 2.0.0-alpha.1 and
+# 2.0.0-alpha.2, openeverest-system on later installs. This prints it:
+#   kubectl get deploy -A | grep everest-server
+OPENEVEREST_NAMESPACE=everest-system
 ```
 
 Copy DBTrail's monitoring token into that namespace (here DBTrail's release
@@ -105,7 +106,7 @@ tables.
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.177.0 \
+  --version 0.178.0 \
   --namespace "$OPENEVEREST_NAMESPACE" \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=postgres \
@@ -119,7 +120,7 @@ For DBTrail installed with its `dbtrail` chart. The tab checks `log_bin`,
 
 ```bash
 helm install plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.177.0 \
+  --version 0.178.0 \
   --namespace "$OPENEVEREST_NAMESPACE" \
   --set dbtrail.url=http://dbtrail.dbtrail.svc.cluster.local:8090 \
   --set dbtrail.family=mysql \
@@ -137,7 +138,7 @@ install:
 
 ```bash
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.177.0 \
+  --version 0.178.0 \
   --namespace "$OPENEVEREST_NAMESPACE" \
   --reuse-values \
   --set databaseTLS=encrypt
@@ -162,7 +163,7 @@ History:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.history-token}' | base64 -d \
   | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-history --from-file=history-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.177.0 \
+  --version 0.178.0 \
   --namespace "$OPENEVEREST_NAMESPACE" --reuse-values \
   --set dbtrail.historyTokenSecret.name=dbtrail-history
 ```
@@ -173,7 +174,7 @@ Turn on DBTrail and DBTrail's own login, which share the registration token:
 kubectl -n dbtrail get secret dbtrail -o jsonpath='{.data.registration-token}' | base64 -d \
   | kubectl -n "$OPENEVEREST_NAMESPACE" create secret generic dbtrail-registration --from-file=registration-token=/dev/stdin
 helm upgrade plugin-dbtrail oci://ghcr.io/dbtrail/charts/plugin-dbtrail \
-  --version 0.177.0 \
+  --version 0.178.0 \
   --namespace "$OPENEVEREST_NAMESPACE" --reuse-values \
   --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 ```

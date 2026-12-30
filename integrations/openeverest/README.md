@@ -92,9 +92,10 @@ goes into the namespace OpenEverest runs in; set it once, and the commands
 of this page use it:
 
 ```bash
-# The namespace OpenEverest runs in: openeverest-system on fresh installs,
-# everest-system on installs migrated from v1.
-OPENEVEREST_NAMESPACE=openeverest-system
+# The namespace OpenEverest runs in: everest-system on 2.0.0-alpha.1 and
+# 2.0.0-alpha.2, openeverest-system on later installs. This prints it:
+#   kubectl get deploy -A | grep everest-server
+OPENEVEREST_NAMESPACE=everest-system
 ```
 
 Copy the token into that namespace, through a pipe so it never appears on a
@@ -792,8 +793,8 @@ serve both.
   reached.
 
 - **Where OpenEverest is.** The hub installs a plugin into the namespace
-  OpenEverest runs in, and names none: `openeverest-system` on fresh
-  installs, `everest-system` on installs migrated from v1. The chart names
+  OpenEverest runs in, and names none: `everest-system` on 2.0.0-alpha.1
+  and 2.0.0-alpha.2, `openeverest-system` on later installs. The chart names
   no namespace either. The plugin calls OpenEverest's Service in its own
   namespace: `everest`, the name on 2.0.0-alpha.1 and 2.0.0-alpha.2, and
   when there is none, `openeverest-server`, the name OpenEverest's chart
