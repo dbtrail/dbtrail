@@ -47,7 +47,15 @@ const RestColumn = "_rest"
 // (mongocapture.PKValue), to join the two. A field of that name goes to the rest.
 const KeyColumn = "_pk"
 
-// Kind is a column's type.
+// SeqColumn and DeletedColumn are only in the files of changes: the change's
+// place in the index, and whether it deleted the document.
+const (
+	SeqColumn     = "_pk_seq"
+	DeletedColumn = "_pk_deleted"
+)
+
+// Kind is a column's type. The numbers are in the copies' files: add new ones at
+// the end.
 type Kind uint8
 
 const (
@@ -68,16 +76,16 @@ const (
 
 // Type is what a column holds.
 type Type struct {
-	Kind   Kind
-	Scale  int     // Decimal
-	Fields []Field // Struct
-	Elem   *Type   // List
+	Kind   Kind    `json:"kind"`
+	Scale  int     `json:"scale,omitempty"`  // Decimal
+	Fields []Field `json:"fields,omitempty"` // Struct
+	Elem   *Type   `json:"elem,omitempty"`   // List
 }
 
 // Field is a named column, or a field of a Struct.
 type Field struct {
-	Name string
-	Type Type
+	Name string `json:"name"`
+	Type Type   `json:"type"`
 }
 
 // Limits bound the columns chosen.
@@ -279,7 +287,8 @@ func (c *chooser) object(n *node, path string, depth int) Type {
 		return cmp.Or(cmp.Compare(n.fields[b].docs, n.fields[a].docs), strings.Compare(a, b))
 	})
 	t := Type{Kind: Struct}
-	taken := map[string]bool{RestColumn: path == "", KeyColumn: path == ""}
+	taken := map[string]bool{RestColumn: path == "", KeyColumn: path == "",
+		SeqColumn: path == "", DeletedColumn: path == ""}
 	for _, name := range names {
 		f := n.fields[name]
 		low := strings.ToLower(name)

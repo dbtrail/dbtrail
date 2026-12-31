@@ -2,8 +2,10 @@ package mongocapture
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/fieldorder"
 )
 
 // Why a change was read and not indexed. Stored in stream_state.capture_skips
@@ -50,6 +53,10 @@ type Change struct {
 	Txn  string
 	Pos  uint64
 	Size int // bytes of JSON the event's documents take
+
+	// Parts holds the documents of a change that can be part of a move between
+	// shards, nil for any other.
+	Parts *Parts
 }
 
 // clusterPosition is a cluster time as one number that orders as it does.
@@ -131,9 +138,13 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 		out.Size += size
 		return row, true, err
 	}
+	docBefore, _ := raw.Lookup("fullDocumentBeforeChange").DocumentOK()
 	hasBefore, hasAfter := true, true
 	if ev.EventType != event.EventInsert {
 		ev.RowBefore, hasBefore, err = image("fullDocumentBeforeChange")
+	}
+	if err == nil && ev.EventType == event.EventDelete && hasBefore {
+		out.Size += keepOrder(docBefore, ev.RowBefore)
 	}
 	if err == nil && ev.EventType != event.EventDelete {
 		ev.RowAfter, hasAfter, err = image("fullDocument")
@@ -146,8 +157,11 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 	case !hasBefore || !hasAfter:
 		return skip(SkipNoImages)
 	}
+	out.Parts = parts(raw, ev)
 	if ev.EventType == event.EventUpdate {
-		ev.Changed = changedFields(ev.RowBefore, ev.RowAfter)
+		ev.Changed = changedFields(ev.RowBefore, ev.RowAfter, reflect.DeepEqual)
+		ev.RowBefore = onlyFields(ev.RowBefore, ev.Changed)
+		out.Size += keepOrder(docBefore, ev.RowBefore)
 	}
 	out.Event = ev
 	return out, nil
@@ -155,9 +169,16 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 
 // changedFields names the top-level fields an update added, removed or changed.
 // event.ChangedColumns looks only at the fields of the document before, as a
-// table's rows have the same columns, and would miss an added one.
-func changedFields(before, after map[string]any) []string {
-	changed := event.ChangedColumns(before, after)
+// table's rows have the same columns, and would miss an added one; and it gives
+// none for a value that reads as PostgreSQL's mark of a column not captured, which
+// a document can hold.
+func changedFields(before, after map[string]any, same func(a, b any) bool) []string {
+	changed := []string{}
+	for k, v := range before {
+		if w, ok := after[k]; !ok || !same(v, w) {
+			changed = append(changed, k)
+		}
+	}
 	for k := range after {
 		if _, ok := before[k]; !ok {
 			changed = append(changed, k)
@@ -165,6 +186,40 @@ func changedFields(before, after map[string]any) []string {
 	}
 	sort.Strings(changed)
 	return changed
+}
+
+// onlyFields is what the index keeps of the document before an update: the fields
+// it changed. The others are in the document after, and query.CompleteBefore puts
+// them back. The _id, which no update changes, is never kept, and that it is
+// missing says that the rest is.
+func onlyFields(before map[string]any, changed []string) map[string]any {
+	out := make(map[string]any, len(changed))
+	for _, k := range changed {
+		if v, ok := before[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// keepOrder adds to row, the document before a change or some fields of it, the
+// order of its fields, which MySQL's JSON does not keep (#3945). It returns the
+// bytes added.
+func keepOrder(doc bson.Raw, row map[string]any) int {
+	elems, _ := doc.Elements()
+	fields, values := make([]string, 0, len(row)), make(map[string]json.RawMessage, len(row))
+	for _, e := range elems {
+		if v, ok := row[e.Key()].(json.RawMessage); ok {
+			fields = append(fields, e.Key())
+			values[e.Key()] = v
+		}
+	}
+	order := fieldorder.Of(fields, values)
+	if order == "" {
+		return 0
+	}
+	row[fieldorder.Key] = order
+	return len(fieldorder.Key) + len(order) + 6
 }
 
 func decodeDDL(raw bson.Raw, op string, ev *event.Event, filters *event.Filters) (Change, error) {

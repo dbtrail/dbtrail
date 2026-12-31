@@ -1678,6 +1678,14 @@
 # MongoDB sources (bintrail-mongo, experimental)
 # ============================================================================
 
+# Password of the port bintrail-mongo port opens for PostgreSQL clients.
+# Required to open it; there is no option for it, so that it does not show in
+# the list of processes. Experimental.
+# Default: none: port refuses to start.
+# Read by: bintrail-mongo (port).
+# It holds a secret: keep this file readable by DBTrail only.
+#mongo-port-password = a long random text
+
 # Connection string to the MongoDB replica set whose changes bintrail-mongo
 # stream captures. The same as --source-uri, without showing the password in
 # the list of processes. Experimental.

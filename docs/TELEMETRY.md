@@ -401,7 +401,7 @@ binary — cannot emit telemetry.
 
 | Surface | Reports? | |
 |---|---|---|
-| `bintrail`, `bintrail-pg` commands | Yes, by default | |
+| `bintrail`, `bintrail-pg`, `bintrail-mongo` commands | Yes, by default | |
 | Daemons (`stream`, `agent`, `up`, `watch`, `bintrail-console serve`, `bintrail shim`, `bintrail-pg stream`, `bintrail-pg flashback`) | Yes, one beacon per day | `watch` also records the web interface actions below |
 | **Demo image** (`ghcr.io/dbtrail/bintrail-demo`) | **Never** | Hard-disabled in the image and in its entrypoint, and asserted by its smoke test. An evaluation image must not phone home from a laptop |
 | **MCP server** (`bintrail-mcp`) | **Never** | Invoked by an AI agent inside an editor or chat session — no human is present to consent and no terminal exists for a notice. It cannot link the telemetry package at all |

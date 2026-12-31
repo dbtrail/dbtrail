@@ -2,6 +2,7 @@ package pgshim
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -216,6 +217,82 @@ func autoIncrement(c CatalogColumn) bool {
 	return c.Identity != "" || strings.Contains(c.Default, "nextval(")
 }
 
+// metabaseTablesStmt is the list of the tables of the schemas Metabase syncs,
+// with the row estimate written as its version writes it and fixed the
+// arguments before the schemas. The copy keeps no comment and no row
+// estimate: both are NULL.
+func metabaseTablesStmt(name, estimate string, fixed ...string) *catalogStmt {
+	return &catalogStmt{name: name,
+		text: `SELECT "n"."nspname" AS "schema", "c"."relname" AS "name", CASE "c"."relkind" WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' WHEN 'v' THEN 'VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE NULL END AS "type", "d"."description" AS "description", ` + estimate + ` AS "estimated_row_count" FROM "pg_catalog"."pg_class" AS "c" INNER JOIN "pg_catalog"."pg_namespace" AS "n" ON "c"."relnamespace" = "n"."oid" LEFT JOIN "pg_catalog"."pg_description" AS "d" ON ("c"."oid" = "d"."objoid") AND ("d"."objsubid" = $n) AND ("d"."classoid" = 'pg_class'::regclass) LEFT JOIN "pg_stat_user_tables" AS "stat" ON ("n"."nspname" = "stat"."schemaname") AND ("c"."relname" = "stat"."relname") WHERE ("c"."relnamespace" = "n"."oid") AND ("n"."nspname" !~ $s) AND ("n"."nspname" <> $s) AND c.relkind in ('r', 'p', 'v', 'f', 'm') AND ("n"."nspname" IN ($w)) ORDER BY "type" ASC, "schema" ASC, "name" ASC`,
+		cols: []catCol{{"schema", oidName}, {"name", oidName}, {"type", oidText}, {"description", oidText}, {"estimated_row_count", oidInt8}},
+		rows: func(v *catalogView, m []string) ([][]any, *pgErr) {
+			for i, want := range fixed {
+				if perr := mustBe(m[i], want); perr != nil {
+					return nil, perr
+				}
+			}
+			schemas, ok := literalList(m[len(fixed)])
+			if !ok {
+				return nil, catalogRefusal
+			}
+			var out [][]any
+			for _, r := range metabaseTables(v, schemas) {
+				if strings.HasPrefix(r.schema, "pg_") || r.schema == "information_schema" {
+					continue
+				}
+				out = append(out, []any{r.schema, r.name, "TABLE", nil, nil})
+			}
+			return out, nil
+		},
+	}
+}
+
+// metabaseColumnsStmt is the columns of the tables of the schemas Metabase
+// syncs, and of their materialized views (the copy has none); byTable when
+// the statement also lists the tables, once for each half.
+func metabaseColumnsStmt(name, text string, byTable bool) *catalogStmt {
+	return &catalogStmt{name: name,
+		text: text,
+		cols: []catCol{{"name", oidName}, {"database-type", oidText}, {"database-position", oidInt4}, {"table-schema", oidName}, {"table-name", oidName}, {"pk?", oidBool},
+			{"field-comment", oidText}, {"database-required", oidBool}, {"database-default", oidVarchar}, {"database-is-auto-increment", oidBool}, {"database-is-generated", oidBool}, {"database-is-nullable", oidBool}},
+		rows: func(v *catalogView, m []string) ([][]any, *pgErr) {
+			if perr := mustBe(m[0], "ALWAYS"); perr != nil {
+				return nil, perr
+			}
+			// m[1:] is the schemas (and the tables) of the first half, then the
+			// same of the materialized views' half, whose list only has to read.
+			lists := make([][]string, 0, 4)
+			for _, w := range m[1:] {
+				l, ok := literalList(w)
+				if !ok {
+					return nil, catalogRefusal
+				}
+				lists = append(lists, l)
+			}
+			var out [][]any
+			for _, r := range metabaseTables(v, lists[0]) {
+				if byTable && !slices.Contains(lists[1], r.name) {
+					continue
+				}
+				if metabaseSystemSchemas.MatchString(r.schema) {
+					continue
+				}
+				pk := map[string]bool{}
+				for _, k := range r.table.PrimaryKey {
+					pk[k] = true
+				}
+				for n, c := range r.table.Columns {
+					_, info, _ := typeOf(c)
+					auto := autoIncrement(c)
+					required := (c.Default == "" || strings.EqualFold(c.Default, "null")) && c.NotNull && !auto
+					out = append(out, []any{c.Name, info.name, sourcePosition(r, c.Name, n+1) - 1, r.schema, r.name, pk[c.Name], nil, required, nullIfEmpty(c.Default), auto, false, !c.NotNull})
+				}
+			}
+			return out, nil
+		},
+	}
+}
+
 func metabaseCatalogStmts() []*catalogStmt {
 	return []*catalogStmt{
 		// ---- the PostgreSQL JDBC driver 42.7 (Metabase 0.57) ----
@@ -303,64 +380,18 @@ func metabaseCatalogStmts() []*catalogStmt {
 				}
 				return out, nil
 			}},
-		// The tables of the schemas it syncs. The copy keeps no comment and no
-		// row estimate: both are NULL.
-		{name: "Metabase tables",
-			text: `SELECT "n"."nspname" AS "schema", "c"."relname" AS "name", CASE "c"."relkind" WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' WHEN 'v' THEN 'VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE NULL END AS "type", "d"."description" AS "description", "stat"."n_live_tup" AS "estimated_row_count" FROM "pg_catalog"."pg_class" AS "c" INNER JOIN "pg_catalog"."pg_namespace" AS "n" ON "c"."relnamespace" = "n"."oid" LEFT JOIN "pg_catalog"."pg_description" AS "d" ON ("c"."oid" = "d"."objoid") AND ("d"."objsubid" = $n) AND ("d"."classoid" = 'pg_class'::regclass) LEFT JOIN "pg_stat_user_tables" AS "stat" ON ("n"."nspname" = "stat"."schemaname") AND ("c"."relname" = "stat"."relname") WHERE ("c"."relnamespace" = "n"."oid") AND ("n"."nspname" !~ $s) AND ("n"."nspname" <> $s) AND c.relkind in ('r', 'p', 'v', 'f', 'm') AND ("n"."nspname" IN ($w)) ORDER BY "type" ASC, "schema" ASC, "name" ASC`,
-			cols: []catCol{{"schema", oidName}, {"name", oidName}, {"type", oidText}, {"description", oidText}, {"estimated_row_count", oidInt8}},
-			rows: func(v *catalogView, m []string) ([][]any, *pgErr) {
-				for i, want := range []string{"0", "^pg_", "information_schema"} {
-					if perr := mustBe(m[i], want); perr != nil {
-						return nil, perr
-					}
-				}
-				schemas, ok := literalList(m[3])
-				if !ok {
-					return nil, catalogRefusal
-				}
-				var out [][]any
-				for _, r := range metabaseTables(v, schemas) {
-					if strings.HasPrefix(r.schema, "pg_") || r.schema == "information_schema" {
-						continue
-					}
-					out = append(out, []any{r.schema, r.name, "TABLE", nil, nil})
-				}
-				return out, nil
-			}},
+		metabaseTablesStmt("Metabase tables", `"stat"."n_live_tup"`, "0", "^pg_", "information_schema"),
+		// Metabase 0.66 sends the same statement with a row estimate of 0 read
+		// as unknown.
+		metabaseTablesStmt("Metabase 0.66 tables", `NULLIF("stat"."n_live_tup", $n)`, "0", "0", "^pg_", "information_schema"),
 		none("Metabase enum types", `SELECT nspname, typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid IN (SELECT DISTINCT enumtypid FROM pg_enum e)`,
 			catCol{"nspname", oidName}, catCol{"typname", oidName}),
-		// The columns of the tables of the schemas it syncs, and of their
-		// materialized views (the copy has none).
-		{name: "Metabase columns",
-			text: metabaseColumns,
-			cols: []catCol{{"name", oidName}, {"database-type", oidText}, {"database-position", oidInt4}, {"table-schema", oidName}, {"table-name", oidName}, {"pk?", oidBool},
-				{"field-comment", oidText}, {"database-required", oidBool}, {"database-default", oidVarchar}, {"database-is-auto-increment", oidBool}, {"database-is-generated", oidBool}, {"database-is-nullable", oidBool}},
-			rows: func(v *catalogView, m []string) ([][]any, *pgErr) {
-				if perr := mustBe(m[0], "ALWAYS"); perr != nil {
-					return nil, perr
-				}
-				schemas, ok := literalList(m[1])
-				if _, ok2 := literalList(m[2]); !ok || !ok2 {
-					return nil, catalogRefusal
-				}
-				var out [][]any
-				for _, r := range metabaseTables(v, schemas) {
-					if metabaseSystemSchemas.MatchString(r.schema) {
-						continue
-					}
-					pk := map[string]bool{}
-					for _, k := range r.table.PrimaryKey {
-						pk[k] = true
-					}
-					for n, c := range r.table.Columns {
-						_, info, _ := typeOf(c)
-						auto := autoIncrement(c)
-						required := (c.Default == "" || strings.EqualFold(c.Default, "null")) && c.NotNull && !auto
-						out = append(out, []any{c.Name, info.name, sourcePosition(r, c.Name, n+1) - 1, r.schema, r.name, pk[c.Name], nil, required, nullIfEmpty(c.Default), auto, false, !c.NotNull})
-					}
-				}
-				return out, nil
-			}},
+		metabaseColumnsStmt("Metabase columns", metabaseColumns, false),
+		// Metabase 0.66 asks for the comments of the materialized views' columns
+		// too, and sends the statement again for the columns of one table: that one is
+		// tried first, for the other's list of schemas would take in its tables.
+		metabaseColumnsStmt("Metabase 0.66 columns of tables", metabaseColumns066Tables, true),
+		metabaseColumnsStmt("Metabase 0.66 columns", metabaseColumns066, false),
 		// The foreign keys of the schemas it syncs: the copy keeps none.
 		schemaListed(none("Metabase foreign keys", `SELECT "fk_ns"."nspname" AS "fk-table-schema", "fk_table"."relname" AS "fk-table-name", "fk_column"."attname" AS "fk-column-name", "pk_ns"."nspname" AS "pk-table-schema", "pk_table"."relname" AS "pk-table-name", "pk_column"."attname" AS "pk-column-name" FROM "pg_constraint" AS "c" INNER JOIN "pg_class" AS "fk_table" ON "c"."conrelid" = "fk_table"."oid" INNER JOIN "pg_namespace" AS "fk_ns" ON "c"."connamespace" = "fk_ns"."oid" INNER JOIN "pg_attribute" AS "fk_column" ON "c"."conrelid" = "fk_column"."attrelid" INNER JOIN "pg_class" AS "pk_table" ON "c"."confrelid" = "pk_table"."oid" INNER JOIN "pg_namespace" AS "pk_ns" ON "pk_table"."relnamespace" = "pk_ns"."oid" INNER JOIN "pg_attribute" AS "pk_column" ON "c"."confrelid" = "pk_column"."attrelid" WHERE fk_ns.nspname !~ '^information_schema|catalog_history|pg_' AND ("c"."contype" = 'f'::char) AND ("fk_column"."attnum" = ANY(c.conkey)) AND ("pk_column"."attnum" = ANY(c.confkey)) AND ("fk_ns"."nspname" IN ($w)) ORDER BY "fk-table-schema" ASC, "fk-table-name" ASC`,
 			catCol{"fk-table-schema", oidName}, catCol{"fk-table-name", oidName}, catCol{"fk-column-name", oidName}, catCol{"pk-table-schema", oidName}, catCol{"pk-table-name", oidName}, catCol{"pk-column-name", oidName})),
@@ -391,6 +422,15 @@ const metabaseTablePrivileges = `with table_privileges as (
 	from table_privileges t`
 
 const metabaseColumns = `SELECT "c"."column_name" AS "name", CASE WHEN "c"."udt_schema" IN ('public', 'pg_catalog') THEN FORMAT('%s', "c"."udt_name") ELSE FORMAT('"%s"."%s"', "c"."udt_schema", "c"."udt_name") END AS "database-type", "c"."ordinal_position" - 1 AS "database-position", "c"."table_schema" AS "table-schema", "c"."table_name" AS "table-name", "pk"."column_name" IS NOT NULL AS "pk?", COL_DESCRIPTION(CAST(CAST(FORMAT('%I.%I', CAST("c"."table_schema" AS TEXT), CAST("c"."table_name" AS TEXT)) AS REGCLASS) AS OID), "c"."ordinal_position") AS "field-comment", (("column_default" IS NULL) OR (LOWER("column_default") = 'null')) AND ("is_nullable" = 'NO') AND NOT ((("column_default" IS NOT NULL) AND ("column_default" LIKE '%nextval(%')) OR ("is_identity" <> 'NO')) AS "database-required", "column_default" AS "database-default", (("column_default" IS NOT NULL) AND ("column_default" LIKE '%nextval(%')) OR ("is_identity" <> 'NO') AS "database-is-auto-increment", "is_generated" = $s AS "database-is-generated", "is_nullable" = 'YES' AS "database-is-nullable" FROM "information_schema"."columns" AS "c" LEFT JOIN (SELECT "tc"."table_schema", "tc"."table_name", "kc"."column_name" FROM "information_schema"."table_constraints" AS "tc" INNER JOIN "information_schema"."key_column_usage" AS "kc" ON ("tc"."constraint_name" = "kc"."constraint_name") AND ("tc"."table_schema" = "kc"."table_schema") AND ("tc"."table_name" = "kc"."table_name") WHERE "tc"."constraint_type" = 'PRIMARY KEY') AS "pk" ON ("c"."table_schema" = "pk"."table_schema") AND ("c"."table_name" = "pk"."table_name") AND ("c"."column_name" = "pk"."column_name") WHERE c.table_schema !~ '^information_schema|catalog_history|pg_' AND ("c"."table_schema" IN ($w)) UNION ALL SELECT "pa"."attname" AS "name", CASE WHEN "ptn"."nspname" IN ('public', 'pg_catalog') THEN FORMAT('%s', "pt"."typname") ELSE FORMAT('"%s"."%s"', "ptn"."nspname", "pt"."typname") END AS "database-type", "pa"."attnum" - 1 AS "database-position", "pn"."nspname" AS "table-schema", "pc"."relname" AS "table-name", FALSE AS "pk?", NULL AS "field-comment", FALSE AS "database-required", NULL AS "database-default", FALSE AS "database-is-auto-increment", FALSE AS "database-is-generated", FALSE AS "database-is-nullable" FROM "pg_catalog"."pg_class" AS "pc" INNER JOIN "pg_catalog"."pg_namespace" AS "pn" ON "pn"."oid" = "pc"."relnamespace" INNER JOIN "pg_catalog"."pg_attribute" AS "pa" ON "pa"."attrelid" = "pc"."oid" INNER JOIN "pg_catalog"."pg_type" AS "pt" ON "pt"."oid" = "pa"."atttypid" INNER JOIN "pg_catalog"."pg_namespace" AS "ptn" ON "ptn"."oid" = "pt"."typnamespace" WHERE ("pc"."relkind" = 'm') AND ("pa"."attnum" >= 1) AND ("pn"."nspname" IN ($w)) ORDER BY "table-schema" ASC, "table-name" ASC, "database-position" ASC`
+
+var (
+	metabaseColumns066 = strings.Replace(metabaseColumns, `NULL AS "field-comment"`, `COL_DESCRIPTION("pc"."oid", "pa"."attnum") AS "field-comment"`, 1)
+
+	metabaseColumns066Tables = strings.NewReplacer(
+		`("c"."table_schema" IN ($w))`, `("c"."table_schema" IN ($w)) AND ("c"."table_name" IN ($w))`,
+		`("pn"."nspname" IN ($w))`, `("pn"."nspname" IN ($w)) AND ("pc"."relname" IN ($w))`,
+	).Replace(metabaseColumns066)
+)
 
 // schemaListed answers st as before only when its one argument is a list of
 // schemas that reads: anything else is refused by name.

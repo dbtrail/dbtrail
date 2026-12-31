@@ -84,5 +84,5 @@ func RefuseMongoDB(db *sql.DB, what string) error {
 
 // MongoDBUnsupported is the error of RefuseMongoDB.
 func MongoDBUnsupported(what string) error {
-	return fmt.Errorf("%s does not support MongoDB yet: this index holds the changes of a MongoDB source, which is experimental. Read them with query", what)
+	return fmt.Errorf("%s does not support MongoDB yet: this index holds the changes of a MongoDB source, which is experimental. Read them with query, and undo them with bintrail-mongo recover", what)
 }

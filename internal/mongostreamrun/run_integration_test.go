@@ -3,12 +3,14 @@
 package mongostreamrun
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -24,7 +26,9 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/dbtrail/dbtrail/internal/cliutil"
+	"github.com/dbtrail/dbtrail/internal/fieldorder"
 	"github.com/dbtrail/dbtrail/internal/mongocapture"
+	"github.com/dbtrail/dbtrail/internal/mongoundo"
 	"github.com/dbtrail/dbtrail/internal/query"
 	"github.com/dbtrail/dbtrail/internal/recovery"
 	"github.com/dbtrail/dbtrail/internal/testutil"
@@ -309,7 +313,12 @@ func TestDocumentsAndDDL(t *testing.T) {
 		}
 		return m
 	}
-	for _, m := range []map[string]json.RawMessage{read("row_after", "one", 1), read("row_before", "one", 3)} {
+	deleted := read("row_before", "one", 3)
+	if order := string(deleted[fieldorder.Key]); order == "" {
+		t.Error("the order of the fields of the deleted document was not kept")
+	}
+	delete(deleted, fieldorder.Key)
+	for _, m := range []map[string]json.RawMessage{read("row_after", "one", 1), deleted} {
 		if len(m) != len(doc) {
 			t.Errorf("%d fields, want %d", len(m), len(doc))
 		}
@@ -499,6 +508,44 @@ func TestSecondCaptureTakesOver(t *testing.T) {
 	}
 }
 
+// TestServerGoesAway stops MongoDB during capture for longer than the driver's
+// own attempt to go on.
+func TestServerGoesAway(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	docker := func(args ...string) error {
+		return exec.Command("docker", append(args, "bintrail-test-mongo")...).Run()
+	}
+	if err := docker("inspect"); err != nil {
+		if os.Getenv("BINTRAIL_REQUIRE_MONGO") == "1" {
+			t.Fatal(err)
+		}
+		t.Skipf("skipping: container bintrail-test-mongo: %v", err)
+	}
+	c := r.coll("c")
+	stop := r.capture(r.config())
+	for i := range 100 {
+		if i == 50 {
+			r.must(docker("stop"))
+			time.Sleep(5 * time.Second)
+			r.must(docker("start"))
+			r.wait("MongoDB", func() bool {
+				ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				var h struct{ IsWritablePrimary bool }
+				return r.mongo.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&h) == nil && h.IsWritablePrimary
+			})
+		}
+		_, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: i}})
+		r.must(err)
+	}
+	r.waitEvents(100)
+	r.must(stop())
+	if got := r.scalar("SELECT COUNT(DISTINCT pk_values) FROM binlog_events"); got != "100" {
+		t.Errorf("%s distinct, want 100", got)
+	}
+}
+
 // TestPositionLost needs a replica set whose oplog is a few megabytes
 // and that writes a checkpoint every second (--oplogSize 5 --syncdelay 1):
 // MongoDB drops no oplog newer than its last checkpoint.
@@ -559,4 +606,117 @@ func TestStandaloneRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--replSet") {
 		t.Errorf("standalone: %v", err)
 	}
+}
+
+// TestUndo runs the script of recover in mongosh, from the image of the test server,
+// and compares every document with the bytes it had.
+func TestUndo(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	container := "bintrail-test-mongo"
+	if err := exec.Command("docker", "exec", container, "mongosh", "--version").Run(); err != nil {
+		if os.Getenv("BINTRAIL_REQUIRE_MONGO") == "1" {
+			t.Fatalf("mongosh in %s: %v", container, err)
+		}
+		t.Skipf("skipping: mongosh in %s: %v", container, err)
+	}
+	mongosh := func(script string) (string, error) {
+		cp := exec.Command("docker", "exec", "-i", container, "sh", "-c", "cat > /tmp/undo.js && mongosh --quiet 'mongodb://127.0.0.1:27017/?directConnection=true' /tmp/undo.js")
+		cp.Stdin = strings.NewReader(script)
+		out, err := cp.CombinedOutput()
+		return string(out), err
+	}
+	c := r.coll("docs")
+	stop := r.capture(r.config())
+
+	d := func(kv ...any) bson.D {
+		var out bson.D
+		for i := 0; i < len(kv); i += 2 {
+			out = append(out, bson.E{Key: kv[i].(string), Value: kv[i+1]})
+		}
+		return out
+	}
+	dec, err := bson.ParseDecimal128("1.10")
+	r.must(err)
+	every := d("z", int32(5), "double", 5.0, "a", math.Inf(1), "long", int64(1)<<60, "dec", dec, "oid", bson.ObjectID{1}, "date", bson.DateTime(1767187800123),
+		"old", bson.DateTime(-5), "bin", bson.Binary{Data: []byte{0, 255}}, "nil", nil, "text", "añ|\\\"€\n\u2028</script>`${1}`", "re", bson.Regex{Pattern: "a+", Options: "ix"},
+		"arr", bson.A{int32(1), d("k", 2.0, "b", bson.A{})}, "ts", bson.Timestamp{T: 5, I: 6})
+	compound := d("b", int32(1), "a", d("2", int32(1), "1", int32(2)))
+	docs := []bson.D{
+		append(d("_id", "deleted"), every...),
+		d("_id", compound, "n", int32(1), "x", every),
+		// Names that JavaScript or $set would read as something else, and orders it changes.
+		d("_id", int32(3), "a.b", int32(1), "$c", int32(2), "10", "x", "2", "y", "__proto__", bson.A{d("q", int32(1))}, "constructor", bson.A{d("q", int32(1))}),
+		d("_id", int32(4), "keep", int32(1), "swap", d("b", int32(1), "10", int32(2), "a", int32(3), "2", int32(4))),
+	}
+	for _, doc := range docs {
+		_, err := c.InsertOne(ctx, doc)
+		r.must(err)
+	}
+	r.waitEvents(len(docs))
+	all := func() map[string]bson.Raw {
+		cur, err := c.Find(ctx, bson.D{})
+		r.must(err)
+		var rows []bson.Raw
+		r.must(cur.All(ctx, &rows))
+		m := map[string]bson.Raw{}
+		for _, row := range rows {
+			m[row.Lookup("_id").String()] = row
+		}
+		return m
+	}
+	before := all()
+
+	set := func(id any, change any) {
+		res, err := c.UpdateOne(ctx, bson.D{{Key: "_id", Value: id}}, change)
+		r.must(err)
+		if res.MatchedCount != 1 {
+			t.Fatalf("no document %v", id)
+		}
+	}
+	field := func(name string, v any) bson.D {
+		return bson.D{{Key: "$replaceWith", Value: bson.D{{Key: "$setField", Value: bson.D{{Key: "field", Value: bson.D{{Key: "$literal", Value: name}}}, {Key: "input", Value: "$$ROOT"}, {Key: "value", Value: v}}}}}}
+	}
+	_, err = c.DeleteOne(ctx, bson.D{{Key: "_id", Value: "deleted"}})
+	r.must(err)
+	set(compound, d("$set", d("x", d("only", int32(1)), "new", int32(1))))
+	set(compound, d("$inc", d("n", int32(1))))
+	set(int32(3), mongo.Pipeline{field("a.b", int32(7)), field("$c", int32(8)), field("$new", int32(9)), field("constructor", int32(1)), field("__proto__", int32(1))})
+	set(int32(4), d("$set", d("swap.a", 3.0)))
+	set(int32(4), d("$set", d("swap", nil)))
+	_, err = c.InsertOne(ctx, append(d("_id", "deleted"), every[:4]...))
+	r.must(err)
+	_, err = c.InsertOne(ctx, d("_id", "new", "constructor", bson.A{d("q", 1.0)}))
+	r.must(err)
+	r.waitEvents(len(docs) + 8)
+
+	rows, err := query.New(r.db).Fetch(ctx, query.Options{Schema: r.src, Table: "docs", Limit: 8, Order: "DESC"})
+	r.must(err)
+	var script strings.Builder
+	r.must(mongoundo.Write(&script, rows))
+
+	// A document changed later stops it, and nothing is undone.
+	set("new", d("$set", d("later", int32(1))))
+	changed := all()
+	if out, err := mongosh(script.String()); err == nil || !strings.Contains(out, `its field "later" was added later`) || !strings.Contains(out, "0 of 8 changes are undone") {
+		t.Fatalf("over a later change: %v\n%s", err, out)
+	}
+	if !reflect.DeepEqual(all(), changed) {
+		t.Error("a script that stopped changed something")
+	}
+	set("new", d("$unset", d("later", "")))
+
+	if out, err := mongosh(script.String()); err != nil || !strings.Contains(out, "8 of 8 changes are undone") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	after := all()
+	if len(after) != len(before) {
+		t.Errorf("%d documents, want %d", len(after), len(before))
+	}
+	for id, want := range before {
+		if !bytes.Equal(after[id], want) {
+			t.Errorf("%s:\n got %s\nwant %s", id, after[id], want)
+		}
+	}
+	r.must(stop())
 }

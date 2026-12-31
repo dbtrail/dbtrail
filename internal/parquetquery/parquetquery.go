@@ -1516,6 +1516,7 @@ func scanRows(rows *sql.Rows) ([]query.ResultRow, error) {
 		if rowAfter.Valid && rowAfter.String != "" {
 			r.RowAfter = query.UnmarshalRowImage([]byte(rowAfter.String))
 		}
+		r.CompleteBefore()
 		results = append(results, r)
 	}
 	return results, rows.Err()

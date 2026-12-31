@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,10 @@ const awaitTime = time.Second
 // ErrHistoryLost: MongoDB no longer has the changes after the saved position.
 var ErrHistoryLost = errors.New("MongoDB no longer holds the changes that follow the saved position")
 
+// ErrAway: MongoDB did not answer, or answered that it is not ready for reads.
+// It comes back by itself, so Reopen is worth trying again.
+var ErrAway = errors.New("MongoDB is not answering")
+
 // Config says what to read.
 type Config struct {
 	URI     string
@@ -41,6 +46,7 @@ type Source struct {
 	// Identity names the replica set, to notice a saved position used on
 	// another one. "" when the server does not say (mongos).
 	Identity string
+	Sharded  bool
 	now      bson.Timestamp // the cluster's time when Connect asked
 }
 
@@ -48,6 +54,10 @@ type hello struct {
 	SetName       string         `bson:"setName"`
 	Msg           string         `bson:"msg"`
 	OperationTime bson.Timestamp `bson:"operationTime"`
+	// ClusterTime is the newest time the server has heard of from any other.
+	ClusterTime struct {
+		Time bson.Timestamp `bson:"clusterTime"`
+	} `bson:"$clusterTime"`
 }
 
 // Connect opens the connection and refuses a server capture cannot read.
@@ -94,7 +104,7 @@ func (s *Source) check(ctx context.Context) error {
 	case h.SetName != "":
 		s.Identity = "rs:" + h.SetName
 	case h.Msg == "isdbgrid":
-		s.cfg.Logger.Warn("this is a sharded cluster, which has not been tested")
+		s.Sharded = true
 	default:
 		return errors.New("this MongoDB is not a replica set, so it has no change stream to read. " +
 			"Start mongod with --replSet and run rs.initiate(); a replica set of one member is enough")
@@ -195,6 +205,8 @@ type Stream struct {
 	token bson.Raw // the position after the last whole change handed out
 	pos   uint64   // the newest cluster position handed out, or where it started
 	parts []bson.Raw
+	last  uint64 // the cluster position of the last change handed out
+	whole bool
 }
 
 // Start is where a stream begins.
@@ -264,6 +276,15 @@ func (st *Stream) open(ctx context.Context, at *bson.Timestamp) error {
 	return nil
 }
 
+// Reopen goes on after the last change handed out, with a new read of the server.
+// The driver does this by itself once for each failure; an election or a restart
+// can take longer than that.
+func (st *Stream) Reopen(ctx context.Context) error {
+	st.Close()
+	next := st.pos + 1 // used only while there is no token
+	return st.open(ctx, &bson.Timestamp{T: uint32(next >> 32), I: uint32(next)})
+}
+
 // serverFilter makes MongoDB send only the changes in scope, nil for all of them.
 // Decode checks the scope again.
 func (s *Source) serverFilter(dbs []string) bson.A {
@@ -302,7 +323,11 @@ func (st *Stream) Next(ctx context.Context) (c Change, ok bool, err error) {
 					st.token = clone(t)
 					// The position moves on too: a copy has to know that
 					// capture passed it, also when nothing changes.
-					st.pos = max(st.pos, quietPosition(t))
+					quiet := quietPosition(t)
+					st.pos = max(st.pos, quiet)
+					// A replica set hands out a transaction whole. mongos may
+					// still wait for the part of another shard.
+					st.whole = !st.src.Sharded || quiet >= st.last
 				}
 			}
 			return Change{}, false, nil
@@ -327,6 +352,7 @@ func (st *Stream) Next(ctx context.Context) (c Change, ok bool, err error) {
 		if t, i, ok := raw.Lookup("clusterTime").TimestampOK(); ok {
 			st.pos = clusterPosition(t, i)
 		}
+		st.last, st.whole = st.pos, false
 		if c.Invalidate {
 			_ = st.cs.Close(ctx)
 			if err := st.open(ctx, nil); err != nil {
@@ -357,6 +383,10 @@ func quietPosition(token bson.Raw) uint64 {
 // Position is where to resume after every change returned so far. token is nil
 // until MongoDB gives the first one, right after Open.
 func (st *Stream) Position() (token bson.Raw, pos uint64) { return st.token, st.pos }
+
+// Whole tells, after a Next that had nothing new, that no change is left at the
+// cluster time of the last one: that its transaction was read to its end.
+func (st *Stream) Whole() bool { return st.whole }
 
 // Close ends the stream.
 func (st *Stream) Close() {
@@ -396,10 +426,38 @@ const (
 	codeHistoryLost        = 286
 )
 
+// awayCodes are the errors of a server that is stopping, starting or no longer
+// the one to ask: the ones the change streams specification resumes from.
+var awayCodes = []int{
+	6,     // HostUnreachable
+	7,     // HostNotFound
+	63,    // StaleShardVersion
+	89,    // NetworkTimeout
+	91,    // ShutdownInProgress
+	133,   // FailedToSatisfyReadPreference
+	150,   // StaleEpoch
+	189,   // PrimarySteppedDown
+	234,   // RetryChangeStream
+	262,   // ExceededTimeLimit
+	9001,  // SocketException
+	10107, // NotWritablePrimary
+	11600, // InterruptedAtShutdown
+	11602, // InterruptedDueToReplStateChange
+	13388, // StaleConfig
+	13435, // NotPrimaryNoSecondaryOk
+	13436, // NotPrimaryOrSecondary
+}
+
+func away(se mongo.ServerError) bool {
+	// With no code it is the driver's own error, about a connection.
+	return !slices.ContainsFunc(se.ErrorCodes(), func(c int) bool { return c != 0 }) || se.HasErrorLabel("ResumableChangeStreamError") ||
+		se.HasErrorLabel("NetworkError") || slices.ContainsFunc(awayCodes, se.HasErrorCode)
+}
+
 func sourceError(err error) error {
 	var se mongo.ServerError
 	if !errors.As(err, &se) {
-		return fmt.Errorf("read the change stream: %w", err)
+		return fmt.Errorf("read the change stream: %w: %w", ErrAway, err)
 	}
 	switch {
 	case se.HasErrorCode(codeHistoryLost), se.HasErrorCode(codeCappedPositionLost):
@@ -407,6 +465,8 @@ func sourceError(err error) error {
 	case se.HasErrorCode(codeUnauthorized):
 		return fmt.Errorf("the MongoDB account cannot read the change stream; it needs find and changeStream "+
 			"on the databases captured, or on every database when more than one is: %w", err)
+	case away(se):
+		return fmt.Errorf("read the change stream: %w: %w", ErrAway, err)
 	}
 	return fmt.Errorf("read the change stream: %w", err)
 }

@@ -54,7 +54,8 @@ type column struct {
 	elem   *column
 }
 
-func createFile(path string, cols []mongocolumns.Field) (*file, error) {
+// createFile makes a file with the key, cols and the rest. extra go after the key.
+func createFile(path string, cols []mongocolumns.Field, extra ...mongocolumns.Field) (*file, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create the folder of the copy: %w", err)
 	}
@@ -67,7 +68,8 @@ func createFile(path string, cols []mongocolumns.Field) (*file, error) {
 	w := &file{f: f}
 	root := group{}
 	text := mongocolumns.Type{Kind: mongocolumns.String}
-	all := append([]mongocolumns.Field{{Name: mongocolumns.KeyColumn, Type: text}}, cols...)
+	all := append([]mongocolumns.Field{{Name: mongocolumns.KeyColumn, Type: text}}, extra...)
+	all = append(all, cols...)
 	all = append(all, mongocolumns.Field{Name: mongocolumns.RestColumn, Type: text})
 	for _, c := range all {
 		root = append(root, field{node(c.Type), c.Name})
@@ -174,11 +176,18 @@ func (w *file) newGroup() *groupWriter {
 }
 
 // add takes one document: its key, its columns and the rest.
-func (g *groupWriter) add(pk string, row mongocolumns.Row, size int) error {
+func (g *groupWriter) add(pk string, row mongocolumns.Row, size int, extra ...any) error {
 	last := len(g.w.cols) - 1
 	g.put(&g.w.cols[0], pk, 0, 0)
-	for i, v := range row.Values {
-		g.put(&g.w.cols[i+1], v, 0, 0)
+	for i, v := range extra {
+		g.put(&g.w.cols[1+i], v, 0, 0)
+	}
+	for i := range last - 1 - len(extra) {
+		if row.Values == nil { // a deleted document
+			g.put(&g.w.cols[1+len(extra)+i], nil, 0, 0)
+		} else {
+			g.put(&g.w.cols[1+len(extra)+i], row.Values[i], 0, 0)
+		}
 	}
 	if row.Rest == nil {
 		g.put(&g.w.cols[last], nil, 0, 0)

@@ -1211,6 +1211,13 @@ var docs = map[string]Doc{
 		Example: "2GiB",
 		ReadBy:  "router, pg-router",
 	},
+	"BINTRAIL_MONGO_PORT_PASSWORD": {
+		Group:   "mongo",
+		Text:    "Password of the port bintrail-mongo port opens for PostgreSQL clients. Required to open it; there is no option for it, so that it does not show in the list of processes. Experimental.",
+		Default: "none: port refuses to start",
+		Example: "a long random text",
+		ReadBy:  "bintrail-mongo (port)",
+	},
 	"BINTRAIL_MONGO_URI": {
 		Group:   "mongo",
 		Text:    "Connection string to the MongoDB replica set whose changes bintrail-mongo stream captures. The same as --source-uri, without showing the password in the list of processes. Experimental.",

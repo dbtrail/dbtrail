@@ -21,7 +21,7 @@ var baselineCmd = &cobra.Command{
 	Long: `EXPERIMENTAL. Reads every collection that 'stream' captures and writes each one as
 a Parquet file with typed columns. Start 'stream' first and leave it running: the
 copy is of no single instant, and it is the changes made while it was read that
-complete it. Nothing uses the copy yet; reports over it are #3946.
+complete it. Then 'refresh' applies them and 'sql' runs reports on the copy.
 
 The columns come from 5,000 documents of each collection taken at random. What has
 no column, because it is rare or of another type, is in the column _rest as JSON.
