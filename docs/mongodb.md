@@ -12,8 +12,9 @@ a document, and when.
 | Works today | Not yet |
 |---|---|
 | Capturing inserts, updates, replaces and deletes | Undoing a change ([#3945](https://github.com/dbtrail/dbtrail/issues/3945)) |
-| Recording when a collection is dropped or renamed | A first full copy of the collections ([#3943](https://github.com/dbtrail/dbtrail/issues/3943)) |
-| `query`, `status`, `rotate` | SQL reports ([#3946](https://github.com/dbtrail/dbtrail/issues/3946)) |
+| Recording when a collection is dropped or renamed | SQL reports ([#3946](https://github.com/dbtrail/dbtrail/issues/3946)) |
+| `query`, `status`, `rotate` | |
+| Copying the collections once to Parquet files | |
 
 The commands that do not work with a MongoDB index yet (`recover`, `reconstruct`,
 `verify`, `shim`, `views`, `export iceberg`) say so and write nothing.
@@ -105,6 +106,38 @@ The `_id` is the primary key, which is what `--pk` takes:
 | `5`, `5.0` or `NumberLong(5)`, which are one key in MongoDB | `5` |
 | `"5"`: text that reads like another type | `'"5"'`, with the double quotes |
 | `{a: 1, b: "x"}` | `'{"a":1,"b":"x"}'` |
+
+## Copy the collections
+
+```sh
+./bintrail-mongo baseline \
+  --index-dsn 'dbtrail:secret@tcp(127.0.0.1:3306)/mongo_index' \
+  --output /var/lib/dbtrail/mongo
+```
+
+It reads every collection that `stream` captures and writes
+`<output>/<timestamp>/<database>/<collection>.parquet`. Nothing uses the copy yet:
+it is the base that SQL reports will apply the captured changes on.
+
+- **Start `stream` first and leave it running.** MongoDB is not stopped or locked
+  while the copy reads, so the copy is of no single instant. The changes captured
+  meanwhile complete it, and the command says when capture has not reached that
+  point yet.
+- **Columns** are chosen from 5,000 documents of each collection taken at random. A
+  field gets the type most of its values have, a nested object is a `STRUCT` and an
+  array is a list. What has no column (a rare field, a new one, a value of another
+  type) goes to the column `_rest` as Extended JSON, so no value is dropped. `_pk`
+  is the document's key as the index writes it.
+- `null` and a field that is absent are both `NULL`.
+- A connection that breaks continues where it was. A command that is stopped does
+  not: delete its folder, marked `_INCOMPLETE`, and start again.
+- A collection whose name has a `/` or a `\`, or is too long for a file name, is left
+  out, and the command says so.
+
+Measured on one 4-CPU machine that also ran MongoDB and the index: 246,000
+documents (0.8 GB of BSON, GitHub events and npm packages) in 12 seconds and 1.5 GB
+of memory. Wide documents take the most memory, here about 860 columns; a lower
+`--parallelism` (4 by default) takes less.
 
 ## Known limits
 

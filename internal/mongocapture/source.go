@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -217,7 +218,8 @@ func (s *Source) Open(ctx context.Context, start Start) (*Stream, error) {
 	switch {
 	case start.Token != nil:
 	case start.After != 0:
-		at = &bson.Timestamp{T: uint32(start.After >> 32), I: uint32(start.After) + 1}
+		next := start.After + 1 // may carry into the seconds
+		at = &bson.Timestamp{T: uint32(next >> 32), I: uint32(next)}
 	default:
 		st.pos = clusterPosition(s.now.T, s.now.I)
 		at = &bson.Timestamp{T: s.now.T, I: s.now.I + 1}
@@ -298,6 +300,9 @@ func (st *Stream) Next(ctx context.Context) (c Change, ok bool, err error) {
 			if len(st.parts) == 0 {
 				if t := st.cs.ResumeToken(); t != nil {
 					st.token = clone(t)
+					// The position moves on too: a copy has to know that
+					// capture passed it, also when nothing changes.
+					st.pos = max(st.pos, quietPosition(t))
 				}
 			}
 			return Change{}, false, nil
@@ -331,6 +336,22 @@ func (st *Stream) Next(ctx context.Context) (c Change, ok bool, err error) {
 		}
 		return c, true, nil
 	}
+}
+
+// quietPosition is a position up to which a token says there is nothing left to
+// read, 0 when it does not tell. A token's _data is hex: 82, the type of a
+// timestamp, and then the cluster time. There may still be changes at that same
+// time, so the position is the one before.
+func quietPosition(token bson.Raw) uint64 {
+	data, ok := token.Lookup("_data").StringValueOK()
+	if !ok || len(data) < 18 || data[:2] != "82" {
+		return 0
+	}
+	n, err := strconv.ParseUint(data[2:18], 16, 64)
+	if err != nil || n == 0 {
+		return 0
+	}
+	return n - 1
 }
 
 // Position is where to resume after every change returned so far. token is nil
@@ -390,11 +411,32 @@ func sourceError(err error) error {
 	return fmt.Errorf("read the change stream: %w", err)
 }
 
+const scopeAll = "all"
+
+// ParseScope reads back what ScopeText wrote.
+func ParseScope(text string) (event.Filters, error) {
+	schemas, tables, ok := strings.Cut(strings.TrimPrefix(text, "schemas="), " tables=")
+	if !ok || !strings.HasPrefix(text, "schemas=") {
+		return event.Filters{}, fmt.Errorf("the saved scope of the capture cannot be read: %q", text)
+	}
+	set := func(s string) map[string]bool {
+		if s == scopeAll {
+			return nil
+		}
+		m := map[string]bool{}
+		for v := range strings.SplitSeq(s, ",") {
+			m[v] = true
+		}
+		return m
+	}
+	return event.Filters{Schemas: set(schemas), Tables: set(tables)}, nil
+}
+
 // ScopeText writes the filters in one fixed way, to tell whether they changed.
 func ScopeText(f *event.Filters) string {
 	list := func(m map[string]bool) string {
 		if m == nil {
-			return "all"
+			return scopeAll
 		}
 		out := make([]string, 0, len(m))
 		for k := range m {

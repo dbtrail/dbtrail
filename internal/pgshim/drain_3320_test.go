@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,6 +277,17 @@ func TestDrain_aShutdownDuringLoginClosesBeforeTheClientIsLetIn(t *testing.T) {
 	cfg, err := pgx.ParseConfig(fmt.Sprintf("host=%s port=5432 user=app password=%s dbname=orders sslmode=disable", dir, portPassword))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// One connection only: when the port drops it, pgx opens another to send a
+	// cancel request, and one that got in before the listener closed was counted
+	// too.
+	var dials atomic.Int64
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) > 1 {
+			return nil, errors.New("only one connection in this test")
+		}
+		return dial(ctx, network, addr)
 	}
 	dialed := make(chan error, 1)
 	go func() {

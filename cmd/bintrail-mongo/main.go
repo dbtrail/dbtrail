@@ -42,8 +42,9 @@ bintrail-mongo reads a MongoDB change stream and stores each change, with the
 document before and after it, in a MySQL index. 'query' reads them back and
 'status' says how capture is doing.
 
-Not there yet: undoing a change, a first full copy of the collections, and SQL
-reports.`,
+'baseline' copies the collections once to Parquet files, which nothing uses yet.
+
+Not there yet: undoing a change and SQL reports.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		observe.Setup(os.Stderr, logFormat, logLevel)
 		tel.Start(cmd)
