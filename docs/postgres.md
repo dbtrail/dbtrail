@@ -1024,19 +1024,25 @@ bintrail-pg archive reconcile --index-dsn "$IDX" \
 
 ## Adding more servers
 
-Capture each PostgreSQL source by running its **own** `bintrail-pg stream`
-process with a **unique `--server-id`** and a unique `--slot`. There is no
-shared daemon for PostgreSQL sources in this release — one process per source
-(systemd unit, container, etc.).
+One DBTrail captures several PostgreSQL servers. Add each one as the first:
+**+ Add server** in the web interface, or `dbtrail server add --flavor
+postgres` ([above](#the-web-interface--add-server-recommended)). Each server
+gets an index database of its own and a capture of its own inside the same
+`bintrail-console watch` process, with its own replication slot, and capture
+resumes for every one of them after a restart. The web interface's switcher
+picks which server a page shows, and on the PostgreSQL port the database
+name picks the server ([SQL on the copy from `psql`](#sql-on-the-copy-from-psql)).
 
-You can **view and recover** PostgreSQL-captured data in the read-only web
-interface (`bintrail-console`), which reads the shared index. The web interface presents
-PostgreSQL sources natively — LSN/slot vocabulary, a lost-slot badge, a
-connection-id note, and a live replication-health panel (slot WAL-retention, lag, RI-FULL); see
-[PostgreSQL sources](console.md#postgresql-sources). What it does **not** drive is
-*capture*: the "+ Add server" / `watch` control plane is MySQL-oriented, so run
-`bintrail-pg stream` for the capture and use the web interface (or the `query`/`recover`
-CLI) to browse and recover.
+All of them are PostgreSQL servers: an installation holds MySQL and MariaDB
+servers, or PostgreSQL servers, never both
+([one database family per installation](install.md#one-database-family-per-installation)).
+
+Disk adds up: each server has its own index and its own snapshots
+([capacity](capacity.md#if-you-watch-multiple-servers-multiply)).
+
+With the [standalone binary](#standalone-binary--image) instead, each source
+is its own `bintrail-pg stream` process, with a unique `--server-id` and a
+unique `--slot`.
 
 ---
 
