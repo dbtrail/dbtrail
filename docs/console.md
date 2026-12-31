@@ -2413,8 +2413,10 @@ SELECT 'west', id, status FROM west.shop.orders;
   "north"` and lists the other servers.
 
 The `sql` tool of the [MCP server](mcp-server.md) follows the same rules, with
-the call's server in the place of the selected one. On the MySQL port and the
-PostgreSQL port a statement reads one server.
+the call's server in the place of the selected one, and so does the MySQL
+port for a connection opened with the port's own password
+([Tables of another server in the same statement](time-travel-sql.md#tables-of-another-server-in-the-same-statement)).
+On the PostgreSQL port a statement reads one server.
 
 The API behind it is `POST /api/sql` with `{"sql": "..."}` (JSON result, or CSV
 with `?format=csv`), and `GET /api/sql` for the list of tables, the copy's age

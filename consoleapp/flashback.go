@@ -723,6 +723,12 @@ func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routi
 	// Free SQL on the copy (freesql.go): the console's own executor when
 	// the port can offer it, else the reason the 1235 refusal will carry.
 	if tgt.SQL != nil {
+		if !tgt.ViaLogin {
+			// The port's own password opens any server, so its statements
+			// may read another one by a three-part name (#3928). An
+			// application login opens its server and no other.
+			tgt.SQL.AllowOtherServers()
+		}
 		h.BindFreeSQL(tgt.SQL)
 		// A person at the mysql client or MySQL Shell is told, with each
 		// statement, whether the copy or MySQL answered it (#3435).

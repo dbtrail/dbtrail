@@ -3850,7 +3850,10 @@ The router does the counting, so the numbers are read from the router:
   `copy_hint` (the statement asked for the copy with
   [`/*+ DBTRAIL_COPY */`](#the-copy-for-one-statement-dbtrail_copy): under
   `route="copy"` the copy answered it, under `route="refused"` the copy could
-  not and the client got the reason; never under `route="mysql"`).
+  not and the client got the reason; never under `route="mysql"`),
+  `other_server` (the statement names
+  [a table of another server](#tables-of-another-server-in-the-same-statement),
+  which only the copy reads: counted as `copy_hint` is).
   `copy_behind_source` (MySQL answered: the copy was further behind the
   source than the server's [lag limit](#lag-limit)) and `copy_age_unknown`
   (MySQL answered: the server has a lag limit and how far behind the copy
@@ -3949,6 +3952,51 @@ translated there: a report written in plain SQL, as this one is, runs as
 it is. Or keep the connection routed and put `/*+ DBTRAIL_COPY */` after the
 report's `SELECT`
 ([The copy for one statement](#the-copy-for-one-statement-dbtrail_copy)).
+
+#### Tables of another server in the same statement
+
+Where one DBTrail watches several servers, a statement on the port can read a
+table of another server, named with three parts:
+`<server>.<schema>.<table>`, by that server's name or its id. The username
+still picks the connection's own server, and names of one or two parts are
+that server's.
+
+```sql
+-- connected as user "east"
+SELECT e.id, e.total, w.total AS west_total
+FROM shop.orders e JOIN west.shop.orders w ON w.id = e.id;
+```
+
+- **Only a connection opened with the port's own password** (or the access
+  token) may name another server: that password opens every server already.
+  A connection opened with a server's application login
+  reads that server and no other, and such a statement is refused there. A
+  connection changed to an application login (`COM_CHANGE_USER`) is under the
+  same rule from then on.
+- **The copy answers it, never MySQL.** No source holds another server's
+  table. With Engine Routing on, a statement that names another server right
+  after `FROM` or `JOIN` is answered as one with the
+  [copy hint](#the-copy-for-one-statement-dbtrail_copy): no plan is asked of
+  the source, and what the copy cannot answer is refused with the reason and
+  not sent to MySQL. `SHOW ROUTER STATUS` counts it under
+  `reason_other_server`.
+- **Named somewhere else** (after a comma in the `FROM` list), or in a
+  prepared statement on a routed connection, the port does not see it and
+  MySQL answers with a syntax error: write it with `JOIN`, or add the copy
+  hint.
+- **The other server is read from its last snapshot**, each server from its
+  own copy, so the answer is not one instant. `SHOW WARNINGS` after the
+  statement says which servers were read and each snapshot's time.
+- **What the other server hides stays hidden**, and at most 4 other servers
+  go in one statement: the rules of the SQL page, listed under
+  [Tables of another server in the same statement](console.md#tables-of-another-server-in-the-same-statement).
+- **`SHOW DATABASES`, `USE` and the catalog** keep describing the
+  connection's own server.
+- A first part that is no server is refused with the servers there are, on a
+  connection the copy answers alone; on a routed connection that statement
+  is MySQL's, and gets MySQL's syntax error.
+
+The PostgreSQL port reads one server per statement.
 
 #### The copy for one statement: `DBTRAIL_COPY`
 

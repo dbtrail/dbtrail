@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -121,6 +123,9 @@ type SQLOnCopy struct {
 	user string
 	// id is the server's registry id (the boot id for the daemon's own).
 	id string
+	// otherServers lets a statement on this connection read a table of
+	// another server by a three-part name (AllowOtherServers, #3928).
+	otherServers bool
 	// last is what answered the connection's last statement (#2369).
 	last lastAnswerState
 	// seen is the highest index event id an answer on the copy held every
@@ -152,6 +157,103 @@ const snapshotAloneNote = "Answered from the snapshot alone, which can be older 
 // probe, a catalog listing, SELECT 1) says nothing and changes nothing.
 func tellSnapshotAlone(seen uint64, told, read, tailsRan bool) bool {
 	return seen != 0 && !told && read && !tailsRan
+}
+
+// AllowOtherServers lets the connection's statements name a table of
+// another server of the installation as <server>.<schema>.<table> (#3928),
+// under the rules of the SQL page (#3927). It is for a connection opened with
+// the port's own password or token, which can open any server anyway: one
+// opened with a server's application login reads that server and no other,
+// and must never get it.
+func (q *SQLOnCopy) AllowOtherServers() {
+	if q != nil {
+		q.otherServers = true
+	}
+}
+
+// NamesOtherServer reports whether the statement names a table of another
+// server right after FROM or JOIN, on a connection that may read one
+// (AllowOtherServers). The port asks before it routes: such a statement is
+// the copy's alone, since no source holds two servers' tables, and it is
+// never sent to MySQL (shim.OtherServerNamer).
+//
+// It reads the text with its comments and strings blanked, not a parse. A
+// three-part name after FROM or JOIN is no table in MySQL, so a statement
+// MySQL would answer is never taken for one. A table of another server
+// named elsewhere (after a comma) is not seen here: that statement is routed
+// as before, and its copy hint sends it to the copy.
+func (q *SQLOnCopy) NamesOtherServer(statement string) bool {
+	if q == nil || !q.otherServers || q.s.cm == nil || q.s.cm.reg == nil {
+		return false
+	}
+	text := sqlFoldName(blankCommentsAndStrings(statement))
+	if !strings.Contains(text, ".") {
+		return false
+	}
+	for _, e := range q.s.cm.reg.List() {
+		if e.ID == q.b.serverID {
+			continue
+		}
+		for _, a := range []string{sqlFoldName(e.ID), sqlFoldName(e.Name)} {
+			if a == "" || views.TakenDatabaseName(a) {
+				continue
+			}
+			if sqlOtherServerRef(a).MatchString(text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sqlOtherServerRef matches <alias>.<name>.<name> right after FROM or JOIN,
+// each part bare or in backticks or double quotes, in folded text.
+func sqlOtherServerRef(alias string) *regexp.Regexp {
+	const q = "[`\"]?"
+	const part = q + `[^\s.` + "`" + `"(),;]+` + q
+	return regexp.MustCompile(`\b(?:from|join)\s+` + q + regexp.QuoteMeta(alias) + q + `\s*\.\s*` + part + `\s*\.\s*` + part)
+}
+
+// sqlOtherServersNote is the sentence an answer that read other servers
+// carries on the port.
+func sqlOtherServersNote(read []sqlGuestRead) string {
+	parts := make([]string, 0, len(read))
+	for _, r := range read {
+		name := r.Name
+		if name == "" {
+			name = r.ID
+		}
+		if r.CopyUpdatedAt != nil {
+			name += " (snapshot of " + r.CopyUpdatedAt.UTC().Format(time.RFC3339) + ")"
+		}
+		parts = append(parts, name)
+	}
+	return "Also read from server " + strings.Join(parts, ", ") + ": each server is copied on its own, so this answer is not one instant."
+}
+
+// otherServerError words the copy's error for a first name part that is no
+// database of the session (#3928): on a connection that may read other
+// servers, which servers there are; on one opened with an application login,
+// that it reads its own server only. Any other error is returned as it is.
+func (q *SQLOnCopy) otherServerError(err error) error {
+	if q.otherServers {
+		return q.s.sqlUnknownServer(err, q.b)
+	}
+	var qerr *sqlsandbox.QueryError
+	if !errors.As(err, &qerr) || q.s.cm == nil || q.s.cm.reg == nil {
+		return err
+	}
+	m := sqlNoSuchCatalog.FindStringSubmatch(err.Error())
+	if m == nil {
+		return err
+	}
+	for _, e := range q.s.cm.reg.List() {
+		if e.ID != q.b.serverID && (sqlFoldName(m[1]) == sqlFoldName(e.ID) || (e.Name != "" && sqlFoldName(m[1]) == sqlFoldName(e.Name))) {
+			return &sqlRefusal{Status: http.StatusForbidden, Message: fmt.Sprintf(
+				"%q is another server, and this connection was opened with an application login, which reads its own server only", m[1])}
+		}
+	}
+	return err
 }
 
 // Run runs one statement; schema is where unqualified names resolve (the
@@ -187,6 +289,14 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		// a count of rows. MySQL would return every one.
 		maxRows = math.MaxInt32
 	}
+	var guests *sqlGuests
+	if q.otherServers {
+		// What another server needs to be read from here: its archive
+		// access on. The port has no session and no data profile.
+		guests = q.s.sqlGuestCandidates(ctx,
+			func(g *bundle) bool { return g != nil && !g.noArchive && q.s.sqlRunner != nil }, q.b, statement)
+		ctx = withSQLGuests(ctx, guests)
+	}
 	out, err := q.s.runSQLVouched(withAloneSince(withSeenFloor(withTailsFor(ctx, q.id), q.seen.Load()), q.alone.Load()), q.b, q.user, statement, schema, maxRows, sess, unchanged)
 	if errors.Is(err, errSQLStartedOnly) {
 		// Not a refusal of the copy's, and not counted as one (#3923).
@@ -194,6 +304,7 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 	}
 	if err != nil {
 		q.noteCopyRefused()
+		err = q.otherServerError(err)
 		var werr *sqlsandbox.WorkerError
 		var refusal *sqlRefusal
 		var star *sqlStarRefusal
@@ -271,6 +382,14 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		}
 	}
 	out.Result.Note = out.OlderCopyNote
+	if guests != nil && len(guests.read) > 0 {
+		// Which other servers answered, and from when (#3928): each server
+		// is copied on its own, so the answer is not one instant.
+		if out.Result.Note != "" {
+			out.Result.Note += " "
+		}
+		out.Result.Note += sqlOtherServersNote(guests.read)
+	}
 	out.Result.PrintNote = out.PrintNote
 	return out.Result, nil
 }

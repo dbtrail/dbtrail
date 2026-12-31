@@ -3,6 +3,7 @@ package shim
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -34,6 +35,30 @@ import (
 // On a connection that does not route, the copy answers every statement
 // already: the hint's comment is only taken out of the text.
 
+// OtherServerNamer is what a FreeSQL may also answer (#3928): whether a
+// statement names a table of another server of the installation, which
+// only the copy can read. On a routed connection such a statement is
+// answered as one that carries the copy hint: by the copy alone, with no
+// EXPLAIN on the source, and refused with the reason when the copy cannot
+// answer it. It is never sent to MySQL, which holds no such table.
+type OtherServerNamer interface {
+	NamesOtherServer(statement string) bool
+}
+
+// namesOtherServer asks the bound FreeSQL, false when it cannot say.
+func (h *Handler) namesOtherServer(qstr string) bool {
+	n, ok := h.freeSQL.(OtherServerNamer)
+	return ok && n.NamesOtherServer(qstr)
+}
+
+// copyHintAsked opens the refusal of a statement that carried the hint;
+// otherServerAsked opens the same refusal for one that names a table of
+// another server (runCopyHinted).
+const (
+	copyHintAsked    = "this statement asked for the copy (" + readrouter.CopyHintName + "), which does not answer it: "
+	otherServerAsked = "this statement names a table of another server, which only the copy reads, and the copy does not answer it: "
+)
+
 // routed says the statement on its way is decided by the routing ladder: the
 // connection routes, and the statement did not ask for the copy (copyAlone).
 // Where the copy answers alone, false, as on a connection with no router.
@@ -46,7 +71,7 @@ func (h *Handler) routed() bool {
 // as for time travel on a session the port cannot read in UTC.
 func copyHintRefusal(why string) error {
 	return mysql.NewError(mysql.ER_NOT_SUPPORTED_YET,
-		"this statement asked for the copy ("+readrouter.CopyHintName+"), which does not answer it: "+why+". The statement was not sent to MySQL.")
+		copyHintAsked+why+". The statement was not sent to MySQL.")
 }
 
 // copyHintTimeTravel is the refusal of a hint comment that holds time
@@ -58,7 +83,15 @@ const copyHintTimeTravel = "it holds DBTRAIL_AT too, time travel's hint, which r
 // connection. qstr is the statement as the client sent it, stmt the same
 // without the hint's comment (readrouter.CopyHint), which is what the copy
 // runs.
-func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel bool) (*mysql.Result, error) {
+//
+// otherServer: the statement did not carry the hint, it names a table of
+// another server (OtherServerNamer). Answered the same way, under its own
+// reason and with refusals that say so.
+func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel, otherServer bool) (*mysql.Result, error) {
+	reason := RouteReasonCopyHint
+	if otherServer {
+		reason = RouteReasonOtherServer
+	}
 	// Whatever happens, MySQL ran nothing of this statement: SHOW WARNINGS
 	// after it is the port's, not the warnings of an earlier statement
 	// MySQL answered.
@@ -67,7 +100,11 @@ func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel bool) (
 	h.mu.Unlock()
 	refuse := func(err error) (*mysql.Result, error) {
 		h.logger.Debug("Engine Routing: a statement that asked for the copy was refused; not forwarded", "err", err)
-		h.observeRoute(RouteRefused, RouteReasonCopyHint)
+		h.observeRoute(RouteRefused, reason)
+		var me *mysql.MyError
+		if otherServer && errors.As(err, &me) && strings.HasPrefix(me.Message, copyHintAsked) {
+			return nil, mysql.NewError(me.Code, otherServerAsked+strings.TrimPrefix(me.Message, copyHintAsked))
+		}
 		return nil, err
 	}
 	if timeTravel {
@@ -117,10 +154,10 @@ func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel bool) (
 	// layer's Observe is what commits the copy's run as the connection's
 	// last answer, and Answered names it first.
 	if answered := h.routerCfg.Answered; answered != nil {
-		answered(RouteCopy, RouteReasonCopyHint, qstr, time.Since(start), false, false)
+		answered(RouteCopy, reason, qstr, time.Since(start), false, false)
 	}
 	h.logger.Debug("Engine Routing: served by the copy, which the statement asked for")
-	h.observeRoute(RouteCopy, RouteReasonCopyHint)
+	h.observeRoute(RouteCopy, reason)
 	return res, nil
 }
 

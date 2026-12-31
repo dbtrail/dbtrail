@@ -1067,7 +1067,7 @@ func (h *Handler) executeHinted(st *preparedStmt, text, db string) (*mysql.Resul
 	// before go, and the note of who answered comes with this one.
 	h.startAnswerNote()
 	h.setWarnings(nil)
-	res, err := h.finishAnswerNote(h.runCopyHinted(db, st.query, stmt, timeTravel))
+	res, err := h.finishAnswerNote(h.runCopyHinted(db, st.query, stmt, timeTravel, false))
 	if err != nil || res == nil || res.Resultset == nil {
 		return res, err
 	}
