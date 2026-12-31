@@ -117,6 +117,10 @@ type TimeTravelQuery struct {
 	// LIMIT never RAISES the cap. LIMIT 0 is rejected at parse time so 0 stays
 	// an unambiguous "no clause" sentinel.
 	Limit int
+
+	// labels are Columns as the client wrote them, set once Columns holds the
+	// names the table has (MatchColumns).
+	labels []string
 }
 
 var (

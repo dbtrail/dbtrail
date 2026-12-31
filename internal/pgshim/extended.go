@@ -552,7 +552,13 @@ func (s *session) describeStatement(st *preparedStatement) (cols []string, types
 		if perr := s.timeTravelGates(c.q, false); perr != nil {
 			return nil, nil, false, perr
 		}
-		cols := s.h.ColumnsFor(nil, c.q)
+		ctx, cancel := s.h.QueryContext()
+		q, err := s.h.MatchColumns(ctx, c.q)
+		cancel()
+		if err != nil {
+			return nil, nil, false, pgColumnsError(err)
+		}
+		cols := s.h.ColumnsFor(nil, q)
 		if len(cols) == 0 {
 			// No schema snapshot names the table's columns: there is
 			// nothing true to describe, and an answer of no columns would

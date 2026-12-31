@@ -44,6 +44,10 @@ func TestPGWire_SingleRowRoundTrip(t *testing.T) {
 	snapTS := hour.Format("2006-01-02 15:04:05")
 	testutil.InsertSnapshot(t, db, 1, snapTS, "public", "users", "id", 1, "PRI", "int", "NO")
 	testutil.InsertSnapshot(t, db, 1, snapTS, "public", "users", "name", 2, "", "varchar", "YES")
+	// nick was dropped since: only the older snapshot has it.
+	testutil.InsertSnapshot(t, db, 1, snapTS, "public", "users", "nick", 3, "", "varchar", "YES")
+	testutil.InsertSnapshot(t, db, 2, snapTS, "public", "users", "id", 1, "PRI", "int", "NO")
+	testutil.InsertSnapshot(t, db, 2, snapTS, "public", "users", "name", 2, "", "varchar", "YES")
 
 	// Row 1: INSERT alice at t0, UPDATE to bob at t1.
 	t0 := hour.Add(5 * time.Minute)
@@ -103,16 +107,19 @@ func TestPGWire_SingleRowRoundTrip(t *testing.T) {
 		t.Errorf("row-absent command tag = %q, want SELECT 0", tag)
 	}
 
-	// Explicit projection is emitted verbatim; a column absent from the image
-	// (never present / dropped since AsOf) renders as SQL NULL — the "column
-	// dropped after AS OF" semantic.
-	proj, err := conn.Query(ctx, "SELECT name, ghost FROM _flashback.users AS OF '"+after+"' WHERE id = 1")
+	// A column the table has had and the image lacks is SQL NULL; one no
+	// recorded version of the table has is refused (#3956).
+	_, err = conn.Exec(ctx, "SELECT name, ghost FROM _flashback.users AS OF '"+after+"' WHERE id = 1")
+	if pgErr := requirePgError(t, err); pgErr.Code != "42703" || !contains(pgErr.Message, "ghost") {
+		t.Errorf("unknown column: code=%s msg=%s, want 42703 naming ghost", pgErr.Code, pgErr.Message)
+	}
+	proj, err := conn.Query(ctx, "SELECT name, nick FROM _flashback.users AS OF '"+after+"' WHERE id = 1")
 	if err != nil {
 		t.Fatalf("projection query: %v", err)
 	}
 	fds := proj.FieldDescriptions()
-	if len(fds) != 2 || fds[0].Name != "name" || fds[1].Name != "ghost" {
-		t.Fatalf("projection columns = %v, want [name ghost]", fieldNames(fds))
+	if len(fds) != 2 || fds[0].Name != "name" || fds[1].Name != "nick" {
+		t.Fatalf("projection columns = %v, want [name nick]", fieldNames(fds))
 	}
 	if !proj.Next() {
 		t.Fatal("projection: no row returned")
@@ -126,7 +133,7 @@ func TestPGWire_SingleRowRoundTrip(t *testing.T) {
 		t.Errorf("projected name = %v, want bob", vals[0])
 	}
 	if vals[1] != nil {
-		t.Errorf("projected missing column ghost = %v, want SQL NULL (nil)", vals[1])
+		t.Errorf("projected dropped column nick = %v, want SQL NULL (nil)", vals[1])
 	}
 
 	// Full-table AS OF (no WHERE) is refused with actionable remediation.

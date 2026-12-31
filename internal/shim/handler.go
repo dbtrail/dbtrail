@@ -803,6 +803,12 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 		if verr := h.validatePKColumn(q); verr != nil {
 			return nil, verr
 		}
+		ctx, cancel := h.queryContext()
+		q, err := h.MatchColumns(ctx, q)
+		cancel()
+		if err != nil {
+			return nil, mysqlColumnsError(err)
+		}
 		res, rerr := h.runTimeTravel(q)
 		if rerr == nil {
 			h.auditTimeTravel(q, res)
@@ -902,6 +908,14 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 // runTimeTravel answers one time-travel statement whose gates and key were
 // checked.
 func (h *Handler) runTimeTravel(q TimeTravelQuery) (*mysql.Result, error) {
+	res, err := h.runTimeTravelOf(q)
+	if err == nil && res != nil && res.Resultset != nil {
+		labelFields(q, res.Fields)
+	}
+	return res, err
+}
+
+func (h *Handler) runTimeTravelOf(q TimeTravelQuery) (*mysql.Result, error) {
 	switch q.Type {
 	case TypeFlashback:
 		return h.runPointInTime(q)

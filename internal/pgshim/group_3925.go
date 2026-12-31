@@ -72,21 +72,24 @@ func (s *session) resolveGroupTimeTravel(ctx, stmtCtx context.Context, q shim.Ti
 	}
 	images := make([]map[string]any, len(members))
 	columns := make([][]string, len(members))
-	mq := shim.GroupMemberQuery(q)
+	q, each, err := shim.GroupMatchColumns(ctx, q, members)
+	if err != nil {
+		return nil, nil, "", pgColumnsError(err)
+	}
 	failed := make([]*pgErr, len(members))
 	_ = shim.EachGroupMember(members, func(i int, m shim.GroupMember) error {
 		var err error
 		if q.Type == shim.TypeSnapshot {
-			images[i], err = m.Handler.ResolveSnapshotRow(ctx, mq)
+			images[i], err = m.Handler.ResolveSnapshotRow(ctx, each[i])
 		} else {
-			images[i], err = m.Handler.ResolveFlashbackRow(ctx, mq)
+			images[i], err = m.Handler.ResolveFlashbackRow(ctx, each[i])
 		}
 		if err != nil {
 			failed[i] = pgResolveError(err)
 			failed[i].msg = "server " + m.Name + ": " + failed[i].msg
 			return nil
 		}
-		columns[i] = m.Handler.ColumnsFor(images[i], mq)
+		columns[i] = m.Handler.ColumnsFor(images[i], each[i])
 		return nil
 	})
 	if perr := stoppedError(stmtCtx); perr != nil {

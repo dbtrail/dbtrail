@@ -596,7 +596,9 @@ func (h *Handler) PKColumnCheck(q TimeTravelQuery) (msg string, reject bool) {
 			q.Schema, q.Table, strings.Join(tm.PKColumns, ", "), q.PKColumn,
 		), true
 	}
-	if q.PKColumn != tm.PKColumns[0] {
+	// In another case it is the key too, unless the table has a column of
+	// that very name (PostgreSQL can hold both).
+	if name, _ := matchColumn(columnNames(tm), q.PKColumn); name != tm.PKColumns[0] {
 		return fmt.Sprintf(
 			"WHERE column must be the primary key of %s.%s (expected %s, got %s)",
 			q.Schema, q.Table, tm.PKColumns[0], q.PKColumn,

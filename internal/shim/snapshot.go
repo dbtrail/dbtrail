@@ -627,6 +627,7 @@ func (h *Handler) streamSnapshotFullTable(ctx context.Context, q TimeTravelQuery
 	sw := newStreamWriter(h.out(), cols)
 	sw.status = h.SessionStatus()
 	floats.declareBinary(sw.fields)
+	labelFields(q, sw.fields)
 	cells := make([]any, len(cols)) // reused per row; writeRow encodes synchronously
 
 	// SELECT * degrades LOUDLY, not silently, for the #600 dropped-column case.
