@@ -3,7 +3,7 @@
 //
 // EXPERIMENTAL (#3940). A binary of its own, as bintrail-pg is, so the others do
 // not link the MongoDB driver (cliapp/mongofree_test.go). It has the read
-// commands that work on a MongoDB index today: status and query.
+// commands that work on a MongoDB index: status and query.
 package main
 
 import (
@@ -40,14 +40,12 @@ the next, with no way to convert what an earlier one stored. Do not rely on it t
 recover data.
 
 bintrail-mongo reads a MongoDB change stream and stores each change, with the
-document before and after it, in a MySQL index. 'query' reads them back and
-'status' says how capture is doing.
+document before and after it, in a MySQL index. 'query' reads them back, 'recover'
+writes the mongosh script that undoes them and 'status' says how capture is doing.
 
 'baseline' copies the collections once to Parquet files, 'refresh' brings the copy
 up to date with the captured changes, 'sql' runs reports on it and 'port' serves it
-to PostgreSQL clients.
-
-Not there yet: undoing a change.`,
+to PostgreSQL clients.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		observe.Setup(os.Stderr, logFormat, logLevel)
 		tel.Start(cmd)

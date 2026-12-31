@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/dbtrail/dbtrail/internal/fieldorder"
 )
 
 // What MySQL's JSON type refuses. A document past either limit makes the whole
@@ -126,7 +128,7 @@ func AppendValue(dst []byte, v bson.RawValue) ([]byte, int, error) {
 }
 
 // AppendDocument appends a document as a JSON object, its fields in the
-// document's order. MySQL's JSON type does not keep that order (#3945).
+// document's order. MySQL's JSON type does not keep that order (see keepOrder).
 func AppendDocument(dst []byte, doc bson.Raw) ([]byte, int, error) {
 	elems, err := doc.Elements()
 	if err != nil {
@@ -167,7 +169,7 @@ func Row(doc bson.Raw) (row map[string]any, size int, err error) {
 		if err != nil {
 			return nil, 0, fmt.Errorf("field %q: %w", e.Key(), err)
 		}
-		if depth+1 > MaxIndexDepth || len(e.Key()) > maxIndexKeyLen {
+		if depth+1 > MaxIndexDepth || len(e.Key()) > maxIndexKeyLen || e.Key() == fieldorder.Key {
 			return nil, 0, errNotStorable
 		}
 		row[e.Key()] = json.RawMessage(b)

@@ -2,6 +2,7 @@ package mongocapture
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/fieldorder"
 )
 
 // Why a change was read and not indexed. Stored in stream_state.capture_skips
@@ -136,6 +138,9 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 	if ev.EventType != event.EventInsert {
 		ev.RowBefore, hasBefore, err = image("fullDocumentBeforeChange")
 	}
+	if err == nil && ev.EventType == event.EventDelete && hasBefore {
+		out.Size += keepOrder(raw, ev.RowBefore)
+	}
 	if err == nil && ev.EventType != event.EventDelete {
 		ev.RowAfter, hasAfter, err = image("fullDocument")
 	}
@@ -150,6 +155,7 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 	if ev.EventType == event.EventUpdate {
 		ev.Changed = changedFields(ev.RowBefore, ev.RowAfter)
 		ev.RowBefore = onlyFields(ev.RowBefore, ev.Changed)
+		out.Size += keepOrder(raw, ev.RowBefore)
 	}
 	out.Event = ev
 	return out, nil
@@ -188,6 +194,27 @@ func onlyFields(before map[string]any, changed []string) map[string]any {
 		}
 	}
 	return out
+}
+
+// keepOrder adds to row, the document before a change or some fields of it, the
+// order of its fields, which MySQL's JSON does not keep (#3945). It returns the
+// bytes added.
+func keepOrder(change bson.Raw, row map[string]any) int {
+	doc, _ := change.Lookup("fullDocumentBeforeChange").DocumentOK()
+	elems, _ := doc.Elements()
+	fields, values := make([]string, 0, len(row)), make(map[string]json.RawMessage, len(row))
+	for _, e := range elems {
+		if v, ok := row[e.Key()].(json.RawMessage); ok {
+			fields = append(fields, e.Key())
+			values[e.Key()] = v
+		}
+	}
+	order := fieldorder.Of(fields, values)
+	if order == "" {
+		return 0
+	}
+	row[fieldorder.Key] = order
+	return len(fieldorder.Key) + len(order) + 6
 }
 
 func decodeDDL(raw bson.Raw, op string, ev *event.Event, filters *event.Filters) (Change, error) {

@@ -25,7 +25,8 @@ import (
 //     is registered from cliapp and bintrail-pg does not have
 //     it). bintrail-pg shares the internal/cli command
 //     implementations and so reports the same "cli" surface;
-//     there is no "pg" surface.
+//     there is no "pg" surface. bintrail-mongo reports query.run
+//     and recover.generate there too.
 //   - "mcp"     — query.run, recover.generate, recover.cascade,
 //     reconstruct.row, sql.run (internal/mcptools; the console's /mcp
 //     endpoint reuses the same handlers with Surface "console-mcp",

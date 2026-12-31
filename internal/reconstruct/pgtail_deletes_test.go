@@ -38,7 +38,7 @@ func TestPGGone_everyFieldOfTheChangeIsLookedAt(t *testing.T) {
 	}
 	want := []string{"EventID", "BinlogFile", "StartPos", "EndPos", "EventTimestamp", "GTID", "ConnectionID", "SchemaName", "TableName",
 		"EventType", "PKValues", "ChangedColumns", "RowBefore", "RowAfter", "SchemaVersion", "QueryText", "QueryHash", "CommitTsUS",
-		"KeySpanFirst", "KeySpanLast"}
+		"KeySpanFirst", "KeySpanLast", "BeforeOrder"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("query.ResultRow's fields are now %v; see what slim and pgGone.change must do with the new one, then update this list", got)
 	}

@@ -22,6 +22,7 @@ import (
 	drivermysql "github.com/go-sql-driver/mysql"
 
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/fieldorder"
 )
 
 // mysqlToSecondsConst is the value of MySQL's TO_SECONDS('1970-01-01 00:00:00').
@@ -610,6 +611,10 @@ type ResultRow struct {
 	// keySpanFile there). "" otherwise.
 	KeySpanFirst string `json:"-"`
 	KeySpanLast  string `json:"-"`
+	// BeforeOrder is the order of the fields of a MongoDB document in RowBefore
+	// (fieldorder), "" when they are sorted or it was not kept. In an update it is
+	// the order of the changed fields only.
+	BeforeOrder string `json:"-"`
 }
 
 // OrderDirection normalises an Options.Order value to a SQL direction keyword
@@ -1623,11 +1628,16 @@ func scanRows(rows *sql.Rows) ([]ResultRow, error) {
 // mongoID is the field every MongoDB document has and no update changes.
 const mongoID = "_id"
 
-// CompleteBefore puts back what a MongoDB update keeps only once: its row_before
+// CompleteBefore takes the order of the fields out of a MongoDB document
+// (BeforeOrder), and puts back what an update keeps only once: its row_before
 // has just the fields that changed (mongocapture), without the _id, and the others
 // are the ones of row_after. The two images of a table's row have the same columns,
 // so a row of another source is never taken for one.
 func (r *ResultRow) CompleteBefore() {
+	if order, ok := r.RowBefore[fieldorder.Key].(string); ok {
+		r.BeforeOrder = order
+		delete(r.RowBefore, fieldorder.Key)
+	}
 	if r.EventType != event.EventUpdate || r.RowBefore == nil {
 		return
 	}
