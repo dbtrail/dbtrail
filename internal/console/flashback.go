@@ -217,6 +217,11 @@ func sqlOtherServerRef(alias string) *regexp.Regexp {
 // sqlOtherServersNote is the sentence an answer that read other servers
 // carries on the port.
 func sqlOtherServersNote(read []sqlGuestRead) string {
+	return "Also read from server " + sqlServersAndTimes(read) + ": each server is copied on its own, so this answer is not one instant."
+}
+
+// sqlServersAndTimes lists the servers read, each with its snapshot's time.
+func sqlServersAndTimes(read []sqlGuestRead) string {
 	parts := make([]string, 0, len(read))
 	for _, r := range read {
 		name := r.Name
@@ -228,7 +233,7 @@ func sqlOtherServersNote(read []sqlGuestRead) string {
 		}
 		parts = append(parts, name)
 	}
-	return "Also read from server " + strings.Join(parts, ", ") + ": each server is copied on its own, so this answer is not one instant."
+	return strings.Join(parts, ", ")
 }
 
 // otherServerError words the copy's error for a first name part that is no
@@ -305,7 +310,6 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 	if err != nil {
 		q.noteCopyRefused()
 		err = q.otherServerError(err)
-		var werr *sqlsandbox.WorkerError
 		var refusal *sqlRefusal
 		var star *sqlStarRefusal
 		var changed *sqlChangedRefusal
@@ -318,31 +322,10 @@ func (q *SQLOnCopy) Run(ctx context.Context, statement, schema string, sess sqls
 		case errors.As(err, &star):
 			// The statement's shape, not a fault of the copy (#2111).
 			return sqlsandbox.Result{}, &sqlsandbox.ColumnsDifferError{Reason: star.Message}
-		case sqlsandbox.DeclinedValue(err):
-			// A value the copy's UNIX_TIMESTAMP or FROM_UNIXTIME (#2493), or
-			// its DATE_SUB outside the years 1 to 9999 (#2611), would not
-			// answer exactly: the value, not a fault of the copy.
-			return sqlsandbox.Result{}, &sqlsandbox.ColumnsDifferError{Reason: err.Error()}
-		case errors.As(err, &werr):
-			slog.Error("console: the SQL worker failed", "error", err, "surface", "flashback port")
-			return sqlsandbox.Result{}, errors.New(sqlWorkerFailedMessage)
-		case errors.As(err, &refusal):
-			msg := refusal.Message
-			switch msg {
-			case sqlCopyNotLocalMessage:
-				msg = sqlCopyNotLocalPortMessage
-			case sqlEventsInS3Message:
-				msg = sqlEventsInS3PortMessage
-			case sqlNoCopyMessage:
-				if sess.PostgresRules {
-					msg = pgNoCopyYet(q.s.serverName(q.id))
-				}
-			}
-			return sqlsandbox.Result{}, &sqlsandbox.UnavailableError{Reason: msg}
-		case errors.Is(err, sqlsandbox.ErrCopyNotLocal):
-			return sqlsandbox.Result{}, &sqlsandbox.UnavailableError{Reason: sqlCopyNotLocalPortMessage}
+		case sess.PostgresRules && errors.As(err, &refusal) && refusal.Message == sqlNoCopyMessage:
+			return sqlsandbox.Result{}, &sqlsandbox.UnavailableError{Reason: pgNoCopyYet(q.s.serverName(q.id))}
 		}
-		return sqlsandbox.Result{}, err
+		return sqlsandbox.Result{}, sqlPortError(err)
 	}
 	q.notePendingRun(out, time.Now())
 	if sess.StrictStar {

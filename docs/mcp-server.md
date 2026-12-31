@@ -271,6 +271,13 @@ What to expect:
   [saves them](analytics.md#rows-deleted-at-the-source):
   `shop.orders_since('2026-01-01')` is the table as it was then plus everything
   since, with no delete applied.
+- **Servers that hold the same tables are read as one.** Name them as a
+  [server group](console.md#a-group-of-servers-that-hold-the-same-tables) and
+  Claude can pass it as `group` instead of `server`: each table then holds the
+  rows of every server of the group, with a column `dbtrail_server`. The answer
+  lists the servers read with each snapshot's time (`servers`), and
+  `copy_updated_at` is the oldest. A token that may not read the server list
+  (`servers:read`) cannot read a group, since the answer names its servers.
 - **Claude finds the tables on its own**: the copy answers `SHOW ALL TABLES`
   (every table with its columns and types) and `DESCRIBE schema.table`. The
   history of row changes is the `events` table, present when the change log

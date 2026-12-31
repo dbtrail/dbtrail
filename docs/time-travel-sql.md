@@ -132,7 +132,7 @@ mysql -h 127.0.0.1 -P 3309 -u shop_app -p   # answered for that server
   password. The port's password and the token still work with every
   username, the login's included.
 - **The username must stay one name on the port.** It cannot be another
-  server's name or id, another server's login (case is ignored for these
+  server's name or id, another server's login, a server group (case is ignored for these
   checks, though MySQL, and the port, compare usernames by case), `default`,
   or end in `@copy`; and a server cannot be named or renamed after another
   server's login. At most 32 characters, no spaces at either end. A
@@ -3998,6 +3998,42 @@ FROM shop.orders e JOIN west.shop.orders w ON w.id = e.id;
 - A first part that is no server is refused with the servers there are, on a
   connection the copy answers alone; on a routed connection that statement
   is MySQL's, and gets MySQL's syntax error.
+
+#### A group of servers on the port
+
+Servers that hold the same tables (shards) can be read as one. Name them as a
+[server group](console.md#a-group-of-servers-that-hold-the-same-tables), then
+connect with the group's name as the username and the port's own password:
+
+```bash
+bintrail-console server group set shards east west
+mysql -h 127.0.0.1 -P 3309 -u shards -p shop
+```
+
+```sql
+SELECT dbtrail_server, count(*), sum(total) FROM orders GROUP BY dbtrail_server;
+```
+
+- **Each table holds the rows of every server of the group**, with one more
+  column in front, `dbtrail_server`. The rules of a group are on the
+  [web interface's page](console.md#a-group-of-servers-that-hold-the-same-tables):
+  every server answers or the statement is refused, by name.
+- **Only the copies answer.** There is no one MySQL behind a group, so Engine
+  Routing is off on such a connection, and `<group>@copy` is the same
+  connection. `SHOW ROUTER STATUS` says `routing off` and lists the servers.
+- **Each server is read from its last snapshot**, so the answer is not one
+  instant. `SHOW WARNINGS` after a statement lists the servers read and each
+  snapshot's time.
+- **The port's own password opens a group**, as it opens any server. An
+  application login opens its server and no group.
+- **A server, a login and a group cannot share a name.** If they ever do (a
+  registry file changed by hand), the username is the server or the login.
+- **`_flashback`, `_snapshot` and `_diff` are refused**: they read one
+  server's history. Connect with that server's name.
+- **`SHOW DATABASES` and `SHOW TABLES`** list the tables every server of the
+  group has.
+- Without a database in the connection, names of one part resolve in the
+  database of the first server's own connection, when it names one.
 
 The PostgreSQL port reads one server per statement.
 

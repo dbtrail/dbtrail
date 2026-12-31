@@ -234,6 +234,11 @@ type Config struct {
 	// through Target.RunSQL. Opt-in: only a surface that can bind RunSQL (the
 	// console, when it runs a SQL sandbox) advertises it.
 	SQL bool
+	// SQLGroups lets the sql tool read a server group through its group
+	// argument (#3925). Nil on a surface with no groups, and for a caller that
+	// may not read the server list, whose names every such answer carries;
+	// the argument is then refused.
+	SQLGroups *SQLGroups
 	// AllowBaselineParams accepts the reconstruct tool's baseline_dir /
 	// baseline_s3 parameters, with BINTRAIL_BASELINE_DIR / BINTRAIL_BASELINE_S3
 	// as the fallback (standalone). When false they are rejected exactly like
@@ -425,7 +430,7 @@ func NewServer(cfg Config) *mcp.Server {
 	if cfg.SQL {
 		addCoreTool[SQLArgs, routedSQLArgs](server, cfg, &mcp.Tool{
 			Name:        "sql",
-			Description: sqlToolDescription,
+			Description: sqlToolDescription + cfg.SQLGroups.describe(),
 			Annotations: &mcp.ToolAnnotations{
 				Title:          "Run SQL on the copy",
 				ReadOnlyHint:   true,

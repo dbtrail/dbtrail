@@ -451,6 +451,7 @@ func (s *Server) newMCPServer(id string, pol *ext.AccessPolicy) *mcp.Server {
 		// carry no data profile of its own, because handleMCPTokenGenerate
 		// refuses to mint one from a data-restricted session.
 		SQL:             s.sqlRunner != nil,
+		SQLGroups:       s.mcpSQLGroups(pol),
 		QueryMaxLimit:   func() int { return eventsMaxLimit },
 		RecoverMaxLimit: recoverMaxLimit,
 		// #849: the console's /mcp recover tool renders the same reversal

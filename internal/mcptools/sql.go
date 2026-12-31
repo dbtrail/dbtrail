@@ -52,6 +52,38 @@ type SQLAnswer struct {
 	// OtherServers are the servers, other than the one the call is for,
 	// whose copy the statement read by naming <server>.<schema>.<table>.
 	OtherServers []SQLOtherServer
+	// Group is the server group the statement ran over, "" for one server,
+	// and GroupServers the servers of it that were read. CopyUpdatedAt is then
+	// the oldest of their snapshots.
+	Group        string
+	GroupServers []SQLOtherServer
+}
+
+// SQLGroups is what a surface with server groups gives the sql tool.
+type SQLGroups struct {
+	// Names are the groups when the MCP session is created, listed in the
+	// tool's description. Run reads the surface's live list.
+	Names []string
+	// Run is SQLRunFunc over the group called name. It refuses a name that
+	// is no group, and, as the tool does for a server, a caller under access
+	// rules (ErrSQLAccessRules).
+	Run func(ctx context.Context, name, statement, schema string, maxRows int) (SQLAnswer, error)
+}
+
+// describe is the sentence about groups in the sql tool's description, ""
+// when there is none to name.
+func (g *SQLGroups) describe() string {
+	if g == nil || len(g.Names) == 0 {
+		return ""
+	}
+	quoted := make([]string, len(g.Names))
+	for i, n := range g.Names {
+		quoted[i] = strconv.Quote(n)
+	}
+	return " Some servers hold the same tables and are read as one, as a group: pass group, one of: " + strings.Join(quoted, ", ") +
+		", and leave server out. Name tables with two parts, schema.table; each holds the rows of every server of the group, with a " +
+		"column dbtrail_server that says which server a row came from. The events table is not there. The answer lists the servers " +
+		"read, each with its snapshot's time (servers), and copy_updated_at is the oldest of them."
 }
 
 // SQLOtherServer is one other server a statement read, and the snapshot of
@@ -72,14 +104,23 @@ type SQLArgs struct {
 	Statement string `json:"statement" jsonschema:"One read-only SQL statement (DuckDB dialect), e.g. SELECT status, count(*) FROM shop.orders GROUP BY status. Tables are named as on the source database (schema.table). The events table holds the history of row changes."`
 	Schema    string `json:"schema,omitempty" jsonschema:"Schema that unqualified table names resolve in, like USE on MySQL. Omit it and qualify names as schema.table."`
 	MaxRows   int    `json:"max_rows,omitempty" jsonschema:"Most rows to return, 1 to 500. Default 500."`
+
+	// group is routedSQLArgs.Group: a parameter of a surface that routes
+	// between servers, not of the standalone one.
+	group string
 }
 
 type routedSQLArgs struct {
 	SQLArgs
 	Server string `json:"server,omitempty" jsonschema:"Which monitored server answers this call: a server name or id from the web interface's server list (this tool's description lists them). Omit it to use this connection's server."`
+	Group  string `json:"group,omitempty" jsonschema:"A server group to read as one: every server of it holds the same tables. This tool's description lists the groups. Not together with server."`
 }
 
-func (w routedSQLArgs) toolArgs() SQLArgs { return w.SQLArgs }
+func (w routedSQLArgs) toolArgs() SQLArgs {
+	a := w.SQLArgs
+	a.group = strings.TrimSpace(w.Group)
+	return a
+}
 func (w routedSQLArgs) serverArg() string { return w.Server }
 
 // sqlToolResult is the sql tool's answer.
@@ -99,6 +140,8 @@ type sqlToolResult struct {
 	CopyUpdatedAt  *time.Time          `json:"copy_updated_at"`
 	OlderCopy      string              `json:"older_copy,omitempty"`
 	OtherServers   []SQLOtherServer    `json:"other_servers,omitempty"`
+	Group          string              `json:"group,omitempty"`
+	Servers        []SQLOtherServer    `json:"servers,omitempty"`
 }
 
 // sqlToolDescription is the sql tool's description.
@@ -133,8 +176,8 @@ const sqlCatalogHint = "To learn the tables before writing a query, run SHOW ALL
 // can run each statement it names.
 func SQLCatalogHint() string { return sqlCatalogHint }
 
-// errSQLAccessRules is the per-call refusal under access rules.
-var errSQLAccessRules = errors.New("SQL on the copy is unavailable on this server while access rules are active " +
+// ErrSQLAccessRules is the per-call refusal under access rules.
+var ErrSQLAccessRules = errors.New("SQL on the copy is unavailable on this server while access rules are active " +
 	"(a data profile, denied tables or redacted columns): those rules withhold tables and columns on every other read, " +
 	"and free SQL reads the copy's files directly, which they cannot filter. The query, recover and reconstruct tools still answer")
 
@@ -156,21 +199,33 @@ func MakeSQLTool(cfg Config) func(context.Context, *mcp.CallToolRequest, SQLArgs
 		}
 		schema := strings.TrimSpace(args.Schema)
 
-		t, err := cfg.Resolve(ctx, "")
-		if err != nil {
-			return ErrorResult(err), nil, nil
+		// t stays empty for a group: the call is not one server's.
+		t := &Target{}
+		var ans SQLAnswer
+		var err error
+		if args.group != "" {
+			switch {
+			case RequestedServer(ctx) != "":
+				return ErrorResult(errors.New("pass server or group, not both: a group is read from every one of its servers")), nil, nil
+			case cfg.SQLGroups == nil:
+				return ErrorResult(errors.New("server groups cannot be read on this connection: its token may not read the server list. Pass server instead")), nil, nil
+			}
+			ans, err = cfg.SQLGroups.Run(ctx, args.group, args.Statement, schema, maxRows)
+		} else {
+			if t, err = cfg.Resolve(ctx, ""); err != nil {
+				return ErrorResult(err), nil, nil
+			}
+			defer t.release()
+			// Before anything runs: free SQL cannot honor a rule that withholds
+			// tables or columns, the same refusal /api/sql makes.
+			if t.ProfileActive || len(t.DenyTables) > 0 || len(t.RedactColumns) > 0 {
+				return ErrorResult(ErrSQLAccessRules), nil, nil
+			}
+			if t.RunSQL == nil {
+				return ErrorResult(errors.New("SQL on the copy is not available on this server")), nil, nil
+			}
+			ans, err = t.RunSQL(ctx, args.Statement, schema, maxRows)
 		}
-		defer t.release()
-		// Before anything runs: free SQL cannot honor a rule that withholds
-		// tables or columns, the same refusal /api/sql makes.
-		if t.ProfileActive || len(t.DenyTables) > 0 || len(t.RedactColumns) > 0 {
-			return ErrorResult(errSQLAccessRules), nil, nil
-		}
-		if t.RunSQL == nil {
-			return ErrorResult(errors.New("SQL on the copy is not available on this server")), nil, nil
-		}
-
-		ans, err := t.RunSQL(ctx, args.Statement, schema, maxRows)
 		if err != nil {
 			return ErrorResult(err), nil, nil
 		}
@@ -185,6 +240,8 @@ func MakeSQLTool(cfg Config) func(context.Context, *mcp.CallToolRequest, SQLArgs
 			CopyUpdatedAt:  ans.CopyUpdatedAt,
 			OlderCopy:      ans.OlderCopy,
 			OtherServers:   ans.OtherServers,
+			Group:          ans.Group,
+			Servers:        ans.GroupServers,
 		}
 		if out.Columns == nil {
 			out.Columns = []sqlsandbox.Column{}
@@ -226,11 +283,11 @@ func MakeSQLTool(cfg Config) func(context.Context, *mcp.CallToolRequest, SQLArgs
 			"elapsed_ms": strconv.FormatInt(out.ElapsedMS, 10),
 		}
 		if len(ans.OtherServers) > 0 {
-			ids := make([]string, len(ans.OtherServers))
-			for i, o := range ans.OtherServers {
-				ids[i] = o.ID
-			}
-			detail["other_servers"] = strings.Join(ids, ",")
+			detail["other_servers"] = sqlServerIDs(ans.OtherServers)
+		}
+		if ans.Group != "" {
+			// The names the SQL page's record of a group's statement has.
+			detail["group"], detail["servers"] = ans.Group, sqlServerIDs(ans.GroupServers)
 		}
 		ext.Record(ctx, ext.AuditEvent{
 			Surface: cfg.auditSurface(),
@@ -243,6 +300,14 @@ func MakeSQLTool(cfg Config) func(context.Context, *mcp.CallToolRequest, SQLArgs
 			Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}},
 		}, nil, nil
 	}
+}
+
+func sqlServerIDs(servers []SQLOtherServer) string {
+	ids := make([]string, len(servers))
+	for i, o := range servers {
+		ids[i] = o.ID
+	}
+	return strings.Join(ids, ",")
 }
 
 // fitSQLRows is how many leading rows fit in budget bytes of JSON.
