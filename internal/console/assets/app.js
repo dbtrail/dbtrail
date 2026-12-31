@@ -3014,8 +3014,7 @@ async function sqlPost(statement, signal, csv, group) {
   if (csv) headers.Accept = "text/csv";
   if (TOKEN) headers.Authorization = "Bearer " + TOKEN;
   if (currentServer) headers["X-Bintrail-Server"] = currentServer;
-  const url = group ? "/api/server-groups/" + encodeURIComponent(group) + "/sql" : "/api/sql";
-  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ sql: statement }), signal });
+  const res = await fetch(group ? "/api/server-groups/" + encodeURIComponent(group) + "/sql" : "/api/sql", { method: "POST", headers, body: JSON.stringify({ sql: statement }), signal });
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) handleUnauthorized();
