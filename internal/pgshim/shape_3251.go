@@ -200,7 +200,7 @@ func (s *session) shapeRefusal(ctx context.Context, text string) *pgErr {
 	}
 	if !s.canFallBack() {
 		s.busyRefused = ReasonCopyShapeDiffers
-		return shapeCopyOnlyError(c.why)
+		return shapeCopyOnlyError(c.why, s.copyOnly)
 	}
 	s.logger.Debug("pgshim: the statement reads a table changed on the source since its snapshot; the source answers", "why", c.why)
 	s.fallTo(ReasonCopyShapeDiffers)
@@ -247,7 +247,10 @@ func warnEveryMinute(logger *slog.Logger, key, msg string, args ...any) {
 
 // shapeCopyOnlyError is the refusal of a statement on a connection that
 // sends nothing to its source, which reads a changed table.
-func shapeCopyOnlyError(why string) *pgErr {
+func shapeCopyOnlyError(why string, deletedRows bool) *pgErr {
+	if deletedRows {
+		return &pgErr{"55000", why + ". Only the copy has the deleted rows the statement reads, so it is refused until the table's next snapshot records its columns"}
+	}
 	return &pgErr{"55000", why + ". This connection sends nothing to your PostgreSQL (the server hides tables or columns), so the statement is refused until the table's next snapshot records its columns"}
 }
 

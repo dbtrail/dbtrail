@@ -126,6 +126,10 @@ type session struct {
 	// source's plan found it expensive, whatever the screen says of how the
 	// copy answers it (heavy.go).
 	heavy bool
+	// copyOnly is set for a statement only the copy can answer
+	// (deleted_rows_3935.go), until its message ends: nothing of it goes to
+	// the source.
+	copyOnly bool
 	// portalHeavy is heavy for the portal of the extended protocol being
 	// run: the source's plan sent its statement to the copy for its cost
 	// (runPortal). Only fresh mode's refusals read it (freshRefusals): the

@@ -58,7 +58,7 @@ func (s *baselineSupervisor) keptS3(req refreshRequest) string {
 // deletes are then missing from the kept rows for good, which a reader can
 // see as rows that are absent, never as rows counted twice.
 func (s *baselineSupervisor) prepareKeptRows(req refreshRequest) bool {
-	if !s.keepDeleted || s.keptS3(req) == "" || req.BaselineDir == "" || req.SourcePostgres {
+	if !s.keepDeleted || s.keptS3(req) == "" || req.BaselineDir == "" {
 		return false
 	}
 	s.mu.Lock()

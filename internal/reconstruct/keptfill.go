@@ -18,7 +18,6 @@ import (
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/indexer"
-	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/parquetquery"
 	"github.com/dbtrail/dbtrail/internal/query"
 	"github.com/dbtrail/dbtrail/internal/snapshotdir"
@@ -187,9 +186,9 @@ func firstChangeFrom(ctx context.Context, db *sql.DB, hour, to time.Time) (time.
 }
 
 // fillTable stages the table's rows deleted from start to end. created is the
-// CREATE TABLE whose columns they have.
+// shape whose columns they have (newestShape).
 func fillTable(ctx context.Context, fc foldConfig, root, work string, start, end time.Time) (created string, err error) {
-	created, err = newestCreateTable(ctx, root, fc.Schema, fc.Table)
+	created, err = newestShape(ctx, root, fc.Schema, fc.Table)
 	if err != nil {
 		return "", err
 	}
@@ -198,14 +197,16 @@ func fillTable(ctx context.Context, fc foldConfig, root, work string, start, end
 		slog.Info("kept rows: a table's older deletes are not read; it has no primary key or no recorded columns", "schema", fc.Schema, "table", fc.Table, "error", err)
 		return created, nil
 	}
-	var pk []metadata.ColumnMeta
-	if fc.SysVersioned, pk, err = sysVersioningFor(fc.Schema, fc.Table, created, tm.PKColumnMetas()); err != nil {
+	pk := tm.PKColumnMetas()
+	if fc.PG = keptPG(created); fc.PG {
+	} else if fc.SysVersioned, pk, err = sysVersioningFor(fc.Schema, fc.Table, created, tm.PKColumnMetas()); err != nil {
 		return "", err
 	}
 	fc.PKCols = pk
 	sink := newKeptSink(work, fc.Schema, fc.Table, created, pk)
 	// Every rename up to now: the file has the columns the table has today.
-	if sink.renamedBefore, err = keptRenamesBetween(ctx, fc.DB, fc.Schema, fc.Table, created, start, time.Now().UTC().Add(time.Minute)); err != nil {
+	if sink.pg {
+	} else if sink.renamedBefore, err = keptRenamesBetween(ctx, fc.DB, fc.Schema, fc.Table, created, start, time.Now().UTC().Add(time.Minute)); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -225,9 +226,8 @@ func fillTable(ctx context.Context, fc foldConfig, root, work string, start, end
 	return created, sink.close()
 }
 
-// newestCreateTable is the CREATE TABLE recorded in the table's newest
-// snapshot, "" when no snapshot has the table.
-func newestCreateTable(ctx context.Context, root, schema, table string) (string, error) {
+// newestShape is the shape recorded in the table's newest snapshot (keptSink.created), "" when no snapshot has the table.
+func newestShape(ctx context.Context, root, schema, table string) (string, error) {
 	path, _, _, err := FindBaseline(ctx, root, schema, table, time.Now().UTC().Add(time.Minute))
 	if errors.Is(err, ErrNoBaseline) {
 		return "", nil
@@ -236,6 +236,9 @@ func newestCreateTable(ctx context.Context, root, schema, table string) (string,
 		return "", err
 	}
 	meta, err := baseline.ReadParquetMetadataAny(ctx, path)
+	if meta.CreateTableSQL == "" {
+		return meta.PGRelation, err
+	}
 	return meta.CreateTableSQL, err
 }
 
@@ -263,7 +266,7 @@ func commitKeptFill(ctx context.Context, root, work string, start, from time.Tim
 		if _, err := os.Stat(staged); errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		now, err := newestCreateTable(ctx, root, schema, name)
+		now, err := newestShape(ctx, root, schema, name)
 		if err != nil {
 			return rows, err
 		}

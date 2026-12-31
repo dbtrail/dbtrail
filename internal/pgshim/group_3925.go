@@ -23,14 +23,18 @@ func (s *session) whyCopyAlone() string {
 	if s.bound != nil && s.bound.Group != "" {
 		return "This connection reads a group of servers, which has no one PostgreSQL to ask, so the copy's answer is the one given."
 	}
+	if s.copyOnly {
+		return "The rows deleted since a moment are on the copy only, so its answer is the one given."
+	}
 	return "This connection sends nothing to your PostgreSQL (no forwarding user, or the server hides tables), so the copy's answer is the one given."
 }
 
-// tellGroupMayDiffer sends the notice of a statement of a group's connection
+// tellGroupMayDiffer sends the notice of a statement of a group's connection,
+// or of one only the copy can answer (session.copyOnly),
 // that the copy answered and may have answered otherwise than PostgreSQL.
 // text is the statement as the copy ran it.
 func (s *session) tellGroupMayDiffer(text string) {
-	if s.bound == nil || s.bound.Group == "" {
+	if s.bound == nil || s.bound.Group == "" && !s.copyOnly {
 		return
 	}
 	if why := s.groupMayDiffer(text); why != "" {
@@ -42,6 +46,7 @@ func (s *session) tellGroupMayDiffer(text string) {
 // screenTyped) asked of what the copy ran: "" when it answers as PostgreSQL
 // does.
 func (s *session) groupMayDiffer(text string) string {
+	text = sinceAsTables(text)
 	toks, why := lexSQL(text)
 	switch firstWord(toks) {
 	case "select", "with":

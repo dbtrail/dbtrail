@@ -1170,7 +1170,7 @@ func (s *session) beginMessage() (end func()) {
 	ctx, done := s.statementContext()
 	s.stmtCtx = ctx
 	return func() {
-		s.stmtCtx = nil
+		s.stmtCtx, s.copyOnly = nil, false
 		done()
 	}
 }

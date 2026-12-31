@@ -96,8 +96,6 @@ func SinceMacroRefusal(in Input, view string, t BaselineTable) string {
 // gets one.
 func sinceMacroSkip(t BaselineTable, taken map[string]bool, name string) string {
 	switch {
-	case t.PGCasts != nil || t.PGRelation != nil:
-		return "kept rows are not read for a PostgreSQL table"
 	case taken[strings.ToLower(t.Schema+"."+name)]:
 		return "a table of that name exists"
 	}
@@ -124,6 +122,8 @@ func keptRowsBody(t BaselineTable) string {
 		files = "[" + strings.Join(lits, ", ") + "]"
 	}
 	src := fmt.Sprintf("FROM read_parquet(%s, union_by_name = true)", files)
+	// A PostgreSQL table's kept rows are all text, whatever its file stores.
+	t.PGStored, t.pgTry = nil, true
 	if t.KeptColumns != nil {
 		t = t.onlyKeptColumns()
 	}
@@ -162,6 +162,13 @@ func (t BaselineTable) onlyKeptColumns() BaselineTable {
 			decimals = append(decimals, d)
 		}
 	}
+	var casts []baseline.PGCast
+	for _, c := range t.PGCasts {
+		if in(c.Name) {
+			casts = append(casts, c)
+		}
+	}
+	t.PGCasts = casts
 	t.Columns, t.Datetimes, t.BinaryText, t.Decimals = names(t.Columns), names(t.Datetimes), names(t.BinaryText), decimals
 	return t
 }

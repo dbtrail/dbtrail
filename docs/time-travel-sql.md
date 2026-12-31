@@ -4075,7 +4075,7 @@ On the PostgreSQL port a group is a database:
 #### Rows deleted at the source: `<table>_since`
 
 A purge (`pt-archiver`) takes rows out of MySQL and out of the copy. On a
-MySQL or MariaDB server whose snapshots go to S3, with
+server whose snapshots go to S3, with
 `baseline-keep-deleted-rows = true`, a report can still count them:
 
 ```sql

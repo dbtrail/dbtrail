@@ -178,6 +178,7 @@ type pgRun struct {
 
 	// chainFloor is FullTableConfig.ChainStartFloor.
 	chainFloor time.Time
+	keep       bool // KeepDeletedRows
 }
 
 // run folds root's snapshots to r.at into root, and returns the table's
@@ -199,7 +200,7 @@ func (f *pgFixture) run(root string, r pgRun) (map[string]string, baseline.DumpM
 	reps, err := reconstruct.ReconstructTables(context.Background(), reconstruct.FullTableConfig{
 		IndexDSN: f.dsn, BaselineSrc: root, Tables: tables, At: r.at, OutputDir: out,
 		OutputFormat: format, CarryForwardUnchanged: r.carry, TableDeltas: r.deltas, Parallelism: 1, AllowGaps: r.allowGaps,
-		ChainStartFloor: r.chainFloor,
+		ChainStartFloor: r.chainFloor, KeepDeletedRows: r.keep,
 	})
 	if err != nil {
 		return nil, baseline.DumpMetadata{}, reps, err

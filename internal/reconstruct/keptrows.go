@@ -48,9 +48,15 @@ import (
 //
 //   - the old key of an UPDATE that changed the primary key: the row is alive
 //     under its new key, and keeping the old one would count it twice;
-//   - a PostgreSQL window (its fold is another call site, pgtable.go);
 //   - deletes nobody can read any more: no refresh folded them, and the hours
 //     that hold them left the index without an archive.
+//
+// A PostgreSQL table's rows are kept as the text the source sent, every column,
+// as its table delta and its tail hold them; a reader casts them as it casts
+// those (views.keptRowsBody). Capture takes a table only at REPLICA IDENTITY
+// FULL, so a DELETE brings the whole row. Its window starts before the last
+// update's end, so it brings deletes that were kept already: every row of one
+// is numbered as history is (keptHistorySeq), and an earlier file's stays.
 //
 // A full read takes a table's rows from the source, so the deletes between the
 // last refresh and that read are in no window. The next refresh reads them from
@@ -61,9 +67,12 @@ import (
 // a window with no DELETE leaves nothing. Not safe for concurrent use: one
 // table is folded by one goroutine.
 type keptSink struct {
-	path           string
-	schema, table  string
-	createTableSQL string
+	path          string
+	schema, table string
+	// created is the table's shape: a MySQL table's CREATE TABLE, or what a
+	// PostgreSQL table's file records (baseline.PGRelation, pg then).
+	created string
+	pg      bool
 	// pk is the table's primary key columns, written beside the staged file
 	// for the readers (baseline.KeptPKFileName).
 	pk []string
@@ -79,17 +88,40 @@ type keptSink struct {
 	w    *parquetTableWriter
 	seq  int64
 	rows int64
+	// partial counts a PostgreSQL window's deletes that brought no whole row.
+	partial int64
 }
 
-func newKeptSink(stagingDir, schema, table, createTableSQL string, pkCols []metadata.ColumnMeta) *keptSink {
+func newKeptSink(stagingDir, schema, table, created string, pkCols []metadata.ColumnMeta) *keptSink {
 	s := &keptSink{
 		path:   filepath.Join(stagingDir, schema, table+baseline.KeptFileSuffix),
-		schema: schema, table: table, createTableSQL: createTableSQL,
+		schema: schema, table: table, created: created, pg: keptPG(created),
+	}
+	if s.pg {
+		s.seq = keptHistorySeq
 	}
 	for _, c := range pkCols {
 		s.pk = append(s.pk, c.Name)
 	}
 	return s
+}
+
+// keptPG says created is a PostgreSQL table's shape, which is JSON.
+func keptPG(created string) bool { return strings.HasPrefix(created, "{") }
+
+// columns are the table's columns as the file holds them.
+func (s *keptSink) columns() ([]baseline.Column, error) {
+	if !s.pg {
+		return baseline.ParseSchemaText(s.created)
+	}
+	rel, ok, err := baseline.ParsePGRelation(s.created)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("the snapshot records no columns")
+	}
+	return rawTextColumns(pgShapeColumnNames(rel)), nil
 }
 
 // add writes one DELETE's before-image. ev is the untrimmed event; its
@@ -99,6 +131,16 @@ func (s *keptSink) add(ev *query.ResultRow) error {
 		// A DELETE with no image has nothing to keep (binlog_row_image is
 		// not FULL, or an index row from before the column existed).
 		return nil
+	}
+	if s.pg {
+		if cols := append(event.NotCapturedColumns(ev.RowBefore), event.UnresolvedToastColumns(ev.RowBefore)...); len(cols) > 0 {
+			// An index from before capture asked for FULL.
+			if s.partial++; s.partial == 1 {
+				slog.Warn("kept rows: a deleted row is not kept, PostgreSQL sent only a part of it: the table was not at REPLICA IDENTITY FULL. Said once per table and update",
+					"schema", s.schema, "table", s.table, "columns", strings.Join(cols, ", "))
+			}
+			return nil
+		}
 	}
 	if err := s.open(); err != nil {
 		return err
@@ -139,9 +181,9 @@ func (s *keptSink) open() error {
 	if s.w != nil {
 		return nil
 	}
-	cols, err := baseline.ParseSchemaText(s.createTableSQL)
+	cols, err := s.columns()
 	if err != nil {
-		return fmt.Errorf("kept rows of %s.%s: parse the snapshot's CREATE TABLE: %w", s.schema, s.table, err)
+		return fmt.Errorf("kept rows of %s.%s: parse the snapshot's columns: %w", s.schema, s.table, err)
 	}
 	keptCols, err := baseline.KeptColumns(cols)
 	if err != nil {
@@ -337,7 +379,9 @@ func (s *keptSink) addBefore(ctx context.Context, fc foldConfig, so baseline.Kep
 	if err := s.open(); err != nil {
 		return false, err
 	}
-	if s.renamedBefore, err = keptRenamesBetween(ctx, fc.DB, s.schema, s.table, s.createTableSQL, through, source); err != nil {
+	if s.pg {
+		// pgKeptRenames: the source sends no ALTER TABLE to read a rename from.
+	} else if s.renamedBefore, err = keptRenamesBetween(ctx, fc.DB, s.schema, s.table, s.created, through, source); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -358,16 +402,70 @@ func (s *keptSink) addBefore(ctx context.Context, fc foldConfig, so baseline.Kep
 	return false, nil
 }
 
+// pgKeptRenames is the columns of a PostgreSQL table that were renamed since
+// the snapshot of through, the last one that kept rows: the same column number
+// (attnum) under another name in now, the shape of the snapshot of source. Each
+// snapshot from through to source is asked, for the names in between; one that
+// is gone, or whose table was another one (its OID), says nothing.
+func pgKeptRenames(ctx context.Context, root, schema, table, now string, through, source time.Time) []renamedColumn {
+	unknown := func(why any) {
+		slog.Warn("kept rows: columns renamed since the last update that kept rows may be empty in the rows deleted before",
+			"schema", schema, "table", table, "reason", why)
+	}
+	cur, ok, err := baseline.ParsePGRelation(now)
+	if err != nil || !ok {
+		unknown("the snapshot records no columns")
+		return nil
+	}
+	names := map[int]string{}
+	for _, c := range cur.Columns {
+		names[c.Ordinal] = c.Name
+	}
+	var out []renamedColumn
+	for at := source; at.After(through); {
+		f, err := FindBaselineFile(ctx, root, schema, table, at.Add(-time.Second))
+		if errors.Is(err, ErrNoBaseline) {
+			unknown("the snapshot of that update is gone")
+			break
+		}
+		if err != nil {
+			unknown(err)
+			break
+		}
+		at = f.SnapshotTime
+		meta, err := baseline.ReadParquetMetadataAny(ctx, f.Path)
+		if err != nil {
+			unknown(err)
+			continue
+		}
+		old, ok, err := baseline.ParsePGRelation(meta.PGRelation)
+		if err != nil || !ok || old.OID != cur.OID {
+			continue
+		}
+		for _, c := range old.Columns {
+			r := renamedColumn{From: c.Name, To: names[c.Ordinal]}
+			if c.Ordinal != 0 && r.To != "" && r.To != r.From && !slices.Contains(out, r) {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
+}
+
 // readDeletes keeps every DELETE fc.Opts selects from the history. unread
 // counts the rows that did not go in, first is why the first did not; err is a
 // read that failed.
 func (s *keptSink) readDeletes(ctx context.Context, fc foldConfig) (unread int, first, err error) {
 	dec := newEventDecoder(fc.DB, fc.Schema, fc.Table, fc.Resolver)
-	s.seq = keptHistorySeq
-	defer func() { s.seq = 0 }()
+	if !s.pg {
+		s.seq = keptHistorySeq
+		defer func() { s.seq = 0 }()
+	}
 	_, err = query.FetchMergedStream(ctx, fc.DB, fc.Engine, foldFetchOptions(fc), fc.BatchSize, func(page []query.ResultRow) error {
-		dec.mapEnums(page)
-		dec.decodeBinaries(page)
+		if !s.pg {
+			dec.mapEnums(page)
+			dec.decodeBinaries(page)
+		}
 		for i := range page {
 			ev := &page[i]
 			keep := true

@@ -272,7 +272,7 @@ merge rule is in [Dump & Baseline](dump-and-baseline.md#refreshing-on-a-schedule
 ### Rows deleted at the source
 
 A purge (`pt-archiver --purge`, a nightly `DELETE` of old rows) takes rows out
-of MySQL, and the next refresh takes them out of the copy: the copy equals the
+of the source, and the next refresh takes them out of the copy: the copy equals the
 source. To keep answering reports over those rows, run the refresh with
 `--keep-deleted-rows`:
 
@@ -330,12 +330,14 @@ What to know before relying on it:
   into one named after the first and the last (`<first>_<last>.kept`).
 - Generate the views file again after a table's first kept rows; a table with
   none has no macro there.
-- Not yet: PostgreSQL sources.
+- **On PostgreSQL**, a column renamed in a time no refresh kept is followed by
+  its number in the snapshots of that time. When those are gone, or the rows
+  come from before the option was on, the value under the old name is NULL.
 
 **In the daemon.** `bintrail-console watch --baseline-keep-deleted-rows` (or
 `baseline-keep-deleted-rows = true` in `dbtrail.cnf`,
 `BINTRAIL_BASELINE_KEEP_DELETED_ROWS=true`) does the same in every scheduled
-refresh, for each MySQL or MariaDB server whose snapshots go to S3. The kept
+refresh, for each server whose snapshots go to S3. The kept
 rows are written beside the local snapshots and sent to the bucket after each
 refresh, under the same names:
 
@@ -373,8 +375,8 @@ in the bucket, never removes kept rows.
   SQL on the copy, below, tells the old file from the new by its name.
 
 **In SQL on the copy.** On such a server the same macro works in every place
-that runs SQL on the copy, with no views file: the MySQL port, the SQL page of
-the web interface and MCP's `sql` tool.
+that runs SQL on the copy, with no views file: the MySQL and PostgreSQL ports,
+the SQL page of the web interface and MCP's `sql` tool.
 
 ```sql
 SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
@@ -387,6 +389,10 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
   does not see it and MySQL answers with a syntax error: write it with `JOIN`,
   or add the
   [copy hint](time-travel-sql.md#the-copy-for-one-statement-dbtrail_copy).
+- **On the PostgreSQL port** the copy answers it too, after a comma and in a
+  prepared statement as well, and inside a transaction block. Nothing of it is
+  sent to PostgreSQL. After an `ALTER TABLE` it is refused until the table's
+  next snapshot has the new columns.
 - **It is as current as the connection's other answers.** In fast mode it reads
   the last snapshot. In fresh mode it also has the rows inserted and changed
   since. A row deleted since the last snapshot shows as that snapshot has it,

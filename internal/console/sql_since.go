@@ -24,7 +24,7 @@ import (
 // changed since, with no delete applied: the table of the last snapshot, and
 // the rows deleted after the moment that its updates kept
 // (baseline/kept.go). It works wherever a statement runs on the copy: the
-// SQL page, MCP and the MySQL port.
+// SQL page, MCP and the ports.
 //
 // In fresh mode the changes after the last snapshot are read too, but for
 // their deletes: a row deleted since that snapshot is not among the kept rows
