@@ -107,3 +107,27 @@ func TestRenamedColumnsReadsNoOtherKind_3749(t *testing.T) {
 		}
 	}
 }
+
+// ColumnRenames reads the renames of a statement that does other things too.
+func TestColumnRenames_3935(t *testing.T) {
+	for q, want := range map[string]string{
+		"ALTER TABLE t RENAME COLUMN a TO b, MODIFY c datetime(6)":             "a>b",
+		"alter table s.t change `a` b varchar(20) not null first, add d int":   "a>b",
+		"ALTER TABLE t CHANGE a a bigint, RENAME COLUMN c TO d, DROP COLUMN e": "c>d",
+		"ALTER TABLE t ADD COLUMN x int":                                       "",
+		"ALTER TABLE t RENAME TO u":                                            "",
+		"ALTER TABLE t RENAME COLUMN a TO b, RENAME COLUMN b TO a":             "refused",
+	} {
+		_, renames, ok := ColumnRenames(q, "s")
+		got := ""
+		for _, r := range renames {
+			got += r.From + ">" + r.To
+		}
+		if !ok {
+			got = "refused"
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", q, got, want)
+		}
+	}
+}

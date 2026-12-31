@@ -105,7 +105,7 @@ func TestKeptRows_columnRenamed_3935(t *testing.T) {
 	}
 }
 
-func TestKeptRenameSelect_3935(t *testing.T) {
+func TestKeptFileSelect_3935(t *testing.T) {
 	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		t.Fatal(err)
@@ -116,13 +116,63 @@ func TestKeptRenameSelect_3935(t *testing.T) {
 		t.Fatal(err)
 	}
 	for want, renames := range map[string][]renamedColumn{
-		"*":                            {{From: "x", To: "y"}},
-		`"id", "a" AS "c", "b"`:        {{From: "a", To: "c"}},
-		`"id", "a" AS "b"`:             {{From: "a", To: "b"}},
-		`"id", "a" AS "b", "b" AS "a"`: {{From: "a", To: "b"}, {From: "b", To: "a"}},
+		"*":                     {{From: "x", To: "y"}},
+		`"id", "a" AS "c", "b"`: {{From: "a", To: "c"}},
+		`"id", "a" AS "b"`:      {{From: "a", To: "b"}},
+		`"id", "a" AS "d", "b"`: {{From: "A", To: "c"}, {From: "c", To: "d"}}, // one after the other
 	} {
-		if got, err := keptRenameSelect(context.Background(), db, path, renames); err != nil || got != want {
+		if got, err := keptFileSelect(context.Background(), db, path, renames, nil); err != nil || got != want {
 			t.Errorf("%v: %s (%v), want %s", renames, got, err, want)
+		}
+	}
+	got, err := keptFileSelect(context.Background(), db, path, []renamedColumn{{From: "a", To: "c"}}, map[string]string{"id": "INTEGER", "c": "VARCHAR", "b": "BIGINT"})
+	if want := `"id", TRY_CAST("a" AS VARCHAR) AS "c", TRY_CAST("b" AS BIGINT) AS "b"`; err != nil || got != want {
+		t.Errorf("types: %s (%v), want %s", got, err, want)
+	}
+}
+
+// Rows read from the history fill what is missing and change nothing that was
+// kept: a row kept before wins over the history's image of the same delete or
+// of an earlier one, and the window's own row wins over both.
+func TestKeptRows_historyYields_3935(t *testing.T) {
+	const s1, s2 = "2026-01-01T00-00-00Z", "2026-01-01T00-05-00Z"
+	root := t.TempDir()
+	stage3935(t, root, s1, []query.ResultRow{deleteEvent3935(1, 10, 1, "kept"), deleteEvent3935(2, 10, 2, "kept"), deleteEvent3935(3, 10, 3, "kept")})
+	if _, err := CommitKeptRows(context.Background(), root, s1); err != nil {
+		t.Fatal(err)
+	}
+	sink := newKeptSink(baseline.KeptStagingDir(root, s2), "mydb", "orders", keptCreate3935, []metadata.ColumnMeta{{Name: "id"}})
+	add := func(evs ...query.ResultRow) {
+		for i := range evs {
+			if err := sink.add(&evs[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sink.seq = keptHistorySeq
+	add(deleteEvent3935(1, 10, 1, "same delete"), deleteEvent3935(1, 5, 2, "older delete"), deleteEvent3935(4, 20, 3, "later delete"),
+		deleteEvent3935(5, 20, 4, "missing"), deleteEvent3935(6, 20, 5, "history"))
+	sink.seq = 0
+	add(deleteEvent3935(6, 20, 5, "window"))
+	if err := sink.close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CommitKeptRows(context.Background(), root, s2); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keptRows3935(t, root, "id, v"), "1/kept 2/kept 3/later delete 4/missing 5/window"; got != want {
+		t.Fatalf("kept %q, want %q", got, want)
+	}
+}
+
+// A row read from the history can be from before, between or after the renames.
+func TestRenameKeptColumns_3935(t *testing.T) {
+	renames := []renamedColumn{{From: "A", To: "b"}, {From: "b", To: "c"}}
+	for _, name := range []string{"a", "b", "c"} {
+		row := map[string]any{"id": 1, name: "x"}
+		renameKeptColumns(row, renames)
+		if len(row) != 2 || row["c"] != "x" {
+			t.Errorf("from %s: %v", name, row)
 		}
 	}
 }

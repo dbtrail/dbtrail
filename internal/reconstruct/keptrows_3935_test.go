@@ -327,7 +327,7 @@ func TestKeptRows_coverage_3935(t *testing.T) {
 	step := func(source, snapshot int, wantFrom int) {
 		t.Helper()
 		reports := []*TableReport{{sourceAt: at(0)}, {sourceAt: at(source)}, {}}
-		if err := recordKeptCoverage(root, reports, at(snapshot)); err != nil {
+		if err := recordKeptCoverage(root, reports, at(snapshot), ""); err != nil {
 			t.Fatal(err)
 		}
 		c, err := baseline.ReadKeptCoverage(root)
@@ -337,6 +337,19 @@ func TestKeptRows_coverage_3935(t *testing.T) {
 	}
 	step(5, 10, 5)
 	step(10, 15, 5)
-	step(20, 25, 20) // the window 15..20 was not kept
-	step(25, 30, 20)
+	step(20, 25, 5) // 15..20 was read from the history (addBefore)
+	// It could not be, for one table: the record starts again there.
+	if err := recordKeptCoverage(root, []*TableReport{{sourceAt: at(30), keptLost: true}, {sourceAt: at(30)}}, at(35), ""); err != nil {
+		t.Fatal(err)
+	}
+	step(35, 40, 30)
+	// A table still waiting for capture to pass its read leaves the record
+	// alone, so the next update reads the history from 40 again.
+	if err := recordKeptCoverage(root, []*TableReport{{sourceAt: at(45), keptPending: true}, {sourceAt: at(45)}}, at(50), ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := keptSoFar(root).Through; !got.Equal(at(40)) {
+		t.Fatalf("complete through %s, want %s", got, at(40))
+	}
+	step(50, 55, 30)
 }

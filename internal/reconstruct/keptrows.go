@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/ddltext"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
+	"github.com/dbtrail/dbtrail/internal/event"
 	"github.com/dbtrail/dbtrail/internal/metadata"
 	"github.com/dbtrail/dbtrail/internal/query"
 )
@@ -47,8 +49,12 @@ import (
 //   - the old key of an UPDATE that changed the primary key: the row is alive
 //     under its new key, and keeping the old one would count it twice;
 //   - a PostgreSQL window (its fold is another call site, pgtable.go);
-//   - deletes of a window that ended in a full read of the table instead of
-//     a refresh: no fold reads those events.
+//   - deletes nobody can read any more: no refresh folded them, and the hours
+//     that hold them left the index without an archive.
+//
+// A full read takes a table's rows from the source, so the deletes between the
+// last refresh and that read are in no window. The next refresh reads them from
+// the history first (addBefore), and so it does after any time without keeping.
 
 // keptSink receives the DELETE events of one table's window and writes their
 // before-images to one staged file. The file is created at the first row, so
@@ -66,6 +72,9 @@ type keptSink struct {
 	// after it, as the merge writes the table.
 	renamed *renamedColumnsPlan
 	added   *addedColumnsPlan
+	// renamedBefore are the renames before the read the table came from, for
+	// the rows addBefore brings.
+	renamedBefore []renamedColumn
 
 	w    *parquetTableWriter
 	seq  int64
@@ -91,32 +100,20 @@ func (s *keptSink) add(ev *query.ResultRow) error {
 		// not FULL, or an index row from before the column existed).
 		return nil
 	}
-	if s.w == nil {
-		cols, err := baseline.ParseSchemaText(s.createTableSQL)
-		if err != nil {
-			return fmt.Errorf("kept rows of %s.%s: parse the snapshot's CREATE TABLE: %w", s.schema, s.table, err)
-		}
-		keptCols, err := baseline.KeptColumns(cols)
-		if err != nil {
-			return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
-		}
-		if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-			return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
-		}
-		if err := os.WriteFile(s.path+baseline.KeptPKFileSuffix, []byte(strings.Join(s.pk, "\n")+"\n"), 0o644); err != nil {
-			return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
-		}
-		w, err := newParquetTableWriter(s.path, keptCols, map[string]string{"bintrail.kept_rows": "1"}, false, false)
-		if err != nil {
-			return err
-		}
-		s.w = w
+	if err := s.open(); err != nil {
+		return err
 	}
-	image, err := s.renamed.apply(ev.RowBefore)
-	if err != nil {
-		return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
+	image := ev.RowBefore
+	if s.seq >= 0 {
+		var err error
+		if image, err = s.renamed.apply(image); err != nil {
+			return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
+		}
 	}
 	row := maps.Clone(image)
+	if s.seq < 0 {
+		renameKeptColumns(row, s.allRenames())
+	}
 	if s.added != nil {
 		// Deleted before the column existed: NULL, not the default the live
 		// rows got.
@@ -137,14 +134,41 @@ func (s *keptSink) add(ev *query.ResultRow) error {
 	return nil
 }
 
+// open creates the staged file, once.
+func (s *keptSink) open() error {
+	if s.w != nil {
+		return nil
+	}
+	cols, err := baseline.ParseSchemaText(s.createTableSQL)
+	if err != nil {
+		return fmt.Errorf("kept rows of %s.%s: parse the snapshot's CREATE TABLE: %w", s.schema, s.table, err)
+	}
+	keptCols, err := baseline.KeptColumns(cols)
+	if err != nil {
+		return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
+	}
+	if err := os.WriteFile(s.path+baseline.KeptPKFileSuffix, []byte(strings.Join(s.pk, "\n")+"\n"), 0o644); err != nil {
+		return fmt.Errorf("kept rows of %s.%s: %w", s.schema, s.table, err)
+	}
+	w, err := newParquetTableWriter(s.path, keptCols, map[string]string{"bintrail.kept_rows": "1"}, false, false)
+	if err != nil {
+		return err
+	}
+	s.w = w
+	return nil
+}
+
 // close finishes the staged file; discard removes it. Both are safe on a
 // sink that wrote nothing.
 //
 // close also stages the window's renames, rows or none: the table's earlier
 // kept rows are under the old names (commitKeptFile).
 func (s *keptSink) close() error {
-	if s.renamed != nil {
-		body, err := json.Marshal(s.renamed.Columns)
+	if renames := s.allRenames(); len(renames) > 0 {
+		body, err := json.Marshal(renames)
 		if err != nil {
 			return err
 		}
@@ -167,6 +191,73 @@ func (s *keptSink) close() error {
 	return nil
 }
 
+// allRenames is every rename since the last kept snapshot, in order: those
+// before the read the table came from, then the window's.
+func (s *keptSink) allRenames() []renamedColumn {
+	out := slices.Clone(s.renamedBefore)
+	if s.renamed != nil {
+		out = append(out, s.renamed.Columns...)
+	}
+	return out
+}
+
+// renameKeptColumns gives row's columns the names they have now. A row can be
+// from before, between or after the renames.
+func renameKeptColumns(row map[string]any, renames []renamedColumn) {
+	for _, r := range renames {
+		if _, cur := row[r.To]; cur {
+			continue
+		}
+		for name, v := range row {
+			if strings.EqualFold(name, r.From) {
+				delete(row, name)
+				row[r.To] = v
+				break
+			}
+		}
+	}
+}
+
+// keptRenamesBetween returns the columns the table's recorded ALTER TABLEs
+// renamed from since up to until, spelled as createSQL has them where it does.
+// Both times are to the second, so a statement in since's own second counts: a
+// rename that was applied already changes nothing.
+func keptRenamesBetween(ctx context.Context, db *sql.DB, schema, table, createSQL string, since, until time.Time) ([]renamedColumn, error) {
+	rows, err := loadWindowDDLs(ctx, db, schema, table, DDLWindow{Since: since.Add(-time.Second), Until: until})
+	if errors.Is(err, errSchemaChangesMissing) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cols, err := baseline.ParseSchemaText(createSQL)
+	if err != nil {
+		return nil, err
+	}
+	spelled := map[string]string{}
+	for _, c := range cols {
+		spelled[strings.ToLower(c.Name)] = c.Name
+	}
+	var out []renamedColumn
+	for _, d := range rows {
+		if !d.AfterSince || !d.AtOrBeforeUntil || !strings.HasPrefix(strings.ToUpper(d.Type), "ALTER") {
+			continue
+		}
+		_, renames, ok := ddltext.ColumnRenames(d.Query, d.Schema)
+		if !ok {
+			return out, fmt.Errorf("the ALTER TABLE at %s cannot be read", d.at())
+		}
+		for _, r := range renames {
+			to := r.To
+			if name, ok := spelled[strings.ToLower(to)]; ok {
+				to = name
+			}
+			out = append(out, renamedColumn{From: r.From, To: to})
+		}
+	}
+	return out, nil
+}
+
 func (s *keptSink) discard() {
 	if s.w != nil {
 		_ = s.w.Discard()
@@ -177,6 +268,117 @@ func (s *keptSink) discard() {
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		slog.Warn("could not remove staged kept rows", "path", s.path, "error", err)
 	}
+}
+
+// keptGapMost is how much history one refresh reads to keep what was deleted
+// before its table's source. A longer gap (the option was off for weeks) would
+// hold every update back while it is read, so it stays a gap: the record of
+// what is complete starts again (recordKeptCoverage).
+const keptGapMost = 48 * time.Hour
+
+// keptGapOverlap is how far before the last complete snapshot that read
+// starts. A window ends at a binary log position and the history is read here
+// by the time a statement started, so one that started before the snapshot and
+// committed after it is behind the snapshot's time. A delete that was kept
+// already stays as it was kept (keptHistorySeq), and where the record has an
+// event mark none of them is read at all: a purge of millions of rows in that
+// hour would hold the update back for minutes.
+const keptGapOverlap = time.Hour
+
+// keptHistorySeq is where the numbers of rows read from the history start: all
+// of them negative, below any the fold gives. A window's own row wins over one
+// from the history, and so does a row an earlier file has for the same key and
+// the same or a later delete: that one was written with the columns of its
+// time renamed since, and the history's image still has the old names.
+const keptHistorySeq = -1 << 62
+
+// addBefore keeps the rows deleted between so.Through, the snapshot up to which
+// the kept rows are complete, and source, the one this table is folded from: a
+// full read, or a refresh that kept nothing. lost says some could not be read;
+// that fails nothing, since the snapshot itself does not depend on them.
+//
+// The end is open to the run's own time, past source, for the same reason the
+// start is early. What it finds past the fold's window is a row the snapshot
+// still has, which a reader takes from the table, and the next refresh keeps
+// it again.
+func (s *keptSink) addBefore(ctx context.Context, fc foldConfig, so baseline.KeptCoverage, source time.Time) (lost bool, err error) {
+	through := so.Through
+	warn := func(msg string, args ...any) bool {
+		slog.Warn("kept rows: "+msg, append([]any{"schema", s.schema, "table", s.table,
+			"from", through.UTC().Format(time.RFC3339), "to", source.UTC().Format(time.RFC3339)}, args...)...)
+		return true
+	}
+	if source.Sub(through) > keptGapMost {
+		return warn("the rows deleted in this time were not kept, and it is too long for an update to read"), nil
+	}
+	since, del := through.Add(-keptGapOverlap), event.EventDelete
+	fc.Opts = query.Options{Schema: fc.Schema, Table: fc.Table, EventType: &del, Since: &through, Until: fc.Opts.Until}
+	// Every hour from through on has to be there. The overlap is read if it
+	// is: on a new install it starts before there was any history.
+	fc.AllowGaps = false
+	if err := verifyFoldCoverage(ctx, fc); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return warn("the rows deleted in this time could not be read from the history", "error", err), nil
+	}
+	fc.Opts.Since, fc.AllowGaps = &since, true
+	if mark := ParseEventMark(so.Mark); mark != nil {
+		holds, why, err := eventIDFloorHolds(ctx, fc.DB, mark.ID, mark)
+		switch {
+		case ctx.Err() != nil:
+			return false, ctx.Err()
+		case holds && err == nil:
+			fc.Opts.ByEventID, fc.Opts.SinceEventID = true, mark.ID
+		default:
+			slog.Info("kept rows: reading the history by time, its event ids cannot be used", "schema", s.schema, "table", s.table, "reason", why, "error", err)
+		}
+	}
+	if err := s.open(); err != nil {
+		return false, err
+	}
+	if s.renamedBefore, err = keptRenamesBetween(ctx, fc.DB, s.schema, s.table, s.createTableSQL, through, source); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		warn("columns renamed in this time may be empty in the rows deleted before", "error", err)
+	}
+	dec := newEventDecoder(fc.DB, fc.Schema, fc.Table, fc.Resolver)
+	before, unread := s.rows, 0
+	s.seq = keptHistorySeq
+	defer func() { s.seq = 0 }()
+	var first error
+	_, err = query.FetchMergedStream(ctx, fc.DB, fc.Engine, foldFetchOptions(fc), fc.BatchSize, func(page []query.ResultRow) error {
+		dec.mapEnums(page)
+		dec.decodeBinaries(page)
+		for i := range page {
+			ev := &page[i]
+			if fc.SysVersioned != nil {
+				if keep, err := fc.SysVersioned.normalize(ev); err != nil || !keep {
+					continue
+				}
+			}
+			// One value that does not fit a column whose type changed
+			// since costs its row, not the update.
+			if err := s.add(ev); err != nil {
+				if unread++; first == nil {
+					first = err
+				}
+			}
+		}
+		return ctx.Err()
+	})
+	switch {
+	case ctx.Err() != nil:
+		return false, ctx.Err()
+	case err != nil:
+		return warn("the rows deleted in this time could not be read from the history", "error", err), nil
+	case unread > 0:
+		return warn("some rows deleted in this time do not fit the table as it is now", "rows", unread, "error", first), nil
+	}
+	slog.Info("kept rows: rows deleted in a time no update had kept were taken from the history",
+		"schema", s.schema, "table", s.table, "rows", s.rows-before)
+	return false, nil
 }
 
 // keptRenamesSuffix ends the staged file that lists the columns a window
@@ -269,7 +471,8 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 // store at one row per key:
 //
 //  1. staged itself is reduced to the last row of each key, when a key is in
-//     it twice (deleted, inserted again and deleted again inside one window);
+//     it twice (deleted, inserted again and deleted again inside one window),
+//     and to the rows of the history that no earlier file has (reduceStagedKept);
 //  2. every earlier file that holds a key of staged is written again without
 //     those keys, under a new name (baseline.KeptRewrittenName), or removed
 //     when nothing is left: the newer DELETE is the row's last image. A
@@ -279,9 +482,9 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 //     (baseline.SyncKeptRows);
 //  3. staged is renamed into place.
 //
-// A window that renamed columns also writes every earlier file again with the
-// new names, whether or not it holds a key of staged; staged itself may then
-// not exist, for a window with no DELETE.
+// An earlier file whose columns were renamed, or have another type now, is also
+// written again with the table's columns, whether or not it holds a key of
+// staged: a reader takes all the files together.
 //
 // 2 comes before 3 so that a crash between them loses nothing: the rows 2
 // took out are still in the staged file, which the next run commits.
@@ -293,45 +496,15 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 	if err != nil {
 		return 0, err
 	}
-	hasRows := true
-	if _, err := os.Stat(staged); errors.Is(err, fs.ErrNotExist) && len(renames) > 0 {
-		hasRows = false
+	// staged may not exist (a rename in a window with no DELETE), or hold no
+	// row and still say what the table's columns are now (addBefore).
+	exists := true
+	if _, err := os.Stat(staged); errors.Is(err, fs.ErrNotExist) {
+		exists = false
 	}
-	var total, distinct int64
-	if !hasRows {
-		if _, err := os.Stat(tableDir); errors.Is(err, fs.ErrNotExist) {
-			return 0, nil // the table never kept a row
-		}
-	} else if err := ddb.QueryRowContext(ctx, fmt.Sprintf(
-		"SELECT count(*), count(DISTINCT %s) FROM read_parquet(%s)", pk, lit(staged))).Scan(&total, &distinct); err != nil {
-		return 0, fmt.Errorf("read the staged rows: %w", err)
-	}
-	if hasRows && total == 0 {
-		if err := os.Remove(staged); err != nil {
-			return 0, err
-		}
-		hasRows = false
-	}
-	if !hasRows && len(renames) == 0 {
+	if !exists && len(renames) == 0 {
 		return 0, nil
 	}
-	if distinct != total {
-		tmp := staged + ".dedup"
-		if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
-			"COPY (SELECT * FROM read_parquet(%s) QUALIFY row_number() OVER (PARTITION BY %s ORDER BY %s DESC) = 1 ORDER BY %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
-			lit(staged), pk, seq, seq, lit(tmp))); err != nil {
-			_ = os.Remove(tmp)
-			return 0, fmt.Errorf("keep one row per key of the staged rows: %w", err)
-		}
-		if err := os.Rename(tmp, staged); err != nil {
-			return 0, err
-		}
-		total = distinct
-	}
-	if err := os.MkdirAll(tableDir, 0o755); err != nil {
-		return 0, err
-	}
-	final := filepath.Join(tableDir, snapshot+baseline.KeptFileSuffix)
 	names, err := baseline.KeptFileNames(tableDir)
 	if err != nil {
 		return 0, err
@@ -344,6 +517,26 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 			return 0, err
 		}
 	}
+	final := filepath.Join(tableDir, snapshot+baseline.KeptFileSuffix)
+	var total int64
+	if exists {
+		if total, err = reduceStagedKept(ctx, ddb, staged, tableDir, names, final); err != nil {
+			return 0, err
+		}
+	}
+	hasRows := total > 0
+	var types map[string]string
+	if exists {
+		if types, err = keptFileTypes(ctx, ddb, staged); err != nil {
+			return 0, err
+		}
+	}
+	if !hasRows && len(names) == 0 {
+		return 0, nil // the table never kept a row
+	}
+	if err := os.MkdirAll(tableDir, 0o755); err != nil {
+		return 0, err
+	}
 	for _, name := range names {
 		old := filepath.Join(tableDir, name)
 		if old == final {
@@ -353,7 +546,7 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 		}
 		var shared, oldRows int64
 		if !hasRows {
-			// Renames alone.
+			// The columns alone.
 		} else if err := ddb.QueryRowContext(ctx, fmt.Sprintf(
 			"SELECT count(*) FILTER (WHERE %s IN (SELECT %s FROM read_parquet(%s))), count(*) FROM read_parquet(%s)",
 			pk, pk, lit(staged), lit(old))).Scan(&shared, &oldRows); err != nil {
@@ -362,7 +555,7 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 		again := baseline.KeptRewrittenName(name, snapshot)
 		selected := "*"
 		if again != name { // else this run renamed them before a crash
-			if selected, err = keptRenameSelect(ctx, ddb, old, renames); err != nil {
+			if selected, err = keptFileSelect(ctx, ddb, old, renames, types); err != nil {
 				return 0, err
 			}
 		}
@@ -389,7 +582,7 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 			"COPY (SELECT %s FROM read_parquet(%s) %sORDER BY %s, %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
 			selected, lit(old), where, `"`+baseline.KeptDeletedAtColumn+`"`, seq, lit(tmp))); err != nil {
 			_ = os.Remove(tmp)
-			return 0, fmt.Errorf("write %s again for the keys deleted again or the columns renamed: %w", name, err)
+			return 0, fmt.Errorf("write %s again for the keys deleted again or the columns changed: %w", name, err)
 		}
 		if err := os.Rename(tmp, filepath.Join(tableDir, again)); err != nil {
 			return 0, err
@@ -397,8 +590,8 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 		if err := removeKeptFile(tableDir, name); err != nil {
 			return 0, err
 		}
-		slog.Info("kept rows: an earlier file was written again, without keys that were deleted again or with columns that were renamed",
-			"file", old, "keys", shared, "renamed", selected != "*")
+		slog.Info("kept rows: an earlier file was written again, without keys that were deleted again or with the table's columns as they are now",
+			"file", old, "keys", shared, "columns", selected != "*")
 	}
 	if !hasRows {
 		return 0, nil
@@ -425,42 +618,125 @@ func readKeptRenames(staged string) ([]renamedColumn, error) {
 	return out, nil
 }
 
-// keptRenameSelect is the select list that gives the columns of the kept-rows
-// file at path their new names, "*" when it has none of the old ones. A
-// column the file holds under a new name already is an older one that was
+// reduceStagedKept leaves in staged the last row of each key, and of the rows
+// read from the history (keptHistorySeq) those no earlier file of the table
+// has. It returns how many are left.
+func reduceStagedKept(ctx context.Context, ddb *sql.DB, staged, tableDir string, names []string, final string) (int64, error) {
+	pk := `"` + baseline.KeptPKColumn + `"`
+	seq := `"` + baseline.KeptSeqColumn + `"`
+	at := `"` + baseline.KeptDeletedAtColumn + `"`
+	var total, distinct, history int64
+	if err := ddb.QueryRowContext(ctx, fmt.Sprintf(
+		"SELECT count(*), count(DISTINCT %s), count(*) FILTER (WHERE %s < 0) FROM read_parquet(%s)", pk, seq, keptFileLit(staged))).Scan(&total, &distinct, &history); err != nil {
+		return 0, fmt.Errorf("read the staged rows: %w", err)
+	}
+	var earlier []string
+	for _, n := range names {
+		if p := filepath.Join(tableDir, n); p != final {
+			earlier = append(earlier, keptFileLit(p))
+		}
+	}
+	where := ""
+	if history > 0 && len(earlier) > 0 {
+		where = fmt.Sprintf("WHERE s.%s >= 0 OR NOT EXISTS (SELECT 1 FROM (SELECT %s, %s FROM read_parquet([%s], union_by_name = true)) AS e WHERE e.%s = s.%s AND e.%s >= s.%s) ",
+			seq, pk, at, strings.Join(earlier, ", "), pk, pk, at, at)
+	}
+	if distinct == total && where == "" {
+		return total, nil
+	}
+	tmp := staged + ".dedup"
+	if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
+		"COPY (SELECT * FROM read_parquet(%s) AS s %sQUALIFY row_number() OVER (PARTITION BY %s ORDER BY %s DESC) = 1 ORDER BY %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
+		keptFileLit(staged), where, pk, seq, seq, keptFileLit(tmp))); err != nil {
+		_ = os.Remove(tmp)
+		return 0, fmt.Errorf("keep one row per key of the staged rows: %w", err)
+	}
+	if err := ddb.QueryRowContext(ctx, "SELECT count(*) FROM read_parquet("+keptFileLit(tmp)+")").Scan(&total); err != nil {
+		_ = os.Remove(tmp)
+		return 0, fmt.Errorf("count the staged rows: %w", err)
+	}
+	return total, os.Rename(tmp, staged)
+}
+
+type keptColumnType struct{ name, typ string }
+
+func keptFileColumnList(ctx context.Context, ddb *sql.DB, path string) ([]keptColumnType, error) {
+	rows, err := ddb.QueryContext(ctx, "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet("+keptFileLit(path)+"))")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []keptColumnType
+	for rows.Next() {
+		var c keptColumnType
+		if err := rows.Scan(&c.name, &c.typ); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// keptFileTypes is the type of each column of a kept-rows file, by name.
+func keptFileTypes(ctx context.Context, ddb *sql.DB, path string) (map[string]string, error) {
+	cols, err := keptFileColumnList(ctx, ddb, path)
+	out := map[string]string{}
+	for _, c := range cols {
+		out[c.name] = c.typ
+	}
+	return out, err
+}
+
+// keptFileSelect is the select list that gives the columns of the kept-rows
+// file at path the names renames gives them and the types the table has now,
+// "*" when nothing changes. A value the new type cannot hold is NULL.
+//
+// A column the file holds under a new name already is an older one that was
 // dropped since, so it goes; unless it is renamed too, as in a swap.
-func keptRenameSelect(ctx context.Context, ddb *sql.DB, path string, renames []renamedColumn) (string, error) {
-	if len(renames) == 0 {
+func keptFileSelect(ctx context.Context, ddb *sql.DB, path string, renames []renamedColumn, types map[string]string) (string, error) {
+	if len(renames) == 0 && len(types) == 0 {
 		return "*", nil
 	}
-	rows, err := ddb.QueryContext(ctx, "SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet("+keptFileLit(path)+"))")
+	cols, err := keptFileColumnList(ctx, ddb, path)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
 	to := map[string]string{}
-	gone := map[string]bool{}
-	for _, c := range renames {
-		to[c.From] = c.To
-		gone[strings.ToLower(c.To)] = true
+	taken := map[string]bool{}
+	for _, c := range cols {
+		name := c.name
+		for _, r := range renames {
+			if strings.EqualFold(r.From, name) {
+				name = r.To
+			}
+		}
+		if name != c.name {
+			to[c.name] = name
+			taken[strings.ToLower(name)] = true
+		}
 	}
 	quote := func(n string) string { return `"` + strings.ReplaceAll(n, `"`, `""`) + `"` }
 	var list []string
-	renamed := false
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return "", err
+	changed := false
+	for _, c := range cols {
+		name, renamed := to[c.name]
+		if !renamed {
+			if taken[strings.ToLower(c.name)] {
+				continue
+			}
+			name = c.name
 		}
-		switch n, ok := to[name]; {
-		case ok:
-			list, renamed = append(list, quote(name)+" AS "+quote(n)), true
-		case !gone[strings.ToLower(name)]:
-			list = append(list, quote(name))
+		expr := quote(c.name)
+		if typ, ok := types[name]; ok && typ != c.typ {
+			expr, renamed = "TRY_CAST("+expr+" AS "+typ+")", true
 		}
+		if renamed {
+			expr, changed = expr+" AS "+quote(name), true
+		}
+		list = append(list, expr)
 	}
-	if err := rows.Err(); err != nil || !renamed {
-		return "*", err
+	if !changed {
+		return "*", nil
 	}
 	return strings.Join(list, ", "), nil
 }
@@ -537,20 +813,8 @@ func joinSmallKeptFiles(ctx context.Context, ddb *sql.DB, tableDir, snapshot str
 
 // keptFileColumns is a file's columns with their types, in order.
 func keptFileColumns(ctx context.Context, ddb *sql.DB, path string) (string, error) {
-	rows, err := ddb.QueryContext(ctx, "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet("+keptFileLit(path)+"))")
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-	var b strings.Builder
-	for rows.Next() {
-		var name, typ string
-		if err := rows.Scan(&name, &typ); err != nil {
-			return "", err
-		}
-		fmt.Fprintf(&b, "%q %s\n", name, typ)
-	}
-	return b.String(), rows.Err()
+	cols, err := keptFileColumnList(ctx, ddb, path)
+	return fmt.Sprintf("%q", cols), err
 }
 
 // joinKeptFiles writes files, oldest first, as one, and removes them. The
@@ -598,12 +862,24 @@ func keptFileLit(path string) string {
 
 // recordKeptCoverage records that the run that published at kept every DELETE of
 // its tables' windows. A table's window starts at the snapshot it was folded
-// from (TableReport.sourceAt).
-func recordKeptCoverage(baselinesRoot string, reports []*TableReport, at time.Time) error {
-	var newest time.Time
+// from (TableReport.sourceAt). mark is the run's event mark, "" when ids do not
+// order the index's changes.
+func recordKeptCoverage(baselinesRoot string, reports []*TableReport, at time.Time, mark string) error {
+	var newest, lost time.Time
 	for _, r := range reports {
-		if r != nil && r.sourceAt.After(newest) {
+		if r == nil {
+			continue
+		}
+		if r.keptPending {
+			// The record stays where it is, so the next refresh reads
+			// again from there.
+			return nil
+		}
+		if r.sourceAt.After(newest) {
 			newest = r.sourceAt
+		}
+		if r.keptLost && r.sourceAt.After(lost) {
+			lost = r.sourceAt
 		}
 	}
 	if newest.IsZero() {
@@ -616,7 +892,21 @@ func recordKeptCoverage(baselinesRoot string, reports []*TableReport, at time.Ti
 		slog.Warn("kept rows: the record of what they cover could not be read; it starts again from this update", "error", err)
 		cov = baseline.KeptCoverage{}
 	}
-	return baseline.WriteKeptCoverage(baselinesRoot, cov.Next(newest, at))
+	if !cov.Through.IsZero() {
+		// Every table's deletes since then are kept, but for a lost one's.
+		newest = lost
+	}
+	return baseline.WriteKeptCoverage(baselinesRoot, cov.Next(newest, at, mark))
+}
+
+// keptSoFar is the record of what the kept rows under baselinesRoot cover,
+// zero for none or one that cannot be read (which recordKeptCoverage says).
+func keptSoFar(baselinesRoot string) baseline.KeptCoverage {
+	cov, err := baseline.ReadKeptCoverage(baselinesRoot)
+	if err != nil {
+		return baseline.KeptCoverage{}
+	}
+	return cov
 }
 
 // dropKeptFile records that file name of tableDir went away with nothing in

@@ -213,6 +213,9 @@ type FullTableConfig struct {
 	// "since X, deletes not applied". OutputFormatParquet and a MySQL or
 	// MariaDB source only.
 	KeepDeletedRows bool
+	// keptSoFar is what the kept rows cover, zero when nothing was kept yet.
+	// Set by ReconstructTables.
+	keptSoFar baseline.KeptCoverage
 
 	// snapshotDir and cut are per-run state ReconstructTables resolves once and
 	// hands to each ReconstructTable goroutine. Unexported because they are
@@ -491,7 +494,11 @@ type TableReport struct {
 	sourceAt      time.Time
 	BaselineRows  int64 // rows streamed through from the baseline unchanged
 	EventsApplied int64 // total events observed from the event index
-	KeptRows      int64 // DELETEs of the window staged as kept rows (#3935); 0 unless FullTableConfig.KeepDeletedRows
+	// keptPending is set when capture had not passed the read the table came
+	// from, so what was deleted before that read may still be coming in;
+	// keptLost when that could not be read (keptSink.addBefore).
+	keptPending, keptLost bool
+	KeptRows              int64 // DELETEs of the window staged as kept rows (#3935); 0 unless FullTableConfig.KeepDeletedRows
 	// FetchDuration / FoldDuration split the event window's wall time between
 	// waiting on the fetch (archive discovery and the planner included) and
 	// folding pages in Go (#1720). A carried-forward table walked its window
@@ -1053,6 +1060,7 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	keepDeleted := cfg.KeepDeletedRows && parquetMode
 	if keepDeleted {
 		sweepKeptStaging(ctx, cfg.OutputDir, filepath.Base(cfg.snapshotDir))
+		cfg.keptSoFar = keptSoFar(cfg.OutputDir)
 	}
 
 	// Crash-safety completeness marker (#842): flag the output dir _INCOMPLETE
@@ -1460,7 +1468,11 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		// is complete. A failure here leaves them staged, and the next run
 		// commits them (sweepKeptStaging).
 		n, kerr := commitKeptRows(ctx, cfg.OutputDir, filepath.Base(cfg.snapshotDir), func() error {
-			return recordKeptCoverage(cfg.OutputDir, reports, cfg.At)
+			mark := ""
+			if cfg.idOrder {
+				mark = cfg.eventMark
+			}
+			return recordKeptCoverage(cfg.OutputDir, reports, cfg.At, mark)
 		})
 		if kerr != nil {
 			slog.Warn("the snapshot is complete, but the rows it deleted could not be moved beside the earlier kept rows; the next update tries again",
@@ -1793,6 +1805,9 @@ func ReconstructTable(
 	}
 	baselinePath, snapshotTime, bmeta = res.basePath, res.snapshotTime, res.bmeta
 	prevDelta, fetchSince, anchorMeta := res.prev, res.fetchSince, res.anchorMeta
+	// Where the window starts, not the base's time: the changes in the table's
+	// deltas were folded by an earlier run, which may have kept no deletes.
+	rep.sourceAt = fetchSince.Truncate(time.Second) // as snapshots are named
 
 	// Whether this table's window is read by id instead of by binlog position
 	// (#3497, idwindow.go). A read that fails reads by position, as before.
@@ -2289,12 +2304,20 @@ func ReconstructTable(
 		return nil, fmt.Errorf("%w: %s.%s: column(s) %s were renamed since the backup, and capture has not passed the full read yet",
 			ErrSchemaChanged, schema, table, renamed.names())
 	}
+	// The kept rows of this table's window (#3935), staged until the run's
+	// snapshot is complete. A run that fails removes its staging folder.
+	var kept *keptSink
+	if cfg.KeepDeletedRows && cfg.OutputFormat == OutputFormatParquet && cfg.snapshotDir != "" {
+		kept = newKeptSink(baseline.KeptStagingDir(cfg.OutputDir, filepath.Base(cfg.snapshotDir)), schema, table, createSQL, pkCols)
+		kept.renamed, kept.added = renamed, added
+	}
 	if idw.postpone {
 		done, err := postponeAfterFullRead(ctx, cfg, schema, table, baselinePath, readAt, rep)
 		if err != nil {
 			return nil, err
 		}
 		if done {
+			rep.keptPending = true
 			rep.Duration = time.Since(start)
 			return rep, nil
 		}
@@ -2414,12 +2437,15 @@ func ReconstructTable(
 		SpillOverBudget: true,
 		Heads:           cfg.heads,
 	})
-	// The kept rows of this table's window (#3935), staged until the run's
-	// snapshot is complete. Any return before the fold's end removes them.
-	var kept *keptSink
-	if cfg.KeepDeletedRows && cfg.OutputFormat == OutputFormatParquet && cfg.snapshotDir != "" {
-		kept = newKeptSink(baseline.KeptStagingDir(cfg.OutputDir, filepath.Base(cfg.snapshotDir)), schema, table, createSQL, pkCols)
-		kept.renamed, kept.added = renamed, added
+	if kept != nil {
+		if !cfg.keptSoFar.Through.IsZero() && rep.sourceAt.After(cfg.keptSoFar.Through) {
+			lost, gerr := kept.addBefore(ctx, fc, cfg.keptSoFar, rep.sourceAt)
+			if gerr != nil {
+				kept.discard()
+				return nil, gerr
+			}
+			rep.keptLost = lost
+		}
 		fc.Deleted = kept.add
 	}
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}

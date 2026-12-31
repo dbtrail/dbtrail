@@ -285,7 +285,7 @@ func TestSyncKeptRows_coverage_3935(t *testing.T) {
 	at := func(h int) time.Time { return time.Date(2026, 1, 1, h, 0, 0, 0, time.UTC) }
 	b := &fakeKeptBucket3935{objects: map[string][]byte{}}
 	root, old := t.TempDir(), t.TempDir()
-	if err := WriteKeptCoverage(root, KeptCoverage{From: at(1), Through: at(5)}); err != nil {
+	if err := WriteKeptCoverage(root, KeptCoverage{From: at(1), Through: at(5), Mark: `{"id":7,"binlog_file":"binlog.000003","end_pos":99}`}); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteKeptCoverage(old, KeptCoverage{From: at(2), Through: at(3)}); err != nil {

@@ -306,8 +306,8 @@ What to know before relying on it:
 
 - **It keeps what a refresh run with the option saw deleted.** Rows deleted
   before the first such run are not there, so X reaches back to that run at
-  most. A window that ends in a full read of the table instead of a refresh
-  keeps nothing of that window.
+  most. What was deleted between the last refresh and a full read of the table
+  is taken from the history by the next refresh, if the history still has it.
 - **Every delete counts, not only the purge's.** The binary log does not say
   which program deleted a row, so a row the application deleted after X shows
   too.
@@ -384,10 +384,11 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
   it, so no row is missing; a row inserted since is not there yet.
 - **It says from when deleted rows are saved.** DBTrail records the snapshot
   from which every delete was kept. When X is before that, or X is not a plain
-  date, the answer carries a note with that time. The record starts again after
-  a window nobody kept: the option was off, the bucket could not be read, or a
-  table was read again in full. It is one record per server, so a full read of
-  one table moves it for all of them.
+  date, the answer carries a note with that time. When a refresh
+  could not keep a table's deletes (the option was off, the bucket could not be
+  read, the table was read again in full), the next one takes them from the
+  history, up to 48 hours back. When that fails, the record starts again there,
+  for every table of the server, and the daemon's log says so.
 - A table with no deleted row yet is read as it is, and a server that saves
   none refuses the statement and says what it takes.
 - What the server [hides](console.md) stays hidden: a hidden column is not in

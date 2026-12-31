@@ -179,4 +179,57 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 		t.Fatalf("coverage after the second refresh: %+v, %v; first %+v", second, err, first)
 	}
 	r.wantSource(t)
+
+	// The table is read again in full from the source: what was deleted since
+	// the last refresh is in no window, and comes from the history. A column
+	// renamed in between has its new name in every kept row.
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 5")
+	testutil.MustExec(t, r.src, "ALTER TABLE orders RENAME COLUMN n TO amount, COMMENT 'x'")
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 6")
+	r.captured(t)
+	again := r.rereadReq("orders")
+	again.BaselineS3 = s3root
+	if st := r.refresh(again); st.State != "succeeded" {
+		t.Fatalf("refresh with a full read of orders: %+v", st)
+	}
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 7")
+	r.captured(t)
+	if st := r.refresh(req); st.State != "succeeded" {
+		t.Fatalf("refresh after the full read: %+v", st)
+	}
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed"; got != want {
+		t.Fatalf("kept rows after a full read: %q, want %q", got, want)
+	}
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var named int
+	if err := db.QueryRow(fmt.Sprintf(`SELECT count(amount) FROM read_parquet('%s', union_by_name = true)`,
+		baseline.KeptGlob(r.local, r.srcName, "orders"))).Scan(&named); err != nil || named != 7 {
+		t.Fatalf("%d kept rows have the renamed column (%v), want 7", named, err)
+	}
+	third, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil || !third.From.Equal(first.From) || !third.Through.After(second.Through) || third.Mark == "" {
+		t.Fatalf("coverage after a full read: %+v, %v; first %+v", third, err, first)
+	}
+
+	// The option is off for one refresh and on again, with the table's changes
+	// beside its file: what that refresh deleted is kept by the next one.
+	r.sup.tableDeltas, req.TableDeltas = true, true
+	for _, step := range []struct {
+		id   int
+		keep bool
+	}{{8, true}, {9, false}, {10, true}} {
+		r.sup.keepDeleted = step.keep
+		testutil.MustExec(t, r.src, fmt.Sprintf("DELETE FROM orders WHERE id = %d", step.id))
+		r.captured(t)
+		if st := r.refresh(req); st.State != "succeeded" {
+			t.Fatalf("refresh with the option %v: %+v", step.keep, st)
+		}
+	}
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed"; got != want {
+		t.Fatalf("kept rows after a refresh with the option off: %q, want %q", got, want)
+	}
 }

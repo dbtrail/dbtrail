@@ -120,38 +120,47 @@ func KeptFileNames(tableDir string) ([]string, error) {
 // is where the first refresh that kept rows started, or the first one after
 // a gap, and Through is the newest snapshot whose window was kept.
 //
-// A gap is a window nobody folded with the kept rows on: the option was off,
-// the bucket could not be read, or a table was read again in full from the
-// source. The rows deleted in it are missing for good, and a reader that
+// A gap is a window nobody folded with the kept rows on (the option was off,
+// the bucket could not be read, a table was read again in full from the
+// source) and whose deletes the next refresh could not read from the history
+// either. The rows deleted in it are missing for good, and a reader that
 // asks for a moment before From has to be told so, since the answer looks
 // like any other. One record for the whole root: a gap of one table counts
 // for all of them.
 type KeptCoverage struct {
 	From, Through time.Time
+	// Mark is the event mark of Through's run (MetaKeyEventMark), "" when it
+	// had none: where in the history a refresh starts that reads the deletes
+	// of a window that was not folded.
+	Mark string
 }
 
 // KeptCoverageFileName, in KeptRoot, holds the record: the two snapshots'
-// names, one per line.
+// names, one per line, then the mark when there is one.
 const KeptCoverageFileName = "_coverage"
 
 // Next is the coverage once the refresh that published snapshot kept its
 // rows, where newestSource is the newest snapshot one of its tables was
 // folded from.
-func (c KeptCoverage) Next(newestSource, snapshot time.Time) KeptCoverage {
+func (c KeptCoverage) Next(newestSource, snapshot time.Time, mark string) KeptCoverage {
 	if c.Through.IsZero() || newestSource.After(c.Through) {
 		c.From = newestSource
 	}
-	c.Through = snapshot
+	c.Through, c.Mark = snapshot, mark
 	return c
 }
 
 func (c KeptCoverage) encode() []byte {
-	return []byte(snapshotdir.Name(c.From) + "\n" + snapshotdir.Name(c.Through) + "\n")
+	out := snapshotdir.Name(c.From) + "\n" + snapshotdir.Name(c.Through) + "\n"
+	if c.Mark != "" {
+		out += c.Mark + "\n"
+	}
+	return []byte(out)
 }
 
 func parseKeptCoverage(body []byte) (KeptCoverage, error) {
-	lines := strings.Fields(string(body))
-	if len(lines) != 2 {
+	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
+	if len(lines) != 2 && len(lines) != 3 {
 		return KeptCoverage{}, fmt.Errorf("%s: want two snapshot names, got %q", KeptCoverageFileName, body)
 	}
 	from, ok1 := snapshotdir.ParseTime(lines[0])
@@ -159,7 +168,11 @@ func parseKeptCoverage(body []byte) (KeptCoverage, error) {
 	if !ok1 || !ok2 {
 		return KeptCoverage{}, fmt.Errorf("%s: not two snapshot names: %q", KeptCoverageFileName, body)
 	}
-	return KeptCoverage{From: from, Through: through}, nil
+	c := KeptCoverage{From: from, Through: through}
+	if len(lines) == 3 {
+		c.Mark = lines[2]
+	}
+	return c, nil
 }
 
 // ReadKeptCoverage reads the record under a local snapshots root; the zero
