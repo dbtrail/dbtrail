@@ -267,6 +267,9 @@ func TestRewriteForDuckDB(t *testing.T) {
 		"SHOW COLUMNS FROM shop.orders":       `DESCRIBE "shop"."orders"`, // the dotted spelling clients send
 		"SHOW COLUMNS FROM `odd.name`":        `DESCRIBE "odd.name"`,      // a quoted dot is part of the name
 		"SHOW TABLES":                         "SHOW TABLES",
+		"SHOW FULL TABLES":                    `SELECT name AS "Tables_in_shop", 'BASE TABLE' AS "Table_type" FROM (SHOW TABLES FROM "shop")`,
+		"show full tables from `hr`;":         `SELECT name AS "Tables_in_hr", 'BASE TABLE' AS "Table_type" FROM (SHOW TABLES FROM "hr")`, // SQLAlchemy's (#3957)
+		"SHOW FULL TABLES IN main":            `SELECT name AS "Tables_in_main", 'VIEW' AS "Table_type" FROM (SHOW TABLES FROM "main")`,
 		"DESCRIBE orders":                     "DESCRIBE orders",
 		"SELECT 'SHOW DATABASES'":             "SELECT 'SHOW DATABASES'",
 		"SHOW DATABASES LIKE 'x'":             "SHOW DATABASES LIKE 'x'", // not the bare form: DuckDB's own error says so

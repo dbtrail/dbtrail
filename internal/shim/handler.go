@@ -869,6 +869,9 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 		if res, handled, err := h.applySessionSet(qstr); handled {
 			return res, err
 		}
+		if txControlRE.MatchString(qstr) {
+			return &mysql.Result{Status: mysql.SERVER_STATUS_AUTOCOMMIT}, nil
+		}
 	}
 	h.mu.Lock()
 	overrides := h.sessVars.overrides()
