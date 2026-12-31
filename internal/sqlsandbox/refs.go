@@ -362,7 +362,7 @@ type fromItem struct {
 
 // fromItems flattens a FROM clause into its relations. named says one of its
 // joins is written with USING or NATURAL. ok is false for a shape this walk
-// has no rule for (a table function, PIVOT, a VALUES list, a field of the
+// has no rule for (a table function but a "since" macro, PIVOT, a VALUES list, a field of the
 // wrong type): the caller then attributes nothing.
 func fromItems(from any) (items []fromItem, named, ok bool) {
 	v, isMap := from.(map[string]any)
@@ -388,6 +388,19 @@ func fromItems(from any) (items []fromItem, named, ok bool) {
 			called = name
 		}
 		return []fromItem{{called: called, ref: TableRef{Catalog: catalog, Schema: schema, Name: name}}}, false, true
+	case "TABLE_FUNCTION":
+		// A table's "since" macro returns that table's columns, so a column
+		// read from it is the table's own (its DATETIME(3) prints three
+		// digits). Any other table function has columns nothing here knows.
+		call, isSince := sinceCall(v)
+		renamed, isList := v["column_name_alias"].([]any)
+		if !isSince || !isList || len(renamed) > 0 {
+			return nil, false, false
+		}
+		if alias == "" {
+			alias = call.Table.Name + SinceSuffix
+		}
+		return []fromItem{{called: alias, ref: call.Table}}, false, true
 	case "SUBQUERY":
 		it := fromItem{called: alias, derived: true}
 		if renamed, isList := v["column_name_alias"].([]any); isList && len(renamed) == 0 {

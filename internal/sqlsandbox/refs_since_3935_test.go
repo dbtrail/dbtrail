@@ -39,3 +39,29 @@ func TestSinceSuffix_isNoneOfDuckDBs_3935(t *testing.T) {
 		t.Fatalf("%d table functions of DuckDB end in %s (%v)", n, SinceSuffix, err)
 	}
 }
+
+// A column read from a "since" call is the table's own, so it prints with the
+// table's fractional seconds; one read under other names is nobody's.
+func TestCollectRefs_sinceColumnsAreTheTables_3935(t *testing.T) {
+	orders := TableRef{Schema: "shop", Name: "orders"}
+	for _, sql := range []string{
+		"SELECT max(created) FROM shop.orders_since('2026-01-01')",
+		"SELECT o.created FROM shop.orders_since('2026-01-01') o",
+		"SELECT orders_since.created FROM shop.orders_since('2026-01-01')",
+	} {
+		refs := parseForRefs(t, sql)
+		if len(refs.Selected) != 1 || len(refs.Selected[0].Columns) != 1 ||
+			!reflect.DeepEqual(refs.Selected[0].Columns[0].Tables, []TableRef{orders}) {
+			t.Errorf("%s: %+v", sql, refs.Selected)
+		}
+	}
+	if refs := parseForRefs(t, "SELECT * FROM shop.orders_since('2026-01-01')"); len(refs.Selected) != 1 ||
+		refs.Selected[0].Star == nil || *refs.Selected[0].Star != orders {
+		t.Errorf("star: %+v", refs.Selected)
+	}
+	for _, sql := range []string{"SELECT a FROM shop.orders_since('2026-01-01') o(a, b)", "SELECT range FROM range(3)"} {
+		if refs := parseForRefs(t, sql); len(refs.Selected) != 1 || !refs.Selected[0].Unread {
+			t.Errorf("%s: %+v", sql, refs.Selected)
+		}
+	}
+}

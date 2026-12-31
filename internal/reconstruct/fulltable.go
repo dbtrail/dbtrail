@@ -2418,7 +2418,8 @@ func ReconstructTable(
 	// snapshot is complete. Any return before the fold's end removes them.
 	var kept *keptSink
 	if cfg.KeepDeletedRows && cfg.OutputFormat == OutputFormatParquet && cfg.snapshotDir != "" {
-		kept = newKeptSink(baseline.KeptStagingDir(cfg.OutputDir, filepath.Base(cfg.snapshotDir)), schema, table, bmeta.CreateTableSQL, pkCols)
+		kept = newKeptSink(baseline.KeptStagingDir(cfg.OutputDir, filepath.Base(cfg.snapshotDir)), schema, table, createSQL, pkCols)
+		kept.renamed, kept.added = renamed, added
 		fc.Deleted = kept.add
 	}
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}
@@ -2451,13 +2452,13 @@ func ReconstructTable(
 			}
 			return nil, ferr
 		}
-		if kept != nil {
-			if kerr := kept.close(); kerr != nil {
-				fold.close()
-				return nil, kerr
-			}
-			rep.KeptRows = kept.rows
+	}
+	if kept != nil {
+		if kerr := kept.close(); kerr != nil {
+			fold.close()
+			return nil, kerr
 		}
+		rep.KeptRows = kept.rows
 	}
 	// Deletes the changes a spilled fold wrote to disk, on every return below.
 	defer fold.close()

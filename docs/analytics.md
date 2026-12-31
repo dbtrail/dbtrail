@@ -317,6 +317,12 @@ What to know before relying on it:
 - **A row whose primary key was changed** is in the table under its new key
   only.
 - **The table needs a primary key**, as a refresh does.
+- **A table whose columns changed keeps its deleted rows.** They are read with
+  the columns the table has now. A renamed column has its new name in the rows
+  deleted before the rename too, a column added later is NULL in the rows
+  deleted before it existed, and a dropped one is gone. When a change makes
+  DBTrail read the table in full instead (a type a refresh cannot convert), a
+  column renamed by that same change is NULL in the rows deleted earlier.
 - The kept rows are never removed by DBTrail, and no command erases one row
   from them yet.
 - **Small files are joined.** Each refresh that sees a delete adds one file per

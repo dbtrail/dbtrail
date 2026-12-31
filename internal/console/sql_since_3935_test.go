@@ -87,12 +87,12 @@ func TestSQLSince_3935(t *testing.T) {
 	if !strings.Contains(body, "70:recent") || strings.Contains(body, "71:older") || strings.Contains(body, "1:old") {
 		t.Fatalf("since %s: %s", since, body)
 	}
-	if strings.Contains(body, "Deleted rows are saved since") {
+	if strings.Contains(body, "Every deleted row is saved since") {
 		t.Fatalf("a note about missing rows on a moment that is covered: %s", body)
 	}
 	// Before the kept rows start: answered, and said.
 	_, body = sqlAnswer(t, postSQL(t, f.s, fmt.Sprintf(count, "2001-01-01")))
-	if !strings.Contains(body, "71:older") || !strings.Contains(body, "Deleted rows are saved since "+from.Format("2006-01-02 15:04:05")) {
+	if !strings.Contains(body, "71:older") || !strings.Contains(body, "Every deleted row is saved since "+from.Format("2006-01-02 15:04:05")) {
 		t.Fatalf("since 2001: %s", body)
 	}
 	// With the table's schema in use, joined to the table itself.

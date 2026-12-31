@@ -171,7 +171,7 @@ func (k *sqlSince) note(in views.Input, refs sqlsandbox.Refs, sess sqlsandbox.Se
 	var parts []string
 	for _, c := range refs.Since {
 		if at, ok := sqlSinceMoment(c.Moment, sess); !ok || at.Before(k.coverage.From) {
-			parts = append(parts, "Deleted rows are saved since "+utc(k.coverage.From)+": rows deleted before that are not in this answer.")
+			parts = append(parts, "Every deleted row is saved since "+utc(k.coverage.From)+": some rows deleted before that may be missing from this answer.")
 			break
 		}
 	}
