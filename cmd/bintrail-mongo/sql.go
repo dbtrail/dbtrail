@@ -102,7 +102,7 @@ func runRefresh(cmd *cobra.Command, args []string) error {
 		c, err := mongobaseline.Refresh(ctx, refreshDSN, refreshDir, nil)
 		if refreshInterval == 0 {
 			if err == nil {
-				fmt.Fprintf(cmd.OutOrStdout(), "The copy is up to date with the changes until %s\n", asOf(c))
+				fmt.Fprintf(cmd.OutOrStdout(), "The copy is up to date with the changes until %s\n", c.AsOf())
 			}
 			return err
 		}
@@ -112,7 +112,7 @@ func runRefresh(cmd *cobra.Command, args []string) error {
 		case err != nil: // the next time may do: the index was down, a new copy was taken
 			slog.Error("the copy was not brought up to date", "error", err)
 		default:
-			slog.Info("the copy is up to date", "changes_until", asOf(c))
+			slog.Info("the copy is up to date", "changes_until", c.AsOf())
 		}
 		select {
 		case <-ctx.Done():
@@ -120,10 +120,6 @@ func runRefresh(cmd *cobra.Command, args []string) error {
 		case <-time.After(refreshInterval):
 		}
 	}
-}
-
-func asOf(c *mongobaseline.Copy) string {
-	return time.Unix(int64(c.Position>>32), 0).UTC().Format(time.RFC3339)
 }
 
 func runSQL(cmd *cobra.Command, args []string) error {
@@ -142,7 +138,7 @@ func runSQL(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := c.Query(ctx, sqlsandbox.New(sqlsandbox.Config{}), sqlSchema, args[0], sqlLimits)
+	res, err := c.Query(ctx, sqlsandbox.New(sqlsandbox.Config{}), sqlSchema, args[0], sqlLimits, sqlsandbox.Session{})
 	if err != nil {
 		return err
 	}
@@ -151,7 +147,7 @@ func runSQL(cmd *cobra.Command, args []string) error {
 	}
 	note := cmd.ErrOrStderr()
 	if c.Position != 0 {
-		fmt.Fprintf(note, "As of %s\n", asOf(c))
+		fmt.Fprintf(note, "As of %s\n", c.AsOf())
 	}
 	if res.Truncated {
 		fmt.Fprintf(note, "Cut at %d rows: there are more (--limit)\n", len(res.Rows))

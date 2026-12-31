@@ -80,6 +80,11 @@ type Binding struct {
 	// server (group_3925.go): it has no source, so the copy answers alone,
 	// and its time travel is asked of every server of the group.
 	Group string
+	// NoPostgres says the copy is not of a PostgreSQL server (bintrail-mongo):
+	// there is no answer of PostgreSQL's to differ from, so a statement runs
+	// as it is written, and none is refused for what the copy would answer
+	// otherwise. Only without Forward.
+	NoPostgres bool
 	// Catalog, when set, reads the copy's tables for the system catalog
 	// statements tools send to list them (catalog.go): the tables a
 	// statement on the copy can read, each column with the copy engine's

@@ -355,6 +355,16 @@ func TestCatalog_refusesWhatItCannotRead(t *testing.T) {
 	if strings.Join(kept, " ") != "orders_pkey" {
 		t.Errorf("kept %v", kept)
 	}
+	// psql writes the pattern of a name with a dot as an E'' string.
+	for in, want := range map[string]string{
+		`c.relname OPERATOR(pg_catalog.~) E'^(a\\.b)$' COLLATE x`: `c.relname operator(pg_catalog.~) '^(a\.b)$' collate x`,
+		`c.relname LIKE E'a\nb'`:                                  `c.relname like e'a\nb'`,
+		`c.relname like'x'`:                                       `c.relname like'x'`,
+	} {
+		if got := catalogCanon(in); got != want {
+			t.Errorf("%s\n got %s\nwant %s", in, got, want)
+		}
+	}
 	// \d of an index is refused, not "not found".
 	st, m := matchCatalog(catalogCanon(`SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname OPERATOR(pg_catalog.~) '^(orders_pkey)$' COLLATE pg_catalog.default AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3`))
 	if st == nil {

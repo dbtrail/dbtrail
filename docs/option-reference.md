@@ -1640,6 +1640,16 @@ S3 location (prefix) of baseline snapshots for bintrail-pg flashback's _snapshot
 
 ## MongoDB sources (bintrail-mongo, experimental)
 
+### `mongo-port-password`
+
+Password of the port bintrail-mongo port opens for PostgreSQL clients. Required to open it; there is no option for it, so that it does not show in the list of processes. Experimental.
+
+- Default: none: port refuses to start.
+- Example: `mongo-port-password = a long random text`
+- Environment variable: `BINTRAIL_MONGO_PORT_PASSWORD`
+- Read by: bintrail-mongo (port).
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
 ### `mongo-uri`
 
 Connection string to the MongoDB replica set whose changes bintrail-mongo stream captures. The same as --source-uri, without showing the password in the list of processes. Experimental.

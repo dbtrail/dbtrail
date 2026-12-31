@@ -738,6 +738,9 @@ func paddedInText(text string, types map[string][]string) string {
 // (paddedRefusal, describeWith).
 func (s *session) paddedVeto(text string) string {
 	s.catalogBusy = ""
+	if s.bound != nil && s.bound.NoPostgres {
+		return ""
+	}
 	if s.argsPadded {
 		return "an argument of a declared type the copy would read as plain text (a bpchar, a domain, inet...)"
 	}

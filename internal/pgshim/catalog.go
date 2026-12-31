@@ -311,7 +311,18 @@ func catalogCanon(q string) string {
 			}
 			// An E'' string's e is written with the literal, no space.
 			if c == '\'' && b.Len() > 0 && !space && strings.HasSuffix(b.String(), "e") {
-				b.WriteString(q[i:j])
+				lit := q[i:j]
+				// One whose only escapes are \\ is the plain literal: psql
+				// writes a name with a dot so (\d "a.b" asks for
+				// E'^(a\\.b)$').
+				if w := b.String(); len(w) > 1 && strings.ContainsRune(" (,", rune(w[len(w)-2])) {
+					if plain := strings.ReplaceAll(lit, `\\`, "\x00"); !strings.ContainsAny(plain, `\`) {
+						b.Reset()
+						b.WriteString(w[:len(w)-1])
+						lit = strings.ReplaceAll(plain, "\x00", `\`)
+					}
+				}
+				b.WriteString(lit)
 			} else {
 				emit(q[i:j])
 			}
