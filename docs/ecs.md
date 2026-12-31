@@ -120,14 +120,14 @@ name (a hard link). On EFS that is costly: a new name changes the file's
 link count, the NFS client takes the file for changed and drops what it had
 of it, and the next report reads the whole file from EFS again. Measured with
 one 3.4 GB table that never changed and a refresh every five minutes: the
-MySQL port read about 2.4 GB again after every refresh, and the refresh
-itself 450 MB, about 34 GB an hour of EFS reads for nothing.
+MySQL port read about 830 MB again after every refresh, and the refresh
+itself 450 MB, about 15 GB an hour of EFS reads for nothing.
 
 So when the snapshots folder is on NFS, DBTrail keeps such a file once, in
 `.store` inside the server's snapshots folder, and each snapshot holds a
 symbolic link to it. Nothing about the file changes when a snapshot is added
-or removed. In the same test the port read under 4 MB after a refresh and the
-refresh under 1 MB. DBTrail's log says so once for each server, in a line
+or removed. In the same test, from the third refresh on, the port and the
+refresh each read under 2 MB after a refresh. DBTrail's log says so once for each server, in a line
 that starts with `carry forward:`.
 
 - It is chosen by the folder: on NFS, `.store`; anywhere else, hard links as

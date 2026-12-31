@@ -10,9 +10,9 @@
 // included) the client takes a changed change time as a changed file and
 // drops every page of it that it had cached, so the next reader fetches the
 // file from the server again although not one byte of it moved. Measured on
-// EFS with a 3.4 GB table file that never changed: about 2.4 GB read again
+// EFS with a 3.4 GB table file that never changed: about 830 MB read again
 // by the port and 450 MB by the refresh itself, after every refresh; with the
-// link count left alone, under 4 MB and 1 MB.
+// link count left alone, under 2 MB each.
 //
 // # What it does instead
 //
