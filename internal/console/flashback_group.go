@@ -19,8 +19,8 @@ import (
 // client that connects as the group's name reads every server of the group as
 // one, as the SQL page does with "Read from" (sql_group.go). The copy answers
 // everything on such a connection. There is no one source a statement could
-// be sent to, so there is no Engine Routing, and time travel, which reads one
-// server's index, is refused.
+// be sent to, so there is no Engine Routing. Time travel reads every server's
+// own index, one by one (Members, shim.BindTimeTravelGroup).
 //
 // A group is matched only after every server's id, name and login
 // (ResolveFlashback), and only for the port's own password: an application
@@ -37,6 +37,14 @@ type FlashbackGroupTarget struct {
 	// DefaultSchema is the first server's source database, "" when its
 	// connection names none: the tables are the same in every one.
 	DefaultSchema string
+
+	s *Server
+}
+
+// FlashbackGroupMember is one server of a group as time travel reads it.
+type FlashbackGroupMember struct {
+	Name string
+	FlashbackTarget
 }
 
 // ResolveFlashbackGroup is the group a username names, or false.
@@ -48,7 +56,7 @@ func (s *Server) ResolveFlashbackGroup(name string) (FlashbackGroupTarget, bool)
 	if !ok {
 		return FlashbackGroupTarget{}, false
 	}
-	out := FlashbackGroupTarget{Name: g.Name, DefaultSchema: s.flashbackDefaultSchema(g.Members[0])}
+	out := FlashbackGroupTarget{s: s, Name: g.Name, DefaultSchema: s.flashbackDefaultSchema(g.Members[0])}
 	if s.sqlRunner == nil {
 		out.SQLUnavailable = "SQL on the copy is not enabled on this console"
 		return out, true
@@ -57,9 +65,23 @@ func (s *Server) ResolveFlashbackGroup(name string) (FlashbackGroupTarget, bool)
 	return out, true
 }
 
-// TimeTravelRefusal is why time travel is refused on a group's connection.
-func (t FlashbackGroupTarget) TimeTravelRefusal() string {
-	return fmt.Sprintf("%q is a group of servers, and time travel reads one server's history: connect with the name of one of its servers", t.Name)
+// Members are the group's servers as it is now, each opened, or the error
+// that names the one that cannot be.
+func (t FlashbackGroupTarget) Members(ctx context.Context) ([]FlashbackGroupMember, error) {
+	g, ok := t.s.cm.reg.Group(t.Name)
+	if !ok {
+		return nil, fmt.Errorf("the server group %q was removed", t.Name)
+	}
+	out := make([]FlashbackGroupMember, 0, len(g.Members))
+	for _, id := range g.Members {
+		name := t.s.serverName(id)
+		tgt, err := t.s.flashbackTargetFor(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("group %q cannot be read whole: server %q cannot be opened: %w", t.Name, name, err)
+		}
+		out = append(out, FlashbackGroupMember{Name: name, FlashbackTarget: tgt})
+	}
+	return out, nil
 }
 
 // SQLOnGroup runs free SQL over a group for one connection of the port, as
@@ -95,13 +117,12 @@ func (q *SQLOnGroup) Run(ctx context.Context, statement, schema string, sess sql
 	if q.s.sqlPortSharedSlots {
 		user = ""
 	}
-	out, err := q.s.runSQLGroup(ctx, g, func(b *bundle) bool { return b != nil && !b.noArchive }, user, statement, schema, maxRows, &sess)
+	out, err := q.s.runSQLGroup(withGroupOnPort(ctx), g, func(b *bundle) bool { return b != nil && !b.noArchive }, user, statement, schema, maxRows, &sess)
 	if err != nil {
 		return sqlsandbox.Result{}, sqlPortError(err)
 	}
 	if len(out.Read) > 0 {
-		out.Result.Note = "Read from every server of the group " + g.Name + ": " + sqlServersAndTimes(out.Read) +
-			". Each server is copied on its own, so this answer is not one instant."
+		out.Result.Note = sqlGroupNote(g.Name, out.Read)
 	}
 	out.Result.PrintNote = out.PrintNote
 	return out.Result, nil

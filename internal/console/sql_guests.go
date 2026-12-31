@@ -65,6 +65,15 @@ type sqlGuest struct {
 	// snapshot, with its hidden rules applied.
 	in       views.Input
 	copyDirs []string
+	// The rest is a group member's alone (sql_group_fresh.go). bundle is its
+	// server, tails its newest captured changes on a port, nil for none.
+	bundle *bundle
+	tails  *tailKeeper
+	// through, snapshotOnly and oldRows are groupMemberFresh's through, why
+	// and old, for the answer's note.
+	through      time.Time
+	snapshotOnly string
+	oldRows      string
 }
 
 // sqlGuests is what a statement's context carries: the servers it may name,
@@ -81,6 +90,12 @@ type sqlGuestRead struct {
 	ID            string     `json:"id"`
 	Name          string     `json:"name"`
 	CopyUpdatedAt *time.Time `json:"copy_updated_at"`
+	// For the ports' note on a group's answer: how far its newest captured
+	// changes reach (zero: read from its snapshot alone), why a server in
+	// fresh mode was read without them, and what may hold old rows.
+	through      time.Time
+	snapshotOnly string
+	oldRows      string
 }
 
 type sqlGuestsKey struct{}
@@ -181,7 +196,7 @@ func (s *Server) prepareSQLGuest(ctx context.Context, allowed func(*bundle) bool
 		g.refusal = fmt.Sprintf("the copy directory %s of server %s contains the console's own configuration (%s), so SQL cannot run over it", dir, label, file)
 		return
 	}
-	g.in, g.copyDirs = in, dirs
+	g.in, g.copyDirs, g.bundle = in, dirs, b
 }
 
 // sqlGuestLabel names a guest in a message: its name, or its id without one.
@@ -392,10 +407,13 @@ func sqlPlanGuests(uses []sqlGuestUse, most int, chainLimit int64, memory string
 					sqlChainTooHeavyMessage(h, chainLimit, memory))}
 			}
 			plan.tables = append(plan.tables, named...)
+			if sess.TrimPadded {
+				in.Baselines = views.WithPaddingTrimmed(in.Baselines)
+			}
 			b.WriteString("\n")
 			b.WriteString(views.Generate(in))
 		}
-		read := sqlGuestRead{ID: g.id, Name: g.name}
+		read := sqlGuestRead{ID: g.id, Name: g.name, through: g.through, snapshotOnly: g.snapshotOnly, oldRows: g.oldRows}
 		if !g.in.BaselineSnapshot.IsZero() {
 			at := g.in.BaselineSnapshot.UTC()
 			read.CopyUpdatedAt = &at

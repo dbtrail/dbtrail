@@ -327,6 +327,26 @@ func pgPortCaptureState(server string, index *sql.DB, dsn string, logger *slog.L
 	return c.state
 }
 
+// pgCaptureStateNoSource is the verdict on a server the port has no account
+// to ask the source with (a server of a group, #3925): its index alone says
+// how old capture's last save is, and past the bound whether the source
+// wrote since is not known. Nothing is kept: it is one row of the index.
+func pgCaptureStateNoSource(index *sql.DB) func(context.Context) (pgshim.CaptureState, error) {
+	return func(ctx context.Context) (pgshim.CaptureState, error) {
+		if index == nil {
+			return pgshim.CaptureState{}, nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, pgCaptureStateWait)
+		defer cancel()
+		row, err := readPGPositionRow(ctx, index)
+		if err != nil {
+			return pgshim.CaptureState{}, err
+		}
+		st, _ := pgCaptureStateFrom(ctx, row, pgCaptureStaleBound, pgshim.CaptureState{}, func(context.Context) (uint64, error) { return 0, errPGNoAccountToAsk })
+		return st, nil
+	}
+}
+
 // pgCaptureStateNow is server's verdict for /status, nil when none is to be
 // said. It asks for one first, as a statement would (kept pgCaptureStateTTL:
 // one read of the index, and the source only while the save is old), so

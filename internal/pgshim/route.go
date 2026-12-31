@@ -47,6 +47,7 @@ const (
 	ReasonAnswersTheSame    = "answers_the_same"   // everything in it answers on the copy as on PostgreSQL
 	ReasonNoForwardAccount  = "no_forward_account" // the server has no forwarding account: the copy answers alone
 	ReasonHiddenRules       = "hidden_rules"       // the server hides tables or columns: nothing is sent to its source
+	ReasonServerGroup       = "server_group"       // the connection reads a group of servers, which has no one source
 	ReasonCopyCommand       = "copy_command"       // a command of the copy's own (SHOW TABLES, DESCRIBE)
 	ReasonSourceUnreachable = "source_unreachable" // its plan could not be asked: the source cannot be reached (route_cost.go)
 
@@ -219,6 +220,9 @@ func (s *session) route(c classified, qstr string) routeDecision {
 		return routeDecision{}
 	case kindFree:
 		if !s.forwarding() {
+			if s.bound != nil && s.bound.Group != "" {
+				return routeDecision{RouteCopy, ReasonServerGroup}
+			}
 			if s.hasForwardAccount() {
 				return routeDecision{RouteCopy, ReasonHiddenRules}
 			}

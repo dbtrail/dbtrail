@@ -3,6 +3,7 @@ package consoleapp
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -832,7 +833,7 @@ func bindFlashbackGroup(ctx context.Context, proxy *routingHandler, mysqlConn *s
 	h.BindConnContext(ctx)
 	h.BindConn(mysqlConn)
 	h.BindActor("group:" + g.Name)
-	h.BindTimeTravelGate(g.TimeTravelRefusal)
+	h.BindTimeTravelGroup(groupTimeTravel(g, cfg, gate, logger))
 	if g.SQL != nil {
 		h.BindFreeSQL(g.SQL)
 		h.SetAnswerNotes(proxy.terminal)
@@ -850,6 +851,35 @@ func bindFlashbackGroup(ctx context.Context, proxy *routingHandler, mysqlConn *s
 		_ = h.UseDB(db)
 	}
 	proxy.inner = h
+}
+
+// groupTimeTravel is the servers of g for one connection's time travel, on
+// either port: each with an engine of its own, kept for the connection while
+// the server's index connection is the same.
+func groupTimeTravel(g console.FlashbackGroupTarget, cfg flashbackConfig, gate *shim.Gate, logger *slog.Logger) func(context.Context) ([]shim.GroupMember, error) {
+	type engine struct {
+		db *sql.DB
+		h  *shim.Handler
+	}
+	kept := map[string]engine{}
+	return func(ctx context.Context) ([]shim.GroupMember, error) {
+		members, err := g.Members(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]shim.GroupMember, len(members))
+		for i, m := range members {
+			e := kept[m.ID]
+			if e.h == nil || e.db != m.IndexDB {
+				// No connection is bound: its rows are held, not streamed,
+				// so the group's can be put together.
+				e = engine{db: m.IndexDB, h: shim.NewHandlerWithConfig(m.IndexDB, flashbackShimConfig(m.FlashbackTarget, cfg, gate), logger)}
+				kept[m.ID] = e
+			}
+			out[i] = shim.GroupMember{Name: m.Name, Handler: e.h, Refusal: m.TimeTravelRefusal}
+		}
+		return out, nil
+	}
 }
 
 // flashbackShimConfig is the shim configuration of one port connection to

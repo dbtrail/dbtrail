@@ -526,6 +526,9 @@ func (h *Handler) ColumnsFor(image map[string]any, q TimeTravelQuery) []string {
 	if q.Columns != nil {
 		return q.Columns
 	}
+	if h.group != nil {
+		return h.groupColumnsFor(q)
+	}
 	ddl := h.columnOrderFor(q.Schema, q.Table)
 	if len(image) == 0 {
 		return ddl
@@ -540,6 +543,9 @@ func (h *Handler) ColumnsFor(image map[string]any, q TimeTravelQuery) []string {
 // full-table shape (PKColumn == "") and a nil resolver are permissive here, as
 // they were in the original validatePKColumn.
 func (h *Handler) PKColumnCheck(q TimeTravelQuery) (msg string, reject bool) {
+	if h.group != nil {
+		return h.groupPKColumnCheck(q)
+	}
 	if q.PKColumn == "" {
 		return "", false
 	}

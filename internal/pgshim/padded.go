@@ -876,6 +876,14 @@ func (s *session) paddedRefusal(text string) *pgErr {
 	if veto == "" {
 		return nil
 	}
+	if s.bound != nil && s.bound.Group != "" {
+		// The columns of a group's tables cannot be listed when a server of
+		// it cannot be read: that is what the client is told, with the
+		// server's name (#3925).
+		if _, perr := s.catalog(); perr != nil {
+			return perr
+		}
+	}
 	if why := s.catalogBusy; why != "" && s.canFallBack() {
 		// The copy was too busy to list its columns (#3109): refused as
 		// busy, not sent to the source (route.go).

@@ -126,7 +126,7 @@ func (s *session) captureStaleStaysOnCopy(first string) string {
 	case first == "summarize":
 		return "SUMMARIZE is a command of the copy's own that your PostgreSQL does not have, so the copy's answer is the one given."
 	case !s.canFallBack():
-		return "This connection sends nothing to your PostgreSQL (no forwarding user, or the server hides tables), so the copy's answer is the one given."
+		return s.whyCopyAlone()
 	case s.copyReason == ReasonSourceUnreachable:
 		return "Your PostgreSQL could not be reached for this statement, so the copy's answer is the one given."
 	case s.copyReason == ReasonCaptureGate:

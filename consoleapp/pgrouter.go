@@ -1272,8 +1272,11 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 		case errors.Is(err, console.ErrUnknownServer) && loginServer != "":
 			return nil, &pgshim.Error{Code: "3D000", Message: "the server of this application login was removed while connecting"}
 		case errors.Is(err, console.ErrUnknownServer):
+			if g, ok := srv.ResolveFlashbackGroup(database); ok {
+				return pgGroupLogin(ctx, srv, g, timeout, gate, logger, lanes, orders)
+			}
 			return nil, &pgshim.Error{Code: "3D000", Message: fmt.Sprintf(
-				"database %q does not exist: on this port the database name picks the server, so connect with dbname=<server id or name>", database)}
+				"database %q does not exist: on this port the database name picks the server, so connect with dbname=<server id or name>, or the name of a server group", database)}
 		default:
 			// The connection manager already took the secrets out of an
 			// open error's text.
@@ -1421,11 +1424,7 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				defer cancel()
 			}
 			lost, err := copySQL.PGTablesNotCaptured(ctx)
-			out := make([]pgshim.TableNotCaptured, len(lost))
-			for i, t := range lost {
-				out[i] = pgshim.TableNotCaptured{Schema: t.Schema, Name: t.Table, Why: t.Why, SnapshotRead: t.SnapshotRead, NoKey: t.NoKey}
-			}
-			return out, err
+			return pgNotCapturedTables(lost), err
 		}
 		// A table changed on the source since its snapshot (an ALTER TABLE,
 		// which PostgreSQL does not announce to capture): the source answers
@@ -1457,18 +1456,7 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 		lane := &pgConnLane{lanes: lanes}
 		// The waits before a client's statement runs, and the port's cap on it,
 		// which counts them.
-		bound.Place = func(ctx context.Context, opts pgshim.RunOptions) (context.Context, func(), error) {
-			cancel := func() {}
-			if timeout > 0 {
-				ctx, cancel = context.WithTimeout(ctx, timeout)
-			}
-			leave, err := lane.place(ctx, opts)
-			if err != nil {
-				cancel()
-				return nil, nil, err
-			}
-			return ctx, func() { leave(); cancel() }, nil
-		}
+		bound.Place = lane.placeWithin(timeout)
 		bound.Run = func(ctx context.Context, statement string, opts pgshim.RunOptions) (sqlsandbox.Result, error) {
 			if timeout > 0 {
 				var cancel context.CancelFunc
@@ -1481,29 +1469,7 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 			if schema == "" {
 				schema = pgPortSchema
 			}
-			// The source's distinct counts turn the copy's join check on
-			// (pgshim joinstats.go): only where a refused statement can go to
-			// the source, which pgshim decides.
-			// And common_subplan off for every statement of the port
-			// (sqlsandbox.Session.SkipCommonSubplan).
-			// A statement that runs out of memory in the copy's join order is
-			// run once more in the order written before the port is told
-			// (sqlsandbox oomretry.go): the PostgreSQL port's statements only,
-			// not its catalog reads.
-			// And a statement of a shape that needed the order written runs
-			// that way from the start (pgshim writtenorder.go).
-			sess := sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, TimeZone: opts.TimeZone, SkipCommonSubplan: true,
-				RetryOutOfMemoryInWrittenOrder: true, KeepJoinOrder: opts.KeepJoinOrder,
-				// A wide result is cut by its cells (#3286), so what it takes
-				// in this process's memory stays bounded at any row cap.
-				MaxCells: pgCopyMaxCells, CellsFloorRows: pgCopyCellsFloorRows,
-				// The filter an OR implies, beside the OR (orimplied.go):
-				// the same rows, read with the table filtered as it is read.
-				ImpliedInFilters: true}
-			if opts.JoinNDV != nil {
-				sess.JoinNDV = &sqlsandbox.JoinCounts{NDV: opts.JoinNDV}
-				sess.TryConnectedJoinOrder = true
-			}
+			sess := pgCopySession(opts)
 			// How far the snapshot files it reads reach (#3125), for an
 			// answer that reads a table without its recent changes.
 			snapshot := pgSnapshotAgeFor(opts)
@@ -1561,12 +1527,70 @@ func pgPortLogin(srv *console.Server, timeout time.Duration, gate *shim.Gate, lo
 				// Not held to the server's lag limit (#3125): it lists
 				// columns, and the screen cannot send a statement to the
 				// copy, or say why not, without it.
-				return copySQL.Run(console.WithPGCatalogRead(ctx), statement, pgPortSchema, sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, SkipCommonSubplan: true})
+				return copySQL.Run(console.WithPGCatalogRead(ctx), statement, pgPortSchema, pgCatalogSession)
 			}, collations)
 			return tables, noCopyYet(err)
 		}
 		return bound, nil
 	}
+}
+
+// pgNotCapturedTables is the console's list as pgshim takes it.
+func pgNotCapturedTables(lost []console.PGTableNotCaptured) []pgshim.TableNotCaptured {
+	out := make([]pgshim.TableNotCaptured, len(lost))
+	for i, t := range lost {
+		out[i] = pgshim.TableNotCaptured{Schema: t.Schema, Name: t.Table, Why: t.Why, SnapshotRead: t.SnapshotRead, NoKey: t.NoKey}
+	}
+	return out
+}
+
+// placeWithin is pgshim.Binding.Place: the wait for a place in the copy's
+// lanes, and the port's cap on the statement, which counts that wait.
+func (l *pgConnLane) placeWithin(timeout time.Duration) func(context.Context, pgshim.RunOptions) (context.Context, func(), error) {
+	return func(ctx context.Context, opts pgshim.RunOptions) (context.Context, func(), error) {
+		cancel := func() {}
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		leave, err := l.place(ctx, opts)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		return ctx, func() { leave(); cancel() }, nil
+	}
+}
+
+// pgCatalogSession is what the port's own list of the copy's columns runs in.
+var pgCatalogSession = sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, SkipCommonSubplan: true}
+
+// pgCopySession is what a statement of the port runs in on the copy.
+//
+// The source's distinct counts turn the copy's join check on (pgshim
+// joinstats.go): only where a refused statement can go to the source, which
+// pgshim decides.
+// And common_subplan off for every statement of the port
+// (sqlsandbox.Session.SkipCommonSubplan).
+// A statement that runs out of memory in the copy's join order is run once
+// more in the order written before the port is told (sqlsandbox
+// oomretry.go): the PostgreSQL port's statements only, not its catalog
+// reads.
+// And a statement of a shape that needed the order written runs that way
+// from the start (pgshim writtenorder.go).
+func pgCopySession(opts pgshim.RunOptions) sqlsandbox.Session {
+	sess := sqlsandbox.Session{PostgresRules: true, TrimPadded: true, PostgresNames: true, TimeZone: opts.TimeZone, SkipCommonSubplan: true,
+		RetryOutOfMemoryInWrittenOrder: true, KeepJoinOrder: opts.KeepJoinOrder,
+		// A wide result is cut by its cells (#3286), so what it takes in
+		// this process's memory stays bounded at any row cap.
+		MaxCells: pgCopyMaxCells, CellsFloorRows: pgCopyCellsFloorRows,
+		// The filter an OR implies, beside the OR (orimplied.go): the same
+		// rows, read with the table filtered as it is read.
+		ImpliedInFilters: true}
+	if opts.JoinNDV != nil {
+		sess.JoinNDV = &sqlsandbox.JoinCounts{NDV: opts.JoinNDV}
+		sess.TryConnectedJoinOrder = true
+	}
+	return sess
 }
 
 // pgRunContext is the context a statement of the port runs on the copy

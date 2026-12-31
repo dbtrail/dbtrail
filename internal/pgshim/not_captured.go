@@ -51,7 +51,7 @@ func (s *session) notCapturedRefusal(ctx context.Context, text string) *pgErr {
 	}
 	if !s.canFallBack() {
 		return s.tellNotCaptured(ctx, text,
-			"This connection sends nothing to your PostgreSQL (no forwarding user, or the server hides tables), so the copy's answer is the one given.")
+			s.whyCopyAlone())
 	}
 	lost, err := s.bound.NotCaptured(ctx)
 	if perr := notCapturedStopped(ctx); perr != nil {

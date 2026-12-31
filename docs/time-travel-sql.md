@@ -4021,21 +4021,41 @@ SELECT dbtrail_server, count(*), sum(total) FROM orders GROUP BY dbtrail_server;
 - **Only the copies answer.** There is no one MySQL behind a group, so Engine
   Routing is off on such a connection, and `<group>@copy` is the same
   connection. `SHOW ROUTER STATUS` says `routing off` and lists the servers.
-- **Each server is read from its last snapshot**, so the answer is not one
-  instant. `SHOW WARNINGS` after a statement lists the servers read and each
-  snapshot's time.
+- **Each server answers in its own mode**, as on its own connection: in fresh
+  mode, its newest captured changes are laid over its snapshot; in fast mode,
+  its snapshot alone answers. The answer is not one instant. `SHOW WARNINGS`
+  after a statement lists the servers read, each snapshot's time and the last
+  change captured, and says which server was read without its newest changes
+  and why.
+- **A server's own limit on how far behind its answers may be holds**: when
+  that server is further behind, the group's statement is refused, with its
+  name.
 - **The port's own password opens a group**, as it opens any server. An
   application login opens its server and no group.
 - **A server, a login and a group cannot share a name.** If they ever do (a
   registry file changed by hand), the username is the server or the login.
-- **`_flashback`, `_snapshot` and `_diff` are refused**: they read one
-  server's history. Connect with that server's name.
+- **`_flashback`, `_snapshot` and `_diff` read every server of the group**,
+  each from its own history, with `dbtrail_server` in front:
+
+  ```sql
+  -- the row with this id on every shard, as it was then
+  SELECT * FROM _snapshot.orders AS OF '2026-05-24 13:55:00' WHERE id = 42;
+  ```
+
+  The same id can be a different row on two servers, so a read by primary key
+  can return one row per server. A server that cannot answer (it hides tables
+  or columns, it does not have the table, the moment is older than what it
+  keeps) refuses the statement, with its name. A whole table is held in memory
+  to put the servers' rows together, so it returns at most 100,000 rows for
+  the group; with more, add a `LIMIT` or connect to one server. Rows come one
+  server after the other, in the group's order.
 - **`SHOW DATABASES` and `SHOW TABLES`** list the tables every server of the
   group has.
 - Without a database in the connection, names of one part resolve in the
   database of the first server's own connection, when it names one.
 
-The PostgreSQL port reads one server per statement.
+On the PostgreSQL port a group is a database:
+[A group of servers on the PostgreSQL port](postgres.md#a-group-of-servers-on-the-postgresql-port).
 
 #### Rows deleted at the source: `<table>_since`
 
