@@ -267,6 +267,10 @@ What to expect:
   it lists each other server with its snapshot's time (`other_servers`). The
   rules are those of the SQL page:
   [Tables of another server in the same statement](console.md#tables-of-another-server-in-the-same-statement).
+- **Rows a purge deleted can be counted too**, on a server that
+  [saves them](analytics.md#rows-deleted-at-the-source):
+  `shop.orders_since('2026-01-01')` is the table as it was then plus everything
+  since, with no delete applied.
 - **Servers that hold the same tables are read as one.** Name them as a
   [server group](console.md#a-group-of-servers-that-hold-the-same-tables) and
   Claude can pass it as `group` instead of `server`: each table then holds the

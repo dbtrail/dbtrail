@@ -30,15 +30,23 @@ import (
 //   - a file only the folder has is uploaded;
 //   - a file only the bucket has is downloaded, so that a new volume gets
 //     the rows an earlier one kept;
-//   - a file named in the table's KeptRemovedFileName is removed on both
-//     sides, and nowhere else is a file ever deleted. The list is merged
-//     with the bucket's, so a machine that comes back with an old folder
-//     does not send again what another one replaced.
+//   - a file another one stands for (CurrentKeptFiles: it was written again
+//     without some keys, or joined with its neighbours), and a file named in
+//     the table's KeptRemovedFileName, is removed on both sides, and nowhere
+//     else is a file ever deleted. The list is merged with the bucket's, so
+//     a machine that comes back with an old folder does not send again what
+//     another one replaced. Files are sent before the ones they replace are
+//     removed: a machine lost halfway leaves the bucket with a row twice in
+//     two files whose names say which counts, never without it.
 //
 // Nothing here can make the bucket lose a row because a folder was empty.
+//
+// The record of what the kept rows cover (KeptCoverage) follows: the side
+// whose record reaches further is copied to the other.
 
 // KeptRemovedFileName lists, one per line, the kept-rows files of a table
-// that were replaced by a file written again without some keys.
+// that went away with nothing in their place: every key of theirs was
+// deleted again later.
 const KeptRemovedFileName = "_removed"
 
 // KeptSyncResult counts what one SyncKeptRows did.
@@ -215,7 +223,12 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 	}
 	remote := map[string]*keptTableFiles{}
 	remoteRemoved := map[string]bool{}
+	remoteCoverage := false
 	for _, k := range keys {
+		if k == remotePrefix+KeptCoverageFileName {
+			remoteCoverage = true
+			continue
+		}
 		parts := strings.Split(strings.TrimPrefix(k, remotePrefix), "/")
 		if len(parts) != 3 {
 			continue
@@ -265,56 +278,54 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 		dir := filepath.Join(KeptRoot(localRoot), filepath.FromSlash(table))
 		key := func(name string) string { return remotePrefix + table + "/" + name }
 
-		// The replaced files, both sides' lists together.
+		// The files that went away: both sides' lists together, and every
+		// file that another one, on either side or in the lists, stands for.
 		removed, err := ReadKeptRemoved(dir)
 		if err != nil {
 			return res, fmt.Errorf("kept rows of %s: %w", table, err)
 		}
-		localRemoved := len(removed)
+		hadLocal := strings.Join(sortedKeptNames(removed), "\n")
+		hadRemote := ""
 		if remoteRemoved[table] {
 			body, _, err := ops.get(ctx, key(KeptRemovedFileName))
 			if err != nil {
-				return res, fmt.Errorf("kept rows of %s: read the bucket's list of replaced files: %w", table, err)
+				return res, fmt.Errorf("kept rows of %s: read the bucket's list of removed files: %w", table, err)
 			}
-			for n := range readKeptRemoved(body) {
+			theirs := readKeptRemoved(body)
+			hadRemote = strings.Join(sortedKeptNames(theirs), "\n")
+			for n := range theirs {
 				removed[n] = true
 			}
 		}
-		if len(removed) > 0 && (len(removed) != localRemoved || !remoteRemoved[table]) {
+		all := map[string]bool{}
+		for _, m := range []map[string]bool{l.kept, r.kept, removed} {
+			for n := range m {
+				all[n] = true
+			}
+		}
+		_, replaced := CurrentKeptFiles(sortedKeptNames(all))
+		gone := map[string]bool{}
+		for _, n := range replaced {
+			gone[n] = true
+			// Its name is covered from now on, so the list does not grow
+			// with the table's age.
+			delete(removed, n)
+		}
+		for n := range removed {
+			gone[n] = true
+		}
+		list := strings.Join(sortedKeptNames(removed), "\n")
+		if list != hadLocal {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return res, err
 			}
 			if err := WriteKeptRemoved(dir, removed); err != nil {
 				return res, fmt.Errorf("kept rows of %s: %w", table, err)
 			}
-			sorted := make([]string, 0, len(removed))
-			for n := range removed {
-				sorted = append(sorted, n)
-			}
-			sort.Strings(sorted)
-			if err := ops.put(ctx, key(KeptRemovedFileName), []byte(strings.Join(sorted, "\n")+"\n")); err != nil {
-				return res, fmt.Errorf("kept rows of %s: write the bucket's list of replaced files: %w", table, err)
-			}
-		}
-		for name := range removed {
-			if l.kept[name] {
-				if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-					return res, fmt.Errorf("kept rows of %s: %w", table, err)
-				}
-				delete(l.kept, name)
-				res.Removed++
-			}
-			if r.kept[name] {
-				if err := ops.remove(ctx, key(name)); err != nil {
-					return res, fmt.Errorf("kept rows of %s: remove %s from the bucket: %w", table, name, err)
-				}
-				delete(r.kept, name)
-				res.Removed++
-			}
 		}
 
 		for _, name := range sortedKeptNames(r.kept) {
-			if l.kept[name] {
+			if l.kept[name] || gone[name] {
 				continue
 			}
 			if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -332,7 +343,7 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 		}
 		sent := 0
 		for _, name := range sortedKeptNames(l.kept) {
-			if r.kept[name] {
+			if r.kept[name] || gone[name] {
 				continue
 			}
 			if err := ops.upload(ctx, filepath.Join(dir, name), key(name)); err != nil {
@@ -347,8 +358,59 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 				return res, fmt.Errorf("kept rows of %s: upload the key columns: %w", table, err)
 			}
 		}
+		if list != hadRemote {
+			if err := ops.put(ctx, key(KeptRemovedFileName), []byte(list+"\n")); err != nil {
+				return res, fmt.Errorf("kept rows of %s: write the bucket's list of removed files: %w", table, err)
+			}
+		}
+		for _, name := range sortedKeptNames(gone) {
+			if l.kept[name] {
+				if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return res, fmt.Errorf("kept rows of %s: %w", table, err)
+				}
+				res.Removed++
+			}
+			if r.kept[name] {
+				if err := ops.remove(ctx, key(name)); err != nil {
+					return res, fmt.Errorf("kept rows of %s: remove %s from the bucket: %w", table, name, err)
+				}
+				res.Removed++
+			}
+		}
+	}
+	if err := syncKeptCoverage(ctx, localRoot, remotePrefix, remoteCoverage, ops); err != nil {
+		return res, fmt.Errorf("kept rows: what they cover: %w", err)
 	}
 	return res, nil
+}
+
+// syncKeptCoverage is last: a record that says a window was kept arrives
+// after its rows.
+func syncKeptCoverage(ctx context.Context, localRoot, remotePrefix string, remoteHas bool, ops keptSyncOps) error {
+	local, err := ReadKeptCoverage(localRoot)
+	if err != nil {
+		return err
+	}
+	var remote KeptCoverage
+	if remoteHas {
+		body, found, err := ops.get(ctx, remotePrefix+KeptCoverageFileName)
+		if err != nil {
+			return err
+		}
+		if found {
+			if remote, err = parseKeptCoverage(body); err != nil {
+				return err
+			}
+		}
+	}
+	switch {
+	case local == remote:
+		return nil
+	case local.Through.Before(remote.Through):
+		return WriteKeptCoverage(localRoot, remote)
+	default:
+		return ops.put(ctx, remotePrefix+KeptCoverageFileName, local.encode())
+	}
 }
 
 func sortedKeptNames(m map[string]bool) []string {

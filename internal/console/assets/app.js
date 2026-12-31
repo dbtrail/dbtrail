@@ -17205,6 +17205,7 @@ const ROUTE_REASON_TEXT = {
   copy_results_held: "the port was still sending as many results as it keeps in memory at once: MySQL answered",
   cancelled: "the client left, or the port was stopping, before the copy answered: nobody ran it on MySQL",
   copy_hint: "the statement asked for the copy with /*+ DBTRAIL_COPY */: the copy answered it, or it was refused and never sent to MySQL",
+  deleted_rows: "the statement asked for the rows deleted since a moment (<table>_since), which only the copy keeps: the copy answered it, or it was refused and never sent to MySQL",
   other_server: "the statement names a table of another server, which only the copy reads: the copy answered it, or it was refused and never sent to MySQL",
 };
 

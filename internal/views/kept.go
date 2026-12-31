@@ -40,9 +40,56 @@ func MarkKeptRows(ctx context.Context, tables []BaselineTable, baselinesRoot, re
 		if pk := kept[t.Schema+"/"+t.Table]; len(pk) > 0 {
 			t.KeptGlob = baseline.KeptGlob(baselinesRoot, t.Schema, t.Table)
 			t.KeptPK = pk
+			if !strings.HasPrefix(baselinesRoot, "s3://") {
+				if _, t.KeptColumns, err = baseline.KeptFilesOf(baselinesRoot, t.Schema, t.Table); err != nil {
+					return fmt.Errorf("read the kept rows of %s.%s: %w", t.Schema, t.Table, err)
+				}
+			}
 		}
 	}
 	return nil
+}
+
+// MarkKeptFiles is MarkKeptRows for a statement that runs now, over a local
+// snapshots root whose kept rows are being written meanwhile: each table is
+// read from the files that stand at this moment, by name, so a file being
+// replaced is not read beside the one that replaces it. A table with no kept
+// row gets its macro too (KeptNone): the root keeps deleted rows, and none
+// was deleted from it. The caller knows the root keeps them
+// (baseline.ReadKeptCoverage).
+func MarkKeptFiles(ctx context.Context, tables []BaselineTable, baselinesRoot string) error {
+	kept, err := baseline.KeptTables(ctx, baselinesRoot, "")
+	if err != nil {
+		return fmt.Errorf("list the kept rows under %s: %w", baselinesRoot, err)
+	}
+	for i := range tables {
+		t := &tables[i]
+		pk := kept[t.Schema+"/"+t.Table]
+		if len(pk) == 0 {
+			t.KeptNone = true
+			continue
+		}
+		t.KeptPK = pk
+		if t.KeptFiles, t.KeptColumns, err = baseline.KeptFilesOf(baselinesRoot, t.Schema, t.Table); err != nil {
+			return fmt.Errorf("read the kept rows of %s.%s: %w", t.Schema, t.Table, err)
+		}
+		t.KeptNone = len(t.KeptFiles) == 0
+	}
+	return nil
+}
+
+// hasSince reports whether the table gets a macro, but for what
+// sinceMacroSkip finds.
+func (t BaselineTable) hasSince() bool { return t.KeptGlob != "" || len(t.KeptFiles) > 0 || t.KeptNone }
+
+// SinceMacroRefusal says why the table view names has no macro, "" when it
+// has one. It is what the generated text says in a comment.
+func SinceMacroRefusal(in Input, view string, t BaselineTable) string {
+	taken := map[string]bool{}
+	for _, n := range in.ViewNames() {
+		taken[strings.ToLower(n.Schema+"."+n.View)] = true
+	}
+	return sinceMacroSkip(t, taken, view+SinceMacroSuffix)
 }
 
 // sinceMacroSkip says why a table with kept rows gets no macro, "" when it
@@ -68,7 +115,18 @@ func sinceMacroSkip(t BaselineTable, taken map[string]bool, name string) string 
 // hidden columns as its view, with KeptDeletedAtColumn beside them.
 func keptRowsBody(t BaselineTable) string {
 	at := quoteIdent(baseline.KeptDeletedAtColumn)
-	src := fmt.Sprintf("FROM read_parquet(%s, union_by_name = true)", sqlString(t.KeptGlob))
+	files := sqlString(t.KeptGlob)
+	if len(t.KeptFiles) > 0 {
+		lits := make([]string, len(t.KeptFiles))
+		for i, f := range t.KeptFiles {
+			lits[i] = sqlString(FileGlob(f))
+		}
+		files = "[" + strings.Join(lits, ", ") + "]"
+	}
+	src := fmt.Sprintf("FROM read_parquet(%s, union_by_name = true)", files)
+	if t.KeptColumns != nil {
+		t = t.onlyKeptColumns()
+	}
 	exclude := fmt.Sprintf("* EXCLUDE (%s, %s)", quoteIdent(baseline.KeptPKColumn), quoteIdent(baseline.KeptSeqColumn))
 	var body string
 	if list := selectList(t); list != "" {
@@ -84,9 +142,37 @@ func keptRowsBody(t BaselineTable) string {
 	return body
 }
 
+// onlyKeptColumns is t without the columns no kept row has, so that naming
+// one does not stop the macro. UNION ALL BY NAME gives those rows a NULL
+// there: they were deleted before the column existed.
+func (t BaselineTable) onlyKeptColumns() BaselineTable {
+	in := func(name string) bool { return t.KeptColumns[strings.ToLower(name)] }
+	names := func(list []string) []string {
+		var out []string
+		for _, n := range list {
+			if in(n) {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	var decimals []DecimalColumn
+	for _, d := range t.Decimals {
+		if in(d.Name) {
+			decimals = append(decimals, d)
+		}
+	}
+	t.Columns, t.Datetimes, t.BinaryText, t.Decimals = names(t.Columns), names(t.Datetimes), names(t.BinaryText), decimals
+	return t
+}
+
 // writeSinceMacro writes the macro of one table after its view. ref is the
 // view's qualified name, macroRef the macro's.
 func writeSinceMacro(b *strings.Builder, t BaselineTable, ref, macroRef string) {
+	if t.KeptNone {
+		fmt.Fprintf(b, "CREATE OR REPLACE MACRO %s(since) AS TABLE\n  SELECT * FROM %s;\n", macroRef, ref)
+		return
+	}
 	var match []string
 	for _, k := range t.KeptPK {
 		match = append(match, fmt.Sprintf("c.%s IS NOT DISTINCT FROM k.%s", quoteIdent(k), quoteIdent(k)))
@@ -107,7 +193,7 @@ func writeSinceMacros(b *strings.Builder, in Input, wanted []statePlan) {
 	taken := map[string]bool{}
 	for _, p := range wanted {
 		taken[strings.ToLower(p.table.Schema+"."+p.view)] = true
-		if p.table.KeptGlob != "" {
+		if p.table.hasSince() {
 			with = append(with, p)
 		}
 	}

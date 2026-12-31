@@ -44,6 +44,11 @@ type refreshRequest struct {
 	// with an S3 destination whose kept rows are known to be all on this
 	// machine (prepareKeptRows). Stamped by executeRefresh only.
 	KeepDeletedRows bool
+	// KeptS3 is the server's S3 destination on a request that leaves
+	// BaselineS3 empty: the daemon-wide interval loop neither reads nor
+	// uploads snapshots there, and still has to keep and send the rows its
+	// window deleted, since no later refresh folds that window again (#3935).
+	KeptS3 string
 	// RereadStoredValues is --baseline-reread-stored-values (#3836).
 	RereadStoredValues []string
 	// Trigger is stamped onto the history record: BaselineRunTriggerScheduled
@@ -2955,7 +2960,7 @@ func baselineRefreshTargets(entries []console.ServerEntry, globalDSN, globalBase
 		out = append(out, refreshRequest{ServerID: id, ServerName: name, IndexDSN: dsn, BaselineDir: dir})
 		return true
 	}
-	add("default", "boot", globalDSN, globalBaselineDir)
+	add(commandLineServerID, "boot", globalDSN, globalBaselineDir)
 	for _, e := range entries {
 		if e.DSN != "" && e.BaselineDir == "" && e.BaselineS3 != "" {
 			skippedS3Only = append(skippedS3Only, e.Name)
@@ -2969,6 +2974,7 @@ func baselineRefreshTargets(entries []console.ServerEntry, globalDSN, globalBase
 		}
 		if add(e.ID, e.Name, e.DSN, e.BaselineDir) {
 			withSource(&out[len(out)-1], e)
+			out[len(out)-1].KeptS3 = strings.TrimSpace(e.BaselineS3)
 			// Pruned to its count beside a destination, with a schedule of
 			// its own (#2675): what this loop writes there is held, and the
 			// schedule's next due upload sends the newest local snapshot.

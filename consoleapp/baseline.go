@@ -137,7 +137,10 @@ type baselineSupervisor struct {
 	// servers whose kept rows this process has brought from their bucket
 	// once (kept_rows.go). Guarded by mu.
 	keepDeleted bool
-	keptSynced  map[string]bool
+	// keptS3CommandLine is --baseline-s3, for the server the command line
+	// names (keptS3).
+	keptS3CommandLine string
+	keptSynced        map[string]bool
 	// rereadRefused is --baseline-reread-refused-tables (#2640): a scheduled
 	// update refused for tables a read of their own fixes reads only those
 	// tables again instead of the whole server (rereadInstead). Off in a

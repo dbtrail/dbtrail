@@ -78,6 +78,9 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, o := range page.Contents {
+				if strings.HasSuffix(aws.ToString(o.Key), "/"+baseline.KeptCoverageFileName) {
+					continue // the root's own record, checked below
+				}
 				names = append(names, strings.TrimPrefix(aws.ToString(o.Key), prefix+"/"+baseline.KeptDirName+"/"+r.srcName+"/"))
 			}
 		}
@@ -124,6 +127,11 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	}
 	// The table itself is as the source has it.
 	r.wantSource(t)
+	// The record of what the kept rows cover, on both sides.
+	first, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil || first.From.IsZero() || !first.Through.After(first.From) {
+		t.Fatalf("coverage after the first refresh: %+v, %v", first, err)
+	}
 
 	// A new process on an empty volume: the folder's kept rows are gone, the
 	// bucket's are not. Key 3 comes back and is deleted again, key 4 goes.
@@ -161,8 +169,67 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 			rewritten++
 		}
 	}
-	if rewritten != 1 || len(localNames) != 4 {
-		t.Fatalf("files: %v; want the rewritten first file, the second, the key columns and the list of replaced files", localNames)
+	if rewritten != 1 || len(localNames) != 3 {
+		t.Fatalf("files: %v; want the rewritten first file, the second and the key columns", localNames)
+	}
+	// The record came back from the bucket and goes on from where it was: no
+	// window was lost.
+	second, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil || !second.From.Equal(first.From) || !second.Through.After(first.Through) {
+		t.Fatalf("coverage after the second refresh: %+v, %v; first %+v", second, err, first)
 	}
 	r.wantSource(t)
+
+	// The table is read again in full from the source: what was deleted since
+	// the last refresh is in no window, and comes from the history. A column
+	// renamed in between has its new name in every kept row.
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 5")
+	testutil.MustExec(t, r.src, "ALTER TABLE orders RENAME COLUMN n TO amount, COMMENT 'x'")
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 6")
+	r.captured(t)
+	again := r.rereadReq("orders")
+	again.BaselineS3 = s3root
+	if st := r.refresh(again); st.State != "succeeded" {
+		t.Fatalf("refresh with a full read of orders: %+v", st)
+	}
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 7")
+	r.captured(t)
+	if st := r.refresh(req); st.State != "succeeded" {
+		t.Fatalf("refresh after the full read: %+v", st)
+	}
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed"; got != want {
+		t.Fatalf("kept rows after a full read: %q, want %q", got, want)
+	}
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var named int
+	if err := db.QueryRow(fmt.Sprintf(`SELECT count(amount) FROM read_parquet('%s', union_by_name = true)`,
+		baseline.KeptGlob(r.local, r.srcName, "orders"))).Scan(&named); err != nil || named != 7 {
+		t.Fatalf("%d kept rows have the renamed column (%v), want 7", named, err)
+	}
+	third, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil || !third.From.Equal(first.From) || !third.Through.After(second.Through) || third.Mark == "" {
+		t.Fatalf("coverage after a full read: %+v, %v; first %+v", third, err, first)
+	}
+
+	// The option is off for one refresh and on again, with the table's changes
+	// beside its file: what that refresh deleted is kept by the next one.
+	r.sup.tableDeltas, req.TableDeltas = true, true
+	for _, step := range []struct {
+		id   int
+		keep bool
+	}{{8, true}, {9, false}, {10, true}} {
+		r.sup.keepDeleted = step.keep
+		testutil.MustExec(t, r.src, fmt.Sprintf("DELETE FROM orders WHERE id = %d", step.id))
+		r.captured(t)
+		if st := r.refresh(req); st.State != "succeeded" {
+			t.Fatalf("refresh with the option %v: %+v", step.keep, st)
+		}
+	}
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed"; got != want {
+		t.Fatalf("kept rows after a refresh with the option off: %q, want %q", got, want)
+	}
 }
