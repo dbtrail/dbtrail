@@ -51,11 +51,26 @@ func (h *Handler) namesOtherServer(qstr string) bool {
 	return ok && n.NamesOtherServer(qstr)
 }
 
+// DeletedRowsNamer is what a FreeSQL may also answer (#3935): whether a
+// statement reads the rows deleted from a table since a moment
+// (<table>_since('2026-01-01')), which only the copy has. Answered on a
+// routed connection as a statement that names another server is.
+type DeletedRowsNamer interface {
+	NamesDeletedRows(statement string) bool
+}
+
+func (h *Handler) namesDeletedRows(qstr string) bool {
+	n, ok := h.freeSQL.(DeletedRowsNamer)
+	return ok && n.NamesDeletedRows(qstr)
+}
+
 // copyHintAsked opens the refusal of a statement that carried the hint;
 // otherServerAsked opens the same refusal for one that names a table of
-// another server (runCopyHinted).
+// another server, and deletedRowsAsked for one that reads deleted rows
+// (runCopyHinted).
 const (
 	copyHintAsked    = "this statement asked for the copy (" + readrouter.CopyHintName + "), which does not answer it: "
+	deletedRowsAsked = "this statement reads the rows deleted since a moment, which only the copy has, and the copy does not answer it: "
 	otherServerAsked = "this statement names a table of another server, which only the copy reads, and the copy does not answer it: "
 )
 
@@ -84,13 +99,17 @@ const copyHintTimeTravel = "it holds DBTRAIL_AT too, time travel's hint, which r
 // without the hint's comment (readrouter.CopyHint), which is what the copy
 // runs.
 //
-// otherServer: the statement did not carry the hint, it names a table of
-// another server (OtherServerNamer). Answered the same way, under its own
+// reason is RouteReasonCopyHint, or why a statement without the hint is the
+// copy's alone: it names a table of another server (OtherServerNamer), or
+// reads deleted rows (DeletedRowsNamer). Answered the same way, under its own
 // reason and with refusals that say so.
-func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel, otherServer bool) (*mysql.Result, error) {
-	reason := RouteReasonCopyHint
-	if otherServer {
-		reason = RouteReasonOtherServer
+func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel bool, reason RouteReason) (*mysql.Result, error) {
+	asked := copyHintAsked
+	switch reason {
+	case RouteReasonOtherServer:
+		asked = otherServerAsked
+	case RouteReasonDeletedRows:
+		asked = deletedRowsAsked
 	}
 	// Whatever happens, MySQL ran nothing of this statement: SHOW WARNINGS
 	// after it is the port's, not the warnings of an earlier statement
@@ -102,8 +121,8 @@ func (h *Handler) runCopyHinted(currentDB, qstr, stmt string, timeTravel, otherS
 		h.logger.Debug("Engine Routing: a statement that asked for the copy was refused; not forwarded", "err", err)
 		h.observeRoute(RouteRefused, reason)
 		var me *mysql.MyError
-		if otherServer && errors.As(err, &me) && strings.HasPrefix(me.Message, copyHintAsked) {
-			return nil, mysql.NewError(me.Code, otherServerAsked+strings.TrimPrefix(me.Message, copyHintAsked))
+		if asked != copyHintAsked && errors.As(err, &me) && strings.HasPrefix(me.Message, copyHintAsked) {
+			return nil, mysql.NewError(me.Code, asked+strings.TrimPrefix(me.Message, copyHintAsked))
 		}
 		return nil, err
 	}

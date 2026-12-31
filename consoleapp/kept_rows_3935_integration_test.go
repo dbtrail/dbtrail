@@ -78,6 +78,9 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, o := range page.Contents {
+				if strings.HasSuffix(aws.ToString(o.Key), "/"+baseline.KeptCoverageFileName) {
+					continue // the root's own record, checked below
+				}
 				names = append(names, strings.TrimPrefix(aws.ToString(o.Key), prefix+"/"+baseline.KeptDirName+"/"+r.srcName+"/"))
 			}
 		}
@@ -124,6 +127,11 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	}
 	// The table itself is as the source has it.
 	r.wantSource(t)
+	// The record of what the kept rows cover, on both sides.
+	first, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil || first.From.IsZero() || !first.Through.After(first.From) {
+		t.Fatalf("coverage after the first refresh: %+v, %v", first, err)
+	}
 
 	// A new process on an empty volume: the folder's kept rows are gone, the
 	// bucket's are not. Key 3 comes back and is deleted again, key 4 goes.
@@ -161,8 +169,14 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 			rewritten++
 		}
 	}
-	if rewritten != 1 || len(localNames) != 4 {
-		t.Fatalf("files: %v; want the rewritten first file, the second, the key columns and the list of replaced files", localNames)
+	if rewritten != 1 || len(localNames) != 3 {
+		t.Fatalf("files: %v; want the rewritten first file, the second and the key columns", localNames)
+	}
+	// The record came back from the bucket and goes on from where it was: no
+	// window was lost.
+	second, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil || !second.From.Equal(first.From) || !second.Through.After(first.Through) {
+		t.Fatalf("coverage after the second refresh: %+v, %v; first %+v", second, err, first)
 	}
 	r.wantSource(t)
 }

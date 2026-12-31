@@ -1405,7 +1405,7 @@ func refusedTableFunction(node any) string {
 			if name == "" {
 				return "(unrecognized table function)"
 			}
-			if !tableFunctionAllowed(strings.ToLower(name)) {
+			if _, since := sinceCall(x); !since && !tableFunctionAllowed(strings.ToLower(name)) {
 				return name
 			}
 		}

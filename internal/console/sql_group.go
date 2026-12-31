@@ -144,6 +144,9 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 // own database, the checks that the members agree on its columns, and the
 // group's view over them.
 func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, schema string, chainLimit int64, memory string) (string, []sqlGuestRead, *sqlRefusal) {
+	if len(refs.Since) > 0 {
+		return "", nil, &sqlRefusal{http.StatusUnprocessableEntity, sqlGroupNoSince}
+	}
 	type table struct{ schema, name string }
 	var tables []table
 	seen := map[table]bool{}

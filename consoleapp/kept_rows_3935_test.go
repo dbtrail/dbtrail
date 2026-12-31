@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/console"
 )
 
 func stubKeptSync3935(t *testing.T, fail *bool) *int {
@@ -89,5 +90,36 @@ func TestKeptRows_foldConfigAndSend_3935(t *testing.T) {
 	sup.sendKeptRows(req) // a failure is a warning
 	if *calls != 2 {
 		t.Fatalf("sends: %d", *calls)
+	}
+}
+
+// The daemon-wide interval loop leaves the snapshots' own destination empty
+// (it uploads none) and its requests still say where the kept rows go: a
+// window it folds is folded by nobody else.
+func TestKeptRows_intervalLoop_3935(t *testing.T) {
+	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	targets, _, _ := baselineRefreshTargets([]console.ServerEntry{
+		{ID: "s1", Name: "east", DSN: "i:p@tcp(h:3306)/a", BaselineDir: dirs[0], BaselineS3: "s3://b/east "},
+		{ID: "s2", Name: "west", DSN: "i:p@tcp(h:3306)/b", BaselineDir: dirs[1]},
+	}, "i:p@tcp(h:3306)/idx", dirs[2])
+	fail := false
+	stubKeptSync3935(t, &fail)
+	sup := newBaselineSupervisor(context.Background(), t.TempDir(), baseline.DefaultLockMode)
+	sup.keepDeleted = true
+	got := map[string]bool{}
+	for _, r := range targets {
+		if r.BaselineS3 != "" {
+			t.Fatalf("%s: the interval loop must not carry the snapshots' destination: %+v", r.ServerName, r)
+		}
+		got[r.ServerName] = sup.prepareKeptRows(r)
+	}
+	if !got["east"] || got["west"] || got["boot"] || len(got) != 3 {
+		t.Fatalf("kept: %v; want east alone", got)
+	}
+	sup.keptS3CommandLine = "s3://b/boot"
+	for _, r := range targets {
+		if want := map[string]string{"east": "s3://b/east", "boot": "s3://b/boot"}[r.ServerName]; sup.keptS3(r) != want {
+			t.Fatalf("%s goes to %q, want %q", r.ServerName, sup.keptS3(r), want)
+		}
 	}
 }

@@ -488,10 +488,10 @@ type TableReport struct {
 	SourceSnapshotDir string
 	// sourceAt is the time of the snapshot, or of the read, the table was
 	// folded from: where its window of changes starts. Zero with no baseline.
-	sourceAt time.Time
-	BaselineRows      int64 // rows streamed through from the baseline unchanged
-	EventsApplied     int64 // total events observed from the event index
-	KeptRows          int64 // DELETEs of the window staged as kept rows (#3935); 0 unless FullTableConfig.KeepDeletedRows
+	sourceAt      time.Time
+	BaselineRows  int64 // rows streamed through from the baseline unchanged
+	EventsApplied int64 // total events observed from the event index
+	KeptRows      int64 // DELETEs of the window staged as kept rows (#3935); 0 unless FullTableConfig.KeepDeletedRows
 	// FetchDuration / FoldDuration split the event window's wall time between
 	// waiting on the fetch (archive discovery and the planner included) and
 	// folding pages in Go (#1720). A carried-forward table walked its window

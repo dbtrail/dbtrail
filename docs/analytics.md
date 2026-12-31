@@ -319,9 +319,12 @@ What to know before relying on it:
 - **The table needs a primary key**, as a refresh does.
 - The kept rows are never removed by DBTrail, and no command erases one row
   from them yet.
-- Not yet: the SQL port, PostgreSQL sources, and joining the many small files
-  (each refresh that sees a delete adds one per table). Generate the views file
-  again after a table's first kept rows; a table with none has no macro.
+- **Small files are joined.** Each refresh that sees a delete adds one file per
+  table. Once a table has 24 files under 32 MB, the next refresh joins them
+  into one named after the first and the last (`<first>_<last>.kept`).
+- Generate the views file again after a table's first kept rows; a table with
+  none has no macro there.
+- Not yet: PostgreSQL sources, and a command that erases a row.
 
 **In the daemon.** `bintrail-console watch --baseline-keep-deleted-rows` (or
 `baseline-keep-deleted-rows = true` in `dbtrail.cnf`,
@@ -349,9 +352,45 @@ in the bucket, never removes kept rows.
   one sends them.
 - When a key is deleted, inserted again and deleted again, the earlier file
   that held it is written again without it under a new name
-  (`<first snapshot>~<snapshot>.kept`) and the old name is removed from the
-  folder and from the bucket. A reader that lists the bucket in the seconds
-  between the two can miss or see twice the rows of that one file.
+  (`<first snapshot>~<snapshot>.kept`), and the old one is removed from the
+  folder and from the bucket. A joined file replaces its parts the same way.
+  The new file is sent before the old ones are removed, so a views file that
+  reads the bucket in the seconds between the two can see those rows twice.
+  SQL on the copy, below, tells the old file from the new by its name.
+
+**In SQL on the copy.** On such a server the same macro works in every place
+that runs SQL on the copy, with no views file: the MySQL port, the SQL page of
+the web interface and MCP's `sql` tool.
+
+```sql
+SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
+```
+
+- **It is answered by the copy, never by MySQL.** With Engine Routing on, a
+  statement that calls it right after `FROM` or `JOIN` goes to the copy alone,
+  and what the copy cannot answer is refused with the reason. After a comma in
+  the `FROM` list, or in a prepared statement on a routed connection, the port
+  does not see it and MySQL answers with a syntax error: write it with `JOIN`,
+  or add the
+  [copy hint](time-travel-sql.md#the-copy-for-one-statement-dbtrail_copy).
+- **It reads the last snapshot**, in fresh mode too, and the answer says so
+  (`SHOW WARNINGS` on the port). A row deleted since that snapshot is still in
+  it, so no row is missing; a row inserted since is not there yet.
+- **It says from when deleted rows are saved.** DBTrail records the snapshot
+  from which every delete was kept. When X is before that, or X is not a plain
+  date, the answer carries a note with that time. The record starts again after
+  a window nobody kept: the option was off, the bucket could not be read, or a
+  table was read again in full. It is one record per server, so a full read of
+  one table moves it for all of them.
+- A table with no deleted row yet is read as it is, and a server that saves
+  none refuses the statement and says what it takes.
+- What the server [hides](console.md) stays hidden: a hidden column is not in
+  the deleted rows either, and a table whose key is hidden has no macro.
+- **One server at a time.** It does not read the deleted rows of another server
+  (`<server>.<schema>.<table>_since`) or of a server group.
+- A router on another machine with
+  [a copy of its own](time-travel-sql.md#a-router-on-another-machine-with-a-copy-of-its-own)
+  does not bring the kept rows there yet, so it refuses the statement.
 
 On a 200,000-row table with 74,844 kept rows, `orders_since` over the whole
 table took 0.04 s on a 4-core machine, against 0.02 s for the table alone

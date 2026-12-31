@@ -489,6 +489,9 @@ func (s *Server) handleSQLInfo(w http.ResponseWriter, r *http.Request) {
 		// Whether there is one could not be read: not "no change log".
 		notes = append(notes, sqlEventsLookupFailedNote)
 	}
+	if note := sqlSinceInfoNote(in); note != "" {
+		notes = append(notes, note)
+	}
 	memory, _ := s.sqlMemoryNow()
 	// The list says what a statement would weigh, so its tables are marked
 	// as a statement's are (buildViewsInput marks them for ForStatement
@@ -1096,6 +1099,12 @@ func (s *Server) runSQLVouched(ctx context.Context, b *bundle, user, statement, 
 		return errors.As(err, &prev)
 	}
 	out, err := s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, nil, &heavy, &used)
+	var kept *sqlKeptGone
+	if errors.As(err, &kept) {
+		slog.Debug("console: sql: the kept rows a statement was reading were replaced while it ran; running it once more", "user", user)
+		used = ""
+		out, err = s.runSQLAt(ctx, b, user, statement, schema, maxRows, sess, unchanged, time.Time{}, wallStart, nil, &heavy, &used)
+	}
 	var prev *sqlPreviousCopy
 	if errors.As(err, &prev) {
 		// The newest snapshot's tails are not ready: the one before it
@@ -1356,6 +1365,13 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	if why := viewsLeftOutMessage(in); why != "" {
 		return sqlOutcome{}, &sqlRefusal{http.StatusConflict, why}
 	}
+	// The rows deleted since a moment (#3935, sql_since.go).
+	var since *sqlSince
+	if sqlMentionsSince(statement) {
+		if since, err = sqlSincePrepare(ctx, &in); err != nil {
+			return sqlOutcome{}, &sqlRefusal{http.StatusBadGateway, err.Error()}
+		}
+	}
 	if in.HiddenEveryTable && !in.RendersAnyView() {
 		return sqlOutcome{}, &sqlRefusal{http.StatusConflict, sqlAllHiddenMessage}
 	}
@@ -1481,6 +1497,14 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 					}
 					guestPlan = plan
 				}
+			}
+			if why := since.refusal(in, refs); why != nil {
+				viewsRefusal = why
+				return "", viewsRefusal
+			}
+			sinceNote := since.note(in, refs, sess, tails != nil)
+			if len(refs.Since) > 0 {
+				tails = nil // sql_since.go says why
 			}
 			narrowed := in
 			narrowed.OnlyViews = sqlWantedViews(in, refs)
@@ -1668,6 +1692,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			}
 			if uncapturedNote != "" {
 				freshNote = uncapturedNote
+			}
+			if sinceNote != "" {
+				freshNote = strings.TrimSpace(freshNote + " " + sinceNote)
 			}
 			// The server's lag limit (#2777), once the tables and their tails
 			// are known and before anything heavier: a statement that reads
@@ -1880,6 +1907,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			hinted := *qerr
 			hinted.Message = qerr.Message + sqlHiddenHint
 			return sqlOutcome{}, &hinted
+		}
+		if sqlKeptFilesGone(in.Baselines) {
+			return sqlOutcome{}, &sqlKeptGone{err}
 		}
 		return sqlOutcome{}, sqlWithMemoryHint(err, memory)
 	}
@@ -2961,6 +2991,9 @@ func sqlCopyDirs(in views.Input) []string {
 		if f := t.DeltaResolved; f != nil {
 			add(filepath.Dir(f.Upserts))
 		}
+	}
+	for _, d := range sqlKeptDirs(in.SelectedBaselines()) {
+		add(d)
 	}
 	return dirs
 }

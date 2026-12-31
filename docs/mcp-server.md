@@ -267,6 +267,10 @@ What to expect:
   it lists each other server with its snapshot's time (`other_servers`). The
   rules are those of the SQL page:
   [Tables of another server in the same statement](console.md#tables-of-another-server-in-the-same-statement).
+- **Rows a purge deleted can be counted too**, on a server that
+  [saves them](analytics.md#rows-deleted-at-the-source):
+  `shop.orders_since('2026-01-01')` is the table as it was then plus everything
+  since, with no delete applied.
 - **Claude finds the tables on its own**: the copy answers `SHOW ALL TABLES`
   (every table with its columns and types) and `DESCRIBE schema.table`. The
   history of row changes is the `events` table, present when the change log

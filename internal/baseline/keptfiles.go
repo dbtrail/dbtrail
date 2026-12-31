@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/parquet-go/parquet-go"
+
 	"github.com/dbtrail/dbtrail/internal/snapshotdir"
 )
 
@@ -183,4 +185,52 @@ func WriteKeptCoverage(baselinesRoot string, c KeptCoverage) error {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
+}
+
+// KeptFilesOf is the files a reader of one table's kept rows under a local
+// root reads now, oldest first, and the names, in lower case, of the columns
+// they hold between them.
+func KeptFilesOf(baselinesRoot, schema, table string) (files []string, columns map[string]bool, err error) {
+	dir := KeptTableDir(baselinesRoot, schema, table)
+	names, err := KeptFileNames(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	removed, err := ReadKeptRemoved(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	names, _ = CurrentKeptFiles(names)
+	columns = map[string]bool{}
+	for _, n := range names {
+		if removed[n] {
+			continue
+		}
+		path := filepath.Join(dir, n)
+		if err := addKeptColumns(path, columns); err != nil {
+			return nil, nil, err
+		}
+		files = append(files, path)
+	}
+	return files, columns, nil
+}
+
+func addKeptColumns(path string, into map[string]bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	pf, err := parquet.OpenFile(f, info.Size(), parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
+	if err != nil {
+		return fmt.Errorf("%s: %w", filepath.Base(path), err)
+	}
+	for _, field := range pf.Schema().Fields() {
+		into[strings.ToLower(field.Name())] = true
+	}
+	return nil
 }

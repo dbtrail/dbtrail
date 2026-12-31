@@ -1,6 +1,9 @@
 package sqlsandbox
 
-import "sort"
+import (
+	"sort"
+	"strings"
+)
 
 // TableRef is one relation a statement names, spelled as the user typed it
 // (case included): the catalog and schema are empty when not written.
@@ -56,6 +59,42 @@ type Refs struct {
 	// fractional seconds MySQL declares a date and time result with
 	// (collectSelected, #2849); nil when it is not read that way.
 	Selected []SelectedItem `json:"selected,omitempty"`
+	// Since are the calls of a table's "since" macro (#3935): FROM
+	// shop.orders_since('2026-01-01'). The table itself is in Tables too.
+	Since []SinceRef `json:"since,omitempty"`
+}
+
+// SinceSuffix ends the name of the macro that reads a table together with
+// the rows deleted from it since a moment (views.SinceMacroSuffix).
+const SinceSuffix = "_since"
+
+// SinceRef is one such call: the table, and the moment when it is written as
+// a plain string, "" for any other expression.
+type SinceRef struct {
+	Table  TableRef `json:"table"`
+	Moment string   `json:"moment,omitempty"`
+}
+
+// sinceCall reads a TABLE_FUNCTION node as a call of a "since" macro. DuckDB
+// has no table function of its own with that ending
+// (TestSinceSuffix_isNoneOfDuckDBs), so the name says what it is; whether
+// the copy defines the macro is the caller's to say.
+func sinceCall(node map[string]any) (SinceRef, bool) {
+	fn, _ := node["function"].(map[string]any)
+	name, _ := fn["function_name"].(string)
+	if len(name) <= len(SinceSuffix) || !strings.EqualFold(name[len(name)-len(SinceSuffix):], SinceSuffix) {
+		return SinceRef{}, false
+	}
+	schema, _ := fn["schema"].(string)
+	catalog, _ := fn["catalog"].(string)
+	out := SinceRef{Table: TableRef{Catalog: catalog, Schema: schema, Name: name[:len(name)-len(SinceSuffix)]}}
+	if args, _ := fn["children"].([]any); len(args) == 1 {
+		arg, _ := args[0].(map[string]any)
+		if v, _ := arg["value"].(map[string]any); arg["class"] == "CONSTANT" {
+			out.Moment, _ = v["value"].(string)
+		}
+	}
+	return out, true
 }
 
 // collectRefs walks a json_serialize_sql statement tree. A shape this walk
@@ -63,7 +102,8 @@ type Refs struct {
 // working query turned into "does not exist", so anything it is not sure of
 // sets Unsure instead. The from-clause node types the pinned DuckDB produces:
 // BASE_TABLE (recorded), JOIN and SUBQUERY (walked through), TABLE_FUNCTION
-// (Unsure), EXPRESSION_LIST and EMPTY (name nothing), SHOW_REF (DESCRIBE,
+// (Unsure, but for a table's "since" macro, which names its table),
+// EXPRESSION_LIST and EMPTY (name nothing), SHOW_REF (DESCRIBE,
 // SUMMARIZE and SHOW x carry their query, walked through; a listing carries
 // none and is Unsure). Subqueries in any expression are walked because the
 // walk is over every key of every object.
@@ -159,7 +199,12 @@ func walkRefs(node any, scope map[string]bool, r *Refs) {
 				r.Tables = append(r.Tables, TableRef{Catalog: catalog, Schema: schema, Name: name})
 			}
 		case "TABLE_FUNCTION":
-			r.Unsure = true
+			if call, ok := sinceCall(v); ok {
+				r.Since = append(r.Since, call)
+				r.Tables = append(r.Tables, call.Table)
+			} else {
+				r.Unsure = true
+			}
 		case "SHOW_REF":
 			if v["query"] == nil {
 				r.Unsure = true
