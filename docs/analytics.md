@@ -387,9 +387,12 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
   does not see it and MySQL answers with a syntax error: write it with `JOIN`,
   or add the
   [copy hint](time-travel-sql.md#the-copy-for-one-statement-dbtrail_copy).
-- **It reads the last snapshot**, in fresh mode too, and the answer says so
-  (`SHOW WARNINGS` on the port). A row deleted since that snapshot is still in
-  it, so no row is missing; a row inserted since is not there yet.
+- **It is as current as the connection's other answers.** In fast mode it reads
+  the last snapshot. In fresh mode it also has the rows inserted and changed
+  since. A row deleted since the last snapshot shows as that snapshot has it,
+  so a purge that is running now takes nothing out of the report; a row both
+  inserted and deleted since is not there until the next refresh, and the
+  answer says so (`SHOW WARNINGS` on the port).
 - **It says from when deleted rows are saved.** DBTrail records the snapshot
   from which every delete was kept. When X is before that, or X is not a plain
   date, the answer carries a note with that time. When a refresh

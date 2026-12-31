@@ -168,22 +168,49 @@ func (t BaselineTable) onlyKeptColumns() BaselineTable {
 
 // writeSinceMacro writes the macro of one table after its view. ref is the
 // view's qualified name, macroRef the macro's.
-func writeSinceMacro(b *strings.Builder, t BaselineTable, ref, macroRef string) {
+//
+// A table with a tail (TableTail: what changed after the snapshot) is not
+// read through its view, which applies the tail's deletes: a row deleted
+// after the snapshot is among no kept rows yet, so it would be in neither.
+// It is read in two parts (tailParts): the tail's live rows, then the
+// snapshot's rows with no newer version there, the deleted ones among them.
+func writeSinceMacro(b *strings.Builder, in Input, t BaselineTable, ref, macroRef string) {
+	table := []string{ref}
+	pk := t.KeptPK
+	if t.Tail != nil && len(t.Tail.Paths) > 0 && !in.Follow.follows() {
+		state, tail := in.tailParts(t)
+		table = []string{"(" + tail + ")", "(" + state + ")"}
+		if len(pk) == 0 {
+			pk = t.Tail.PK
+		}
+	}
+	// notIn leaves out the rows of alias whose key one of the parts has.
+	notIn := func(alias string, parts []string) string {
+		var match []string
+		for _, k := range pk {
+			match = append(match, fmt.Sprintf("c.%s IS NOT DISTINCT FROM %s.%s", quoteIdent(k), alias, quoteIdent(k)))
+		}
+		var out []string
+		for _, p := range parts {
+			out = append(out, fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s AS c WHERE %s)", p, strings.Join(match, " AND ")))
+		}
+		return strings.Join(out, "\n    AND ")
+	}
+	fmt.Fprintf(b, "CREATE OR REPLACE MACRO %s(since) AS TABLE\n", macroRef)
+	if len(table) == 1 {
+		fmt.Fprintf(b, "  SELECT * FROM %s", table[0])
+	} else {
+		fmt.Fprintf(b, "  SELECT * FROM %s\n  UNION ALL BY NAME\n  SELECT s.* FROM %s AS s\n  WHERE %s", table[0], table[1], notIn("s", table[:1]))
+	}
 	if t.KeptNone {
-		fmt.Fprintf(b, "CREATE OR REPLACE MACRO %s(since) AS TABLE\n  SELECT * FROM %s;\n", macroRef, ref)
+		b.WriteString(";\n")
 		return
 	}
-	var match []string
-	for _, k := range t.KeptPK {
-		match = append(match, fmt.Sprintf("c.%s IS NOT DISTINCT FROM k.%s", quoteIdent(k), quoteIdent(k)))
-	}
 	at := quoteIdent(baseline.KeptDeletedAtColumn)
-	fmt.Fprintf(b, "CREATE OR REPLACE MACRO %s(since) AS TABLE\n", macroRef)
-	fmt.Fprintf(b, "  SELECT * FROM %s\n", ref)
-	b.WriteString("  UNION ALL BY NAME\n")
+	b.WriteString("\n  UNION ALL BY NAME\n")
 	fmt.Fprintf(b, "  SELECT k.* EXCLUDE (%s) FROM (\n    %s\n  ) AS k\n", at, keptRowsBody(t))
 	fmt.Fprintf(b, "  WHERE k.%s > epoch(CAST(since AS TIMESTAMPTZ))\n", at)
-	fmt.Fprintf(b, "    AND NOT EXISTS (SELECT 1 FROM %s AS c WHERE %s);\n", ref, strings.Join(match, " AND "))
+	fmt.Fprintf(b, "    AND %s;\n", notIn("k", table))
 }
 
 // writeSinceMacros writes the macros of every table of wanted that has kept
@@ -223,7 +250,7 @@ func writeSinceMacros(b *strings.Builder, in Input, wanted []statePlan) {
 		if in.Database != "" {
 			macroRef = quoteIdent(in.Database) + "." + macroRef
 		}
-		writeSinceMacro(b, t, in.stateRef(p), macroRef)
+		writeSinceMacro(b, in, t, in.stateRef(p), macroRef)
 	}
 	b.WriteString("\n")
 }
