@@ -328,3 +328,24 @@ func mustSQLCfg(t *testing.T, cfg Config, args SQLArgs) *mcp.CallToolResult {
 	}
 	return res
 }
+
+// The other servers a statement read travel in the answer and in the audit
+// record (#3928); an answer that read none carries no such field.
+func TestSQLTool_otherServers(t *testing.T) {
+	at := time.Date(2026, 10, 18, 3, 0, 0, 0, time.UTC)
+	ans := oneSQLRow()
+	ans.OtherServers = []SQLOtherServer{{ID: "e0166f90bcf167ba", Name: "west", CopyUpdatedAt: &at}}
+	out := decodeSQLResult(t, mustSQL(t, ans, SQLArgs{Statement: "SELECT 1"}))
+	others, _ := out["other_servers"].([]any)
+	if len(others) != 1 {
+		t.Fatalf("other_servers = %#v, want one", out["other_servers"])
+	}
+	o, _ := others[0].(map[string]any)
+	if o["id"] != "e0166f90bcf167ba" || o["name"] != "west" || o["copy_updated_at"] != "2026-10-18T03:00:00Z" {
+		t.Errorf("other server = %#v", o)
+	}
+	out = decodeSQLResult(t, mustSQL(t, oneSQLRow(), SQLArgs{Statement: "SELECT 1"}))
+	if _, has := out["other_servers"]; has {
+		t.Errorf("other_servers on an answer that read one server: %v", out["other_servers"])
+	}
+}

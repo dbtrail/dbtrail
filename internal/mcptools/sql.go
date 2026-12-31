@@ -49,6 +49,17 @@ type SQLAnswer struct {
 	// OlderCopy says why an earlier copy than the newest answered (#2210),
 	// "" when the newest did.
 	OlderCopy string
+	// OtherServers are the servers, other than the one the call is for,
+	// whose copy the statement read by naming <server>.<schema>.<table>.
+	OtherServers []SQLOtherServer
+}
+
+// SQLOtherServer is one other server a statement read, and the snapshot of
+// it that answered.
+type SQLOtherServer struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name,omitempty"`
+	CopyUpdatedAt *time.Time `json:"copy_updated_at"`
 }
 
 // SQLRunFunc runs one statement on a Target's copy. schema is where
@@ -87,6 +98,7 @@ type sqlToolResult struct {
 	ElapsedMS      int64               `json:"elapsed_ms"`
 	CopyUpdatedAt  *time.Time          `json:"copy_updated_at"`
 	OlderCopy      string              `json:"older_copy,omitempty"`
+	OtherServers   []SQLOtherServer    `json:"other_servers,omitempty"`
 }
 
 // sqlToolDescription is the sql tool's description.
@@ -97,6 +109,10 @@ const sqlToolDescription = "Run one read-only SQL statement on the copy of the m
 	"show the user both with the result, so they can check what was asked and how current the numbers are. " +
 	"At most 500 rows and 1 MiB come back; past that, truncated is true and notice says what was left out. " +
 	"Prefer aggregating in SQL (GROUP BY, ORDER BY ... LIMIT) over pulling raw rows. " +
+	"Where several servers are monitored, a statement can also read a table of another server by naming it with three parts, " +
+	"server.schema.table (the server's name or id, at most 4 other servers); names of two parts are this call's server. " +
+	"Another server answers from its last snapshot, and the answer lists each one with its snapshot's time (other_servers): " +
+	"tell the user the servers are copied each on its own, so such an answer is not one instant. " +
 	sqlCatalogHint
 
 // sqlCatalogHint tells the model how to learn the tables before guessing
@@ -168,6 +184,7 @@ func MakeSQLTool(cfg Config) func(context.Context, *mcp.CallToolRequest, SQLArgs
 			ElapsedMS:      res.Elapsed.Milliseconds(),
 			CopyUpdatedAt:  ans.CopyUpdatedAt,
 			OlderCopy:      ans.OlderCopy,
+			OtherServers:   ans.OtherServers,
 		}
 		if out.Columns == nil {
 			out.Columns = []sqlsandbox.Column{}
@@ -202,16 +219,24 @@ func MakeSQLTool(cfg Config) func(context.Context, *mcp.CallToolRequest, SQLArgs
 			return ErrorResult(fmt.Errorf("encode sql result: %w", err)), nil, nil
 		}
 
+		detail := map[string]string{
+			"sql":        args.Statement,
+			"rows":       strconv.Itoa(kept),
+			"truncated":  strconv.FormatBool(out.Truncated),
+			"elapsed_ms": strconv.FormatInt(out.ElapsedMS, 10),
+		}
+		if len(ans.OtherServers) > 0 {
+			ids := make([]string, len(ans.OtherServers))
+			for i, o := range ans.OtherServers {
+				ids[i] = o.ID
+			}
+			detail["other_servers"] = strings.Join(ids, ",")
+		}
 		ext.Record(ctx, ext.AuditEvent{
 			Surface: cfg.auditSurface(),
 			Action:  "sql.run",
 			Actor:   ext.ProcessActor(""),
-			Detail: t.auditDetail(map[string]string{
-				"sql":        args.Statement,
-				"rows":       strconv.Itoa(kept),
-				"truncated":  strconv.FormatBool(out.Truncated),
-				"elapsed_ms": strconv.FormatInt(out.ElapsedMS, 10),
-			}),
+			Detail:  t.auditDetail(detail),
 		})
 
 		return &mcp.CallToolResult{

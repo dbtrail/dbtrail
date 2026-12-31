@@ -2,8 +2,10 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -109,7 +111,7 @@ func sqlGuestMentioned(foldedStatement, alias string) bool {
 // sqlGuestCandidates prepares the other servers the statement's text may
 // name. A server that cannot be a guest is still returned, with its refusal,
 // so that a statement that really names it is told why.
-func (s *Server) sqlGuestCandidates(ctx context.Context, r *http.Request, home *bundle, statement string) *sqlGuests {
+func (s *Server) sqlGuestCandidates(ctx context.Context, allowed func(*bundle) bool, home *bundle, statement string) *sqlGuests {
 	if home == nil || s.cm == nil || s.cm.reg == nil {
 		return nil
 	}
@@ -135,7 +137,7 @@ func (s *Server) sqlGuestCandidates(ctx context.Context, r *http.Request, home *
 		}
 		g := &sqlGuest{id: e.ID, name: e.Name, aliases: aliases}
 		out.list = append(out.list, g)
-		s.prepareSQLGuest(ctx, r, g)
+		s.prepareSQLGuest(ctx, allowed, g)
 	}
 	if len(out.list) == 0 {
 		return nil
@@ -145,14 +147,14 @@ func (s *Server) sqlGuestCandidates(ctx context.Context, r *http.Request, home *
 
 // prepareSQLGuest resolves a guest's copy and builds its views' input, or
 // sets why it cannot be read.
-func (s *Server) prepareSQLGuest(ctx context.Context, r *http.Request, g *sqlGuest) {
+func (s *Server) prepareSQLGuest(ctx context.Context, allowed func(*bundle) bool, g *sqlGuest) {
 	label := sqlGuestLabel(g)
 	b, err := s.cm.Resolve(ctx, g.id)
 	if err != nil {
 		g.refusal = fmt.Sprintf("server %s cannot be read: %s", label, err.Error())
 		return
 	}
-	if !s.sqlAllowed(r, b) {
+	if !allowed(b) {
 		g.refusal = fmt.Sprintf("SQL on the copy is not available for server %s (archive access is off for it, or this session may not run SQL)", label)
 		return
 	}
@@ -389,4 +391,48 @@ func sqlGuestsHeader(read []sqlGuestRead) string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// sqlNoSuchCatalog is DuckDB's error for a first name part that is no
+// database of the session.
+var sqlNoSuchCatalog = regexp.MustCompile(`Catalog "([^"]+)" does not exist`)
+
+// sqlUnknownServer turns DuckDB's "Catalog ... does not exist" into a refusal
+// that says what the first part of a three-part name is and which servers it
+// can be (#3928). Any other error is returned as it is.
+func (s *Server) sqlUnknownServer(err error, home *bundle) error {
+	if err == nil || home == nil || s.cm == nil || s.cm.reg == nil {
+		return err
+	}
+	var qerr *sqlsandbox.QueryError
+	if !errors.As(err, &qerr) {
+		return err
+	}
+	m := sqlNoSuchCatalog.FindStringSubmatch(err.Error())
+	if m == nil {
+		return err
+	}
+	var others []string
+	for _, e := range s.cm.reg.List() {
+		if e.ID == home.serverID {
+			if sqlFoldName(m[1]) == sqlFoldName(e.ID) || (e.Name != "" && sqlFoldName(m[1]) == sqlFoldName(e.Name)) {
+				return &sqlRefusal{Status: http.StatusBadRequest, Message: fmt.Sprintf(
+					"%q is the selected server: name its tables with two parts, <schema>.<table>", m[1])}
+			}
+			continue
+		}
+		if e.Name != "" {
+			others = append(others, e.Name)
+		} else {
+			others = append(others, e.ID)
+		}
+	}
+	msg := fmt.Sprintf("no server is named %q. In <server>.<schema>.<table> the first part is another server of this installation", m[1])
+	if len(others) == 0 {
+		msg += ", and there is no other server here"
+	} else {
+		slices.Sort(others)
+		msg += ": " + strings.Join(others, ", ")
+	}
+	return &sqlRefusal{Status: http.StatusBadRequest, Message: msg + ". Tables of the selected server take two parts, <schema>.<table>"}
 }

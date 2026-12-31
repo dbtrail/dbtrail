@@ -2408,8 +2408,13 @@ SELECT 'west', id, status FROM west.shop.orders;
 - **The audit record of the statement names every other server read**
   (`other_servers`, their ids), beside the selected one.
 
-This is the SQL page and `POST /api/sql` only. On the MySQL port, the
-PostgreSQL port and the MCP tools a statement reads one server.
+- **A first part that is no server is refused with the servers there are.**
+  `north.shop.orders`, with no server `north`, answers `no server is named
+  "north"` and lists the other servers.
+
+The `sql` tool of the [MCP server](mcp-server.md) follows the same rules, with
+the call's server in the place of the selected one. On the MySQL port and the
+PostgreSQL port a statement reads one server.
 
 The API behind it is `POST /api/sql` with `{"sql": "..."}` (JSON result, or CSV
 with `?format=csv`), and `GET /api/sql` for the list of tables, the copy's age

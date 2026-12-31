@@ -24,11 +24,23 @@ func (s *Server) mcpSQLRunner(b *bundle) mcptools.SQLRunFunc {
 		if b.noArchive {
 			return mcptools.SQLAnswer{}, errors.New("archive access is disabled for this server, so its copy cannot be read")
 		}
-		out, err := s.runSQL(ctx, b, mcpSQLUser(ctx), statement, schema, maxRows, s.sqlCopySession(b))
+		// The other servers the statement may name with three parts (#3928),
+		// under the rules of the SQL page (#3927). No session reaches /mcp,
+		// and access rules, which are the process's here, already refused the
+		// call in the tool: what is left to ask of another server is that
+		// its archive access is on.
+		guests := s.sqlGuestCandidates(ctx, func(g *bundle) bool { return g != nil && !g.noArchive && s.sqlRunner != nil }, b, statement)
+		out, err := s.runSQL(withSQLGuests(ctx, guests), b, mcpSQLUser(ctx), statement, schema, maxRows, s.sqlCopySession(b))
 		if err != nil {
-			return mcptools.SQLAnswer{}, mcpSQLError(err)
+			return mcptools.SQLAnswer{}, mcpSQLError(s.sqlUnknownServer(err, b))
 		}
-		return mcptools.SQLAnswer{Result: out.Result, CopyUpdatedAt: out.CopyUpdatedAt, OlderCopy: out.OlderCopyNote}, nil
+		ans := mcptools.SQLAnswer{Result: out.Result, CopyUpdatedAt: out.CopyUpdatedAt, OlderCopy: out.OlderCopyNote}
+		if guests != nil {
+			for _, g := range guests.read {
+				ans.OtherServers = append(ans.OtherServers, mcptools.SQLOtherServer{ID: g.ID, Name: g.Name, CopyUpdatedAt: g.CopyUpdatedAt})
+			}
+		}
+		return ans, nil
 	}
 }
 
