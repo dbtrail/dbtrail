@@ -39,6 +39,7 @@ Each tagged release publishes a multi-arch image (`linux/amd64` + `linux/arm64`)
 docker pull ghcr.io/dbtrail/bintrail:latest          # core CLI + MCP server
 docker pull ghcr.io/dbtrail/bintrail-console:latest  # web console (serve/watch)
 docker pull ghcr.io/dbtrail/bintrail-pg:latest       # PostgreSQL-source capturer
+docker pull ghcr.io/dbtrail/bintrail-mongo:latest    # MongoDB-source capturer (experimental)
 docker pull ghcr.io/dbtrail/bintrail:v0.7.12         # a specific version
 ```
 
@@ -73,7 +74,7 @@ cosign download attestation ghcr.io/dbtrail/bintrail:latest \
   | jq -r '.payload | @base64d | fromjson | .predicate'
 ```
 
-The same applies to `bintrail-console` and `bintrail-pg`. (You can also scan
+The same applies to `bintrail-console`, `bintrail-pg` and `bintrail-mongo`. (You can also scan
 an image directly — `syft ghcr.io/dbtrail/bintrail:latest` or `docker scout
 sbom` — without trusting our attestation.) SBOM files for the release
 tarballs **and** the `.deb`/`.rpm` packages (`<artifact>.sbom.json`) are

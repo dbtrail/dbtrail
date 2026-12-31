@@ -492,7 +492,8 @@ per-architecture SPDX SBOMs attached to the image as cosign attestations. The im
 web interface ships as its own image, `ghcr.io/dbtrail/bintrail-console`
 (`serve` = read-only web interface, `watch` = capture plus web interface in one daemon, which is what the
 Compose stack runs). The PostgreSQL-source binary ships as its own image,
-`ghcr.io/dbtrail/bintrail-pg`. See [docker.md](./docker.md) for signature verification,
+`ghcr.io/dbtrail/bintrail-pg`, and the experimental MongoDB one as
+`ghcr.io/dbtrail/bintrail-mongo` ([mongodb.md](./mongodb.md)). See [docker.md](./docker.md) for signature verification,
 `docker run` recipes, and the long-running stream container.
 
 ## Linux packages
