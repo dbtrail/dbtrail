@@ -133,6 +133,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := r.claim(ctx); err != nil {
 		return err
 	}
+	r.moves.ask = time.Now().Add(moveWait)
 	start, err := r.resume(ctx)
 	if err != nil {
 		return err
@@ -152,7 +153,7 @@ func Run(ctx context.Context, cfg Config) error {
 	r.at(st)
 	// Saved before the first change arrives: a run stopped before it would
 	// otherwise start the next one from that moment, and lose what came between.
-	if err := r.flush(false); err != nil {
+	if err := r.flush(!r.whole); err != nil {
 		return err
 	}
 	log.Info("reading the MongoDB change stream (experimental)", "source", src.Identity, "from", mongocapture.PositionText(r.pos))
@@ -171,11 +172,13 @@ type run struct {
 	events    int64 // indexed since the index was created
 
 	pending   []event.Event
+	moves     moves
 	ddl       []event.Event
 	bytes     int
 	token     bson.Raw // the position after everything in pending
 	pos       uint64
 	caughtUp  bool
+	whole     bool // nothing after pos shares its cluster time
 	lastFlush time.Time
 }
 
@@ -184,22 +187,27 @@ func (r *run) loop(ctx context.Context, st *mongocapture.Stream) error {
 		c, ok, err := st.Next(ctx)
 		if err != nil {
 			// What was read is whole changes up to r.token: worth keeping
-			// whatever the reason for stopping.
-			if ferr := r.flush(false); ferr != nil {
+			// whatever the reason for stopping. The transaction they belong to
+			// may not have ended.
+			if ferr := r.flush(!r.whole); ferr != nil {
 				return errors.Join(ferr, err)
 			}
 			if ctx.Err() != nil {
 				r.log.Info("stopped", "events_indexed", r.events, "position", mongocapture.PositionText(r.pos))
 				return nil
 			}
-			return r.sourceFailed(err)
+			if err := r.reopen(ctx, st, err); err != nil {
+				return r.sourceFailed(err)
+			}
+			continue
 		}
 		if !ok {
-			// MongoDB has nothing newer, so nothing of a transaction is missing.
+			// MongoDB has nothing newer.
 			r.at(st)
 			r.caughtUp = true
-			if len(r.pending)+len(r.ddl) > 0 || r.due() {
-				if err := r.flush(false); err != nil {
+			r.whole = r.whole || st.Whole()
+			if len(r.pending)+len(r.moves.fixes)+len(r.ddl) > 0 || r.due() {
+				if err := r.flush(!r.whole); err != nil {
 					return err
 				}
 			}
@@ -212,14 +220,56 @@ func (r *run) loop(ctx context.Context, st *mongocapture.Stream) error {
 				return err
 			}
 		}
+		if c.Event != nil && c.Parts != nil {
+			keep, err := r.join(ctx, &c)
+			if err != nil {
+				return err
+			}
+			if !keep {
+				c.Event = nil
+			}
+		}
 		r.add(c)
 		r.at(st)
+		r.whole = false
 		if r.bytes >= holdBytes || len(r.pending) >= holdBatches*r.cfg.BatchSize {
 			if err := r.flush(true); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// The wait between two attempts to read again a MongoDB that does not answer.
+const (
+	firstWait = time.Second
+	maxWait   = 15 * time.Second
+)
+
+// reopen waits for a MongoDB that went away and goes on where it was, however
+// long that takes: a restart or an election needs nobody to start capture
+// again. It returns nil when it is reading again or ctx is cancelled, and the
+// error when waiting does not help.
+func (r *run) reopen(ctx context.Context, st *mongocapture.Stream, err error) error {
+	since := time.Now()
+	for wait := firstWait; errors.Is(err, mongocapture.ErrAway); wait = min(2*wait, maxWait) {
+		r.log.Warn("MongoDB is not answering; capture tries again and goes on where it was",
+			"position", mongocapture.PositionText(r.pos), "retry_in", wait, "error", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+		if err = st.Reopen(ctx); err == nil {
+			r.log.Info("reading the MongoDB change stream again", "from", mongocapture.PositionText(r.pos),
+				"after", time.Since(since).Round(time.Second))
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func (r *run) at(st *mongocapture.Stream) { r.token, r.pos = st.Position() }
@@ -297,6 +347,11 @@ func (r *run) flush(partial bool) (err error) {
 		}
 		rest = rest[n:]
 	}
+	for _, f := range r.moves.fixes {
+		if err := f.write(txn); err != nil {
+			return err
+		}
+	}
 	for _, ev := range r.ddl {
 		if err := txn.InsertSchemaChange(ev, nil); err != nil {
 			return err
@@ -310,6 +365,7 @@ func (r *run) flush(partial bool) (err error) {
 	}
 	r.events += int64(len(r.pending))
 	r.pending, r.ddl, r.bytes, r.caughtUp = r.pending[:0], nil, 0, false
+	r.moves.fixes = nil
 	r.lastFlush = time.Now()
 	return nil
 }
@@ -393,7 +449,7 @@ func (r *run) scope() string { return mongocapture.ScopeText(&r.cfg.Filters) }
 
 // resume decides where to start, from what an earlier run saved.
 func (r *run) resume(ctx context.Context) (mongocapture.Start, error) {
-	r.skips = parser.NewSkipCounters(r.log)
+	r.skips, r.whole = parser.NewSkipCounters(r.log), true
 	s, err := r.load(ctx)
 	if err != nil || s == nil {
 		return mongocapture.Start{}, err
@@ -419,6 +475,7 @@ func (r *run) resume(ctx context.Context) (mongocapture.Start, error) {
 		if err := bson.UnmarshalExtJSON([]byte(s.Token), true, &token); err != nil {
 			return mongocapture.Start{}, fmt.Errorf("read the saved resume token: %w", err)
 		}
+		r.whole = !s.Partial
 		// pos is only for what is shown and compared until the next change.
 		return mongocapture.Start{Token: token, After: s.pos}, nil
 	}

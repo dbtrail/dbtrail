@@ -53,6 +53,10 @@ type Change struct {
 	Txn  string
 	Pos  uint64
 	Size int // bytes of JSON the event's documents take
+
+	// Parts holds the documents of a change that can be part of a move between
+	// shards, nil for any other.
+	Parts *Parts
 }
 
 // clusterPosition is a cluster time as one number that orders as it does.
@@ -134,12 +138,13 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 		out.Size += size
 		return row, true, err
 	}
+	docBefore, _ := raw.Lookup("fullDocumentBeforeChange").DocumentOK()
 	hasBefore, hasAfter := true, true
 	if ev.EventType != event.EventInsert {
 		ev.RowBefore, hasBefore, err = image("fullDocumentBeforeChange")
 	}
 	if err == nil && ev.EventType == event.EventDelete && hasBefore {
-		out.Size += keepOrder(raw, ev.RowBefore)
+		out.Size += keepOrder(docBefore, ev.RowBefore)
 	}
 	if err == nil && ev.EventType != event.EventDelete {
 		ev.RowAfter, hasAfter, err = image("fullDocument")
@@ -152,10 +157,11 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 	case !hasBefore || !hasAfter:
 		return skip(SkipNoImages)
 	}
+	out.Parts = parts(raw, ev)
 	if ev.EventType == event.EventUpdate {
-		ev.Changed = changedFields(ev.RowBefore, ev.RowAfter)
+		ev.Changed = changedFields(ev.RowBefore, ev.RowAfter, reflect.DeepEqual)
 		ev.RowBefore = onlyFields(ev.RowBefore, ev.Changed)
-		out.Size += keepOrder(raw, ev.RowBefore)
+		out.Size += keepOrder(docBefore, ev.RowBefore)
 	}
 	out.Event = ev
 	return out, nil
@@ -166,10 +172,10 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 // table's rows have the same columns, and would miss an added one; and it gives
 // none for a value that reads as PostgreSQL's mark of a column not captured, which
 // a document can hold.
-func changedFields(before, after map[string]any) []string {
+func changedFields(before, after map[string]any, same func(a, b any) bool) []string {
 	changed := []string{}
 	for k, v := range before {
-		if w, ok := after[k]; !ok || !reflect.DeepEqual(v, w) {
+		if w, ok := after[k]; !ok || !same(v, w) {
 			changed = append(changed, k)
 		}
 	}
@@ -199,8 +205,7 @@ func onlyFields(before map[string]any, changed []string) map[string]any {
 // keepOrder adds to row, the document before a change or some fields of it, the
 // order of its fields, which MySQL's JSON does not keep (#3945). It returns the
 // bytes added.
-func keepOrder(change bson.Raw, row map[string]any) int {
-	doc, _ := change.Lookup("fullDocumentBeforeChange").DocumentOK()
+func keepOrder(doc bson.Raw, row map[string]any) int {
 	elems, _ := doc.Elements()
 	fields, values := make([]string, 0, len(row)), make(map[string]json.RawMessage, len(row))
 	for _, e := range elems {

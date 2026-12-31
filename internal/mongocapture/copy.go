@@ -21,7 +21,12 @@ func (s *Source) Now(ctx context.Context) (uint64, error) {
 	if h.OperationTime.T == 0 {
 		return 0, errors.New("MongoDB did not say its position")
 	}
-	return clusterPosition(h.OperationTime.T, h.OperationTime.I), nil
+	at := clusterPosition(h.OperationTime.T, h.OperationTime.I)
+	if s.Sharded {
+		// A shard can be ahead of what mongos last heard back from one.
+		at = max(at, clusterPosition(h.ClusterTime.Time.T, h.ClusterTime.Time.I))
+	}
+	return at, nil
 }
 
 func (s *Source) collection(db, coll string) *mongo.Collection {
