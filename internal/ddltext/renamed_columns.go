@@ -35,6 +35,18 @@ type RenamedColumn struct {
 //     meaning. A rename to the same name in another case is refused with it;
 //   - every text AddedColumns does not read (see there).
 func RenamedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, renames []RenamedColumn, ok bool) {
+	return renamedColumns(queryStr, defaultSchema, false)
+}
+
+// ColumnRenames reads the columns an ALTER TABLE renames among whatever else
+// it does (#3935): RenamedColumns without its first refusal, for a caller that
+// only needs the names. ok is false for a statement it cannot read and for a
+// name used twice; true with no renames for one that renames no column.
+func ColumnRenames(queryStr, defaultSchema string) (tbl event.DDLTable, renames []RenamedColumn, ok bool) {
+	return renamedColumns(queryStr, defaultSchema, true)
+}
+
+func renamedColumns(queryStr, defaultSchema string, among bool) (tbl event.DDLTable, renames []RenamedColumn, ok bool) {
 	none := event.DDLTable{}
 	tbl, clauses, ok := alterClauses(queryStr, defaultSchema)
 	if !ok {
@@ -59,15 +71,21 @@ func RenamedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, renames
 			}
 			// The same name, in any case, is no rename: ModifiedColumns
 			// reads the one spelled the same.
-			if to, ok = c.Ident(); !ok || strings.EqualFold(from, to) {
+			if to, ok = c.Ident(); ok && among && strings.EqualFold(from, to) {
+				continue
+			}
+			if !ok || strings.EqualFold(from, to) {
 				return none, nil, false
 			}
-			if !addedColumnDefinition(c.S[c.I:]) {
+			if !among && !addedColumnDefinition(c.S[c.I:]) {
 				return none, nil, false
 			}
 			definition = strings.TrimSpace(c.S[c.I:])
 		} else {
 			if !c.Keyword("RENAME") || !c.Keyword("COLUMN") {
+				if among {
+					continue
+				}
 				return none, nil, false
 			}
 			if from, ok = c.Ident(); !ok || !c.Keyword("TO") {
@@ -87,7 +105,7 @@ func RenamedColumns(queryStr, defaultSchema string) (tbl event.DDLTable, renames
 		}
 		renames = append(renames, RenamedColumn{From: from, To: to, Definition: definition})
 	}
-	if len(renames) == 0 {
+	if len(renames) == 0 && !among {
 		return none, nil, false
 	}
 	return tbl, renames, true

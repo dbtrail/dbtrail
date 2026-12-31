@@ -24,6 +24,24 @@ var syncKeptRows = func(ctx context.Context, localRoot, s3URL string) (baseline.
 	return baseline.SyncKeptRows(ctx, localRoot, s3URL, "")
 }
 
+// commandLineServerID is the request id of the server the daemon's own
+// options name (baselineRefreshTargets).
+const commandLineServerID = "default"
+
+// keptS3 is the snapshots root in the bucket a cycle's kept rows go to, ""
+// for a server with no S3 destination.
+func (s *baselineSupervisor) keptS3(req refreshRequest) string {
+	switch {
+	case req.BaselineS3 != "":
+		return req.BaselineS3
+	case req.KeptS3 != "":
+		return req.KeptS3
+	case req.ServerID == commandLineServerID:
+		return s.keptS3CommandLine
+	}
+	return ""
+}
+
 // prepareKeptRows says whether this cycle keeps the rows it deletes.
 //
 // The first cycle of a server in this process brings from the bucket what
@@ -35,7 +53,7 @@ var syncKeptRows = func(ctx context.Context, localRoot, s3URL string) (baseline.
 // deletes are then missing from the kept rows for good, which a reader can
 // see as rows that are absent, never as rows counted twice.
 func (s *baselineSupervisor) prepareKeptRows(req refreshRequest) bool {
-	if !s.keepDeleted || req.BaselineS3 == "" || req.BaselineDir == "" || req.SourcePostgres {
+	if !s.keepDeleted || s.keptS3(req) == "" || req.BaselineDir == "" || req.SourcePostgres {
 		return false
 	}
 	s.mu.Lock()
@@ -44,10 +62,10 @@ func (s *baselineSupervisor) prepareKeptRows(req refreshRequest) bool {
 	if synced {
 		return true
 	}
-	res, err := syncKeptRows(s.ctx, req.BaselineDir, req.BaselineS3)
+	res, err := syncKeptRows(s.ctx, req.BaselineDir, s.keptS3(req))
 	if err != nil {
 		slog.Warn("snapshot refresh: the kept rows in the bucket could not be read, so this update keeps none of the rows it deletes; the next one tries again",
-			"server", req.ServerName, "destination", req.BaselineS3, "error", err)
+			"server", req.ServerName, "destination", s.keptS3(req), "error", err)
 		return false
 	}
 	if res.Downloaded > 0 || res.Uploaded > 0 || res.Removed > 0 {
@@ -72,10 +90,10 @@ func (s *baselineSupervisor) sendKeptRows(req refreshRequest) {
 	if !req.KeepDeletedRows || s.ctx.Err() != nil {
 		return
 	}
-	res, err := syncKeptRows(s.ctx, req.BaselineDir, req.BaselineS3)
+	res, err := syncKeptRows(s.ctx, req.BaselineDir, s.keptS3(req))
 	if err != nil {
 		slog.Warn("snapshot refresh: the kept rows could not be sent to the bucket; they are on this machine and the next update sends them",
-			"server", req.ServerName, "destination", req.BaselineS3, "error", err)
+			"server", req.ServerName, "destination", s.keptS3(req), "error", err)
 		return
 	}
 	if res.Uploaded > 0 || res.Removed > 0 {

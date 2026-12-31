@@ -168,3 +168,40 @@ func TestSinceMacro_hiddenColumns_3935(t *testing.T) {
 		t.Fatalf("a hidden key column must leave a note and no macro:\n%s", text)
 	}
 }
+
+// A column added to the table after its last DELETE is in no kept row: those
+// rows have NULL there, whether or not the column needs a cast.
+func TestSinceMacro_columnAddedAfterTheDelete_3935(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	root := t.TempDir()
+	keptFixture3935(t, db, root)
+	path := filepath.Join(root, "orders.parquet")
+	if _, err := db.Exec(`COPY (SELECT 2 AS id, 'paid' AS status, '1.50' AS fee, 'x' AS note) TO '` + path + `' (FORMAT parquet)`); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{
+		GeneratedAt: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC), Version: "test",
+		BaselineSource: root, BaselineSnapshot: time.Date(2026, 4, 30, 3, 0, 0, 0, time.UTC),
+		Baselines: []BaselineTable{{Schema: "shop", Table: "orders", Path: path, SchemaKnown: true,
+			Columns: []string{"id", "status", "fee", "note"}, Decimals: []DecimalColumn{{Name: "fee", Precision: 10, Scale: 2}}}},
+	}
+	if err := MarkKeptFiles(context.Background(), in.Baselines, root); err != nil {
+		t.Fatal(err)
+	}
+	text := Generate(in)
+	if _, err := db.Exec(text); err != nil {
+		t.Fatalf("%v\n%s", err, text)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT string_agg(concat_ws(':', id, coalesce(fee::VARCHAR, 'null'), coalesce(note, 'null')), ' ' ORDER BY id)
+		FROM shop.orders_since('2026-04-30 00:00:00+00')`).Scan(&got); err != nil {
+		t.Fatalf("%v\n%s", err, text)
+	}
+	if got != "1:null:null 2:1.50:x 3:null:null" {
+		t.Fatalf("got %q", got)
+	}
+}

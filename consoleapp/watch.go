@@ -331,7 +331,7 @@ func init() {
 			"must not be read by a bintrail older than this one. Turning it off needs nothing else: the next refresh writes every table in full. A DuckDB view that follows the newest snapshot keeps working when a pair appears or goes away, except over a table whose schema it could not read, or when another table in the same schema is named after it plus a dot (orders and orders.old): the generated file names those, and they refuse once a pair appears, until the views are generated again.")
 	watchCmd.Flags().BoolVar(&upBaselineKeepDeleted, keepDeletedFlag, false,
 		"Off by default (BINTRAIL_BASELINE_KEEP_DELETED_ROWS=true turns it on too). For a MySQL or MariaDB server whose snapshots go to S3, each refresh also keeps every row its window deleted, as it was when it was deleted, "+
-			"beside the snapshots (<snapshots>/_kept/<schema>/<table>/, one row per primary key) and in the bucket under the same names. The DuckDB views `bintrail views` generates then have a table macro "+
+			"beside the snapshots (<snapshots>/_kept/<schema>/<table>/, one row per primary key) and in the bucket under the same names. SQL on the copy (the SQL page, MCP, the MySQL port) and the DuckDB views that bintrail views generates then have a table macro "+
 			"<table>_since(moment): the table as it was at that moment plus everything since, with no delete applied. The tables themselves are published as always. A server with no S3 destination keeps nothing: "+
 			"its local snapshots are removed by age, and the rows a purge deleted are wanted for longer than that. A row whose PRIMARY KEY was changed is not kept under its old key, and the deletes of a window that ends in a full read of the table are not kept.")
 	watchCmd.Flags().BoolVar(&upBaselineRewriteJob, rewriteJobFlag, true,
@@ -1379,6 +1379,7 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	sup.reg = reg
 	sup.tableDeltas = upBaselineTableDeltas
 	sup.keepDeleted = upBaselineKeepDeleted
+	sup.keptS3CommandLine = strings.TrimSpace(upConsoleBaselineS3)
 	if upBaselineKeepDeleted {
 		slog.Info("snapshot refresh: rows deleted at the source are kept, for MySQL and MariaDB servers whose snapshots go to S3", "option", keepDeletedFlag)
 	}

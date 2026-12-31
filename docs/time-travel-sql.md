@@ -3853,7 +3853,10 @@ The router does the counting, so the numbers are read from the router:
   not and the client got the reason; never under `route="mysql"`),
   `other_server` (the statement names
   [a table of another server](#tables-of-another-server-in-the-same-statement),
-  which only the copy reads: counted as `copy_hint` is).
+  which only the copy reads: counted as `copy_hint` is), and `deleted_rows`
+  (the statement reads
+  [the rows deleted since a moment](#rows-deleted-at-the-source-table_since),
+  which only the copy has: counted as `copy_hint` is).
   `copy_behind_source` (MySQL answered: the copy was further behind the
   source than the server's [lag limit](#lag-limit)) and `copy_age_unknown`
   (MySQL answered: the server has a lag limit and how far behind the copy
@@ -4033,6 +4036,23 @@ SELECT dbtrail_server, count(*), sum(total) FROM orders GROUP BY dbtrail_server;
   database of the first server's own connection, when it names one.
 
 The PostgreSQL port reads one server per statement.
+
+#### Rows deleted at the source: `<table>_since`
+
+A purge (`pt-archiver`) takes rows out of MySQL and out of the copy. On a
+MySQL or MariaDB server whose snapshots go to S3, with
+`baseline-keep-deleted-rows = true`, a report can still count them:
+
+```sql
+SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
+```
+
+This is `shop.orders` as it was at that moment plus every row inserted or
+changed since, with no delete applied, and one row per primary key. The copy
+answers it from its last snapshot, and `SHOW WARNINGS` says when the moment is
+older than the deleted rows DBTrail has. With Engine Routing on it is never
+sent to MySQL, and `SHOW ROUTER STATUS` counts it under `reason_deleted_rows`.
+The rules are in [Rows deleted at the source](analytics.md#rows-deleted-at-the-source).
 
 #### The copy for one statement: `DBTRAIL_COPY`
 

@@ -312,6 +312,11 @@ const RouteReasonCopyHint RouteReason = "copy_hint"
 // MySQL.
 const RouteReasonOtherServer RouteReason = "other_server"
 
+// RouteReasonDeletedRows: the statement reads the rows deleted from a table
+// since a moment (#3935), which only the copy has. Answered as a statement
+// with the copy hint is: by the copy, or refused; never handed to MySQL.
+const RouteReasonDeletedRows RouteReason = "deleted_rows"
+
 // answerNoter is the optional half of a FreeSQL that keeps what answered
 // the connection's last statement (#2369).
 type answerNoter interface {

@@ -113,7 +113,7 @@ func TestKeptRows_inABucket_MinIO_3935(t *testing.T) {
 	if err != nil || res.Uploaded != 2 || res.Removed != 1 {
 		t.Fatalf("second sync: %+v, %v", res, err)
 	}
-	want := s1 + "~" + s2 + ".kept " + s2 + ".kept _pk _removed"
+	want := s1 + "~" + s2 + ".kept " + s2 + ".kept _pk"
 	if got := bucketKeys(); got != want {
 		t.Fatalf("bucket after the second sync: %q, want %q", got, want)
 	}

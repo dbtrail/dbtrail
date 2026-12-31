@@ -159,6 +159,9 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 // group's view over them. A statement that names none and may read the
 // catalog gets the group's listing instead (sqlGroupListing).
 func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, schema string, chainLimit int64, memory string, sess sqlsandbox.Session) (sqlGroupPlan, *sqlRefusal) {
+	if len(refs.Since) > 0 {
+		return sqlGroupPlan{}, &sqlRefusal{http.StatusUnprocessableEntity, sqlGroupNoSince}
+	}
 	var tables []sqlGroupTable
 	seen := map[sqlGroupTable]bool{}
 	listing := refs.Unsure

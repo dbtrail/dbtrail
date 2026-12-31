@@ -87,6 +87,15 @@ type BaselineTable struct {
 	// macro beside its view (kept.go).
 	KeptGlob string
 	KeptPK   []string
+	// KeptFiles, when set, are the kept-rows files read instead of KeptGlob
+	// (MarkKeptFiles), and KeptColumns the columns they hold between them,
+	// lower case: a column added to the table after the last DELETE is in
+	// none of them. nil when not known. KeptNone says no row was deleted
+	// from the table since its server keeps them: the macro is then the
+	// table itself.
+	KeptFiles   []string
+	KeptColumns map[string]bool
+	KeptNone    bool
 
 	// DeltaFiles is the table's chain as listed at generation (set by
 	// MarkTableDeltas; empty for a legacy pair). A PINNED view names these
