@@ -247,6 +247,13 @@ var apiRoutePerms = []routePerm{
 	{"GET", "/api/dashboards", ext.PermSettingsRead},
 	{"POST", "/api/sql", ext.PermSQLExecute},
 	{"GET", "/api/sql", ext.PermSQLExecute},
+	// Server groups (#3929). Reading the list shows which servers exist, as
+	// GET /api/servers does; a statement over a group reads row data from
+	// every member, as POST /api/sql does from one.
+	{"GET", "/api/server-groups", ext.PermServersRead},
+	{"PUT", "/api/server-groups/{}", ext.PermServersWrite},
+	{"DELETE", "/api/server-groups/{}", ext.PermServersWrite},
+	{"POST", "/api/server-groups/{}/sql", ext.PermSQLExecute},
 	{"GET", "/api/telemetry", ext.PermSettingsRead},
 	{"POST", "/api/telemetry", ext.PermSettingsRead},
 	{"GET", "/api/mcp-token", ext.PermSettingsRead},

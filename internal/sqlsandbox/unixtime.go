@@ -73,6 +73,13 @@ func DeclinedValue(err error) bool {
 // declineMarker opens every DeclineSQL statement.
 const declineMarker = "\n-- copy checks (#2533)\n"
 
+// ScriptChecks marks statements as the checks that end a views script: the
+// worker runs them after the views, and a failure among them is the
+// statement's own (QueryError.Check) with DuckDB's text, not a failure to
+// install the views. For checks whose message is made by the statement
+// itself; DeclineSQL is the form for a fixed message.
+func ScriptChecks(statements string) string { return declineMarker + statements }
+
 // DeclineSQL is a statement for the end of a views script that declines the
 // statement after it when cond holds over the views (#2533): what says what
 // was found, and the copy declines it as the macros above decline a value

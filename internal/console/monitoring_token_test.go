@@ -213,6 +213,7 @@ func TestMonitoringTokenReadsTheTwoRoutes(t *testing.T) {
 var monitoringReviewedRoutes = []string{
 	"/api/status",
 	"/api/coverage",
+	"/api/server-groups", // group names and their servers' ids and names (#3929)
 	"/api/capture-status",
 	"/api/capacity",
 	"/api/series",

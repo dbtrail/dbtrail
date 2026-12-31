@@ -318,11 +318,14 @@ type sqlGuestPlan struct {
 
 // sqlPlanGuests builds the guests' part of a statement's script, or says why
 // the statement is refused.
-func sqlPlanGuests(uses []sqlGuestUse, chainLimit int64, memory string) (sqlGuestPlan, *sqlRefusal) {
+//
+// most is how many servers uses may hold: sqlMaxGuests for a statement that
+// names other servers, a group's own bound for one over a group.
+func sqlPlanGuests(uses []sqlGuestUse, most int, chainLimit int64, memory string) (sqlGuestPlan, *sqlRefusal) {
 	var plan sqlGuestPlan
-	if len(uses) > sqlMaxGuests {
+	if len(uses) > most {
 		return plan, &sqlRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(
-			"the statement names %d other servers, and one statement reads at most %d beside the selected one", len(uses), sqlMaxGuests)}
+			"the statement names %d other servers, and one statement reads at most %d beside the selected one", len(uses), most)}
 	}
 	var b strings.Builder
 	for _, u := range uses {

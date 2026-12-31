@@ -362,6 +362,9 @@ type registryFile struct {
 	// clearInertKeepCounts), so the step never runs twice. Additive.
 	LocalKeepWithS3 *localKeepWithS3 `yaml:"local_keep_with_s3,omitempty"`
 	Servers         []ServerEntry    `yaml:"servers"`
+	// Groups are the server groups (#3929, server_groups.go): named lists of
+	// servers that hold the same tables, read as one. Additive.
+	Groups []ServerGroup `yaml:"groups,omitempty"`
 	// Extra preserves any FUTURE envelope-level key a (future) older binary
 	// doesn't model, exactly as ServerEntry.Extra does at the entry level — so
 	// the next additive envelope field is downgrade-safe from here on. (It does
@@ -1182,8 +1185,13 @@ func (r *Registry) Delete(id string) error {
 		prev := slices.Clone(r.file.Servers)
 		r.file.Servers = append(slices.Clone(r.file.Servers[:i]), r.file.Servers[i+1:]...)
 		markHeldFolders(prev, r.file.Servers)
+		// A deleted server leaves its groups (#3929); a group left with no
+		// server goes with it.
+		prevGroups := r.file.Groups
+		r.file.Groups = groupsWithout(r.file.Groups, id)
 		if err := r.save(); err != nil {
 			r.file.Servers = prev // roll back
+			r.file.Groups = prevGroups
 			return err
 		}
 		return nil
@@ -1257,6 +1265,13 @@ func (r *Registry) checkName(name, selfID string) error {
 	if r.reservedLogin != nil && renamed {
 		if u := r.reservedLogin(); u != "" && strings.EqualFold(u, name) {
 			return fmt.Errorf("%w: %q is the web console's login, which the MySQL port takes for its admin connection", ErrPortLoginConflict, name)
+		}
+	}
+	// A group is entered by its name where a server is (#3929): one name
+	// must not mean both.
+	for _, g := range r.file.Groups {
+		if strings.EqualFold(g.Name, name) {
+			return fmt.Errorf("%w: %q is a server group", ErrDuplicateName, name)
 		}
 	}
 	for _, e := range r.file.Servers {
