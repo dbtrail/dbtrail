@@ -314,6 +314,9 @@ type sqlGuestPlan struct {
 	// run over every table of a statement.
 	tables []views.BaselineTable
 	read   []sqlGuestRead
+	// printNote is sqlFixedPrintNote of the first guest that has one, for the
+	// MySQL port without routing.
+	printNote string
 }
 
 // sqlPlanGuests builds the guests' part of a statement's script, or says why
@@ -321,7 +324,12 @@ type sqlGuestPlan struct {
 //
 // most is how many servers uses may hold: sqlMaxGuests for a statement that
 // names other servers, a group's own bound for one over a group.
-func sqlPlanGuests(uses []sqlGuestUse, most int, chainLimit int64, memory string) (sqlGuestPlan, *sqlRefusal) {
+//
+// sess is the statement's session. Under a time zone other than UTC, a
+// DATETIME of a server's table is read as the wall clock it is, as the
+// selected server's tables are (sqlWallClockDatetimes), or the statement is
+// refused: it would be answered shifted by the zone.
+func sqlPlanGuests(uses []sqlGuestUse, most int, chainLimit int64, memory string, sess sqlsandbox.Session) (sqlGuestPlan, *sqlRefusal) {
 	var plan sqlGuestPlan
 	if len(uses) > most {
 		return plan, &sqlRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(
@@ -363,6 +371,21 @@ func sqlPlanGuests(uses []sqlGuestUse, most int, chainLimit int64, memory string
 			in := g.in
 			in.Database = alias
 			in.OnlyViews = want
+			if sess.TimeZone != "" {
+				if !sess.PostgresRules {
+					tables, unknown := sqlWallClockDatetimes(in)
+					if unknown != "" {
+						return plan, &sqlRefusal{http.StatusConflict, fmt.Sprintf(
+							"the session time zone (SET time_zone) cannot be applied to %s of server %s: that table's column types are not available, "+
+								"so a DATETIME cannot be told from a TIMESTAMP; SET time_zone = 'UTC' to read it", unknown, label)}
+					}
+					in.Baselines = tables
+				}
+				in.NonUTCSession = true
+			}
+			if plan.printNote == "" && sess.MySQLText {
+				plan.printNote = sqlFixedPrintNote(in)
+			}
 			named := in.SelectedBaselines()
 			if h := sqlChainTooHeavy(named, chainLimit, sqlFileSize); h.Table != "" {
 				return plan, &sqlRefusal{http.StatusUnprocessableEntity, fmt.Sprintf("server %s: %s", label,

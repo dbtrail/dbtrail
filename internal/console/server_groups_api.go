@@ -134,7 +134,7 @@ func (s *Server) handleServerGroupSQL(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("max_rows must be between 1 and %d (this server's cap), or left out", s.sqlLimits.MaxRows))
 		return
 	}
-	out, err := s.runSQLGroup(r.Context(), g, func(b *bundle) bool { return s.sqlAllowed(r, b) }, consoleActor(r), req.SQL, "", req.MaxRows)
+	out, err := s.runSQLGroup(r.Context(), g, func(b *bundle) bool { return s.sqlAllowed(r, b) }, consoleActor(r), req.SQL, "", req.MaxRows, nil)
 	if err != nil {
 		var refusal *sqlRefusal
 		if errors.As(err, &refusal) {

@@ -104,6 +104,17 @@ func portLoginConflict(entries []ServerEntry, id, user string) error {
 	return nil
 }
 
+// groupLoginConflict refuses a login that is a server group's name: the port
+// takes that username as the group (#3925).
+func groupLoginConflict(groups []ServerGroup, user string) error {
+	for _, g := range groups {
+		if strings.EqualFold(g.Name, user) {
+			return fmt.Errorf("%w: %q is a server group", ErrPortLoginConflict, user)
+		}
+	}
+	return nil
+}
+
 // SetPortLogin saves entry id's application login. It is the only writer of
 // ServerEntry.PortUser and PortPassword: an empty user removes the login (and
 // the password must be empty too). It changes nothing else in the entry.
@@ -126,6 +137,9 @@ func (r *Registry) setPortLogin(id, user, password string) (ServerEntry, ServerE
 			return ServerEntry{}, ServerEntry{}, err
 		}
 		if err := portLoginConflict(r.file.Servers, id, user); err != nil {
+			return ServerEntry{}, ServerEntry{}, err
+		}
+		if err := groupLoginConflict(r.file.Groups, user); err != nil {
 			return ServerEntry{}, ServerEntry{}, err
 		}
 		if r.reservedUser != nil {

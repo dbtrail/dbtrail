@@ -19,13 +19,20 @@ import (
 // from ddl and rows, and returns its id.
 func groupThirdServer(t *testing.T, f *sqlFixture, ddl string, rows [][]string) string {
 	t.Helper()
-	north, err := f.s.cm.reg.Add(ServerEntry{Name: "North", DSN: "u:p@tcp(h3:3306)/db"})
+	return groupThirdServerTable(t, f, "North", "orders", ddl, rows)
+}
+
+// groupThirdServerTable is groupThirdServer for a server and a table of any
+// name.
+func groupThirdServerTable(t *testing.T, f *sqlFixture, name, table, ddl string, rows [][]string) string {
+	t.Helper()
+	north, err := f.s.cm.reg.Add(ServerEntry{Name: name, DSN: "u:p@tcp(h3:3306)/db"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	path := filepath.Join(root, guestSnapshotDirName, "shop", "orders.parquet")
-	schemaFile := filepath.Join(t.TempDir(), "shop.orders-schema.sql")
+	path := filepath.Join(root, guestSnapshotDirName, "shop", table+".parquet")
+	schemaFile := filepath.Join(t.TempDir(), "shop."+table+"-schema.sql")
 	if err := os.WriteFile(schemaFile, []byte(ddl), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +40,8 @@ func groupThirdServer(t *testing.T, f *sqlFixture, ddl string, rows [][]string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := baseline.NewWriter(path, cols, baseline.WriterConfig{Compression: "none", RowGroupSize: 100})
+	w, err := baseline.NewWriter(path, cols, baseline.WriterConfig{Compression: "none", RowGroupSize: 100,
+		Metadata: map[string]string{baseline.MetaKeyCreateTableSQL: ddl}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +73,7 @@ func groupFixture(t *testing.T) (*sqlFixture, ServerGroup) {
 
 func groupRun(t *testing.T, f *sqlFixture, g ServerGroup, stmt string) (sqlGroupOutcome, error) {
 	t.Helper()
-	return f.s.runSQLGroup(context.Background(), g, func(b *bundle) bool { return b != nil && !b.noArchive }, "t", stmt, "", 100)
+	return f.s.runSQLGroup(context.Background(), g, func(b *bundle) bool { return b != nil && !b.noArchive }, "t", stmt, "", 100, nil)
 }
 
 // A table read through a group is every member's rows, each with the server

@@ -1215,13 +1215,14 @@ func (r *Registry) setReservedLogin(f func() string) {
 	r.mu.Unlock()
 }
 
-// underLock runs f with the registry's lock held, over its entries: a change
+// underLock runs f with the registry's lock held, over its entries and
+// groups: a change
 // elsewhere decided against them (the monitor login) cannot race a server
 // added or a login saved in between. f must not call the registry.
-func (r *Registry) underLock(f func(entries []ServerEntry) error) error {
+func (r *Registry) underLock(f func(entries []ServerEntry, groups []ServerGroup) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return f(r.file.Servers)
+	return f(r.file.Servers, r.file.Groups)
 }
 
 // checkName enforces non-empty unique names; selfID exempts the entry being

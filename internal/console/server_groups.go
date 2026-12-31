@@ -17,9 +17,9 @@ import (
 // here, saved beside them in the registry file.
 //
 // The name follows a server's rules and cannot be a server's name, id or
-// application login when the group is made, and a server cannot later take
-// a group's name (Registry.checkName). An application login set later is not
-// checked against group names: a group is not a username on a port.
+// application login when the group is made. Nor can any of them later take a
+// group's name (Registry.checkName, groupLoginConflict): on the MySQL port a
+// username is a server, a login or a group, and must mean one of them.
 
 // ServerGroup is one group as the registry file holds it.
 type ServerGroup struct {

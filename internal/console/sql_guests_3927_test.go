@@ -11,6 +11,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/hiderules"
+	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 )
 
 // guestSnapshotDirName is the guest's snapshot: another instant than the
@@ -255,7 +256,7 @@ func TestSQLGuests_atMostFourOtherServers(t *testing.T) {
 	for i := range uses {
 		uses[i].guest = &sqlGuest{id: fmt.Sprintf("s%d", i)}
 	}
-	_, refusal := sqlPlanGuests(uses, sqlMaxGuests, 1<<30, "2GB")
+	_, refusal := sqlPlanGuests(uses, sqlMaxGuests, 1<<30, "2GB", sqlsandbox.Session{})
 	if refusal == nil || !strings.Contains(refusal.Message, "at most 4") {
 		t.Errorf("five other servers: %v, want a refusal that says the bound", refusal)
 	}
