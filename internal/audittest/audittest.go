@@ -79,6 +79,9 @@ const (
 	// lives in cliapp, not internal/cli, because the Iceberg library must
 	// not be linked by anything internal/cli reaches.
 	OwnerExportCLI Owner = "cliapp (integration)"
+	// OwnerMongoCLI: cmd/bintrail-mongo/recover_integration_test.go — the
+	// command that writes the mongosh script, against the integration MySQL.
+	OwnerMongoCLI Owner = "cmd/bintrail-mongo (integration)"
 )
 
 // Requirement is one emission the core must make, and where it is pinned.
@@ -106,6 +109,12 @@ var Required = []Requirement{
 		Pair:  Pair{Surface: "cli", Action: "recover.generate"},
 		Owner: OwnerCLI,
 		Why:   "producing a reversal script — the mutation artifact recover exists to record",
+	},
+	{
+		// The same pair from bintrail-mongo, whose recover is another command.
+		Pair:  Pair{Surface: "cli", Action: "recover.generate"},
+		Owner: OwnerMongoCLI,
+		Why:   "producing the mongosh script that undoes MongoDB changes, which holds the documents",
 	},
 	{
 		Pair:  Pair{Surface: "cli", Action: "recover.cascade"},

@@ -166,7 +166,8 @@ func (t *PGTail) slim(key string) {
 	// key, Apply refuses another table's events): a belt, not a branch.
 	if _, ok := pgRowLSN(ev); !ok || ev.EndPos != ev.StartPos || ev.PKValues != key || ev.SchemaName != t.schema || ev.TableName != t.table ||
 		ev.GTID != nil || ev.ConnectionID != nil || ev.ChangedColumns != nil || ev.RowBefore != nil || ev.RowAfter != nil ||
-		ev.QueryText != nil || ev.QueryHash != nil || ev.CommitTsUS != nil || ev.KeySpanFirst != "" || ev.KeySpanLast != "" {
+		ev.QueryText != nil || ev.QueryHash != nil || ev.CommitTsUS != nil || ev.KeySpanFirst != "" || ev.KeySpanLast != "" ||
+		ev.BeforeOrder != "" {
 		return
 	}
 	t.gone[key] = pgGone{id: ev.EventID, lsn: ev.StartPos, at: ev.EventTimestamp, version: ev.SchemaVersion}

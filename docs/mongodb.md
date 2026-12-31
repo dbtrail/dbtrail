@@ -9,15 +9,18 @@
 document before and after it, in a MySQL index. You can then ask what happened to
 a document, and when.
 
-| Works today | Not yet |
-|---|---|
-| Capturing inserts, updates, replaces and deletes | Undoing a change ([#3945](https://github.com/dbtrail/dbtrail/issues/3945)) |
-| Recording when a collection is dropped or renamed | |
-| `query`, `status`, `rotate` | |
-| Copying the collections to Parquet files, and SQL reports on them, from the terminal or a dashboard | |
+What works today:
 
-The commands that do not work with a MongoDB index yet (`recover`, `reconstruct`,
-`verify`, `shim`, `views`, `export iceberg`) say so and write nothing.
+- Capturing inserts, updates, replaces and deletes, and recording when a collection
+  is dropped or renamed.
+- `query`, `status` and `rotate`.
+- Undoing changes, with a script for `mongosh`.
+- Copying the collections to Parquet files, and SQL reports on them, from the
+  terminal or a dashboard.
+
+The commands of `bintrail` that do not work with a MongoDB index yet (`recover`,
+`reconstruct`, `verify`, `shim`, `views`, `export iceberg`) say so and write
+nothing.
 
 ## What you need
 
@@ -106,6 +109,39 @@ The `_id` is the primary key, which is what `--pk` takes:
 | `5`, `5.0` or `NumberLong(5)`, which are one key in MongoDB | `5` |
 | `"5"`: text that reads like another type | `'"5"'`, with the double quotes |
 | `{a: 1, b: "x"}` | `'{"a":1,"b":"x"}'` |
+
+## Undo changes
+
+`recover` writes a script for `mongosh`. It does not touch MongoDB: read the script
+and run it yourself.
+
+```sh
+./bintrail-mongo recover \
+  --index-dsn 'dbtrail:secret@tcp(127.0.0.1:3306)/mongo_index' \
+  --schema shop --table orders --event-type DELETE \
+  --since '2026-12-31 14:00:00' --until '2026-12-31 14:10:00' \
+  --output undo.js
+
+mongosh 'mongodb://mongo1:27017/?replicaSet=rs0' undo.js
+```
+
+- The changes are undone newest first. A deleted document is put back, an inserted
+  one is removed, and the fields that an update changed get the value they had. The
+  other fields of that document stay as they are now.
+- **Before each change the script checks that the document is as the change left
+  it, and it stops at the first one that is not.** Then choose: a longer range that
+  takes in the later changes, or a narrower one that leaves that document out.
+- It works in transactions of 1,000 changes, so up to that many are undone all
+  together or not at all. After a stop it says how many are done and how to go on.
+- `--pk`, `--gtid` (one MongoDB transaction) and `--limit` (1,000, the newest) also
+  choose the changes. `--dry-run` prints the script.
+- Every value comes back with its BSON type, and the fields of a restored document
+  in their order. One case is different: a field that an update had removed comes
+  back as the last one of its document.
+- A collection that was dropped or renamed is not undone, nor are the changes that
+  capture could not store, which `status` counts.
+- A document of yours that looks like Extended JSON, such as `{"$oid": "..."}` stored
+  as an object, comes back as the value it looks like.
 
 ## Copy the collections
 
@@ -207,7 +243,10 @@ psql "host=127.0.0.1 port=5434 dbname=shop user=report"
 
 ## Known limits
 
-- MySQL does not keep the order of the fields inside a document.
+- MySQL does not keep the order of the fields inside a document. `query` shows them
+  in another order; the order that undoing needs is kept apart, in the field
+  `$dbtrail.order` of `row_before`. A document with a field of that name is not
+  stored.
 - Some documents cannot be stored: over 100 levels deep, with a field name over
   65,535 bytes, or larger than the index's `max_allowed_packet`. Collections
   whose name is over 64 characters are not captured either. `status` counts each
