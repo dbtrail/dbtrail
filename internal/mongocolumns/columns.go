@@ -43,6 +43,10 @@ import (
 // document goes inside it.
 const RestColumn = "_rest"
 
+// KeyColumn is the copy's column for the document's key as the index spells it
+// (mongocapture.PKValue), to join the two. A field of that name goes to the rest.
+const KeyColumn = "_pk"
+
 // Kind is a column's type.
 type Kind uint8
 
@@ -275,7 +279,7 @@ func (c *chooser) object(n *node, path string, depth int) Type {
 		return cmp.Or(cmp.Compare(n.fields[b].docs, n.fields[a].docs), strings.Compare(a, b))
 	})
 	t := Type{Kind: Struct}
-	taken := map[string]bool{strings.ToLower(RestColumn): path == ""}
+	taken := map[string]bool{RestColumn: path == "", KeyColumn: path == ""}
 	for _, name := range names {
 		f := n.fields[name]
 		low := strings.ToLower(name)
