@@ -57,6 +57,8 @@ type Columns struct {
 	// Types is each column's type as DuckDB writes it, in order, without the key
 	// and the rest.
 	Types []Column `json:"types"`
+	// Fields is the same as the program needs it, to put changes in them.
+	Fields []mongocolumns.Field `json:"fields"`
 	// Misfits is how many documents have a value of another type in a column
 	// ("a.b"), which is NULL there: a report on it does not cover them.
 	Misfits map[string]int64 `json:"misfits,omitempty"`
@@ -171,6 +173,7 @@ func Run(ctx context.Context, cfg Config) (stats Stats, err error) {
 	g.SetLimit(cfg.Parallelism)
 	var done sync.WaitGroup
 	var mu sync.Mutex
+	var tables []*table
 	for _, c := range colls {
 		t := &table{Collection: c, src: src, log: log, taken: taken,
 			path: filepath.Join(stats.Dir, c.DB, c.Name+".parquet"), misfits: map[string]int64{}}
@@ -198,6 +201,7 @@ func Run(ctx context.Context, cfg Config) (stats Stats, err error) {
 				}
 				mu.Lock()
 				defer mu.Unlock()
+				tables = append(tables, t)
 				stats.Collections++
 				stats.Documents += t.docs
 				stats.Complete = max(stats.Complete, t.complete)
@@ -229,6 +233,9 @@ func Run(ctx context.Context, cfg Config) (stats Stats, err error) {
 
 	if err := baselineintegrity.WriteManifest(stats.Dir); err != nil {
 		return stats, fmt.Errorf("write the checksums of the copy: %w", err)
+	}
+	if err := saveFirst(stats.Dir, before, tables); err != nil {
+		return stats, err
 	}
 	// The views.sql that other sources get beside a snapshot reads its files as
 	// they are, and these are only good with the changes applied.
@@ -336,7 +343,7 @@ func (t *table) finish(ctx context.Context) (err error) {
 		t.file.f.Close()
 		return err
 	}
-	cols := Columns{Misfits: t.misfits, Rest: t.rest, Types: make([]Column, len(t.cols))}
+	cols := Columns{Misfits: t.misfits, Rest: t.rest, Fields: t.cols, Types: make([]Column, len(t.cols))}
 	for i, c := range t.cols {
 		cols.Types[i] = Column{Name: c.Name, Type: c.Type.DDL()}
 	}

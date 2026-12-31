@@ -15,6 +15,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/cli"
 	"github.com/dbtrail/dbtrail/internal/observe"
+	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 	"github.com/dbtrail/dbtrail/internal/telemetry"
 )
 
@@ -42,9 +43,10 @@ bintrail-mongo reads a MongoDB change stream and stores each change, with the
 document before and after it, in a MySQL index. 'query' reads them back and
 'status' says how capture is doing.
 
-'baseline' copies the collections once to Parquet files, which nothing uses yet.
+'baseline' copies the collections once to Parquet files, 'refresh' brings the copy
+up to date with the captured changes and 'sql' runs reports on it.
 
-Not there yet: undoing a change and SQL reports.`,
+Not there yet: undoing a change.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		observe.Setup(os.Stderr, logFormat, logLevel)
 		tel.Start(cmd)
@@ -67,6 +69,11 @@ func init() {
 }
 
 func main() {
+	// Started by 'sql' to run its statement in a process of its own.
+	if sqlsandbox.IsWorkerInvocation(os.Args) {
+		observe.Setup(os.Stderr, "text", "warn")
+		os.Exit(sqlsandbox.WorkerMain(os.Stdin, os.Stdout, os.Stderr))
+	}
 	cli.HideAccessProfileHelp(rootCmd)
 	err := tel.Execute(rootCmd)
 	if err == nil {

@@ -12,9 +12,9 @@ a document, and when.
 | Works today | Not yet |
 |---|---|
 | Capturing inserts, updates, replaces and deletes | Undoing a change ([#3945](https://github.com/dbtrail/dbtrail/issues/3945)) |
-| Recording when a collection is dropped or renamed | SQL reports ([#3946](https://github.com/dbtrail/dbtrail/issues/3946)) |
+| Recording when a collection is dropped or renamed | SQL reports from a MySQL client or a dashboard ([#3946](https://github.com/dbtrail/dbtrail/issues/3946)) |
 | `query`, `status`, `rotate` | |
-| Copying the collections once to Parquet files | |
+| Copying the collections to Parquet files, and SQL reports on them from the terminal | |
 
 The commands that do not work with a MongoDB index yet (`recover`, `reconstruct`,
 `verify`, `shim`, `views`, `export iceberg`) say so and write nothing.
@@ -116,8 +116,8 @@ The `_id` is the primary key, which is what `--pk` takes:
 ```
 
 It reads every collection that `stream` captures and writes
-`<output>/<timestamp>/<database>/<collection>.parquet`. Nothing uses the copy yet:
-it is the base that SQL reports will apply the captured changes on.
+`<output>/<timestamp>/<database>/<collection>.parquet`, which the
+[SQL reports](#sql-reports) read.
 
 - **Start `stream` first and leave it running.** MongoDB is not stopped or locked
   while the copy reads, so the copy is of no single instant. The changes captured
@@ -138,6 +138,44 @@ Measured on one 4-CPU machine that also ran MongoDB and the index: 246,000
 documents (0.8 GB of BSON, GitHub events and npm packages) in 12 seconds and 1.5 GB
 of memory. Wide documents take the most memory, here about 860 columns; a lower
 `--parallelism` (4 by default) takes less.
+
+## SQL reports
+
+Bring the copy up to date with the captured changes, and leave it running:
+
+```sh
+./bintrail-mongo refresh --interval 1m \
+  --index-dsn 'dbtrail:secret@tcp(127.0.0.1:3306)/mongo_index' \
+  --baseline-dir /var/lib/dbtrail/mongo
+```
+
+Then ask. Neither command reads MongoDB:
+
+```sh
+./bintrail-mongo sql --baseline-dir /var/lib/dbtrail/mongo --schema shop \
+  "SELECT customer.city, count(*), sum(total) FROM orders GROUP BY ALL ORDER BY 3 DESC"
+```
+
+- Each database is a schema and each collection a table. A nested object is read
+  with dots (`customer.city`), an array is a list (`tags[1]`, `unnest(tags)`) and
+  what has no column is in `_rest` (`_rest->>'$.coupon'`). The language is DuckDB's
+  SQL, one read-only statement at a time.
+- The answer is of the last refresh, all the collections at the same moment, never
+  half a transaction. The time is written on standard error.
+- `--format` gives `table`, `json` or `csv`. `--limit` (1,000 rows), `--timeout`
+  (60 s), `--threads` (2) and `--memory-limit` (2 GB) bound a statement.
+- The columns are the ones chosen when the collection was copied. A field that
+  appears later goes to `_rest` until a new copy is taken.
+- **A new copy is needed**, and the commands say so, when a collection was renamed
+  or had a change that capture could not store (that collection only), and when
+  capture lost changes, was given other `--schemas` or `--tables`, or
+  `--rotate-retain` (48 hours) removed changes not applied yet (all of them).
+- **Not noticed:** a collection left out of `--schemas` or `--tables` and later put
+  back with the same values as before, with no refresh in between, lacks the
+  changes made meanwhile. Take a new copy after changing them.
+- `refresh` writes its files in the copy's folder and removes the ones it replaced
+  an hour later. The older copies are never removed: delete them when you take a
+  new one.
 
 ## Known limits
 
