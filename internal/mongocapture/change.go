@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,6 +149,7 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 	}
 	if ev.EventType == event.EventUpdate {
 		ev.Changed = changedFields(ev.RowBefore, ev.RowAfter)
+		ev.RowBefore = onlyFields(ev.RowBefore, ev.Changed)
 	}
 	out.Event = ev
 	return out, nil
@@ -155,9 +157,16 @@ func Decode(raw bson.Raw, filters *event.Filters) (Change, error) {
 
 // changedFields names the top-level fields an update added, removed or changed.
 // event.ChangedColumns looks only at the fields of the document before, as a
-// table's rows have the same columns, and would miss an added one.
+// table's rows have the same columns, and would miss an added one; and it gives
+// none for a value that reads as PostgreSQL's mark of a column not captured, which
+// a document can hold.
 func changedFields(before, after map[string]any) []string {
-	changed := event.ChangedColumns(before, after)
+	changed := []string{}
+	for k, v := range before {
+		if w, ok := after[k]; !ok || !reflect.DeepEqual(v, w) {
+			changed = append(changed, k)
+		}
+	}
 	for k := range after {
 		if _, ok := before[k]; !ok {
 			changed = append(changed, k)
@@ -165,6 +174,20 @@ func changedFields(before, after map[string]any) []string {
 	}
 	sort.Strings(changed)
 	return changed
+}
+
+// onlyFields is what the index keeps of the document before an update: the fields
+// it changed. The others are in the document after, and query.CompleteBefore puts
+// them back. The _id, which no update changes, is never kept, and that it is
+// missing says that the rest is.
+func onlyFields(before map[string]any, changed []string) map[string]any {
+	out := make(map[string]any, len(changed))
+	for _, k := range changed {
+		if v, ok := before[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func decodeDDL(raw bson.Raw, op string, ev *event.Event, filters *event.Filters) (Change, error) {

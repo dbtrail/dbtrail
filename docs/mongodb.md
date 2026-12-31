@@ -214,5 +214,8 @@ psql "host=127.0.0.1 port=5434 dbname=shop user=report"
   one.
 - Two collections whose names differ only in upper and lower case are not told
   apart by `query`.
-- An update stores the whole document twice, before and after, which takes disk
-  ([#3944](https://github.com/dbtrail/dbtrail/issues/3944)).
+- An update stores the whole document after it and, of the one before, only the
+  top-level fields that changed. `query` and the console show both whole; a
+  statement of your own on `binlog_events`, or on its Parquet archives, finds in
+  `row_before` just those fields, and no `_id`. A change inside a large nested
+  object still stores that object twice.

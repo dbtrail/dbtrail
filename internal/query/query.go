@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -1613,9 +1614,35 @@ func scanRows(rows *sql.Rows) ([]ResultRow, error) {
 		if rowAfter != nil {
 			r.RowAfter = UnmarshalRowImage(rowAfter)
 		}
+		r.CompleteBefore()
 		results = append(results, r)
 	}
 	return results, rows.Err()
+}
+
+// mongoID is the field every MongoDB document has and no update changes.
+const mongoID = "_id"
+
+// CompleteBefore puts back what a MongoDB update keeps only once: its row_before
+// has just the fields that changed (mongocapture), without the _id, and the others
+// are the ones of row_after. The two images of a table's row have the same columns,
+// so a row of another source is never taken for one.
+func (r *ResultRow) CompleteBefore() {
+	if r.EventType != event.EventUpdate || r.RowBefore == nil {
+		return
+	}
+	if _, ok := r.RowBefore[mongoID]; ok {
+		return
+	}
+	if _, ok := r.RowAfter[mongoID]; !ok {
+		return
+	}
+	full := maps.Clone(r.RowAfter)
+	for _, k := range r.ChangedColumns { // an added one is not in row_before
+		delete(full, k)
+	}
+	maps.Copy(full, r.RowBefore)
+	r.RowBefore = full
 }
 
 // UnmarshalRowImage decodes a row_before/row_after JSON blob into a named map,
