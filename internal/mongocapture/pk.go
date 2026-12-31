@@ -62,7 +62,7 @@ func pkText(id bson.RawValue) (string, error) {
 		if !looksLikeOtherKey.MatchString(s) && !strings.ContainsAny(s, "\n\x00") {
 			return s, nil
 		}
-		b, err := appendString(nil, s)
+		b, err := AppendString(nil, s)
 		return string(b), err
 	case bson.TypeInt32:
 		return strconv.FormatInt(int64(id.Int32()), 10), nil
