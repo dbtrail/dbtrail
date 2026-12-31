@@ -229,6 +229,13 @@ func (ss *snapshotSource) files(ctx context.Context, dirName string) ([]baseline
 			if err != nil {
 				return err
 			}
+			// A file carried forward through the store (#3747) is a
+			// symbolic link here: its size and time are the file's.
+			if info.Mode()&fs.ModeSymlink != 0 {
+				if info, err = os.Stat(p); err != nil {
+					return err
+				}
+			}
 			rel, err := filepath.Rel(ss.localRoot, p)
 			if err != nil {
 				return err

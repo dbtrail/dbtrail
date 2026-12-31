@@ -115,7 +115,9 @@ func pathByte(c byte) bool {
 // the home of the user DBTrail runs as (secrets and extensions), and that
 // home.
 func (r *Runner) hostRoots(job Job, spill spillSpec, spoolDir string) []string {
-	roots := append([]string{}, job.CopyDirs...)
+	// As the worker is given them: with what a link resolves to, and the
+	// store of carried files, which an engine error may name instead.
+	roots := allowedDirs(job.CopyDirs)
 	roots = append(roots, spill.Dir, spoolDir, r.spillRoot)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		roots = append(roots, filepath.Join(home, ".duckdb"), home)

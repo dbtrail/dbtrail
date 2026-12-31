@@ -330,10 +330,25 @@ func (e *Export) copyList(w http.ResponseWriter, r *http.Request) {
 			}
 			return err
 		}
-		if !d.Type().IsRegular() || isKeyIndexArtifact(p) {
+		if isKeyIndexArtifact(p) {
 			return nil
 		}
-		info, err := d.Info()
+		var info fs.FileInfo
+		switch {
+		case d.Type().IsRegular():
+			info, err = d.Info()
+		case d.Type()&fs.ModeSymlink != 0:
+			// A file carried forward through the store (carrystore, #3747)
+			// is a symbolic link in its snapshot. It is listed as the file
+			// it names, which copyGet then opens through the same root: a
+			// link that leaves the folder, or names anything but a file, is
+			// not listed.
+			if info, err = root.Stat(p); err != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+		default:
+			return nil
+		}
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
