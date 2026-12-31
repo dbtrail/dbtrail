@@ -2,6 +2,7 @@ BINARY_NAME=bintrail
 MCP_BINARY=bintrail-mcp
 CONSOLE_BINARY=bintrail-console
 PG_BINARY=bintrail-pg
+MONGO_BINARY=bintrail-mongo
 VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT=$(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE=$(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
@@ -11,7 +12,7 @@ MCP_LDFLAGS=-ldflags "-X main.mcpVersion=$(VERSION)"
 # bintrail-console and bintrail-pg both reuse BINTRAIL_LDFLAGS: they inject the
 # same main.Version/CommitSHA/BuildDate vars as the core binary.
 
-.PHONY: all build build-mcp build-console build-pg clean test console-e2e console-first-run-walk lint install build-all tidy deps notices check-notices check-fonts mcpb validate-mcpb
+.PHONY: all build build-mcp build-console build-pg build-mongo clean test console-e2e console-first-run-walk lint install build-all tidy deps notices check-notices check-fonts mcpb validate-mcpb
 
 all: build build-mcp build-console build-pg
 
@@ -31,6 +32,11 @@ build-console:
 # CGO_ENABLED=1 like the core bintrail and bintrail-console binaries.
 build-pg:
 	go build $(BINTRAIL_LDFLAGS) -o $(PG_BINARY) ./cmd/bintrail-pg
+
+# bintrail-mongo is experimental (#3940), so neither all, install nor build-all
+# makes it.
+build-mongo:
+	go build $(BINTRAIL_LDFLAGS) -o $(MONGO_BINARY) ./cmd/bintrail-mongo
 
 install:
 	go install $(BINTRAIL_LDFLAGS) ./cmd/bintrail

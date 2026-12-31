@@ -359,6 +359,9 @@ func runReconstruct(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("connect to index database: %w", err)
 	}
 	defer db.Close()
+	if err := query.RefuseMongoDB(db, "reconstruct"); err != nil {
+		return err
+	}
 	// On PostgreSQL the footer says where the changes after the snapshot
 	// start (its LSN floor, #1596); read from the time alone, a commit that
 	// raced the snapshot's start is dropped with nothing to say so.

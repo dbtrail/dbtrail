@@ -68,3 +68,21 @@ func StreamCaptured(ctx context.Context, db *sql.DB) (bool, error) {
 	}
 	return true, nil
 }
+
+// FlavorMongoDB is stream_state.flavor of an index `bintrail-mongo` writes.
+const FlavorMongoDB = "mongodb"
+
+// RefuseMongoDB returns an error when the index holds a MongoDB source, for a
+// command that would read its documents as a table's rows: what names it. The
+// history is there and `query` reads it; support for the rest is #3940.
+func RefuseMongoDB(db *sql.DB, what string) error {
+	if SourceFlavor(db) != FlavorMongoDB {
+		return nil
+	}
+	return MongoDBUnsupported(what)
+}
+
+// MongoDBUnsupported is the error of RefuseMongoDB.
+func MongoDBUnsupported(what string) error {
+	return fmt.Errorf("%s does not support MongoDB yet: this index holds the changes of a MongoDB source, which is experimental. Read them with query", what)
+}

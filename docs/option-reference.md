@@ -301,6 +301,15 @@ When watch refreshes a snapshot, a table that changed keeps its previous file an
 - Environment variable: `BINTRAIL_BASELINE_TABLE_DELTAS`
 - Read by: watch.
 
+### `baseline-keep-deleted-rows`
+
+For a MySQL or MariaDB server whose snapshots go to S3, each snapshot refresh also keeps every row deleted at the source since the previous one, as it was when it was deleted, beside the snapshots and in the bucket. Reports can then read a table as it was at a moment plus everything since, with no delete applied (&lt;table&gt;_since in the DuckDB views), after a purge such as pt-archiver removed the rows from the source. The tables themselves do not change. A server with no S3 destination keeps nothing.
+
+- Default: off.
+- Example: `baseline-keep-deleted-rows = true`
+- Environment variable: `BINTRAIL_BASELINE_KEEP_DELETED_ROWS`
+- Read by: watch.
+
 ### `baseline-rewrite-job`
 
 With table deltas on, a table whose changes grew to half of the point where a refresh writes it again in full is written again in the background, between refreshes, and the next refresh takes that file as the table's base instead of rewriting the table itself, so the refresh does not stop for it. It needs free disk beside the snapshots of about twice the largest table. Set false to rewrite tables inside the refresh, as before; it does nothing with table deltas off.
@@ -1628,6 +1637,18 @@ S3 location (prefix) of baseline snapshots for bintrail-pg flashback's _snapshot
 - Example: `pg-baseline-s3 = s3://my-bucket/dbtrail/pg-baselines/`
 - Environment variable: `BINTRAIL_PG_BASELINE_S3`
 - Read by: bintrail-pg (flashback).
+
+## MongoDB sources (bintrail-mongo, experimental)
+
+### `mongo-uri`
+
+Connection string to the MongoDB replica set whose changes bintrail-mongo stream captures. The same as --source-uri, without showing the password in the list of processes. Experimental.
+
+- Default: none: stream refuses to start.
+- Example: `mongo-uri = mongodb://dbtrail:password@mongo1:27017/?replicaSet=rs0`
+- Environment variable: `BINTRAIL_MONGO_URI`
+- Read by: bintrail-mongo (stream).
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
 
 ## Usage telemetry
 

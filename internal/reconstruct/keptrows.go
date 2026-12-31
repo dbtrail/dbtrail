@@ -209,8 +209,11 @@ func CommitKeptRows(ctx context.Context, baselinesRoot, snapshot string) (rows i
 //  1. staged itself is reduced to the last row of each key, when a key is in
 //     it twice (deleted, inserted again and deleted again inside one window);
 //  2. every earlier file that holds a key of staged is written again without
-//     those keys (or removed when nothing is left): the newer DELETE is the
-//     row's last image;
+//     those keys, under a new name (baseline.KeptRewrittenName), or removed
+//     when nothing is left: the newer DELETE is the row's last image. A
+//     file never changes under its name, and the name of each file that
+//     went away is added to the table's list of replaced files, which is
+//     how the copy in a bucket follows (baseline.SyncKeptRows);
 //  3. staged is renamed into place.
 //
 // 2 comes before 3 so that a crash between them loses nothing: the rows 2
@@ -268,10 +271,16 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 			continue
 		}
 		if shared == oldRows {
-			if err := os.Remove(old); err != nil {
+			if err := replaceKeptFile(tableDir, e.Name()); err != nil {
 				return 0, err
 			}
 			continue
+		}
+		again := baseline.KeptRewrittenName(e.Name(), snapshot)
+		if again == e.Name() {
+			// Written again by this very snapshot's run before a crash: it
+			// holds no key of staged any more, or shared would be 0.
+			return 0, fmt.Errorf("%s was written again by this run and still holds its keys", e.Name())
 		}
 		tmp := old + ".rewrite"
 		if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
@@ -280,7 +289,10 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 			_ = os.Remove(tmp)
 			return 0, fmt.Errorf("write %s again without the keys deleted again: %w", e.Name(), err)
 		}
-		if err := os.Rename(tmp, old); err != nil {
+		if err := os.Rename(tmp, filepath.Join(tableDir, again)); err != nil {
+			return 0, err
+		}
+		if err := replaceKeptFile(tableDir, e.Name()); err != nil {
 			return 0, err
 		}
 		slog.Info("kept rows: an earlier file was written again without keys that were deleted again",
@@ -290,6 +302,26 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 		return 0, err
 	}
 	return total, nil
+}
+
+// replaceKeptFile records that file name of tableDir went away and removes
+// it. The record comes first: a file that is gone and not recorded would be
+// brought back from the bucket.
+func replaceKeptFile(tableDir, name string) error {
+	removed, err := baseline.ReadKeptRemoved(tableDir)
+	if err != nil {
+		return err
+	}
+	if !removed[name] {
+		removed[name] = true
+		if err := baseline.WriteKeptRemoved(tableDir, removed); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(filepath.Join(tableDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // discardKeptStaging removes what a run that published nothing staged.

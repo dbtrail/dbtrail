@@ -144,14 +144,32 @@ func TestKeptRows_oneRowPerKey_3935(t *testing.T) {
 		t.Fatalf("kept rows = %+v\nwant        %+v", rows, want)
 	}
 
+	// The first file was written again under a new name, and its old name
+	// is on the list of replaced files.
+	dir := baseline.KeptTableDir(root, "mydb", "orders")
+	if _, err := os.Stat(filepath.Join(dir, "2026-01-01T00-00-00Z~2026-01-01T00-05-00Z"+baseline.KeptFileSuffix)); err != nil {
+		t.Fatalf("the rewritten file: %v", err)
+	}
+	if removed, err := baseline.ReadKeptRemoved(dir); err != nil || !removed["2026-01-01T00-00-00Z"+baseline.KeptFileSuffix] || len(removed) != 1 {
+		t.Fatalf("replaced files = %v, %v", removed, err)
+	}
+
 	// Third window deletes every key the first file still holds: that file
 	// goes away instead of staying empty.
 	stage3935(t, root, "2026-01-01T00-10-00Z", []query.ResultRow{deleteEvent3935(20, 20, 2, "z"), deleteEvent3935(21, 21, 3, "z")})
 	if _, err := CommitKeptRows(ctx, root, "2026-01-01T00-10-00Z"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(baseline.KeptTableDir(root, "mydb", "orders"), "2026-01-01T00-00-00Z"+baseline.KeptFileSuffix)); !os.IsNotExist(err) {
-		t.Fatalf("the first file should be gone: %v", err)
+	entries, _ := os.ReadDir(dir)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if got := fmt.Sprint(names); got != "[2026-01-01T00-05-00Z.kept 2026-01-01T00-10-00Z.kept _pk _removed]" {
+		t.Fatalf("files after the third window: %s", got)
+	}
+	if removed, _ := baseline.ReadKeptRemoved(dir); len(removed) != 2 {
+		t.Fatalf("replaced files = %v, want both names of the first file", removed)
 	}
 	if got := len(readKept3935(t, root)); got != 4 {
 		t.Fatalf("%d kept rows, want 4", got)

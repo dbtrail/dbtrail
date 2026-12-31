@@ -29,6 +29,7 @@ var Groups = []Group{
 	{ID: "pgrouter", Title: "The PostgreSQL port (bintrail-console pg-router)"},
 	{ID: "sqlports", Title: "SQL on the copy: routing and fresh mode, both ports"},
 	{ID: "pg", Title: "PostgreSQL sources (bintrail-pg)"},
+	{ID: "mongo", Title: "MongoDB sources (bintrail-mongo, experimental)"},
 	{ID: "telemetry", Title: "Usage telemetry"},
 }
 
@@ -277,6 +278,13 @@ var docs = map[string]Doc{
 		Text:    "When watch refreshes a snapshot, a table that changed keeps its previous file and gets a small pair of files with only the changes, instead of being written again in full; the table is rewritten in full when the changes grow past half its size or are a day old. Set false to always rewrite changed tables. DuckDB views made before turning it on must be generated again.",
 		Default: "on",
 		Example: "false",
+		ReadBy:  "watch",
+	},
+	"BINTRAIL_BASELINE_KEEP_DELETED_ROWS": {
+		Group:   "archives",
+		Text:    "For a MySQL or MariaDB server whose snapshots go to S3, each snapshot refresh also keeps every row deleted at the source since the previous one, as it was when it was deleted, beside the snapshots and in the bucket. Reports can then read a table as it was at a moment plus everything since, with no delete applied (<table>_since in the DuckDB views), after a purge such as pt-archiver removed the rows from the source. The tables themselves do not change. A server with no S3 destination keeps nothing.",
+		Default: "off",
+		Example: "true",
 		ReadBy:  "watch",
 	},
 	"BINTRAIL_BASELINE_REWRITE_JOB": {
@@ -1202,6 +1210,13 @@ var docs = map[string]Doc{
 		Default: "one fifth of the memory this process may use (see memory-share); no limit if the machine's memory cannot be read",
 		Example: "2GiB",
 		ReadBy:  "router, pg-router",
+	},
+	"BINTRAIL_MONGO_URI": {
+		Group:   "mongo",
+		Text:    "Connection string to the MongoDB replica set whose changes bintrail-mongo stream captures. The same as --source-uri, without showing the password in the list of processes. Experimental.",
+		Default: "none: stream refuses to start",
+		Example: "mongodb://dbtrail:password@mongo1:27017/?replicaSet=rs0",
+		ReadBy:  "bintrail-mongo (stream)",
 	},
 	"BINTRAIL_PG_REPL_DSN": {
 		Group:   "pg",

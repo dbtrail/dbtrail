@@ -170,6 +170,9 @@ func runVerify(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("connect to index database: %w", err)
 	}
 	defer indexDB.Close()
+	if err := query.RefuseMongoDB(indexDB, "verify"); err != nil {
+		return err
+	}
 
 	// Idempotent schema migration (CLI-typed DSN — the one-DDL boundary):
 	// the shared query engine SELECTs post-initial-schema binlog_events

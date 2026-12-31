@@ -328,6 +328,9 @@ func (c *SkipCounters) RecordSkipAttributed(reason string, attr SkipAttribution)
 				"(PostgreSQL describes a table to the capture at its first change, so a quiet table it takes looks the same as none). " +
 				"To capture a skipped table, put it at REPLICA IDENTITY FULL (ALTER TABLE <t> REPLICA IDENTITY FULL), make a DEFERRABLE primary key not deferrable, or take it out of the publication; " +
 				"`bintrail-pg doctor` prints the statement for each. The changes skipped before the fix are not recorded"
+		case "document_images_unavailable", "document_not_storable", "collection_name_too_long":
+			// The MongoDB capture's reasons (mongocapture.Skip*).
+			remediation = "each skipped change was logged with its collection; for document_images_unavailable, run the collMod command shown with it. `bintrail-mongo status` explains each reason"
 		case SkipTableExcludedFromSnapshot:
 			// Never point this reason at `bintrail snapshot`: the validator
 			// excludes the same table on every re-run (#1051/#1199), so that

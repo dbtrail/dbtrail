@@ -21,6 +21,7 @@ import (
 
 	"github.com/dbtrail/dbtrail/internal/config"
 	"github.com/dbtrail/dbtrail/internal/indexer"
+	"github.com/dbtrail/dbtrail/internal/query"
 	"github.com/dbtrail/dbtrail/internal/shim"
 )
 
@@ -237,6 +238,9 @@ func runShim(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("connect to index: %w", err)
 	}
 	defer db.Close()
+	if err := query.RefuseMongoDB(db, "shim"); err != nil {
+		return err
+	}
 
 	// Eager Ping so a misconfigured DSN fails at startup rather than at
 	// the first _flashback query the customer actually runs. config.Connect

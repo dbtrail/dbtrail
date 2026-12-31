@@ -200,6 +200,9 @@ func Run(ctx context.Context, cfg Config) ([]Outcome, error) {
 		return nil, fmt.Errorf("connect to index: %w", err)
 	}
 	defer db.Close()
+	if err := query.RefuseMongoDB(db, "export iceberg"); err != nil {
+		return nil, err
+	}
 	// Every reader of binlog_events runs the migration first so the SELECT
 	// list matches the schema (the #699 columns); this is the CLI-typed DSN,
 	// where that one DDL belongs.

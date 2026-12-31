@@ -1,0 +1,168 @@
+//go:build integration
+
+package consoleapp
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/storage"
+	"github.com/dbtrail/dbtrail/internal/testutil"
+)
+
+// The daemon's refresh with --baseline-keep-deleted-rows, on a real capture,
+// a real mydumper and a real S3-compatible store (#3935): the rows a window
+// deleted are kept beside the snapshots and in the bucket, the published
+// table does not have them, and a process that starts on an empty volume
+// brings the bucket's kept rows down before it keeps more.
+//
+// Skips without BINTRAIL_TEST_MINIO_ENDPOINT (CI starts the container).
+func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
+	endpoint := os.Getenv("BINTRAIL_TEST_MINIO_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("BINTRAIL_TEST_MINIO_ENDPOINT not set")
+	}
+	access, secret := os.Getenv("BINTRAIL_TEST_MINIO_ACCESS_KEY"), os.Getenv("BINTRAIL_TEST_MINIO_SECRET_KEY")
+	if access == "" {
+		access = "bintrail"
+	}
+	if secret == "" {
+		secret = "bintrail-it-secret"
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", access)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", secret)
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	t.Setenv("AWS_CONFIG_FILE", "/nonexistent/aws-config")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent/aws-credentials")
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv(storage.EnvS3PathStyle, "")
+	t.Setenv(storage.EnvS3Endpoint, endpoint)
+
+	r := newRereadRig(t)
+	ctx := r.ctx
+	client, err := storage.NewS3Client(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bucket = "bintrail-it"
+	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		var owned *types.BucketAlreadyOwnedByYou
+		var exists *types.BucketAlreadyExists
+		if !errors.As(err, &owned) && !errors.As(err, &exists) {
+			t.Fatalf("create bucket: %v", err)
+		}
+	}
+	prefix := fmt.Sprintf("kept-daemon-3935/%d", time.Now().UnixNano())
+	s3root := "s3://" + bucket + "/" + prefix
+	keptKeys := func() []string {
+		t.Helper()
+		var names []string
+		p := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{Bucket: aws.String(bucket),
+			Prefix: aws.String(prefix + "/" + baseline.KeptDirName + "/")})
+		for p.HasMorePages() {
+			page, err := p.NextPage(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range page.Contents {
+				names = append(names, strings.TrimPrefix(aws.ToString(o.Key), prefix+"/"+baseline.KeptDirName+"/"+r.srcName+"/"))
+			}
+		}
+		return names
+	}
+	// The first full read, where a server with an S3 destination has it.
+	if _, err := baseline.Upload(ctx, r.local, s3root, "", false); err != nil {
+		t.Fatalf("upload the first snapshot: %v", err)
+	}
+
+	r.sup.keepDeleted = true
+	req := r.req
+	req.BaselineS3 = s3root
+	keptIDs := func(root string) string {
+		t.Helper()
+		db, err := sql.Open("duckdb", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var ids sql.NullString
+		if err := db.QueryRow(fmt.Sprintf(
+			`SELECT string_agg(id::VARCHAR || ':' || val, ' ' ORDER BY id) FROM read_parquet('%s', union_by_name = true)`,
+			baseline.KeptGlob(root, r.srcName, "orders"))).Scan(&ids); err != nil {
+			t.Fatalf("read the kept rows under %s: %v", root, err)
+		}
+		return ids.String
+	}
+
+	// A purge of three rows, an update and an insert.
+	testutil.MustExec(t, r.src, "UPDATE orders SET val = 'changed' WHERE id = 2")
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id IN (1, 2, 3)")
+	testutil.MustExec(t, r.src, "INSERT INTO orders VALUES (100, 'new', 0)")
+	r.captured(t)
+	if st := r.refresh(req); st.State != "succeeded" {
+		t.Fatalf("refresh: %+v", st)
+	}
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:seed"; got != want {
+		t.Fatalf("kept rows on this machine: %q, want %q", got, want)
+	}
+	keys := keptKeys()
+	if len(keys) != 2 || !strings.HasPrefix(keys[0], "orders/") || !strings.HasSuffix(keys[0], baseline.KeptFileSuffix) || keys[1] != "orders/"+baseline.KeptPKFileName {
+		t.Fatalf("kept rows in the bucket: %v", keys)
+	}
+	// The table itself is as the source has it.
+	r.wantSource(t)
+
+	// A new process on an empty volume: the folder's kept rows are gone, the
+	// bucket's are not. Key 3 comes back and is deleted again, key 4 goes.
+	if err := os.RemoveAll(baseline.KeptRoot(r.local)); err != nil {
+		t.Fatal(err)
+	}
+	r.sup.mu.Lock()
+	r.sup.keptSynced = nil
+	r.sup.mu.Unlock()
+	testutil.MustExec(t, r.src, "INSERT INTO orders VALUES (3, 'again', 0)")
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id IN (3, 4)")
+	r.captured(t)
+	if st := r.refresh(req); st.State != "succeeded" {
+		t.Fatalf("second refresh: %+v", st)
+	}
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed"; got != want {
+		t.Fatalf("kept rows after the second refresh: %q, want %q", got, want)
+	}
+	// The bucket holds the same files as the folder, and the first file under
+	// its new name only.
+	local, err := os.ReadDir(baseline.KeptTableDir(r.local, r.srcName, "orders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localNames []string
+	for _, e := range local {
+		localNames = append(localNames, "orders/"+e.Name())
+	}
+	if got := strings.Join(keptKeys(), " "); got != strings.Join(localNames, " ") {
+		t.Fatalf("bucket holds %q, the folder %q", got, strings.Join(localNames, " "))
+	}
+	rewritten := 0
+	for _, n := range localNames {
+		if strings.Contains(n, baseline.KeptRewriteMark) {
+			rewritten++
+		}
+	}
+	if rewritten != 1 || len(localNames) != 4 {
+		t.Fatalf("files: %v; want the rewritten first file, the second, the key columns and the list of replaced files", localNames)
+	}
+	r.wantSource(t)
+}
