@@ -29,7 +29,7 @@ OUT="$REPO_ROOT/build/THIRD-PARTY-NOTICES"
 HEADER="$REPO_ROOT/scripts/notices-header.txt"
 MARKER="$REPO_ROOT/scripts/THIRD-PARTY-NOTICES.deps.sha256"
 
-MAINS=(./cmd/bintrail ./cmd/bintrail-mcp ./cmd/bintrail-console ./cmd/bintrail-pg)
+MAINS=(./cmd/bintrail ./cmd/bintrail-mcp ./cmd/bintrail-console ./cmd/bintrail-pg ./cmd/bintrail-mongo)
 
 if ! command -v go-licenses >/dev/null 2>&1; then
   echo "error: go-licenses not on PATH. Install it with:" >&2

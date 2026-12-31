@@ -292,3 +292,25 @@ func TestWriteStatusJSON_captureHealthAnchorSaysActiveWhenSkipsAreNewer(t *testi
 		t.Errorf("a skip newer than the snapshot must not ship a true flag, got %v", ch["skips_predate_snapshot"])
 	}
 }
+
+// A MongoDB position is one value, its resume token is not shown as a GTID set,
+// and the advice names nothing of MySQL's.
+func TestWriteStatus_mongoDB(t *testing.T) {
+	s := captureStream(`{"document_images_unavailable":{"count":3,"last_at":"2026-07-18T01:00:00Z",` +
+		`"last_file":"Timestamp(1767187800, 2)","last_pos":7590013803520000002,"tables":["shop.orders"]}}`)
+	s.BinlogFile, s.BinlogPosition = "Timestamp(1767187800, 3)", 7590013803520000003
+	s.GTIDSet = sql.NullString{String: `{"resume_token":"{}","scope":""}`, Valid: true}
+	var buf bytes.Buffer
+	WriteStatus(&buf, nil, nil, nil, nil, nil, s)
+	out := buf.String()
+	for _, want := range []string{"Position:        Timestamp(1767187800, 3)\n", "Last drop:       Timestamp(1767187800, 2)\n", "shop.orders had updates", "collMod", "bintrail-mongo stream"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	for _, no := range []string{"GTID set", "resume_token", "binlogs", "Refresh schema snapshot"} {
+		if strings.Contains(out, no) {
+			t.Errorf("must not say %q:\n%s", no, out)
+		}
+	}
+}

@@ -1,0 +1,119 @@
+# MongoDB source (experimental)
+
+> **Experimental.** What is stored and how it is used can change from one version
+> to the next, with no way to convert what an earlier version stored. Do not rely
+> on it to recover data. It is not in the release files yet: build it from source.
+> Progress: [#3940](https://github.com/dbtrail/dbtrail/issues/3940).
+
+`bintrail-mongo` reads a MongoDB change stream and stores every change, with the
+document before and after it, in a MySQL index. You can then ask what happened to
+a document, and when.
+
+| Works today | Not yet |
+|---|---|
+| Capturing inserts, updates, replaces and deletes | Undoing a change ([#3945](https://github.com/dbtrail/dbtrail/issues/3945)) |
+| Recording when a collection is dropped or renamed | A first full copy of the collections ([#3943](https://github.com/dbtrail/dbtrail/issues/3943)) |
+| `query`, `status`, `rotate` | SQL reports ([#3946](https://github.com/dbtrail/dbtrail/issues/3946)) |
+
+The commands that do not work with a MongoDB index yet (`recover`, `reconstruct`,
+`verify`, `shim`, `views`, `export iceberg`) say so and write nothing.
+
+## What you need
+
+- **MongoDB 6.0.9 or newer, as a replica set.** One member is enough: start
+  `mongod` with `--replSet rs0` and run `rs.initiate()` once. Tested on 8.0.
+  Sharded clusters, Atlas and elections have not been tested
+  ([#3947](https://github.com/dbtrail/dbtrail/issues/3947)).
+- **An account that can read what you capture**, with the `read` role on the
+  database. To capture several databases, or all of them, it needs
+  `readAnyDatabase`.
+- **A MySQL 8.0 or newer database for the index**, one for each MongoDB source.
+- **The images turned on** in each collection, so that MongoDB sends the document
+  before and after a change:
+
+  ```js
+  db.runCommand({collMod: "orders", changeStreamPreAndPostImages: {enabled: true}})
+  ```
+
+  Without them the updates and deletes of that collection are skipped. The log
+  gives the command for each collection that lacks them, and `status` reports
+  capture as degraded. `bintrail-mongo` never changes a setting of your MongoDB.
+
+  MongoDB keeps the images on its own disk. By default it removes one when the
+  oplog no longer has its change. To remove them sooner:
+
+  ```js
+  db.adminCommand({setClusterParameter: {changeStreamOptions: {preAndPostImages: {expireAfterSeconds: 86400}}}})
+  ```
+
+  Allow more time than capture could be stopped for.
+
+## Capture
+
+```sh
+make build-mongo
+
+export BINTRAIL_MONGO_URI='mongodb://dbtrail:secret@mongo1:27017/?replicaSet=rs0'
+./bintrail-mongo stream \
+  --index-dsn 'dbtrail:secret@tcp(127.0.0.1:3306)/mongo_index' \
+  --server-id 1 \
+  --schemas shop
+```
+
+`--schemas` names databases and `--tables` names collections (`shop.orders`). With
+neither, all are captured except MongoDB's own.
+
+Stop it with Ctrl+C. Started again, it goes on from where it was: the changes and
+the position are stored in one transaction, so none is lost and none is stored
+twice, even if the process was killed.
+
+**If it is stopped for longer than the oplog keeps its changes**, the position is
+gone. The command says so and stops, and `status` shows the loss. `--reset` starts
+again from now.
+
+## Ask
+
+```sh
+./bintrail-mongo query --index-dsn "..." --schema shop --table orders --pk 65a1b2c3d4e5f60718293a4b
+./bintrail-mongo status --index-dsn "..."
+```
+
+## How a document is stored
+
+The database is the schema, the collection is the table, and each top-level field
+is a column whose value is JSON.
+
+Values that JSON has no type for are written as MongoDB
+[Extended JSON](https://www.mongodb.com/docs/manual/reference/mongodb-extended-json/),
+so none loses its type:
+
+| In MongoDB | In the index |
+|---|---|
+| `NumberInt(5)` | `5` |
+| `5.0` (double, what mongosh writes for a number with decimals) | `5.0` |
+| `NumberLong(5)` | `{"$numberLong": "5"}` |
+| `NumberDecimal("1.10")` | `{"$numberDecimal": "1.10"}` |
+| `ObjectId("65a1...")` | `{"$oid": "65a1..."}` |
+| `ISODate("2026-01-01")` | `{"$date": "2026-01-01T00:00:00.000Z"}` |
+
+The `_id` is the primary key, which is what `--pk` takes:
+
+| `_id` | `--pk` |
+|---|---|
+| `ObjectId("65a1b2c3d4e5f60718293a4b")` | `65a1b2c3d4e5f60718293a4b` |
+| `"order-1"` | `order-1` |
+| `5`, `5.0` or `NumberLong(5)`, which are one key in MongoDB | `5` |
+| `"5"`: text that reads like another type | `'"5"'`, with the double quotes |
+| `{a: 1, b: "x"}` | `'{"a":1,"b":"x"}'` |
+
+## Known limits
+
+- MySQL does not keep the order of the fields inside a document.
+- Some documents cannot be stored: over 100 levels deep, with a field name over
+  65,535 bytes, or larger than the index's `max_allowed_packet`. Collections
+  whose name is over 64 characters are not captured either. `status` counts each
+  one.
+- Two collections whose names differ only in upper and lower case are not told
+  apart by `query`.
+- An update stores the whole document twice, before and after, which takes disk
+  ([#3944](https://github.com/dbtrail/dbtrail/issues/3944)).

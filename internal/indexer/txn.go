@@ -58,6 +58,29 @@ func (t *Txn) InsertBatch(batch []event.Event) (int64, error) {
 	return t.idx.insertBatchOn(t.conn, batch)
 }
 
+// InsertSchemaChange is InsertSchemaChange inside the transaction.
+func (t *Txn) InsertSchemaChange(ev event.Event, snapshotID *int) error {
+	if t.conn == nil {
+		return errTxnSpent
+	}
+	return insertSchemaChangeOn(t.conn, ev, snapshotID)
+}
+
+// ExecContext runs a statement inside the transaction, so a capture can save its
+// position together with the rows it covers.
+func (t *Txn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if t.conn == nil {
+		return nil, errTxnSpent
+	}
+	return t.conn.ExecContext(ctx, query, args...)
+}
+
+// QueryRowContext reads one row inside the transaction. The transaction must not
+// be spent.
+func (t *Txn) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(ctx, query, args...)
+}
+
 // Commit makes every batch written through t visible at once.
 //
 // A COMMIT that runs out of WriteTimeout is ErrWriteDeadline, and like a timed

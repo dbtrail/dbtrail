@@ -125,13 +125,17 @@ type Event struct {
 	Table      string
 	// EventType numeric values are a PERSISTENCE CONTRACT: stored as a number in
 	// binlog_events.event_type and filtered by it. Never renumber existing values.
-	EventType     EventType
-	PKValues      string         // pipe-delimited PK values in ordinal order
-	RowBefore     map[string]any // nil for INSERT
-	RowAfter      map[string]any // nil for DELETE
-	SchemaVersion uint32         // actual snapshot_id from schema_snapshots; updated by SwapResolver on DDL
-	DDLQuery      string         // original DDL statement (EventDDL only)
-	DDLType       DDLKind        // ALTER TABLE, CREATE TABLE, CREATE OR REPLACE TABLE, DROP TABLE, RENAME TABLE, TRUNCATE TABLE (EventDDL only)
+	EventType EventType
+	PKValues  string         // pipe-delimited PK values in ordinal order
+	RowBefore map[string]any // nil for INSERT
+	RowAfter  map[string]any // nil for DELETE
+	// Changed names the columns an UPDATE changed, when the capture works them
+	// out itself (MongoDB: the two documents need not have the same fields).
+	// nil: the indexer compares the images (ChangedColumns).
+	Changed       []string
+	SchemaVersion uint32  // actual snapshot_id from schema_snapshots; updated by SwapResolver on DDL
+	DDLQuery      string  // original DDL statement (EventDDL only)
+	DDLType       DDLKind // ALTER TABLE, CREATE TABLE, CREATE OR REPLACE TABLE, DROP TABLE, RENAME TABLE, TRUNCATE TABLE (EventDDL only)
 	// DDLTables is every table a DROP or RENAME names, in the statement's
 	// order and with repeats (a rename's pairs stay readable): both sides of
 	// every rename pair, since the old name stops holding its rows and the new

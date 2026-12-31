@@ -379,6 +379,9 @@ func discoverArchiveSources(ctx context.Context, dsn string) ([]string, error) {
 		return nil, fmt.Errorf("connect to index DB: %w", err)
 	}
 	defer db.Close()
+	if err := query.RefuseMongoDB(db, "views"); err != nil {
+		return nil, err
+	}
 	return discoverArchiveSourcesFrom(ctx, db)
 }
 

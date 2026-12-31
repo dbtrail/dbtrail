@@ -376,6 +376,9 @@ var table = []Entry{
 	{Env: "BINTRAIL_SQL_TAIL_MAX_KEYS"},
 	{Env: "BINTRAIL_SQL_TAIL_MAX_BYTES"},
 
+	// MongoDB sources (bintrail-mongo, experimental).
+	{Env: "BINTRAIL_MONGO_URI", Secret: true},
+
 	// PostgreSQL sources (bintrail-pg).
 	{Env: "BINTRAIL_PG_REPL_DSN", Secret: true},
 	{Env: "BINTRAIL_PG_QUERY_DSN", Secret: true},

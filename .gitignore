@@ -12,6 +12,7 @@ go.work.sum
 /bintrail
 /bintrail-mcp
 /bintrail-console
+/bintrail-mongo
 /dist/
 
 # Test coverage
