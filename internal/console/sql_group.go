@@ -25,7 +25,8 @@ import (
 // (sql_guests.go): every member is prepared as a guest, its views are
 // generated inside a DuckDB database of its id, and the group's view of a
 // table is a view over those. So the rules of a guest hold for a member:
-// read from its last snapshot only, its hidden tables and columns left out,
+// read from its last snapshot (on a port, with its newest captured changes
+// when it is in fresh mode: sql_group_fresh.go), its hidden tables and columns left out,
 // its files not readable directly when any member has hidden rules, its
 // snapshot kept from the cleanup while the statement runs.
 //
@@ -107,6 +108,7 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 			*sess = s.sqlCopySession(b)
 		}
 	}
+	s.openGroupTails(ctx, members)
 	slot, _, err := reserveSQLSlot(ctx, s.sqlRunner, user)
 	if err != nil {
 		return sqlGroupOutcome{}, err
@@ -123,7 +125,7 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 		NoFileReaders: members.hidden(),
 		Spatial:       s.sqlSpatial(*sess),
 		ViewsFor: func(refs sqlsandbox.Refs) (string, error) {
-			p, why := sqlGroupScript(g, members, refs, schema, sqlChainLimit(memory), memory, *sess)
+			p, why := s.sqlGroupScript(ctx, g, members, refs, schema, statement, sqlChainLimit(memory), memory, *sess)
 			if why != nil {
 				refusal = why
 				return "", why
@@ -158,7 +160,7 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 // own database, the checks that the members agree on its columns, and the
 // group's view over them. A statement that names none and may read the
 // catalog gets the group's listing instead (sqlGroupListing).
-func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, schema string, chainLimit int64, memory string, sess sqlsandbox.Session) (sqlGroupPlan, *sqlRefusal) {
+func (s *Server) sqlGroupScript(ctx context.Context, g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, schema, statement string, chainLimit int64, memory string, sess sqlsandbox.Session) (sqlGroupPlan, *sqlRefusal) {
 	if len(refs.Since) > 0 {
 		return sqlGroupPlan{}, &sqlRefusal{http.StatusUnprocessableEntity, sqlGroupNoSince}
 	}
@@ -195,6 +197,11 @@ func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, sch
 	}
 	if len(tables) == 0 && listing {
 		return sqlGroupListing(g, members, schema, memory)
+	}
+	members, refusal := s.freshGroup(ctx, members, tables, sess, statement)
+	if refusal != nil {
+		refusal.Message = fmt.Sprintf("group %q cannot be read whole: %s", g.Name, refusal.Message)
+		return sqlGroupPlan{}, refusal
 	}
 	plan, refusal := sqlPlanGuests(members.useOf(tables), sqlMaxGroupMembers, chainLimit, memory, sess)
 	if refusal != nil {

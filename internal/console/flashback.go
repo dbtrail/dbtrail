@@ -229,7 +229,11 @@ func sqlServersAndTimes(read []sqlGuestRead) string {
 			name = r.ID
 		}
 		if r.CopyUpdatedAt != nil {
-			name += " (snapshot of " + r.CopyUpdatedAt.UTC().Format(time.RFC3339) + ")"
+			name += " (snapshot of " + r.CopyUpdatedAt.UTC().Format(time.RFC3339)
+			if !r.through.IsZero() {
+				name += " and its changes since, the last one captured from " + r.through.UTC().Format(time.RFC3339)
+			}
+			name += ")"
 		}
 		parts = append(parts, name)
 	}

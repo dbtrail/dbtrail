@@ -6,8 +6,8 @@ import (
 )
 
 // A group's name is a username on the port (#3925): it opens the group, with
-// or without @copy; an application login's password does not; and what reads
-// one server's history is refused with the way out.
+// or without @copy; an application login's password does not; and time
+// travel asks every server, naming the one that cannot answer.
 func TestFlashbackPort_groupAsUsername(t *testing.T) {
 	p := newTwoServerPort(t)
 	if _, err := p.f.owner.SetGroup("shards", []string{p.a.ID, p.b.ID}); err != nil {
@@ -29,7 +29,7 @@ func TestFlashbackPort_groupAsUsername(t *testing.T) {
 		"SHOW TABLES FROM _flashback",
 		"SELECT * FROM _flashback.orders AS OF '2026-01-01 00:00:00' WHERE id = 1",
 	} {
-		if _, err := c.Execute(stmt); err == nil || !strings.Contains(err.Error(), "is a group of servers") {
+		if _, err := c.Execute(stmt); err == nil || !strings.Contains(err.Error(), "server server-a: ") {
 			t.Errorf("%s: %v", stmt, err)
 		}
 	}

@@ -772,6 +772,9 @@ func (s *session) resolveTimeTravel(q shim.TimeTravelQuery) (cols []string, rows
 	}()
 	ctx, cancel := s.h.QueryContext()
 	defer cancel()
+	if s.bound != nil && s.bound.Group != "" {
+		return s.resolveGroupTimeTravel(ctx, stmtCtx, q)
+	}
 	var image map[string]any
 	var rerr error
 	if q.Type == shim.TypeSnapshot {

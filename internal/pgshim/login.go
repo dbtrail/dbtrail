@@ -76,6 +76,10 @@ type Binding struct {
 	Actor string
 	// Schema is where unqualified names resolve, for the audit record.
 	Schema string
+	// Group is the name of the server group the connection reads, "" for one
+	// server (group_3925.go): it has no source, so the copy answers alone,
+	// and its time travel is asked of every server of the group.
+	Group string
 	// Catalog, when set, reads the copy's tables for the system catalog
 	// statements tools send to list them (catalog.go): the tables a
 	// statement on the copy can read, each column with the copy engine's
@@ -904,6 +908,7 @@ func (s *session) runFree(qstr string) (cols []string, types []colType, rows [][
 			s.notice(res.Note)
 		}
 	}
+	s.tellGroupMayDiffer(text)
 	s.recordFree(qstr, res)
 	return cols, types, rows, "SELECT " + strconv.Itoa(len(rows)), nil
 }

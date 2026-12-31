@@ -201,6 +201,8 @@ type Handler struct {
 	// (#2156), each with
 	// lastWarningCode; guarded by mu.
 	freeSQL FreeSQL
+	// group: see BindTimeTravelGroup.
+	group func(ctx context.Context) ([]GroupMember, error)
 	// timeTravelGate: see BindTimeTravelGate.
 	timeTravelGate  func() string
 	freeSQLWhyNot   string
@@ -742,6 +744,9 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 		if currentDB != "" && !h.schemaAllowed(currentDB) {
 			return nil, h.schemaDenied(currentDB)
 		}
+		if h.group != nil {
+			return h.runGroupShowTables(currentDB, m[1])
+		}
 		return h.runShowTablesFromVirtual(currentDB, m[1])
 	}
 
@@ -783,6 +788,10 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 		if !h.schemaAllowed(q.Schema) {
 			return nil, h.schemaDenied(q.Schema)
 		}
+		if h.group != nil {
+			// Every server of the group, each by its own engine.
+			return h.runGroupTimeTravel(q)
+		}
 		// Cross-cut PK validation (#296). Applied here, not inside each
 		// runX, so all four parsed shapes (TypeFlashback, TypeSnapshot,
 		// TypeDiff, and the hint-comment form which Parse normalises
@@ -794,20 +803,7 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 		if verr := h.validatePKColumn(q); verr != nil {
 			return nil, verr
 		}
-		var (
-			res  *mysql.Result
-			rerr error
-		)
-		switch q.Type {
-		case TypeFlashback:
-			res, rerr = h.runPointInTime(q)
-		case TypeSnapshot:
-			res, rerr = h.runSnapshot(q)
-		case TypeDiff:
-			res, rerr = h.runDiff(q)
-		default:
-			return nil, fmt.Errorf("unsupported query type: %s", q.Type)
-		}
+		res, rerr := h.runTimeTravel(q)
 		if rerr == nil {
 			h.auditTimeTravel(q, res)
 		}
@@ -903,6 +899,20 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 	return nil, h.notTimeTravelError(qstr)
 }
 
+// runTimeTravel answers one time-travel statement whose gates and key were
+// checked.
+func (h *Handler) runTimeTravel(q TimeTravelQuery) (*mysql.Result, error) {
+	switch q.Type {
+	case TypeFlashback:
+		return h.runPointInTime(q)
+	case TypeSnapshot:
+		return h.runSnapshot(q)
+	case TypeDiff:
+		return h.runDiff(q)
+	}
+	return nil, fmt.Errorf("unsupported query type: %s", q.Type)
+}
+
 // auditTimeTravel reports one served time-travel query to the audit seam.
 // Called only on the success path, after the resultset is built: a
 // refused or failed query produced no row images to record, and
@@ -922,7 +932,9 @@ func (h *Handler) auditTimeTravel(q TimeTravelQuery, res *mysql.Result) {
 	}
 	rows := -1
 	if res != nil && res.Resultset != nil {
-		rows = len(res.Resultset.Values)
+		// RowDatas: the text resultsets built here hold their rows encoded,
+		// and leave Values empty.
+		rows = max(len(res.Resultset.RowDatas), len(res.Resultset.Values))
 	}
 	h.recordTimeTravel(q, rows)
 }
@@ -949,6 +961,12 @@ func (h *Handler) AuditResolve(q TimeTravelQuery, rows int) {
 // the shared tail of auditTimeTravel and AuditResolve. Callers must have
 // checked ext.Auditing() already (the zero-allocation hot-path guard).
 func (h *Handler) recordTimeTravel(q TimeTravelQuery, rows int) {
+	h.recordTimeTravelOf(q, rows, "")
+}
+
+// recordTimeTravelOf is recordTimeTravel with the servers of a group that
+// were read, "" for a connection to one server.
+func (h *Handler) recordTimeTravelOf(q TimeTravelQuery, rows int, servers string) {
 	actor := h.actor
 	if actor == "" {
 		actor = unboundActor
@@ -956,6 +974,9 @@ func (h *Handler) recordTimeTravel(q TimeTravelQuery, rows int) {
 	// q.Type.String() is the virtual schema name (_flashback / _snapshot /
 	// _diff) — the vocabulary an operator reading the trail already knows.
 	detail := map[string]string{"query_type": q.Type.String()}
+	if servers != "" {
+		detail["servers"] = servers
+	}
 	switch q.Type {
 	case TypeDiff:
 		detail["since"] = q.Since.UTC().Format(time.RFC3339)

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -256,4 +257,107 @@ func pgCopyStamp(in views.Input) string {
 // makes for it.
 func pgTrimmedOnCopy(rel *baseline.PGRelation) map[string]bool {
 	return baseline.PGPaddedToTrim(rel)
+}
+
+// pgGroupTables are the tables every server has, as a group offers them.
+func pgGroupTables(servers [][]CopyTable) []CopyTable {
+	var out []CopyTable
+	for _, first := range servers[0] {
+		same := []CopyTable{first}
+		for _, tables := range servers[1:] {
+			i := slices.IndexFunc(tables, func(t CopyTable) bool {
+				return strings.EqualFold(t.Schema, first.Schema) && strings.EqualFold(t.Table, first.Table)
+			})
+			if i < 0 {
+				break
+			}
+			same = append(same, tables[i])
+		}
+		if len(same) == len(servers) {
+			out = append(out, pgGroupTable(same))
+		}
+	}
+	return out
+}
+
+// pgTextOID is PostgreSQL's text, pgBpcharOID its char(n).
+const (
+	pgTextOID   = 25
+	pgBpcharOID = 1042
+)
+
+// pgGroupTable is one table as every server of a group records it: what a
+// catalog may say of the table a group offers, which is no server's own.
+//
+// Its OID is the first server's: a number for a client to ask about the
+// table with. It has no primary key: the same id can be a row of two
+// servers. A column is NOT NULL when it is in every server, and none hides
+// it. Its type is the servers' when they agree; where one is a char(n) it is
+// that, whose padding the port watches for, and otherwise it is not said,
+// which the port takes as a column to be careful of. A default and an
+// identity say how a row is written, and nothing writes to a group.
+//
+// A server whose snapshot does not record the table's shape leaves the
+// group's unsaid too.
+func pgGroupTable(servers []CopyTable) CopyTable {
+	out := CopyTable{Schema: servers[0].Schema, Table: servers[0].Table}
+	type column struct {
+		baseline.PGColumn
+		in      int
+		trimmed bool
+	}
+	var columns []*column
+	at := map[string]*column{}
+	rel := &baseline.PGRelation{Collations: true}
+	for i, t := range servers {
+		if t.Relation == nil {
+			return out
+		}
+		if i == 0 {
+			rel.OID = t.Relation.OID
+		}
+		rel.Collations = rel.Collations && t.Relation.Collations
+		for _, c := range t.Relation.Columns {
+			if slices.ContainsFunc(t.Hidden, func(h string) bool { return strings.EqualFold(h, c.Name) }) {
+				continue
+			}
+			k := strings.ToLower(c.Name)
+			have := at[k]
+			if have == nil {
+				n := &column{PGColumn: baseline.PGColumn{Name: c.Name, TypeOID: c.TypeOID, TypeMod: c.TypeMod, NotNull: c.NotNull, Nondeterministic: c.Nondeterministic},
+					in: 1, trimmed: t.Trimmed[c.Name]}
+				at[k], columns = n, append(columns, n)
+				continue
+			}
+			have.in++
+			have.NotNull = have.NotNull && c.NotNull
+			have.Nondeterministic = have.Nondeterministic || c.Nondeterministic
+			switch {
+			case have.TypeOID == c.TypeOID:
+				if have.TypeMod != c.TypeMod {
+					have.TypeMod = -1
+				}
+				if c.TypeOID == pgBpcharOID {
+					have.trimmed = have.trimmed && t.Trimmed[c.Name]
+				}
+			case c.TypeOID == pgBpcharOID:
+				have.TypeOID, have.TypeMod, have.trimmed = c.TypeOID, -1, t.Trimmed[c.Name]
+			case have.TypeOID == pgBpcharOID:
+				have.TypeMod = -1
+			default:
+				have.TypeOID, have.TypeMod = 0, -1
+			}
+		}
+	}
+	out.Trimmed = map[string]bool{}
+	rel.Columns = append(rel.Columns, baseline.PGColumn{Name: sqlGroupServerColumn, TypeOID: pgTextOID, TypeMod: -1, NotNull: true})
+	for _, c := range columns {
+		c.NotNull = c.NotNull && c.in == len(servers)
+		rel.Columns = append(rel.Columns, c.PGColumn)
+		if c.trimmed {
+			out.Trimmed[c.Name] = true
+		}
+	}
+	out.Relation = rel
+	return out
 }

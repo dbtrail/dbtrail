@@ -2471,8 +2471,10 @@ SELECT dbtrail_server, count(*), sum(total) FROM shop.orders GROUP BY ALL;
 - **A column that some servers do not have is `NULL` for their rows.**
 - **A table that already has a column called `dbtrail_server` is not
   offered** through a group.
-- **Each server is read from its last snapshot**, without its newest captured
-  changes, and each snapshot has its own age: the answer is not one instant.
+- **Each server is read from its own copy, as old as that copy is**: the
+  answer is not one instant. The SQL page, the API and MCP read each server's
+  last snapshot, as they do for one server; the ports lay each server's newest
+  captured changes over its snapshot when that server is in fresh mode.
   Under the result the page lists the servers read and how old each one's
   copy is. The JSON answer has them in `servers`, with `copy_oldest_at` and
   `copy_newest_at`; a CSV download has `X-DBTrail-Group-Servers`, and
@@ -2500,12 +2502,14 @@ SELECT dbtrail_server, count(*), sum(total) FROM shop.orders GROUP BY ALL;
   tables every server of the group has, once each, with the column the group
   adds. A table some server lacks is not listed.
 
-A group is read in four places, under the same rules: the SQL page, the API,
+A group is read in five places, under the same rules: the SQL page, the API,
 the MySQL port, where the username is the group's name
 ([A group of servers on the port](time-travel-sql.md#a-group-of-servers-on-the-port)),
+the PostgreSQL port, where the database is
+([A group of servers on the PostgreSQL port](postgres.md#a-group-of-servers-on-the-postgresql-port)),
 and the MCP `sql` tool, with its `group` argument
-([Questions about your data](mcp-server.md#questions-about-your-data-web-interface-only)). The PostgreSQL port reads one server per
-connection.
+([Questions about your data](mcp-server.md#questions-about-your-data-web-interface-only)).
+Both ports also answer time travel over a group.
 
 The API: `GET /api/server-groups` (`servers:read`), `PUT
 /api/server-groups/{name}` with `{"members": ["east", "west"]}` and `DELETE

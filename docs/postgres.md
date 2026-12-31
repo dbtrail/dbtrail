@@ -2245,6 +2245,55 @@ it cannot forward. When it can, it sends nothing to its source, as before:
 the copy answers it alone. What such a server refuses changes in a later
 release.
 
+### A group of servers on the PostgreSQL port
+
+Several PostgreSQL servers that hold the same tables (shards, one server per
+customer) can be read as one. Name them as a
+[server group](console.md#a-group-of-servers-that-hold-the-same-tables), then
+connect with the group's name as the database and the port's own password:
+
+```bash
+bintrail-console server group set shards pga pgb
+psql "host=127.0.0.1 port=5433 dbname=shards user=dbtrail_connect"
+```
+
+```sql
+SELECT dbtrail_server, count(*), sum(total) FROM orders GROUP BY dbtrail_server;
+```
+
+Each table holds the rows of every server, with one more column in front,
+`dbtrail_server`. The rules of a group are on the
+[web interface's page](console.md#a-group-of-servers-that-hold-the-same-tables):
+every server answers or the statement is refused, by name. On this port:
+
+- **Only the copies answer, and nothing is sent to a PostgreSQL.** There is no
+  one server that could answer for the others. So the servers of a group need
+  no forwarding user, though each one alone is not served without one.
+- **An answer that may differ from PostgreSQL's says so.** On one server, the
+  port sends to its PostgreSQL what the copy is not known to answer the same.
+  A group has nowhere to send it: what the copy is known to answer otherwise
+  is refused, and any other statement the port would have sent is answered by
+  the copy, with a `NOTICE` that says what in it may differ. A session time
+  zone other than UTC is one of those.
+- **Each server answers in its own mode**, fresh or fast, and a `NOTICE` lists
+  the servers read, each snapshot's time and the last change captured. The
+  answer is not one instant.
+- **Time travel reads every server**: `SELECT * FROM _snapshot.orders AS OF
+  '...' WHERE id = 42` returns the row of each server that had one then. As
+  for one server on this port, it is one row by its primary key.
+- **The catalog lists the group's tables** (`\dt`, `\d orders`, a tool's list
+  of tables) with no primary key: the same id can be a row on two servers.
+- **A table whose columns changed on a server since its snapshot is not
+  noticed** on a group's connection: that check asks the source. The snapshot's
+  columns answer until the next one.
+- `BEGIN` and `COMMIT` are accepted and hold no one moment: each statement
+  reads the copies as they are when it runs.
+- **`SHOW dbtrail.router_status`** says the group, its servers and that
+  forwarding is off. `/status` counts statements per server, and does not
+  count a group's.
+- An application login opens its server and no group. A group's name cannot be
+  a server's.
+
 ### Forwarding with the capture account
 
 A server can forward without a second role: say yes to forwarding with the
@@ -3586,6 +3635,7 @@ The reasons, with the MySQL port's names where they mean the same:
 | copy | `answers_the_same` | everything in it answers on the copy as on PostgreSQL |
 | copy | `copy_command` | a command of the copy's own (`SHOW TABLES`, `DESCRIBE`) |
 | copy | `hidden_rules` | the server hides tables or columns: nothing is sent to its source |
+| copy | `server_group` | the connection reads a [group of servers](#a-group-of-servers-on-the-postgresql-port), which has no one source |
 | copy | `heavy_on_copy` | its plan on the source is expensive, so the copy answers it even though the port would otherwise send it to the source for how the copy answers it: the answer may differ from PostgreSQL's (simple protocol only, since 0.140.0) |
 | copy | `capture_gate` | the server forwards with the capture account, and the statement did not pass that account's check, so the copy answered it without asking the source for its plan |
 | source | `cheap_plan` | its plan on the source is under both thresholds: the source answers it, by its indexes |
