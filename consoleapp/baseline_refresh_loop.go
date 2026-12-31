@@ -2011,6 +2011,7 @@ func (s *baselineSupervisor) executeRefresh(req refreshRequest, at time.Time) (p
 	tables, refused, reuse, err = s.foldSnapshot(req, at, tableList)
 	if foldPublished(err) {
 		s.sendKeptRows(req)
+		s.startKeptFill(req, tableList)
 	}
 	if err != nil {
 		// The fold's own refusals (a capture gap, a schema change, the touched

@@ -149,7 +149,7 @@ func localKeptTables(root string) (map[string]*keptTableFiles, error) {
 		return nil, err
 	}
 	for _, s := range schemas {
-		if !s.IsDir() || s.Name() == KeptStagingDirName {
+		if !s.IsDir() || s.Name() == KeptStagingDirName || s.Name() == KeptFillingDirName {
 			continue
 		}
 		tables, err := os.ReadDir(filepath.Join(KeptRoot(root), s.Name()))

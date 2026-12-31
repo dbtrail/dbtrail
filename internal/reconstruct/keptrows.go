@@ -343,31 +343,8 @@ func (s *keptSink) addBefore(ctx context.Context, fc foldConfig, so baseline.Kep
 		}
 		warn("columns renamed in this time may be empty in the rows deleted before", "error", err)
 	}
-	dec := newEventDecoder(fc.DB, fc.Schema, fc.Table, fc.Resolver)
-	before, unread := s.rows, 0
-	s.seq = keptHistorySeq
-	defer func() { s.seq = 0 }()
-	var first error
-	_, err = query.FetchMergedStream(ctx, fc.DB, fc.Engine, foldFetchOptions(fc), fc.BatchSize, func(page []query.ResultRow) error {
-		dec.mapEnums(page)
-		dec.decodeBinaries(page)
-		for i := range page {
-			ev := &page[i]
-			if fc.SysVersioned != nil {
-				if keep, err := fc.SysVersioned.normalize(ev); err != nil || !keep {
-					continue
-				}
-			}
-			// One value that does not fit a column whose type changed
-			// since costs its row, not the update.
-			if err := s.add(ev); err != nil {
-				if unread++; first == nil {
-					first = err
-				}
-			}
-		}
-		return ctx.Err()
-	})
+	before := s.rows
+	unread, first, err := s.readDeletes(ctx, fc)
 	switch {
 	case ctx.Err() != nil:
 		return false, ctx.Err()
@@ -381,13 +358,57 @@ func (s *keptSink) addBefore(ctx context.Context, fc foldConfig, so baseline.Kep
 	return false, nil
 }
 
+// readDeletes keeps every DELETE fc.Opts selects from the history. unread
+// counts the rows that did not go in, first is why the first did not; err is a
+// read that failed.
+func (s *keptSink) readDeletes(ctx context.Context, fc foldConfig) (unread int, first, err error) {
+	dec := newEventDecoder(fc.DB, fc.Schema, fc.Table, fc.Resolver)
+	s.seq = keptHistorySeq
+	defer func() { s.seq = 0 }()
+	_, err = query.FetchMergedStream(ctx, fc.DB, fc.Engine, foldFetchOptions(fc), fc.BatchSize, func(page []query.ResultRow) error {
+		dec.mapEnums(page)
+		dec.decodeBinaries(page)
+		for i := range page {
+			ev := &page[i]
+			keep := true
+			var err error
+			if fc.SysVersioned != nil {
+				keep, err = fc.SysVersioned.normalize(ev)
+			}
+			// One value that does not fit a column whose type changed
+			// since costs its row, not the update.
+			if err == nil && keep {
+				err = s.add(ev)
+			}
+			if err != nil {
+				if unread++; first == nil {
+					first = err
+				}
+			}
+		}
+		return ctx.Err()
+	})
+	return unread, first, err
+}
+
 // keptRenamesSuffix ends the staged file that lists the columns a window
 // renamed, beside the table's staged rows when it has any.
 const keptRenamesSuffix = ".renames"
 
-// keptCommitMu serializes commits in one process: two runs of one baselines
-// root would otherwise both rewrite the same earlier file.
-var keptCommitMu sync.Mutex
+// keptLocks holds one mutex per baselines root (LockKeptRows).
+var keptLocks sync.Map
+
+// LockKeptRows makes the caller the only one in this process that changes the
+// kept rows under baselinesRoot, until it calls what this returns. Two runs of
+// one root would otherwise both rewrite the same earlier file, and a copy to
+// the bucket made while rows are moved into place could send the record of
+// what is kept without the rows it speaks of.
+func LockKeptRows(baselinesRoot string) (unlock func()) {
+	l, _ := keptLocks.LoadOrStore(filepath.Clean(baselinesRoot), &sync.Mutex{})
+	mu := l.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // CommitKeptRows moves every file staged for snapshot under baselinesRoot
 // beside its table's earlier kept rows, and removes the staging folder. It
@@ -401,8 +422,7 @@ func CommitKeptRows(ctx context.Context, baselinesRoot, snapshot string) (rows i
 // place and before the staging folder goes, so a reader that finds no staging
 // folder finds what done wrote.
 func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done func() error) (rows int64, err error) {
-	keptCommitMu.Lock()
-	defer keptCommitMu.Unlock()
+	defer LockKeptRows(baselinesRoot)()
 	staging := baseline.KeptStagingDir(baselinesRoot, snapshot)
 	var staged []string
 	walkErr := filepath.WalkDir(staging, func(p string, d fs.DirEntry, err error) error {
@@ -438,7 +458,7 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 			schema := filepath.Dir(rel)
 			table := strings.TrimSuffix(filepath.Base(rel), baseline.KeptFileSuffix)
 			tableDir := baseline.KeptTableDir(baselinesRoot, schema, table)
-			n, err := commitKeptFile(ctx, ddb, p, tableDir, snapshot)
+			n, err := commitKeptFile(ctx, ddb, p, tableDir, snapshot, snapshot)
 			if err != nil {
 				return rows, fmt.Errorf("kept rows of %s.%s: %w", schema, table, err)
 			}
@@ -488,7 +508,10 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 //
 // 2 comes before 3 so that a crash between them loses nothing: the rows 2
 // took out are still in the staged file, which the next run commits.
-func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot string) (int64, error) {
+//
+// name is the new file's name without its suffix, and run what the names of
+// the files written again end with: for a refresh both are its snapshot.
+func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, name, run string) (int64, error) {
 	lit := keptFileLit
 	pk := `"` + baseline.KeptPKColumn + `"`
 	seq := `"` + baseline.KeptSeqColumn + `"`
@@ -517,7 +540,7 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 			return 0, err
 		}
 	}
-	final := filepath.Join(tableDir, snapshot+baseline.KeptFileSuffix)
+	final := filepath.Join(tableDir, name+baseline.KeptFileSuffix)
 	var total int64
 	if exists {
 		if total, err = reduceStagedKept(ctx, ddb, staged, tableDir, names, final); err != nil {
@@ -552,7 +575,7 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 			pk, pk, lit(staged), lit(old))).Scan(&shared, &oldRows); err != nil {
 			return 0, fmt.Errorf("compare with %s: %w", name, err)
 		}
-		again := baseline.KeptRewrittenName(name, snapshot)
+		again := baseline.KeptRewrittenName(name, run)
 		selected := "*"
 		if again != name { // else this run renamed them before a crash
 			if selected, err = keptFileSelect(ctx, ddb, old, renames, types); err != nil {

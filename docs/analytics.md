@@ -304,9 +304,9 @@ own (`'2026-01-01 00:00:00+00'`).
 
 What to know before relying on it:
 
-- **It keeps what a refresh run with the option saw deleted.** Rows deleted
-  before the first such run are not there, so X reaches back to that run at
-  most. What was deleted between the last refresh and a full read of the table
+- **It keeps what a refresh run with the option saw deleted.** With this
+  command, rows deleted before the first such run are not there, so X reaches
+  back to that run at most; the daemon, below, also brings the older ones. What was deleted between the last refresh and a full read of the table
   is taken from the history by the next refresh, if the history still has it.
 - **Every delete counts, not only the purge's.** The binary log does not say
   which program deleted a row, so a row the application deleted after X shows
@@ -350,6 +350,14 @@ in the bucket, never removes kept rows.
 - **A server with no S3 destination keeps nothing.** Its local snapshots are
   removed by age and go with the machine, and the rows a purge deleted are
   wanted for longer than that.
+- **Rows deleted before the option was on are brought too**, as far back as
+  the history goes: the index (48 hours by default) and, where the server has
+  an [archive in S3](upload.md), the hours archived there. After the
+  first refresh with the option on, the daemon reads the history beside the
+  refreshes, one day back per step from the newest, and each step reaches the
+  bucket as it ends, so `orders_since(X)` reaches further back while the work
+  goes on. It stops at the first hour the history does not have, or where
+  capture lost changes, and logs the time it got to and why it stopped there.
 - **A new volume, or the machine that takes over capture, first brings the
   kept rows from the bucket.** Until it has, a refresh keeps none of the rows
   it deletes and logs a warning; those deletes are then missing from the kept
@@ -387,8 +395,9 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
   date, the answer carries a note with that time. When a refresh
   could not keep a table's deletes (the option was off, the bucket could not be
   read, the table was read again in full), the next one takes them from the
-  history, up to 48 hours back. When that fails, the record starts again there,
-  for every table of the server, and the daemon's log says so.
+  history, up to 48 hours back. When that fails, or the time is longer, the
+  record starts again there for every table of the server, the daemon's log
+  says so, and the daemon reads the time before from the history as above.
 - A table with no deleted row yet is read as it is, and a server that saves
   none refuses the statement and says what it takes.
 - What the server [hides](console.md) stays hidden: a hidden column is not in

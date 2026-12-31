@@ -141,6 +141,9 @@ type baselineSupervisor struct {
 	// names (keptS3).
 	keptS3CommandLine string
 	keptSynced        map[string]bool
+	// keptFill is each server's reading of its older deletes (startKeptFill).
+	// Guarded by mu.
+	keptFill map[string]*keptFillState
 	// rereadRefused is --baseline-reread-refused-tables (#2640): a scheduled
 	// update refused for tables a read of their own fixes reads only those
 	// tables again instead of the whole server (rereadInstead). Off in a
