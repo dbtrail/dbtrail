@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -290,10 +289,7 @@ func commitKeptFill(ctx context.Context, root, work string, start, from time.Tim
 		if err := os.Remove(staged + keptRenamesSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return rows, err
 		}
-		// A file written again here is newer than the last refresh's and
-		// older than the next one's, and its name sorts so.
-		run := snapshotdir.Name(cov.Through) + "." + strconv.FormatInt(time.Now().UnixNano(), 10)
-		n, err := commitKeptFile(ctx, ddb, staged, dir, file, run)
+		n, err := commitKeptFile(ctx, ddb, staged, dir, file, keptRunName(cov.Through))
 		if err != nil {
 			return rows, fmt.Errorf("%s: %w", table, err)
 		}

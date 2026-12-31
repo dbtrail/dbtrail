@@ -120,7 +120,7 @@ func newKeptSyncOps(client *s3.Client, bucket string) keptSyncOps {
 		},
 		remove: func(ctx context.Context, key string) error { return storage.DeleteObject(ctx, client, bucket, key) },
 		get: func(ctx context.Context, key string) ([]byte, bool, error) {
-			return storage.GetSmallObject(ctx, client, bucket, key, 1<<20)
+			return storage.GetSmallObject(ctx, client, bucket, key, 16<<20)
 		},
 		put: func(ctx context.Context, key string, body []byte) error {
 			return storage.PutSmallObject(ctx, client, bucket, key, body)
@@ -222,7 +222,7 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 		return res, fmt.Errorf("kept rows: list the bucket: %w", err)
 	}
 	remote := map[string]*keptTableFiles{}
-	remoteRemoved := map[string]bool{}
+	remoteRemoved, remoteErased := map[string]bool{}, map[string]bool{}
 	remoteCoverage := false
 	for _, k := range keys {
 		if k == remotePrefix+KeptCoverageFileName {
@@ -244,6 +244,8 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 			tf.pk = true
 		case parts[2] == KeptRemovedFileName:
 			remoteRemoved[table] = true
+		case parts[2] == KeptErasedFileName:
+			remoteErased[table] = true
 		case strings.HasSuffix(parts[2], KeptFileSuffix):
 			tf.kept[parts[2]] = true
 		}
@@ -278,6 +280,9 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 		dir := filepath.Join(KeptRoot(localRoot), filepath.FromSlash(table))
 		key := func(name string) string { return remotePrefix + table + "/" + name }
 
+		if err := syncKeptErased(ctx, dir, key(KeptErasedFileName), remoteErased[table], ops); err != nil {
+			return res, fmt.Errorf("kept rows of %s: the list of erased rows: %w", table, err)
+		}
 		// The files that went away: both sides' lists together, and every
 		// file that another one, on either side or in the lists, stands for.
 		removed, err := ReadKeptRemoved(dir)
@@ -382,6 +387,42 @@ func syncKeptRowsWith(ctx context.Context, localRoot, prefix string, ops keptSyn
 		return res, fmt.Errorf("kept rows: what they cover: %w", err)
 	}
 	return res, nil
+}
+
+// syncKeptErased gives both sides both lists of erased keys, before any file
+// moves: whoever writes the next file has to know them.
+func syncKeptErased(ctx context.Context, dir, key string, remoteHas bool, ops keptSyncOps) error {
+	all, err := ReadKeptErased(dir)
+	if err != nil {
+		return err
+	}
+	local, remote := string(all.encode()), ""
+	if remoteHas {
+		body, found, err := ops.get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if found {
+			theirs, err := parseKeptErased(body)
+			if err != nil {
+				return err
+			}
+			remote = string(theirs.encode())
+			for h, at := range theirs {
+				all.Add(h, at)
+			}
+		}
+	}
+	both := all.encode()
+	if string(both) != local {
+		if err := WriteKeptErased(dir, all); err != nil {
+			return err
+		}
+	}
+	if string(both) != remote {
+		return ops.put(ctx, key, both)
+	}
+	return nil
 }
 
 // syncKeptCoverage is last: a record that says a window was kept arrives

@@ -248,4 +248,54 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed 11:seed"; got != want {
 		t.Fatalf("kept rows after a refresh with the option off: %q, want %q", got, want)
 	}
+
+	// Rows erased by request leave both sides and do not come back from the
+	// history, which is read again after the record starts over.
+	erase := console.EraseDeletedRowsRequest{ServerID: req.ServerID, ServerName: "shop", BaselineDir: r.local, BaselineS3: s3root,
+		Schema: r.srcName, Table: "orders", Match: map[string]string{"val": "changed"}, DryRun: true}
+	if n, err := r.sup.EraseDeletedRows(ctx, erase); err != nil || n != 1 {
+		t.Fatalf("count the rows to erase: %d, %v", n, err)
+	}
+	erase.DryRun = false
+	if n, err := r.sup.EraseDeletedRows(ctx, erase); err != nil || n != 1 {
+		t.Fatalf("erase by value: %d, %v", n, err)
+	}
+	erase.Match, erase.Keys = nil, []string{"11"}
+	if n, err := r.sup.EraseDeletedRows(ctx, erase); err != nil || n != 1 {
+		t.Fatalf("erase by key: %d, %v", n, err)
+	}
+	const left = "1:seed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed"
+	if got := keptIDs(r.local); got != left {
+		t.Fatalf("kept rows after the erase: %q, want %q", got, left)
+	}
+	local, err = os.ReadDir(baseline.KeptTableDir(r.local, r.srcName, "orders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localNames = nil
+	for _, e := range local {
+		localNames = append(localNames, "orders/"+e.Name())
+	}
+	if got := strings.Join(keptKeys(), " "); got != strings.Join(localNames, " ") || !strings.Contains(got, baseline.KeptErasedFileName) {
+		t.Fatalf("after the erase the bucket holds %q, the folder %q", got, strings.Join(localNames, " "))
+	}
+	cov, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cov.From = cov.Through
+	if err := baseline.WriteKeptCoverage(r.local, cov); err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 12")
+	r.captured(t)
+	if st := refresh(req); st.State != "succeeded" {
+		t.Fatalf("refresh after the erase: %+v", st)
+	}
+	if again, err := baseline.ReadKeptCoverage(r.local); err != nil || !again.From.Before(cov.From) {
+		t.Fatalf("the history was not read again: %+v, %v", again, err)
+	}
+	if got := keptIDs(r.local); got != left+" 12:seed" {
+		t.Fatalf("kept rows after the history was read again: %q, want %q", got, left+" 12:seed")
+	}
 }

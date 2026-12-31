@@ -140,6 +140,8 @@ var apiRoutePerms = []routePerm{
 	{"POST", "/api/servers/{}/source-login", ext.PermServersWrite},
 	// See the note above the maintenance block: this one restarts capture.
 	{"POST", "/api/servers/{}/schema-snapshot", ext.PermServersWrite},
+	// Removes data for good (#3935): not a maintenance action.
+	{"POST", "/api/servers/{}/deleted-rows/erase", ext.PermServersWrite},
 	{"GET", "/api/servers/{}/baseline", ext.PermServersRead},
 	// The size a full read would read (#3442): table counts and sizes from the
 	// source's catalog, no row and no name, on the floor GET baseline sits on.

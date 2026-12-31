@@ -492,7 +492,8 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 //
 //  1. staged itself is reduced to the last row of each key, when a key is in
 //     it twice (deleted, inserted again and deleted again inside one window),
-//     and to the rows of the history that no earlier file has (reduceStagedKept);
+//     and to the rows of the history that no earlier file has, less the ones
+//     erased for good (reduceStagedKept);
 //  2. every earlier file that holds a key of staged is written again without
 //     those keys, under a new name (baseline.KeptRewrittenName), or removed
 //     when nothing is left: the newer DELETE is the row's last image. A
@@ -661,8 +662,19 @@ func reduceStagedKept(ctx context.Context, ddb *sql.DB, staged, tableDir string,
 	}
 	where := ""
 	if history > 0 && len(earlier) > 0 {
-		where = fmt.Sprintf("WHERE s.%s >= 0 OR NOT EXISTS (SELECT 1 FROM (SELECT %s, %s FROM read_parquet([%s], union_by_name = true)) AS e WHERE e.%s = s.%s AND e.%s >= s.%s) ",
+		where = fmt.Sprintf("WHERE (s.%s >= 0 OR NOT EXISTS (SELECT 1 FROM (SELECT %s, %s FROM read_parquet([%s], union_by_name = true)) AS e WHERE e.%s = s.%s AND e.%s >= s.%s)) ",
 			seq, pk, at, strings.Join(earlier, ", "), pk, pk, at, at)
+	}
+	erased, err := baseline.ReadKeptErased(tableDir)
+	if err != nil {
+		return 0, err
+	}
+	if len(erased) > 0 {
+		word := "AND"
+		if where == "" {
+			word = "WHERE"
+		}
+		where += fmt.Sprintf("%s NOT EXISTS (SELECT 1 FROM %s AS x WHERE x.hash = sha256(s.%s) AND x.at >= s.%s) ", word, keptErasedRead(tableDir), pk, at)
 	}
 	if distinct == total && where == "" {
 		return total, nil
@@ -679,6 +691,13 @@ func reduceStagedKept(ctx context.Context, ddb *sql.DB, staged, tableDir string,
 		return 0, fmt.Errorf("count the staged rows: %w", err)
 	}
 	return total, os.Rename(tmp, staged)
+}
+
+// keptErasedRead is the table folder's list of erased keys as DuckDB reads it:
+// hash and at, in epoch seconds.
+func keptErasedRead(tableDir string) string {
+	return fmt.Sprintf("read_csv(%s, delim = ' ', header = false, auto_detect = false, columns = {'hash': 'VARCHAR', 'at': 'BIGINT'})",
+		keptFileLit(filepath.Join(tableDir, baseline.KeptErasedFileName)))
 }
 
 type keptColumnType struct{ name, typ string }

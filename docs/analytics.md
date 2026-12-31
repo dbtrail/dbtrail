@@ -323,14 +323,14 @@ What to know before relying on it:
   deleted before it existed, and a dropped one is gone. When a change makes
   DBTrail read the table in full instead (a type a refresh cannot convert), a
   column renamed by that same change is NULL in the rows deleted earlier.
-- The kept rows are never removed by DBTrail, and no command erases one row
-  from them yet.
+- The kept rows are never removed by DBTrail on its own. The daemon erases rows
+  [by request](#erase-a-kept-row-for-good).
 - **Small files are joined.** Each refresh that sees a delete adds one file per
   table. Once a table has 24 files under 32 MB, the next refresh joins them
   into one named after the first and the last (`<first>_<last>.kept`).
 - Generate the views file again after a table's first kept rows; a table with
   none has no macro there.
-- Not yet: PostgreSQL sources, and a command that erases a row.
+- Not yet: PostgreSQL sources.
 
 **In the daemon.** `bintrail-console watch --baseline-keep-deleted-rows` (or
 `baseline-keep-deleted-rows = true` in `dbtrail.cnf`,
@@ -410,6 +410,34 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
 - A router on another machine with
   [a copy of its own](time-travel-sql.md#a-router-on-another-machine-with-a-copy-of-its-own)
   does not bring the kept rows there yet, so it refuses the statement.
+
+### Erase a kept row for good
+
+A person who asks to be forgotten has to leave the kept rows too. On the
+machine of the daemon, by primary key or by the value of a column:
+
+```sh
+bintrail-console snapshot erase-deleted-rows shop shop.customers --key 1042
+bintrail-console snapshot erase-deleted-rows shop shop.orders --where customer_id=1042
+```
+
+It counts the rows, asks, and removes them from the folder and from the bucket
+(`--yes` does not ask). Values are compared as text, and with several `--where`
+every one has to match. A primary key of several columns is written with a `|`
+between the values.
+
+- **They do not come back.** The history still has the deletes, and a later
+  refresh can read it again, so each erased key goes on a list beside the
+  table's kept rows (`_erased`, the key's SHA-256 and the time) and no row of it
+  deleted before that time is kept again. The same key inserted and deleted
+  later is another row.
+- **It erases the kept rows alone.** The change history has the row until the
+  index's retention passes, and the archive in S3 for as long as you keep it;
+  a snapshot taken while the row was in the table has it until that snapshot is
+  removed. In a bucket with versioning on, S3 keeps the earlier version of a
+  file that was replaced.
+- A row that is still in the table at the source is not touched: delete it
+  there first, wait for a refresh, then erase it.
 
 On a 200,000-row table with 74,844 kept rows, `orders_since` over the whole
 table took 0.04 s on a 4-core machine, against 0.02 s for the table alone

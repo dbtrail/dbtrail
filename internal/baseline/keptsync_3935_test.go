@@ -301,3 +301,33 @@ func TestSyncKeptRows_coverage_3935(t *testing.T) {
 		t.Fatalf("a root with no record: %+v, %v", c, err)
 	}
 }
+
+// Both sides get both lists of erased keys, the later erase of each, and a
+// list that cannot be read stops the sync: without it an erased row could
+// come back.
+func TestSyncKeptRows_erasedKeys_3935(t *testing.T) {
+	root := t.TempDir()
+	b := &fakeKeptBucket3935{objects: map[string][]byte{}}
+	writeKept3935(t, root, "A.kept", "a")
+	sync3935(t, root, b)
+	if strings.Contains(b.keys()+localKept3935(t, root), KeptErasedFileName) {
+		t.Fatalf("a list with nothing erased: %s / %s", b.keys(), localKept3935(t, root))
+	}
+	one, two := KeptErasedHash("1"), KeptErasedHash("2")
+	at := func(sec int64) time.Time { return time.Unix(sec, 0) }
+	dir := KeptTableDir(root, "shop", "orders")
+	if err := WriteKeptErased(dir, KeptErased{one: at(10)}); err != nil {
+		t.Fatal(err)
+	}
+	b.objects["base/_kept/shop/orders/"+KeptErasedFileName] = KeptErased{one: at(20), two: at(5)}.encode()
+	sync3935(t, root, b)
+	want := string(KeptErased{one: at(20), two: at(5)}.encode())
+	local, err := ReadKeptErased(dir)
+	if err != nil || string(local.encode()) != want || string(b.objects["base/_kept/shop/orders/"+KeptErasedFileName]) != want {
+		t.Fatalf("lists after the sync: %v (%v) and %q, want %q", local, err, b.objects["base/_kept/shop/orders/"+KeptErasedFileName], want)
+	}
+	b.objects["base/_kept/shop/orders/"+KeptErasedFileName] = []byte("what\n")
+	if _, err := syncKeptRowsWith(context.Background(), root, "base", b.ops()); err == nil {
+		t.Fatal("a list that cannot be read was taken as empty")
+	}
+}
