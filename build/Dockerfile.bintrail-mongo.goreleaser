@@ -1,0 +1,40 @@
+# GoReleaser-only Dockerfile for the bintrail-mongo image (experimental, #3940).
+#
+# Like Dockerfile.goreleaser (the core binary), this image just copies the
+# binary GoReleaser already cross-compiled. The build context root contains
+# `bintrail-mongo` for the target arch — GoReleaser stages it there before
+# invoking `docker build`.
+#
+# Runtime base matches the core image (debian:bookworm-slim): glibc for
+# DuckDB's static libs (linked via the shared read plane) and a shell for
+# debugging. One binary per image, as the rest of the family.
+FROM debian:bookworm-slim
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    # Pin uid 999 to match the rest of the image family (the bundled compose
+    # chowns the index password secret to uid 999, mode 0600, for these
+    # processes to read — see docker-compose.yml).
+    useradd --system --no-create-home --uid 999 bintrail && \
+    # Home dir for the bintrail user: DuckDB caches its httpfs/aws extensions
+    # under $HOME/.duckdb for S3 baseline/reconstruct/archive reads and fails
+    # INSTALL without one. (The duckdbutil loader pins a fallback if $HOME is missing.)
+    mkdir -p /home/bintrail && chown bintrail /home/bintrail
+
+COPY bintrail-mongo /usr/local/bin/bintrail-mongo
+
+# License-compliance notices (#428). GoReleaser stages these into the build
+# context via the `dockers.*.extra_files` entries in build/.goreleaser.yaml.
+COPY LICENSE NOTICE build/THIRD-PARTY-NOTICES /usr/share/doc/bintrail-mongo/
+
+# The option file (#2671): /etc/dbtrail/dbtrail.cnf is a link into
+# /etc/dbtrail-config, where the compose file mounts the install folder's
+# ./dbtrail-config. A folder, not the file itself: a mount of a file that is
+# not there makes a directory in its place, and a read-only mount of all of
+# /etc/dbtrail would leave no room for a file mounted inside it (a license).
+# With nothing mounted, the link leads nowhere and nothing is read.
+RUN mkdir -p /etc/dbtrail /etc/dbtrail-config && ln -s /etc/dbtrail-config/dbtrail.cnf /etc/dbtrail/dbtrail.cnf
+
+USER bintrail
+ENTRYPOINT ["bintrail-mongo"]

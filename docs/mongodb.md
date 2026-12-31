@@ -2,7 +2,7 @@
 
 > **Experimental.** What is stored and how it is used can change from one version
 > to the next, with no way to convert what an earlier version stored. Do not rely
-> on it to recover data. It is not in the release files yet: build it from source.
+> on it to recover data. It is a program apart, not part of the web interface.
 > Progress: [#3940](https://github.com/dbtrail/dbtrail/issues/3940).
 
 `bintrail-mongo` reads a MongoDB change stream and stores every change, with the
@@ -29,7 +29,13 @@ nothing.
   also works, through `mongos`. See [what was tested](#what-was-tested).
 - **An account that can read what you capture**, with the `read` role on the
   database. To capture several databases, or all of them, it needs
-  `readAnyDatabase`.
+  `readAnyDatabase`:
+
+  ```js
+  db.getSiblingDB("admin").createUser({user: "dbtrail", pwd: "secret", roles: [{role: "readAnyDatabase", db: "admin"}]})
+  ```
+
+  Undoing changes needs an account that can write; the script runs with yours.
 - **A MySQL 8.0 or newer database for the index**, one for each MongoDB source.
 - **The images turned on** in each collection, so that MongoDB sends the document
   before and after a change:
@@ -51,11 +57,26 @@ nothing.
 
   Allow more time than capture could be stopped for.
 
+## Install
+
+For Linux on amd64 and arm64, from the first release after 0.178.0. Download
+`bintrail-mongo_<version>_linux_<arch>.tar.gz` from the
+[releases](https://github.com/dbtrail/dbtrail/releases); the program is the file
+`bintrail-mongo` inside. Or use the image:
+
+```sh
+docker run --rm ghcr.io/dbtrail/bintrail-mongo:latest --version
+```
+
+It runs as the user 999, which has to be able to write in the folder of the copies.
+From source, on any system: `make build-mongo`.
+
+There is no deb or rpm and no service file: run `stream` under whatever restarts
+your other services (systemd, or `docker run --restart unless-stopped`).
+
 ## Capture
 
 ```sh
-make build-mongo
-
 export BINTRAIL_MONGO_URI='mongodb://dbtrail:secret@mongo1:27017/?replicaSet=rs0'
 ./bintrail-mongo stream \
   --index-dsn 'dbtrail:secret@tcp(127.0.0.1:3306)/mongo_index' \

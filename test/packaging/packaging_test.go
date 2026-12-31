@@ -696,8 +696,8 @@ func TestPackaging_linuxBinariesCarryTheirCxxLibrary(t *testing.T) {
 		t.Fatal("no builds: section followed by archives: in build/.goreleaser.yaml")
 	}
 	blocks := strings.Split(cfg[start:end], "\n  - id: ")[1:]
-	if len(blocks) != 4 {
-		t.Fatalf("found %d builds, want 4 (bintrail, bintrail-mcp, bintrail-console, bintrail-pg): the split above no longer reads the file", len(blocks))
+	if len(blocks) != 5 {
+		t.Fatalf("found %d builds, want 5 (bintrail, bintrail-mcp, bintrail-console, bintrail-pg, bintrail-mongo): the split above no longer reads the file", len(blocks))
 	}
 	for _, b := range blocks {
 		id := strings.SplitN(b, "\n", 2)[0]

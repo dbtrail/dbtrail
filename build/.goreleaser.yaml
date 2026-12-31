@@ -162,6 +162,41 @@ builds:
       post:
         - cmd: bash scripts/check-release-binary.sh "{{ .Path }}"
 
+  # bintrail-mongo: MongoDB as a source, experimental (#3940). Built as the
+  # others; it has its own archive and image, and no deb or rpm.
+  - id: bintrail-mongo
+    binary: bintrail-mongo
+    main: ./cmd/bintrail-mongo
+    env:
+      - CGO_ENABLED=1
+      # The C++ library goes inside the binary (#3391): see before.hooks.
+      - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/amd64 -static-libgcc
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    overrides:
+      - goos: linux
+        goarch: arm64
+        env:
+          - CGO_ENABLED=1
+          - CC=aarch64-linux-gnu-gcc
+          - CXX=aarch64-linux-gnu-g++
+          - CGO_LDFLAGS=-L/tmp/dbtrail-static-libstdcxx/arm64 -static-libgcc
+    ldflags:
+      - -s -w
+      - -X main.Version={{.Version}}
+      - -X main.CommitSHA={{.Commit}}
+      - -X main.BuildDate={{.Date}}
+      # Telemetry ingestion endpoint (nethalo/dbtrail#1577). Empty in a plain
+      # `go build`; official release binaries point at the metadata-only
+      # ingestion host. bintrail-mcp is deliberately NOT instrumented.
+      - -X github.com/dbtrail/dbtrail/internal/telemetry.endpoint=https://telemetry.dbtrail.com/
+    hooks:
+      post:
+        - cmd: bash scripts/check-release-binary.sh "{{ .Path }}"
+
 archives:
   - formats:
       - tar.gz
@@ -182,6 +217,22 @@ archives:
       # repo root (the root file list sits above the README on GitHub).
       - src: docs/CHANGELOG.md
         dst: CHANGELOG.md
+      - NOTICE
+      - src: build/THIRD-PARTY-NOTICES
+        dst: THIRD-PARTY-NOTICES
+
+  # Apart from the archive above, so that one does not grow by a program most
+  # installs have no use for.
+  - id: bintrail-mongo
+    formats:
+      - tar.gz
+    name_template: "bintrail-mongo_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    ids:
+      - bintrail-mongo
+    files:
+      - LICENSE*
+      - src: docs/mongodb.md
+        dst: README.md
       - NOTICE
       - src: build/THIRD-PARTY-NOTICES
         dst: THIRD-PARTY-NOTICES
@@ -488,6 +539,51 @@ dockers:
       - "--label=org.opencontainers.image.source=https://github.com/dbtrail/dbtrail"
       - "--label=org.opencontainers.image.licenses=Apache-2.0"
 
+  # bintrail-mongo (experimental), the same shape.
+  - id: bintrail-mongo-amd64
+    goos: linux
+    goarch: amd64
+    ids:
+      - bintrail-mongo
+    dockerfile: build/Dockerfile.bintrail-mongo.goreleaser
+    use: buildx
+    extra_files:
+      - LICENSE
+      - NOTICE
+      - build/THIRD-PARTY-NOTICES
+    image_templates:
+      - "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}-amd64"
+    build_flag_templates:
+      - "--platform=linux/amd64"
+      - "--label=org.opencontainers.image.title=bintrail-mongo"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+      - "--label=org.opencontainers.image.created={{ .Date }}"
+      - "--label=org.opencontainers.image.source=https://github.com/dbtrail/dbtrail"
+      - "--label=org.opencontainers.image.licenses=Apache-2.0"
+
+  - id: bintrail-mongo-arm64
+    goos: linux
+    goarch: arm64
+    ids:
+      - bintrail-mongo
+    dockerfile: build/Dockerfile.bintrail-mongo.goreleaser
+    use: buildx
+    extra_files:
+      - LICENSE
+      - NOTICE
+      - build/THIRD-PARTY-NOTICES
+    image_templates:
+      - "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}-arm64"
+    build_flag_templates:
+      - "--platform=linux/arm64"
+      - "--label=org.opencontainers.image.title=bintrail-mongo"
+      - "--label=org.opencontainers.image.version={{ .Version }}"
+      - "--label=org.opencontainers.image.revision={{ .FullCommit }}"
+      - "--label=org.opencontainers.image.created={{ .Date }}"
+      - "--label=org.opencontainers.image.source=https://github.com/dbtrail/dbtrail"
+      - "--label=org.opencontainers.image.licenses=Apache-2.0"
+
 docker_manifests:
   - name_template: "ghcr.io/dbtrail/bintrail:{{ .Version }}"
     image_templates:
@@ -524,6 +620,17 @@ docker_manifests:
     image_templates:
       - "ghcr.io/dbtrail/bintrail-pg:{{ .Version }}-amd64"
       - "ghcr.io/dbtrail/bintrail-pg:{{ .Version }}-arm64"
+
+  - name_template: "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}"
+    image_templates:
+      - "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}-amd64"
+      - "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}-arm64"
+  # skip_push: auto — same prerelease gating as the core image's :latest.
+  - name_template: "ghcr.io/dbtrail/bintrail-mongo:latest"
+    skip_push: "auto"
+    image_templates:
+      - "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}-amd64"
+      - "ghcr.io/dbtrail/bintrail-mongo:{{ .Version }}-arm64"
 
 # ── Homebrew tap (DEFERRED — do not uncomment until prerequisites exist) ──
 # Requires BOTH:

@@ -163,8 +163,8 @@ at a non-MySQL server is **not** supported.
 | **MariaDB** 10.11+ (10.11, 11.4, 11.8 and 12.3 tested) | Supported | ROW-format binlog (MariaDB GTID) | [mariadb.md](./mariadb.md) |
 | **PostgreSQL** 15 to 18 (14 may work, best effort) | Supported, via the separate `bintrail-pg` binary | Logical replication (`pgoutput`) | [postgres.md](./postgres.md) |
 
-**MongoDB** 6.0.9+ is **experimental**, through a separate `bintrail-mongo` binary
-built from source, and is not supported: see [mongodb.md](./mongodb.md).
+**MongoDB** 6.0.9+ is **experimental**, through a separate `bintrail-mongo` binary,
+and is not supported: see [mongodb.md](./mongodb.md).
 
 **We install nothing in your source database.** DBTrail connects as an ordinary
 read-only replication client. For PostgreSQL specifically, capture uses the
