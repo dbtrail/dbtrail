@@ -16,8 +16,9 @@ import (
 // \l, \dn, \dt, \d and \d <table>, JDBC's DatabaseMetaData (getSchemas,
 // getCatalogs, getTables, getColumns, getPrimaryKeys, and the type lookups
 // that follow), SQLAlchemy's inspector (get_schema_names, get_table_names,
-// get_columns, get_pk_constraint, has_table and the queries around them), and
-// Grafana's table and column lists.
+// get_columns, get_pk_constraint, has_table and the queries around them; those
+// of SQLAlchemy 2 in catalog_sqlalchemy2_3958.go), and Grafana's table and
+// column lists.
 //
 // They are recognized, statement by statement, and answered here from the
 // copy's real tables, never run on the copy's engine: that engine has a
@@ -441,7 +442,7 @@ func matchCatalog(canon string) (*catalogStmt, []string) {
 			return st, m[1:]
 		}
 	}
-	return nil, nil
+	return matchSQLAlchemy2(canon)
 }
 
 // unquote is a string literal's value.

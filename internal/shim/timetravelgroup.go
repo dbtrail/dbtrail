@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 
@@ -93,7 +92,7 @@ func (h *Handler) groupPKColumnCheck(q TimeTravelQuery) (msg string, reject bool
 		if msg, reject := m.Handler.PKColumnCheck(q); reject {
 			return "server " + m.Name + ": " + msg, true
 		}
-		r, err := m.Handler.resolverCache.get(time.Now, resolverCacheTTL, m.Handler.resolverFn, m.Handler.logger)
+		r, err := m.Handler.shapesFor(q.Schema, q.Table)
 		if err != nil {
 			return fmt.Sprintf("server %s: which tables it has could not be read (%s), and a group reads a table from every one of its servers", m.Name, err), true
 		}

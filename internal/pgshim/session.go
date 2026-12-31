@@ -632,6 +632,12 @@ func (s *session) classify(qstr string) classified {
 				return classified{kind: kindCatalog, cat: st, catArgs: m}
 			}
 		}
+		if s.hasCopy() && !s.hasForwardAccount() {
+			// No source to ask about a type of its own either.
+			if m := copyTypeInfo.re.FindStringSubmatch(canon); m != nil {
+				return classified{kind: kindCatalog, cat: copyTypeInfo, catArgs: m[1:]}
+			}
+		}
 		if catalogish := readsCatalog(qstr); catalogish || strings.HasPrefix(canon, "select current_setting(") {
 			if st, m := matchCatalog(canon); st != nil && s.bound != nil && s.bound.Catalog != nil {
 				return classified{kind: kindCatalog, cat: st, catArgs: m}

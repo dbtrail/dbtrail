@@ -526,21 +526,16 @@ func TestAdminCatalog_psycopgTypeInfo(t *testing.T) {
 		}
 	}
 
-	// A server's connection with a catalog: the statement is not one of its
-	// own, and is not answered with the admin's empty one.
-	login := func(_ context.Context, _, _ string, password *Password, _ func()) (*Binding, *Error) {
-		if !password.Matches([]string{portPassword}) {
-			return nil, &Error{Code: "28P01", Message: "no"}
-		}
-		return &Binding{Run: one, Schema: "public", Catalog: func(context.Context) ([]CatalogTable, error) { return nil, nil }}, nil
+	// A server's connection is not answered with the admin's: with a source
+	// to ask, the statement is the source's, which knows its own types; with
+	// none, only a type the copy has none of is (#3958, copyTypeInfo).
+	s := testCatalogView().s
+	if c := s.classify(simple); c.cat != copyTypeInfo {
+		t.Errorf("with no forwarding account: kind %v, %v", c.kind, c.perr)
 	}
-	srvAddr := serveAddrCfg(t, Config{Login: login})
-	sconn, err := adminConnect(t, srvAddr, "app", portPassword, "sslmode=disable", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sconn.Exec(ctx, simple, pgx.QueryExecModeSimpleProtocol); err == nil {
-		t.Fatal("a server's connection answered psycopg's type lookup with the admin's empty answer")
+	s.bound.Forward = &Forward{DSN: "postgres://fw@source/orders"}
+	if c := s.classify(simple); c.kind == kindCatalog {
+		t.Error("answered here, with a source to ask")
 	}
 }
 
@@ -555,6 +550,47 @@ func TestAdminLogin_savepoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkLocalSavepoints(t, conn)
+}
+
+// So are they on a connection that reads a copy and has no forwarding
+// account (a group's, #3958), where a statement that failed on the copy is
+// undone the same way.
+func TestCopyOnly_savepoints(t *testing.T) {
+	login := &catalogLogin{}
+	conn, err := adminConnect(t, serveAddrCfg(t, Config{Login: login.login}), "app", portPassword, "sslmode=disable", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLocalSavepoints(t, conn)
+	ctx := context.Background()
+	// The lookup psycopg wraps in one: a type the copy does not have is no
+	// row, and one it has is not denied.
+	for name, code := range map[string]string{"hstore": "", "int4": "0A000"} {
+		rows, err := conn.Query(ctx, strings.Replace(typeInfoText, "$w", "$1", 1), name)
+		n := 0
+		for err == nil && rows.Next() {
+			n++
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		if n != 0 || pgCode(err) != code || (code == "" && err != nil) {
+			t.Errorf("TypeInfo of %s: %d rows, %v, want %q", name, n, err, code)
+		}
+	}
+	for _, st := range []struct{ q, code string }{
+		{"BEGIN", ""}, {"SAVEPOINT a", ""}, {"SELECT * FROM pg_proc", "0A000"}, {"SELECT 1 FROM orders", "25P02"},
+		{"ROLLBACK TO a", ""}, {"SELECT 1 FROM orders", ""}, {"COMMIT", ""}, {"SAVEPOINT a", "25P01"},
+	} {
+		if _, err := conn.Exec(ctx, st.q, pgx.QueryExecModeSimpleProtocol); pgCode(err) != st.code || (st.code == "" && err != nil) {
+			t.Fatalf("%s: %v, want %q", st.q, err, st.code)
+		}
+	}
+}
+
+func checkLocalSavepoints(t *testing.T, conn *pgx.Conn) {
+	t.Helper()
 	ctx := context.Background()
 	exec := func(q string) error {
 		_, err := conn.Exec(ctx, q, pgx.QueryExecModeSimpleProtocol)

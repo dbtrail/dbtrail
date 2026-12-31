@@ -552,7 +552,7 @@ func (h *Handler) PKColumnCheck(q TimeTravelQuery) (msg string, reject bool) {
 	if h.resolverFn == nil {
 		return "", false
 	}
-	r, err := h.resolverCache.get(time.Now, resolverCacheTTL, h.resolverFn, h.logger)
+	r, err := h.shapesFor(q.Schema, q.Table)
 	if err != nil {
 		// Cannot confirm q.PKColumn is the table's PK. A column-qualified WHERE
 		// is guaranteed here (the full-table shape returned above), so fail loud

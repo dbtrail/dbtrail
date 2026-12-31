@@ -300,9 +300,16 @@ What to know before relying on it:
   (`<server>@copy`, or a server group), `BEGIN`, `START TRANSACTION`,
   `COMMIT` and `ROLLBACK` are accepted and do nothing, because client
   libraries send them on their own: SQLAlchemy sends a `ROLLBACK` as it
-  connects. SQLAlchemy can connect, run statements and list tables there; it
-  cannot read a table's definition, because `SHOW CREATE TABLE` is not
-  answered.
+  connects.
+- **`SHOW CREATE TABLE` describes, it does not recreate.** On the same
+  connections `SHOW CREATE TABLE` is answered
+  ([#3958](https://github.com/dbtrail/dbtrail/issues/3958)), because it is how
+  SQLAlchemy and pandas read a table's columns and primary key. The types are
+  the ones the port sends, not the source's: a `varchar(20)` reads `longtext`,
+  a `timestamp` reads `datetime(6)`. The key's columns are in the table's own
+  column order. There are no indexes, defaults or foreign keys, and a server
+  group's table has no key, because two servers can hold the same one. A table
+  that does not exist is error 1146, as on MySQL.
 - **The SQL dialect is DuckDB's, not MySQL's.** The client is the transport;
   the statement is what the SQL card takes. Backtick-quoted names are read
   as MySQL reads them and sent in double quotes, and `STRAIGHT_JOIN` as the
