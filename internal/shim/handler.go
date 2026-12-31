@@ -847,7 +847,12 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 		// answer), except the expensive SELECTs the copy takes, and a
 		// statement that asked for the copy with its hint (#3436).
 		if stmt, hinted, timeTravel := readrouter.CopyHint(qstr); hinted {
-			return h.runCopyHinted(currentDB, qstr, stmt, timeTravel)
+			return h.runCopyHinted(currentDB, qstr, stmt, timeTravel, false)
+		}
+		// And one that names a table of another server (#3928): no source
+		// holds it, so it is the copy's, as if it carried the hint.
+		if h.namesOtherServer(qstr) {
+			return h.runCopyHinted(currentDB, qstr, qstr, false, true)
 		}
 		return h.routeStatement(currentDB, qstr)
 	}

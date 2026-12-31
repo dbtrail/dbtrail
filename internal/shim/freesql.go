@@ -306,6 +306,12 @@ const RouteReasonCancelled RouteReason = "cancelled"
 // client's choices from the router's.
 const RouteReasonCopyHint RouteReason = "copy_hint"
 
+// RouteReasonOtherServer: the statement names a table of another server of
+// the installation (#3928), which only the copy reads. Answered as a
+// statement with the copy hint is: by the copy, or refused; never handed to
+// MySQL.
+const RouteReasonOtherServer RouteReason = "other_server"
+
 // answerNoter is the optional half of a FreeSQL that keeps what answered
 // the connection's last statement (#2369).
 type answerNoter interface {
