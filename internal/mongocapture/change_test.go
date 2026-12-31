@@ -2,6 +2,7 @@ package mongocapture
 
 import (
 	"encoding/json"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/dbtrail/dbtrail/internal/event"
+	"github.com/dbtrail/dbtrail/internal/query"
 )
 
 func change(op, db, coll string, more ...bson.E) bson.D {
@@ -59,6 +61,46 @@ func TestDecodeUpdate(t *testing.T) {
 	}
 	if got := string(ev.RowAfter["v"].(json.RawMessage)); got != `{"$numberLong":"1"}` {
 		t.Errorf("v after: %s", got)
+	}
+}
+
+// TestUpdateBeforeIsWholeAgain: the index holds only the fields an update changed
+// of the document before it, and reading puts the others back.
+func TestUpdateBeforeIsWholeAgain(t *testing.T) {
+	values := []any{nil, int32(1), int64(1), 1.5, "x", "", bson.A{int32(1)}, bson.A{}, bson.D{e("a", int32(1))}, bson.D{},
+		bson.D{e(event.NotCapturedKey, true)}}
+	doc := func() bson.D {
+		d := bson.D{e("_id", int32(1))}
+		for _, k := range []string{"a", "b", "c", "d", "é\"."} {
+			if n := rand.N(len(values) * 2); n < len(values) {
+				d = append(d, e(k, values[n]))
+			}
+		}
+		return d
+	}
+	stored := func(m map[string]any) map[string]any {
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return query.UnmarshalRowImage(b)
+	}
+	for range 2000 {
+		before, after := doc(), doc()
+		ev := decode(t, change("replace", "shop", "orders", e("documentKey", bson.D{e("_id", int32(1))}),
+			e("fullDocumentBeforeChange", before), e("fullDocument", after)), nil).Event
+		if len(ev.RowBefore) > len(ev.Changed) {
+			t.Fatalf("%v is more than the changed fields %v", ev.RowBefore, ev.Changed)
+		}
+		r := query.ResultRow{EventType: ev.EventType, ChangedColumns: ev.Changed, RowBefore: stored(ev.RowBefore), RowAfter: stored(ev.RowAfter)}
+		r.CompleteBefore()
+		whole, _, err := Row(rawDoc(t, before))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := stored(whole); !reflect.DeepEqual(r.RowBefore, want) {
+			t.Fatalf("%v to %v reads back as %v, want %v", before, after, r.RowBefore, want)
+		}
 	}
 }
 
