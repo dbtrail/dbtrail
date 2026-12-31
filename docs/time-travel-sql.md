@@ -287,6 +287,7 @@ A statement that is not time travel is handed to it:
 ```sql
 mysql> SHOW DATABASES;                       -- the copy's schemas, plus main (the events view)
 mysql> SHOW TABLES;                          -- the views in the current schema
+mysql> SHOW FULL TABLES;                     -- the same, with a Table_type column, as some client libraries ask
 mysql> SHOW COLUMNS FROM orders;
 mysql> SELECT status, count(*) FROM orders GROUP BY 1;
 mysql> SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id LIMIT 20;
@@ -295,6 +296,13 @@ mysql> SELECT count(*) FROM events WHERE table_name = 'orders';   -- only with t
 
 What to know before relying on it:
 
+- **There are no transactions on it.** On a connection the copy alone answers
+  (`<server>@copy`, or a server group), `BEGIN`, `START TRANSACTION`,
+  `COMMIT` and `ROLLBACK` are accepted and do nothing, because client
+  libraries send them on their own: SQLAlchemy sends a `ROLLBACK` as it
+  connects. SQLAlchemy can connect, run statements and list tables there; it
+  cannot read a table's definition, because `SHOW CREATE TABLE` is not
+  answered.
 - **The SQL dialect is DuckDB's, not MySQL's.** The client is the transport;
   the statement is what the SQL card takes. Backtick-quoted names are read
   as MySQL reads them and sent in double quotes, and `STRAIGHT_JOIN` as the

@@ -2058,7 +2058,7 @@ var (
 const showDatabasesSQL = `SELECT DISTINCT schema_name AS "Database" FROM information_schema.schemata ` +
 	`WHERE schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY 1`
 
-// rewriteForDuckDB maps the two MySQL metadata statements DuckDB does not
+// rewriteForDuckDB maps the MySQL metadata statements DuckDB does not
 // read to their DuckDB form; everything else passes through unchanged,
 // SHOW TABLES and DESCRIBE included, which DuckDB reads as they are. SHOW
 // DATABASES runs with NO schema: it needs none, and it must keep working
@@ -2067,6 +2067,15 @@ const showDatabasesSQL = `SELECT DISTINCT schema_name AS "Database" FROM informa
 func rewriteForDuckDB(qstr, schema string) (string, string) {
 	if showDatabasesRE.MatchString(qstr) {
 		return showDatabasesSQL, ""
+	}
+	if m := showFullTablesRE.FindStringSubmatch(qstr); m != nil {
+		from := strings.Trim(m[1], "`")
+		if from == "" {
+			from = schema
+		}
+		if from != "" {
+			return showFullTablesSQL(from), schema
+		}
 	}
 	if m := showColumnsRE.FindStringSubmatch(qstr); m != nil {
 		table := strings.Trim(m[1], "`")
