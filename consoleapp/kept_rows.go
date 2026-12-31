@@ -15,6 +15,10 @@ import (
 // removed by age and go with the machine; the rows a purge deleted are
 // wanted for as long as the bucket lasts.
 
+// keepDeletedFlag is the watch option that turns the kept rows on, named
+// like its siblings.
+const keepDeletedFlag = "baseline-keep-deleted-rows"
+
 // syncKeptRows is baseline.SyncKeptRows behind a seam.
 var syncKeptRows = func(ctx context.Context, localRoot, s3URL string) (baseline.KeptSyncResult, error) {
 	return baseline.SyncKeptRows(ctx, localRoot, s3URL, "")
