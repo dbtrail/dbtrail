@@ -543,7 +543,7 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 	}
 	sort.Strings(staged)
 	if len(staged) > 0 {
-		ddb, err := sql.Open("duckdb", "")
+		ddb, err := openKeptDuckDB(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("open duckdb for kept rows: %w", err)
 		}
@@ -585,6 +585,17 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 	return rows, nil
 }
 
+// openKeptDuckDB opens a session for the kept rows' files, under the memory of
+// the job on ctx: a purge can delete more than the machine's.
+func openKeptDuckDB(ctx context.Context) (*sql.DB, error) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		return nil, err
+	}
+	applyDuckDBTuning(ctx, db, duckdbutil.Tuning{})
+	return db, nil
+}
+
 // commitKeptFile makes staged the table's newest kept-rows file, keeping the
 // store at one row per key:
 //
@@ -613,7 +624,6 @@ func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done fu
 func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, name, run string) (int64, error) {
 	lit := keptFileLit
 	pk := `"` + baseline.KeptPKColumn + `"`
-	seq := `"` + baseline.KeptSeqColumn + `"`
 	renames, err := readKeptRenames(staged)
 	if err != nil {
 		return 0, err
@@ -701,8 +711,8 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, name, ru
 		}
 		tmp := old + ".rewrite"
 		if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
-			"COPY (SELECT %s FROM read_parquet(%s) %sORDER BY %s, %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
-			selected, lit(old), where, `"`+baseline.KeptDeletedAtColumn+`"`, seq, lit(tmp))); err != nil {
+			"COPY (SELECT %s FROM read_parquet(%s) %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
+			selected, lit(old), where, lit(tmp))); err != nil {
 			_ = os.Remove(tmp)
 			return 0, fmt.Errorf("write %s again for the keys deleted again or the columns changed: %w", name, err)
 		}
@@ -778,9 +788,12 @@ func reduceStagedKept(ctx context.Context, ddb *sql.DB, staged, tableDir string,
 		return total, nil
 	}
 	tmp := staged + ".dedup"
+	// The rows to keep are chosen by their numbers, which are unique in a
+	// file, and copied in the order they have: whole rows are never sorted nor
+	// held together, since a purge's can be larger than the memory there is.
 	if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
-		"COPY (SELECT * FROM read_parquet(%s) AS s %sQUALIFY row_number() OVER (PARTITION BY %s ORDER BY %s DESC) = 1 ORDER BY %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
-		keptFileLit(staged), where, pk, seq, seq, keptFileLit(tmp))); err != nil {
+		"COPY (SELECT * FROM read_parquet(%s) WHERE %s IN (SELECT max(s.%s) FROM read_parquet(%s) AS s %sGROUP BY s.%s)) TO %s (FORMAT parquet, COMPRESSION zstd)",
+		keptFileLit(staged), seq, seq, keptFileLit(staged), where, pk, keptFileLit(tmp))); err != nil {
 		_ = os.Remove(tmp)
 		return 0, fmt.Errorf("keep one row per key of the staged rows: %w", err)
 	}

@@ -35,7 +35,7 @@ func (s *baselineSupervisor) EraseDeletedRows(ctx context.Context, req console.E
 	if cov.Through.IsZero() {
 		return 0, &console.EraseRefusal{Reason: fmt.Sprintf("%q has no kept rows: %s has not been on", req.ServerName, keepDeletedFlag)}
 	}
-	rows, err := reconstruct.EraseKeptRows(ctx, req.BaselineDir, req.Schema, req.Table,
+	rows, err := reconstruct.EraseKeptRows(soloLaneCtx(ctx, laneCheck), req.BaselineDir, req.Schema, req.Table,
 		reconstruct.KeptErase{Keys: req.Keys, Match: req.Match}, req.DryRun)
 	if errors.Is(err, reconstruct.ErrKeptEraseInput) {
 		return 0, &console.EraseRefusal{Reason: err.Error()}

@@ -2,7 +2,6 @@ package reconstruct
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -71,7 +70,7 @@ func EraseKeptRows(ctx context.Context, root, schema, table string, sel KeptEras
 		}
 		where, args = append(where, `CAST("`+strings.ReplaceAll(c, `"`, `""`)+`" AS VARCHAR) = ?`), append(args, sel.Match[c])
 	}
-	ddb, err := sql.Open("duckdb", "")
+	ddb, err := openKeptDuckDB(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -153,8 +152,8 @@ func EraseKeptRows(ctx context.Context, root, schema, table string, sel KeptEras
 			continue
 		}
 		tmp := f + ".rewrite"
-		if _, err := ddb.ExecContext(ctx, fmt.Sprintf(`COPY (SELECT * FROM read_parquet(%s) AS s WHERE %s ORDER BY "%s", "%s") TO %s (FORMAT parquet, COMPRESSION zstd)`,
-			keptFileLit(f), keep, baseline.KeptDeletedAtColumn, baseline.KeptSeqColumn, keptFileLit(tmp))); err != nil {
+		if _, err := ddb.ExecContext(ctx, fmt.Sprintf(`COPY (SELECT * FROM read_parquet(%s) AS s WHERE %s) TO %s (FORMAT parquet, COMPRESSION zstd)`,
+			keptFileLit(f), keep, keptFileLit(tmp))); err != nil {
 			_ = os.Remove(tmp)
 			return 0, fmt.Errorf("write %s again without the erased rows: %w", filepath.Base(f), err)
 		}

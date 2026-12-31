@@ -255,7 +255,7 @@ func commitKeptFill(ctx context.Context, root, work string, start, from time.Tim
 	if !cov.From.Equal(from) {
 		return 0, errors.New("the record of the kept rows changed meanwhile")
 	}
-	ddb, err := sql.Open("duckdb", "")
+	ddb, err := openKeptDuckDB(ctx)
 	if err != nil {
 		return 0, err
 	}
