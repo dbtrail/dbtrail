@@ -260,6 +260,13 @@ What to expect:
 - **At most 500 rows and 1 MiB per answer.** When an answer is cut, it says
   so, and you can run the same query on the SQL page or on DBTrail's MySQL
   port to get every row.
+- **A question can span servers.** Where one DBTrail watches several
+  servers, a query can read a table of another server by naming it with three
+  parts, `<server>.<schema>.<table>`. Each server answers from its own copy,
+  the other ones from their last snapshot, so the answer is not one instant:
+  it lists each other server with its snapshot's time (`other_servers`). The
+  rules are those of the SQL page:
+  [Tables of another server in the same statement](console.md#tables-of-another-server-in-the-same-statement).
 - **Claude finds the tables on its own**: the copy answers `SHOW ALL TABLES`
   (every table with its columns and types) and `DESCRIBE schema.table`. The
   history of row changes is the `events` table, present when the change log

@@ -537,9 +537,10 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The other servers the statement may name with three parts (#3927).
-	guests := s.sqlGuestCandidates(r.Context(), r, b, req.SQL)
+	guests := s.sqlGuestCandidates(r.Context(), func(g *bundle) bool { return s.sqlAllowed(r, g) }, b, req.SQL)
 	out, err := s.runSQL(withSQLGuests(r.Context(), guests), b, consoleActor(r), req.SQL, "", req.MaxRows, s.sqlCopySession(b))
 	if err != nil {
+		err = s.sqlUnknownServer(err, b)
 		var refusal *sqlRefusal
 		if errors.As(err, &refusal) {
 			writeJSONError(w, refusal.Status, refusal.Message)
