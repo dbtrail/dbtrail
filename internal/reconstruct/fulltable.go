@@ -486,6 +486,9 @@ type TableReport struct {
 	// digests of files linked forward from it instead of hashing them again
 	// (#1717).
 	SourceSnapshotDir string
+	// sourceAt is the time of the snapshot, or of the read, the table was
+	// folded from: where its window of changes starts. Zero with no baseline.
+	sourceAt time.Time
 	BaselineRows      int64 // rows streamed through from the baseline unchanged
 	EventsApplied     int64 // total events observed from the event index
 	KeptRows          int64 // DELETEs of the window staged as kept rows (#3935); 0 unless FullTableConfig.KeepDeletedRows
@@ -1456,7 +1459,9 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		// After the marker: the rows are committed only for a snapshot that
 		// is complete. A failure here leaves them staged, and the next run
 		// commits them (sweepKeptStaging).
-		n, kerr := CommitKeptRows(ctx, cfg.OutputDir, filepath.Base(cfg.snapshotDir))
+		n, kerr := commitKeptRows(ctx, cfg.OutputDir, filepath.Base(cfg.snapshotDir), func() error {
+			return recordKeptCoverage(cfg.OutputDir, reports, cfg.At)
+		})
 		if kerr != nil {
 			slog.Warn("the snapshot is complete, but the rows it deleted could not be moved beside the earlier kept rows; the next update tries again",
 				"snapshot", cfg.snapshotDir, "error", kerr)
@@ -1704,6 +1709,7 @@ func ReconstructTable(
 		}
 		return reconstructBinlogOnly(ctx, cfg, schema, table, db, engine, resolver, dbName, rep, start)
 	}
+	rep.sourceAt = snapshotTime
 	slog.Debug("baseline selected",
 		"schema", schema, "table", table,
 		"path", baselinePath, "snapshot_time", snapshotTime.UTC().Format(time.RFC3339))

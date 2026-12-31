@@ -3,11 +3,13 @@ package baseline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeKeptBucket3935 is a bucket as a map, behind the sync's operations.
@@ -137,7 +139,7 @@ func TestSyncKeptRows_anEmptyFolderIsFilledNotObeyed_3935(t *testing.T) {
 }
 
 // A file that was written again under a new name: the old name goes away on
-// both sides, and only because the list of replaced files names it.
+// both sides, because the new file's name says which one it stands for.
 func TestSyncKeptRows_aReplacedFileIsRemovedOnBothSides_3935(t *testing.T) {
 	root := t.TempDir()
 	b := &fakeKeptBucket3935{objects: map[string][]byte{}}
@@ -153,16 +155,13 @@ func TestSyncKeptRows_aReplacedFileIsRemovedOnBothSides_3935(t *testing.T) {
 	}
 	writeKept3935(t, root, again, "a-less")
 	writeKept3935(t, root, "B.kept", "b")
-	if err := WriteKeptRemoved(dir, map[string]bool{"A.kept": true}); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Remove(filepath.Join(dir, "A.kept")); err != nil {
 		t.Fatal(err)
 	}
 	if res := sync3935(t, root, b); res.Uploaded != 2 || res.Removed != 1 || res.Downloaded != 0 {
 		t.Fatalf("sync: %+v", res)
 	}
-	if got := b.keys(); got != "A~B.kept B.kept _pk _removed" {
+	if got := b.keys(); got != "A~B.kept B.kept _pk" {
 		t.Fatalf("bucket holds %q", got)
 	}
 
@@ -174,10 +173,10 @@ func TestSyncKeptRows_aReplacedFileIsRemovedOnBothSides_3935(t *testing.T) {
 	if res := sync3935(t, old, b); res.Uploaded != 0 || res.Removed != 1 || res.Downloaded != 2 {
 		t.Fatalf("sync of the old folder: %+v", res)
 	}
-	if got := localKept3935(t, old); got != "A~B.kept B.kept _pk _removed" {
+	if got := localKept3935(t, old); got != "A~B.kept B.kept _pk" {
 		t.Fatalf("old folder holds %q", got)
 	}
-	if got := b.keys(); got != "A~B.kept B.kept _pk _removed" {
+	if got := b.keys(); got != "A~B.kept B.kept _pk" {
 		t.Fatalf("bucket holds %q after the old folder's sync", got)
 	}
 }
@@ -216,5 +215,89 @@ func TestKeptTables_local_3935(t *testing.T) {
 	}
 	if g := KeptGlob("s3://b/base/", "shop", "orders"); g != "s3://b/base/_kept/shop/orders/*.kept" {
 		t.Fatalf("S3 glob = %s", g)
+	}
+}
+
+// A joined file replaces its parts on both sides, a file that went away with
+// nothing in its place goes by the list, and the list is emptied of names a
+// joined file covers.
+func TestSyncKeptRows_joinedAndRemovedFiles_3935(t *testing.T) {
+	root := t.TempDir()
+	b := &fakeKeptBucket3935{objects: map[string][]byte{}}
+	for _, n := range []string{"A.kept", "B.kept", "C.kept"} {
+		writeKept3935(t, root, n, n)
+	}
+	writeKept3935(t, root, KeptPKFileName, "id\n")
+	sync3935(t, root, b)
+	old := t.TempDir()
+	sync3935(t, old, b)
+
+	dir := KeptTableDir(root, "shop", "orders")
+	if err := WriteKeptRemoved(dir, map[string]bool{"B.kept": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "B.kept")); err != nil {
+		t.Fatal(err)
+	}
+	sync3935(t, root, b)
+	if got := b.keys(); got != "A.kept C.kept _pk _removed" {
+		t.Fatalf("bucket holds %q", got)
+	}
+
+	writeKept3935(t, root, KeptJoinedName("A.kept", "C.kept"), "abc")
+	for _, n := range []string{"A.kept", "C.kept"} {
+		if err := os.Remove(filepath.Join(dir, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync3935(t, root, b)
+	if got := b.keys(); got != "A_C.kept _pk _removed" {
+		t.Fatalf("bucket holds %q", got)
+	}
+	if removed, _ := ReadKeptRemoved(dir); len(removed) != 0 {
+		t.Fatalf("the list still names %v, which the joined file covers", removed)
+	}
+	// The machine that comes back with all three.
+	sync3935(t, old, b)
+	if got := localKept3935(t, old); got != "A_C.kept _pk" {
+		t.Fatalf("old folder holds %q", got)
+	}
+	if got := b.keys(); got != "A_C.kept _pk _removed" {
+		t.Fatalf("bucket holds %q after the old folder's sync", got)
+	}
+}
+
+func TestCurrentKeptFiles_3935(t *testing.T) {
+	cur, old := CurrentKeptFiles([]string{"A.kept", "B.kept", "A_B.kept", "A_B~D.kept", "C.kept", "C~D.kept", "C~E.kept", "F.kept"})
+	if fmt.Sprint(cur) != "[A_B~D.kept C~E.kept F.kept]" || len(old) != 5 {
+		t.Fatalf("current %v, replaced %v", cur, old)
+	}
+	if n := KeptRewrittenName("A_B.kept", "D"); n != "A_B~D.kept" {
+		t.Fatal(n)
+	}
+	if n := KeptJoinedName("A_B~D.kept", "C~E.kept"); n != "A_C.kept" {
+		t.Fatal(n)
+	}
+}
+
+// The side whose record reaches further is copied to the other.
+func TestSyncKeptRows_coverage_3935(t *testing.T) {
+	at := func(h int) time.Time { return time.Date(2026, 1, 1, h, 0, 0, 0, time.UTC) }
+	b := &fakeKeptBucket3935{objects: map[string][]byte{}}
+	root, old := t.TempDir(), t.TempDir()
+	if err := WriteKeptCoverage(root, KeptCoverage{From: at(1), Through: at(5)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteKeptCoverage(old, KeptCoverage{From: at(2), Through: at(3)}); err != nil {
+		t.Fatal(err)
+	}
+	sync3935(t, root, b)
+	sync3935(t, old, b)
+	c, err := ReadKeptCoverage(old)
+	if err != nil || !c.From.Equal(at(1)) || !c.Through.Equal(at(5)) {
+		t.Fatalf("old folder's record: %+v, %v", c, err)
+	}
+	if c, err := ReadKeptCoverage(t.TempDir()); err != nil || !c.Through.IsZero() {
+		t.Fatalf("a root with no record: %+v, %v", c, err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
 	"github.com/dbtrail/dbtrail/internal/duckdbutil"
@@ -151,6 +152,13 @@ var keptCommitMu sync.Mutex
 // returns how many rows it added. Calling it again after a crash is safe:
 // what it already moved is no longer staged.
 func CommitKeptRows(ctx context.Context, baselinesRoot, snapshot string) (rows int64, err error) {
+	return commitKeptRows(ctx, baselinesRoot, snapshot, nil)
+}
+
+// commitKeptRows is CommitKeptRows; done, when set, runs once every row is in
+// place and before the staging folder goes, so a reader that finds no staging
+// folder finds what done wrote.
+func commitKeptRows(ctx context.Context, baselinesRoot, snapshot string, done func() error) (rows int64, err error) {
 	keptCommitMu.Lock()
 	defer keptCommitMu.Unlock()
 	staging := baseline.KeptStagingDir(baselinesRoot, snapshot)
@@ -165,6 +173,9 @@ func CommitKeptRows(ctx context.Context, baselinesRoot, snapshot string) (rows i
 		return nil
 	})
 	if errors.Is(walkErr, fs.ErrNotExist) {
+		if done != nil {
+			return 0, done()
+		}
 		return 0, nil
 	}
 	if walkErr != nil {
@@ -195,6 +206,17 @@ func CommitKeptRows(ctx context.Context, baselinesRoot, snapshot string) (rows i
 				}
 			}
 			rows += n
+			// The rows are in place whatever this gives: many small files
+			// cost a reader time, not rows.
+			if err := joinSmallKeptFiles(ctx, ddb, tableDir, snapshot); err != nil {
+				slog.Warn("kept rows: small files could not be joined into one; the next update tries again",
+					"table", schema+"."+table, "error", err)
+			}
+		}
+	}
+	if done != nil {
+		if err := done(); err != nil {
+			return rows, err
 		}
 	}
 	if err := os.RemoveAll(staging); err != nil {
@@ -211,15 +233,16 @@ func CommitKeptRows(ctx context.Context, baselinesRoot, snapshot string) (rows i
 //  2. every earlier file that holds a key of staged is written again without
 //     those keys, under a new name (baseline.KeptRewrittenName), or removed
 //     when nothing is left: the newer DELETE is the row's last image. A
-//     file never changes under its name, and the name of each file that
-//     went away is added to the table's list of replaced files, which is
-//     how the copy in a bucket follows (baseline.SyncKeptRows);
+//     file never changes under its name, and the new name says which file
+//     it replaces; one that left nothing goes to the table's list of
+//     removed files. That is how the copy in a bucket follows
+//     (baseline.SyncKeptRows);
 //  3. staged is renamed into place.
 //
 // 2 comes before 3 so that a crash between them loses nothing: the rows 2
 // took out are still in the staged file, which the next run commits.
 func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot string) (int64, error) {
-	lit := func(s string) string { return "'" + strings.ReplaceAll(duckdbutil.FileGlob(s), "'", "''") + "'" }
+	lit := keptFileLit
 	pk := `"` + baseline.KeptPKColumn + `"`
 	seq := `"` + baseline.KeptSeqColumn + `"`
 	var total, distinct int64
@@ -247,15 +270,20 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 		return 0, err
 	}
 	final := filepath.Join(tableDir, snapshot+baseline.KeptFileSuffix)
-	entries, err := os.ReadDir(tableDir)
+	names, err := baseline.KeptFileNames(tableDir)
 	if err != nil {
 		return 0, err
 	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), baseline.KeptFileSuffix) {
-			continue
+	// What a run stopped between writing a file and removing the ones it
+	// stands for left behind.
+	names, replaced := baseline.CurrentKeptFiles(names)
+	for _, name := range replaced {
+		if err := removeKeptFile(tableDir, name); err != nil {
+			return 0, err
 		}
-		old := filepath.Join(tableDir, e.Name())
+	}
+	for _, name := range names {
+		old := filepath.Join(tableDir, name)
 		if old == final {
 			// The same snapshot committed before (a run repeated by hand
 			// over the same moment): the staged file replaces it whole.
@@ -265,34 +293,34 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 		if err := ddb.QueryRowContext(ctx, fmt.Sprintf(
 			"SELECT count(*) FILTER (WHERE %s IN (SELECT %s FROM read_parquet(%s))), count(*) FROM read_parquet(%s)",
 			pk, pk, lit(staged), lit(old))).Scan(&shared, &oldRows); err != nil {
-			return 0, fmt.Errorf("compare with %s: %w", e.Name(), err)
+			return 0, fmt.Errorf("compare with %s: %w", name, err)
 		}
 		if shared == 0 {
 			continue
 		}
 		if shared == oldRows {
-			if err := replaceKeptFile(tableDir, e.Name()); err != nil {
+			if err := dropKeptFile(tableDir, name); err != nil {
 				return 0, err
 			}
 			continue
 		}
-		again := baseline.KeptRewrittenName(e.Name(), snapshot)
-		if again == e.Name() {
+		again := baseline.KeptRewrittenName(name, snapshot)
+		if again == name {
 			// Written again by this very snapshot's run before a crash: it
 			// holds no key of staged any more, or shared would be 0.
-			return 0, fmt.Errorf("%s was written again by this run and still holds its keys", e.Name())
+			return 0, fmt.Errorf("%s was written again by this run and still holds its keys", name)
 		}
 		tmp := old + ".rewrite"
 		if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
 			"COPY (SELECT * FROM read_parquet(%s) WHERE %s NOT IN (SELECT %s FROM read_parquet(%s)) ORDER BY %s) TO %s (FORMAT parquet, COMPRESSION zstd)",
 			lit(old), pk, pk, lit(staged), seq, lit(tmp))); err != nil {
 			_ = os.Remove(tmp)
-			return 0, fmt.Errorf("write %s again without the keys deleted again: %w", e.Name(), err)
+			return 0, fmt.Errorf("write %s again without the keys deleted again: %w", name, err)
 		}
 		if err := os.Rename(tmp, filepath.Join(tableDir, again)); err != nil {
 			return 0, err
 		}
-		if err := replaceKeptFile(tableDir, e.Name()); err != nil {
+		if err := removeKeptFile(tableDir, name); err != nil {
 			return 0, err
 		}
 		slog.Info("kept rows: an earlier file was written again without keys that were deleted again",
@@ -304,10 +332,165 @@ func commitKeptFile(ctx context.Context, ddb *sql.DB, staged, tableDir, snapshot
 	return total, nil
 }
 
-// replaceKeptFile records that file name of tableDir went away and removes
-// it. The record comes first: a file that is gone and not recorded would be
-// brought back from the bucket.
-func replaceKeptFile(tableDir, name string) error {
+// Joining. A purge leaves one small file per refresh, and every reader opens
+// all of them, so once a table has keptJoinAt files under keptJoinSmall they
+// are joined. Joining every time would write the same rows again and again;
+// joining at a count writes each row about once per keptJoinAt refreshes
+// until its file is no longer small.
+const keptJoinAt = 24
+
+// Variables so a test needs no 32 MB file.
+var (
+	keptJoinSmall int64 = 32 << 20
+	keptJoinMost  int64 = 128 << 20
+)
+
+// joinSmallKeptFiles joins runs of neighbouring small files of one table.
+// Only neighbours, since a joined file's name covers every snapshot between
+// its first and its last; only files with the same columns, since a joined
+// file has one set; and never the file of the snapshot being committed.
+func joinSmallKeptFiles(ctx context.Context, ddb *sql.DB, tableDir, snapshot string) error {
+	names, err := baseline.KeptFileNames(tableDir)
+	if err != nil {
+		return err
+	}
+	names, _ = baseline.CurrentKeptFiles(names)
+	sizes := map[string]int64{}
+	small := 0
+	for _, n := range names {
+		fi, err := os.Stat(filepath.Join(tableDir, n))
+		if err != nil {
+			return err
+		}
+		sizes[n] = fi.Size()
+		if fi.Size() < keptJoinSmall && n != snapshot+baseline.KeptFileSuffix {
+			small++
+		}
+	}
+	if small < keptJoinAt {
+		return nil
+	}
+	var run []string
+	var runBytes int64
+	var runColumns string
+	flush := func() error {
+		files := run
+		run, runBytes, runColumns = nil, 0, ""
+		if len(files) < 2 {
+			return nil
+		}
+		return joinKeptFiles(ctx, ddb, tableDir, files)
+	}
+	for _, n := range names {
+		if sizes[n] >= keptJoinSmall || n == snapshot+baseline.KeptFileSuffix {
+			if err := flush(); err != nil {
+				return err
+			}
+			continue
+		}
+		cols, err := keptFileColumns(ctx, ddb, filepath.Join(tableDir, n))
+		if err != nil {
+			return err
+		}
+		if len(run) > 0 && (cols != runColumns || runBytes+sizes[n] > keptJoinMost) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		run, runBytes, runColumns = append(run, n), runBytes+sizes[n], cols
+	}
+	return flush()
+}
+
+// keptFileColumns is a file's columns with their types, in order.
+func keptFileColumns(ctx context.Context, ddb *sql.DB, path string) (string, error) {
+	rows, err := ddb.QueryContext(ctx, "SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet("+keptFileLit(path)+"))")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var b strings.Builder
+	for rows.Next() {
+		var name, typ string
+		if err := rows.Scan(&name, &typ); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "%q %s\n", name, typ)
+	}
+	return b.String(), rows.Err()
+}
+
+// joinKeptFiles writes files, oldest first, as one, and removes them. The
+// rows go by the time they were deleted, which is what a reader filters by.
+func joinKeptFiles(ctx context.Context, ddb *sql.DB, tableDir string, files []string) error {
+	lits := make([]string, len(files))
+	for i, n := range files {
+		lits[i] = keptFileLit(filepath.Join(tableDir, n))
+	}
+	from := "read_parquet([" + strings.Join(lits, ", ") + "])"
+	joined := filepath.Join(tableDir, baseline.KeptJoinedName(files[0], files[len(files)-1]))
+	tmp := joined + ".join"
+	if _, err := ddb.ExecContext(ctx, fmt.Sprintf(
+		`COPY (SELECT * FROM %s ORDER BY "%s", "%s") TO %s (FORMAT parquet, COMPRESSION zstd)`,
+		from, baseline.KeptDeletedAtColumn, baseline.KeptSeqColumn, keptFileLit(tmp))); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("join %d files: %w", len(files), err)
+	}
+	var before, after int64
+	if err := ddb.QueryRowContext(ctx, fmt.Sprintf("SELECT (SELECT count(*) FROM %s), (SELECT count(*) FROM read_parquet(%s))",
+		from, keptFileLit(tmp))).Scan(&before, &after); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("count the joined rows: %w", err)
+	}
+	if before != after {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("the joined file holds %d rows and its %d files hold %d", after, len(files), before)
+	}
+	if err := os.Rename(tmp, joined); err != nil {
+		return err
+	}
+	for _, n := range files {
+		if err := removeKeptFile(tableDir, n); err != nil {
+			return err
+		}
+	}
+	slog.Info("kept rows: small files joined into one", "file", joined, "files", len(files), "rows", after)
+	return nil
+}
+
+// keptFileLit is a file's path as a DuckDB literal that names it alone.
+func keptFileLit(path string) string {
+	return "'" + strings.ReplaceAll(duckdbutil.FileGlob(path), "'", "''") + "'"
+}
+
+// recordKeptCoverage records that the run that published at kept every DELETE of
+// its tables' windows. A table's window starts at the snapshot it was folded
+// from (TableReport.sourceAt).
+func recordKeptCoverage(baselinesRoot string, reports []*TableReport, at time.Time) error {
+	var newest time.Time
+	for _, r := range reports {
+		if r != nil && r.sourceAt.After(newest) {
+			newest = r.sourceAt
+		}
+	}
+	if newest.IsZero() {
+		return nil
+	}
+	cov, err := baseline.ReadKeptCoverage(baselinesRoot)
+	if err != nil {
+		// A record that cannot be read says nothing: start a new one, which
+		// claims less and never more.
+		slog.Warn("kept rows: the record of what they cover could not be read; it starts again from this update", "error", err)
+		cov = baseline.KeptCoverage{}
+	}
+	return baseline.WriteKeptCoverage(baselinesRoot, cov.Next(newest, at))
+}
+
+// dropKeptFile records that file name of tableDir went away with nothing in
+// its place, and removes it. The record comes first: a file that is gone and
+// not recorded would be brought back from the bucket. A file another one
+// stands for needs no record, its name says so (baseline.CurrentKeptFiles).
+func dropKeptFile(tableDir, name string) error {
 	removed, err := baseline.ReadKeptRemoved(tableDir)
 	if err != nil {
 		return err
@@ -318,6 +501,10 @@ func replaceKeptFile(tableDir, name string) error {
 			return err
 		}
 	}
+	return removeKeptFile(tableDir, name)
+}
+
+func removeKeptFile(tableDir, name string) error {
 	if err := os.Remove(filepath.Join(tableDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}

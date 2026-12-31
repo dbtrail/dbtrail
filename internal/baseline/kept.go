@@ -13,7 +13,8 @@ import (
 //	<baselines>/_kept/<schema>/<table>/<snapshot>.kept
 //
 // one file per refresh that saw a DELETE of the table, named after the
-// snapshot that refresh published. The folder's name does not parse as a
+// snapshot that refresh published, until small ones are joined
+// (keptfiles.go). The folder's name does not parse as a
 // snapshot's, so no snapshot listing, prune or upload of a snapshot sees it,
 // and a table read again in full from the source leaves it as it is: the
 // source no longer has these rows, so this is the only place they are.

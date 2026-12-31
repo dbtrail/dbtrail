@@ -144,14 +144,14 @@ func TestKeptRows_oneRowPerKey_3935(t *testing.T) {
 		t.Fatalf("kept rows = %+v\nwant        %+v", rows, want)
 	}
 
-	// The first file was written again under a new name, and its old name
-	// is on the list of replaced files.
+	// The first file was written again under a new name, which says which
+	// file it stands for: nothing goes to the list of removed files.
 	dir := baseline.KeptTableDir(root, "mydb", "orders")
 	if _, err := os.Stat(filepath.Join(dir, "2026-01-01T00-00-00Z~2026-01-01T00-05-00Z"+baseline.KeptFileSuffix)); err != nil {
 		t.Fatalf("the rewritten file: %v", err)
 	}
-	if removed, err := baseline.ReadKeptRemoved(dir); err != nil || !removed["2026-01-01T00-00-00Z"+baseline.KeptFileSuffix] || len(removed) != 1 {
-		t.Fatalf("replaced files = %v, %v", removed, err)
+	if removed, err := baseline.ReadKeptRemoved(dir); err != nil || len(removed) != 0 {
+		t.Fatalf("removed files = %v, %v", removed, err)
 	}
 
 	// Third window deletes every key the first file still holds: that file
@@ -168,8 +168,8 @@ func TestKeptRows_oneRowPerKey_3935(t *testing.T) {
 	if got := fmt.Sprint(names); got != "[2026-01-01T00-05-00Z.kept 2026-01-01T00-10-00Z.kept _pk _removed]" {
 		t.Fatalf("files after the third window: %s", got)
 	}
-	if removed, _ := baseline.ReadKeptRemoved(dir); len(removed) != 2 {
-		t.Fatalf("replaced files = %v, want both names of the first file", removed)
+	if removed, _ := baseline.ReadKeptRemoved(dir); len(removed) != 1 || !removed["2026-01-01T00-00-00Z~2026-01-01T00-05-00Z"+baseline.KeptFileSuffix] {
+		t.Fatalf("removed files = %v, want the file that was left with nothing", removed)
 	}
 	if got := len(readKept3935(t, root)); got != 4 {
 		t.Fatalf("%d kept rows, want 4", got)
@@ -219,4 +219,124 @@ func TestKeptRows_discard_3935(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("discard left %v", entries)
 	}
+}
+
+// Once a table has keptJoinAt small files they become one, with every row
+// once, and the file of the run itself is left out. A key deleted again
+// later still leaves the joined file.
+func TestKeptRows_smallFilesAreJoined_3935(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	dir := baseline.KeptTableDir(root, "mydb", "orders")
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	snap := func(i int) string { return SnapshotDirName(base.Add(time.Duration(i) * 5 * time.Minute)) }
+	for i := 0; i <= keptJoinAt; i++ {
+		stage3935(t, root, snap(i), []query.ResultRow{deleteEvent3935(uint64(i+1), i, i, "v")})
+		if _, err := CommitKeptRows(ctx, root, snap(i)); err != nil {
+			t.Fatal(err)
+		}
+		names, _ := baseline.KeptFileNames(dir)
+		if i < keptJoinAt && len(names) != i+1 {
+			t.Fatalf("after %d runs: %v", i+1, names)
+		}
+	}
+	names, err := baseline.KeptFileNames(dir)
+	want := []string{snap(0) + "_" + snap(keptJoinAt-1) + ".kept", snap(keptJoinAt) + ".kept"}
+	if err != nil || fmt.Sprint(names) != fmt.Sprint(want) {
+		t.Fatalf("files = %v, %v; want %v", names, err, want)
+	}
+	rows := readKept3935(t, root)
+	if len(rows) != keptJoinAt+1 {
+		t.Fatalf("%d rows, want %d", len(rows), keptJoinAt+1)
+	}
+	for i, r := range rows {
+		if r.id != i || r.deletedAt != foldBase.Add(time.Duration(i)*time.Second).Unix() {
+			t.Fatalf("row %d = %+v", i, r)
+		}
+	}
+	// Key 3 is in the joined file and is deleted again.
+	last := snap(keptJoinAt + 1)
+	stage3935(t, root, last, []query.ResultRow{deleteEvent3935(99, 99, 3, "again")})
+	if _, err := CommitKeptRows(ctx, root, last); err != nil {
+		t.Fatal(err)
+	}
+	if rows = readKept3935(t, root); len(rows) != keptJoinAt+1 || rows[3].v != "again" {
+		t.Fatalf("after key 3 was deleted again: %+v", rows)
+	}
+	// What a run stopped before it removed the files it had joined leaves:
+	// the next commit removes the old one instead of counting it.
+	if err := os.WriteFile(filepath.Join(dir, snap(2)+".kept"), []byte("not even read"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	next := snap(keptJoinAt + 2)
+	stage3935(t, root, next, []query.ResultRow{deleteEvent3935(100, 100, 200, "n")})
+	if _, err := CommitKeptRows(ctx, root, next); err != nil {
+		t.Fatal(err)
+	}
+	if rows = readKept3935(t, root); len(rows) != keptJoinAt+2 {
+		t.Fatalf("%d rows after a half-done join was cleaned up, want %d", len(rows), keptJoinAt+2)
+	}
+}
+
+// Files with other columns, and files that are not small, are not joined
+// across.
+func TestKeptRows_joinStopsAtOtherColumnsAndLargeFiles_3935(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir := t.TempDir()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	snap := func(i int) string { return SnapshotDirName(base.Add(time.Duration(i) * time.Hour)) }
+	for i := range 30 {
+		cols := "1 AS id"
+		if i >= 10 {
+			cols = "1 AS id, 2 AS added"
+		}
+		if i == 20 {
+			cols = "1 AS id, 2 AS added, repeat(md5(i::VARCHAR), 4) AS big"
+		}
+		n := 1
+		if i == 20 {
+			n = 5000
+		}
+		if _, err := db.Exec(fmt.Sprintf(`COPY (SELECT %s, i::VARCHAR AS bintrail_pk, i::BIGINT AS bintrail_deleted_at, i::BIGINT AS bintrail_seq FROM range(%d) r(i)) TO '%s' (FORMAT parquet)`,
+			cols, n, filepath.Join(dir, snap(i)+".kept"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func(v int64) { keptJoinSmall = v }(keptJoinSmall)
+	keptJoinSmall = 20 << 10
+	if err := joinSmallKeptFiles(context.Background(), db, dir, snap(29)); err != nil {
+		t.Fatal(err)
+	}
+	names, _ := baseline.KeptFileNames(dir)
+	want := []string{snap(0) + "_" + snap(9) + ".kept", snap(10) + "_" + snap(19) + ".kept", snap(20) + ".kept", snap(21) + "_" + snap(28) + ".kept", snap(29) + ".kept"}
+	if fmt.Sprint(names) != fmt.Sprint(want) {
+		t.Fatalf("files = %v\nwant    %v", names, want)
+	}
+}
+
+// The record of what the kept rows cover starts at the snapshot the first
+// run folded from, goes on while each run starts where the last one ended,
+// and starts again after a window nobody kept.
+func TestKeptRows_coverage_3935(t *testing.T) {
+	root := t.TempDir()
+	at := func(m int) time.Time { return time.Date(2026, 1, 1, 0, m, 0, 0, time.UTC) }
+	step := func(source, snapshot int, wantFrom int) {
+		t.Helper()
+		reports := []*TableReport{{sourceAt: at(0)}, {sourceAt: at(source)}, {}}
+		if err := recordKeptCoverage(root, reports, at(snapshot)); err != nil {
+			t.Fatal(err)
+		}
+		c, err := baseline.ReadKeptCoverage(root)
+		if err != nil || !c.From.Equal(at(wantFrom)) || !c.Through.Equal(at(snapshot)) {
+			t.Fatalf("after %d..%d: %+v, %v", source, snapshot, c, err)
+		}
+	}
+	step(5, 10, 5)
+	step(10, 15, 5)
+	step(20, 25, 20) // the window 15..20 was not kept
+	step(25, 30, 20)
 }
