@@ -1,6 +1,7 @@
 package views
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -50,7 +51,9 @@ func sinceInput3935(t *testing.T, db *sql.DB) (Input, string) {
 		BaselineSnapshot: time.Date(2026, 4, 30, 3, 0, 0, 0, time.UTC),
 		Baselines:        []BaselineTable{{Schema: "shop", Table: "orders", Path: path}},
 	}
-	MarkKeptRows(in.Baselines, root)
+	if err := MarkKeptRows(context.Background(), in.Baselines, root, ""); err != nil {
+		t.Fatal(err)
+	}
 	return in, root
 }
 
@@ -115,7 +118,9 @@ func TestSinceMacro_noneWithoutKeptRows_3935(t *testing.T) {
 		BaselineSource: root, BaselineSnapshot: time.Date(2026, 4, 30, 3, 0, 0, 0, time.UTC),
 		Baselines: []BaselineTable{{Schema: "shop", Table: "orders", Path: writeFixtureBaseline(t, root)}},
 	}
-	MarkKeptRows(in.Baselines, root)
+	if err := MarkKeptRows(context.Background(), in.Baselines, root, ""); err != nil {
+		t.Fatal(err)
+	}
 	if text := Generate(in); strings.Contains(text, SinceMacroSuffix+"(") || strings.Contains(text, "MACRO") {
 		t.Fatalf("a macro was written for a table with no kept rows:\n%s", text)
 	}

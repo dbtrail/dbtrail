@@ -133,6 +133,11 @@ type baselineSupervisor struct {
 	// tableDeltas is --baseline-table-deltas (#1638): a refresh keeps a changed
 	// table's file and writes the change beside it. Read by executeRefresh.
 	tableDeltas bool
+	// keepDeleted is --baseline-keep-deleted-rows (#3935), and keptSynced the
+	// servers whose kept rows this process has brought from their bucket
+	// once (kept_rows.go). Guarded by mu.
+	keepDeleted bool
+	keptSynced  map[string]bool
 	// rereadRefused is --baseline-reread-refused-tables (#2640): a scheduled
 	// update refused for tables a read of their own fixes reads only those
 	// tables again instead of the whole server (rereadInstead). Off in a

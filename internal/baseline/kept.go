@@ -74,6 +74,23 @@ func KeptColumns(cols []Column) ([]Column, error) {
 	return append(out, tech...), nil
 }
 
+// KeptRewriteMark separates, in the name of a kept-rows file that was
+// written again without some keys, the name it had from the snapshot whose
+// run wrote it again: <first snapshot>~<that snapshot>.kept. A file keeps
+// its name for as long as it exists, which is what lets a folder and a
+// bucket be compared by name (keptsync.go).
+const KeptRewriteMark = "~"
+
+// KeptRewrittenName is the name of file name once snapshot's run wrote it
+// again.
+func KeptRewrittenName(name, snapshot string) string {
+	base := strings.TrimSuffix(name, KeptFileSuffix)
+	if i := strings.Index(base, KeptRewriteMark); i >= 0 {
+		base = base[:i]
+	}
+	return base + KeptRewriteMark + snapshot + KeptFileSuffix
+}
+
 // KeptRoot is the folder under a baselines root that holds every table's kept
 // rows.
 func KeptRoot(baselinesRoot string) string { return filepath.Join(baselinesRoot, KeptDirName) }
@@ -91,5 +108,8 @@ func KeptStagingDir(baselinesRoot, snapshot string) string {
 
 // KeptGlob is the pattern that names every kept-rows file of one table.
 func KeptGlob(baselinesRoot, schema, table string) string {
+	if strings.HasPrefix(baselinesRoot, "s3://") {
+		return strings.TrimSuffix(baselinesRoot, "/") + "/" + KeptDirName + "/" + schema + "/" + table + "/*" + KeptFileSuffix
+	}
 	return filepath.Join(KeptTableDir(baselinesRoot, schema, table), "*"+KeptFileSuffix)
 }
