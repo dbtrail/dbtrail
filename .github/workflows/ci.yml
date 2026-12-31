@@ -1248,7 +1248,7 @@ jobs:
           done
 
       - name: MongoDB-source integration tests
-        run: go test -race -count=1 -timeout 10m -tags integration -v ./internal/mongostreamrun
+        run: go test -race -count=1 -timeout 10m -tags integration -v ./internal/mongostreamrun ./internal/mongobaseline
 
   integration-postgres-source:
     # PostgreSQL-as-source (#534). Like integration-mariadb-source, this pairs a

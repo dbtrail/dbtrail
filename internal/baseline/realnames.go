@@ -64,6 +64,9 @@ func storableName(name string) error {
 	return nil
 }
 
+// StorableName is storableName for the producers outside this package.
+func StorableName(name string) error { return storableName(name) }
+
 // createdName reads the name a CREATE <kind> statement (kind "TABLE" or
 // "DATABASE") in a mydumper schema file gives, unquoted. The statement is
 // the file's first CREATE; a file whose first CREATE is something else, or

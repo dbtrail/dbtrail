@@ -11,7 +11,7 @@ import (
 // the binaries every other user runs.
 func TestOtherBinariesAreMongoFree(t *testing.T) {
 	const mod = "github.com/dbtrail/dbtrail/"
-	banned := []string{mod + "internal/mongocapture", mod + "internal/mongostreamrun", "go.mongodb.org/mongo-driver"}
+	banned := []string{mod + "internal/mongocapture", mod + "internal/mongostreamrun", mod + "internal/mongocolumns", mod + "internal/mongobaseline", "go.mongodb.org/mongo-driver"}
 	for _, bin := range []string{"bintrail", "bintrail-console", "bintrail-mcp", "bintrail-pg"} {
 		out, err := exec.Command("go", "list", "-deps", mod+"cmd/"+bin).CombinedOutput()
 		if err != nil {

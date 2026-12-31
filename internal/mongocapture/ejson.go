@@ -47,7 +47,7 @@ func AppendValue(dst []byte, v bson.RawValue) ([]byte, int, error) {
 	case bson.TypeDouble:
 		return appendDouble(dst, v.Double()), wrapDepth(math.IsNaN(v.Double()) || math.IsInf(v.Double(), 0)), nil
 	case bson.TypeString:
-		out, err := appendString(dst, v.StringValue())
+		out, err := AppendString(dst, v.StringValue())
 		return out, 0, err
 	case bson.TypeEmbeddedDocument:
 		return AppendDocument(dst, v.Document())
@@ -98,7 +98,7 @@ func AppendValue(dst []byte, v bson.RawValue) ([]byte, int, error) {
 	case bson.TypeCodeWithScope:
 		code, scope := v.CodeWithScope()
 		dst = append(dst, `{"$code":`...)
-		dst, err := appendString(dst, code)
+		dst, err := AppendString(dst, code)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -141,7 +141,7 @@ func AppendDocument(dst []byte, doc bson.Raw) ([]byte, int, error) {
 		if len(e.Key()) > maxIndexKeyLen {
 			return nil, 0, errNotStorable
 		}
-		if dst, err = appendString(dst, e.Key()); err != nil {
+		if dst, err = AppendString(dst, e.Key()); err != nil {
 			return nil, 0, err
 		}
 		dst = append(dst, ':')
@@ -183,7 +183,8 @@ func wrapDepth(wrapped bool) int {
 	return 0
 }
 
-func appendString(dst []byte, s string) ([]byte, error) {
+// AppendString appends s as a JSON string.
+func AppendString(dst []byte, s string) ([]byte, error) {
 	b, err := json.Marshal(s)
 	if err != nil {
 		return nil, err
