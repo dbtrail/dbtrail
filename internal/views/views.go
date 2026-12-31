@@ -82,6 +82,12 @@ type BaselineTable struct {
 	// already split it once to decide it could follow at all.
 	Rel string
 
+	// KeptGlob, when set, names the table's kept rows (#3935, MarkKeptRows),
+	// and KeptPK its primary key columns: the table then gets a "since"
+	// macro beside its view (kept.go).
+	KeptGlob string
+	KeptPK   []string
+
 	// DeltaFiles is the table's chain as listed at generation (set by
 	// MarkTableDeltas; empty for a legacy pair). A PINNED view names these
 	// files exactly, like reconstruct does, so a neighbouring table whose
@@ -2527,6 +2533,7 @@ func writeStateViews(b *strings.Builder, in Input) bool {
 		b.WriteString(hideColumns(body.String(), t.HiddenColumns))
 	}
 	b.WriteString("\n")
+	writeSinceMacros(b, in, wanted)
 	return len(wanted) > 0
 }
 

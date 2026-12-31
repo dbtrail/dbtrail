@@ -153,6 +153,7 @@ func TestNewParquetTableWriter_callersNameTheirTextDictionary(t *testing.T) {
 	want := map[string]string{
 		"tail.go":           "false",
 		"tabledelta.go":     "false",
+		"keptrows.go":       "false",
 		"pgtail.go":         "false",
 		"parquet_writer.go": "!in.PG",
 	}

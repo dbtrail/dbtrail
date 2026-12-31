@@ -1,0 +1,165 @@
+package views
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dbtrail/dbtrail/internal/baseline"
+)
+
+// keptFixture3935 writes the kept rows of shop.orders under root: key 1
+// (in the table again), key 3 deleted at noon and key 4 deleted the day
+// before, all on 2026-04-29/30 UTC.
+func keptFixture3935(t *testing.T, db *sql.DB, root string) {
+	t.Helper()
+	dir := baseline.KeptTableDir(root, "shop", "orders")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, baseline.KeptPKFileName), []byte("id\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noon := time.Date(2026, 4, 30, 12, 0, 0, 0, time.UTC).Unix()
+	dayBefore := time.Date(2026, 4, 29, 12, 0, 0, 0, time.UTC).Unix()
+	q := fmt.Sprintf(`COPY (SELECT * FROM (VALUES
+		(1::INTEGER, 'old', '1', %d::BIGINT, 1::BIGINT),
+		(3::INTEGER, 'gone', '3', %d::BIGINT, 2::BIGINT),
+		(4::INTEGER, 'long gone', '4', %d::BIGINT, 3::BIGINT)
+	) AS t(id, status, %s, %s, %s)) TO '%s' (FORMAT parquet)`,
+		noon, noon, dayBefore, baseline.KeptPKColumn, baseline.KeptDeletedAtColumn, baseline.KeptSeqColumn,
+		filepath.Join(dir, "2026-04-30T13-00-00Z"+baseline.KeptFileSuffix))
+	if _, err := db.Exec(q); err != nil {
+		t.Fatalf("write the kept rows fixture: %v", err)
+	}
+}
+
+func sinceInput3935(t *testing.T, db *sql.DB) (Input, string) {
+	t.Helper()
+	root := t.TempDir()
+	path := writeFixtureBaseline(t, root)
+	keptFixture3935(t, db, root)
+	in := Input{
+		GeneratedAt:      time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC),
+		Version:          "test",
+		BaselineSource:   root,
+		BaselineSnapshot: time.Date(2026, 4, 30, 3, 0, 0, 0, time.UTC),
+		Baselines:        []BaselineTable{{Schema: "shop", Table: "orders", Path: path}},
+	}
+	MarkKeptRows(in.Baselines, root)
+	return in, root
+}
+
+func sinceRows3935(t *testing.T, db *sql.DB, since string) []string {
+	t.Helper()
+	rows, err := db.Query(fmt.Sprintf(`SELECT id, status FROM shop.orders_since('%s') ORDER BY id`, since))
+	if err != nil {
+		t.Fatalf("orders_since(%s): %v", since, err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id int
+		var status string
+		if err := rows.Scan(&id, &status); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%d:%s", id, status))
+	}
+	return out
+}
+
+// The macro is the table plus the rows deleted after the moment, one row per
+// key, and the table's own row wins for a key that is in it now.
+func TestSinceMacro_tablePlusRowsDeletedSince_3935(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	in, _ := sinceInput3935(t, db)
+	if in.Baselines[0].KeptGlob == "" || strings.Join(in.Baselines[0].KeptPK, ",") != "id" {
+		t.Fatalf("MarkKeptRows did not mark the table: %+v", in.Baselines[0])
+	}
+	text := Generate(in)
+	if _, err := db.Exec(text); err != nil {
+		t.Fatalf("DuckDB rejected the generated views:\n%v\n\n%s", err, text)
+	}
+	for _, c := range []struct{ since, want string }{
+		{"2026-04-29 00:00:00+00", "1:new 2:paid 3:gone 4:long gone"},
+		{"2026-04-30 00:00:00+00", "1:new 2:paid 3:gone"},
+		{"2026-04-30 12:00:00+00", "1:new 2:paid"}, // deleted AT the moment is not "after" it
+		{"2026-05-01 00:00:00+00", "1:new 2:paid"},
+	} {
+		if got := strings.Join(sinceRows3935(t, db, c.since), " "); got != c.want {
+			t.Errorf("since %s: %s, want %s", c.since, got, c.want)
+		}
+	}
+	// The macro's columns are the view's: nothing of the store's own.
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM (DESCRIBE SELECT * FROM shop.orders_since('2026-04-29'))
+		WHERE column_name LIKE 'bintrail%'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the macro shows %d of the store's columns (%v)", n, err)
+	}
+}
+
+// A table with no kept rows gets no macro, and the file says nothing of it.
+func TestSinceMacro_noneWithoutKeptRows_3935(t *testing.T) {
+	root := t.TempDir()
+	in := Input{
+		GeneratedAt: time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC), Version: "test",
+		BaselineSource: root, BaselineSnapshot: time.Date(2026, 4, 30, 3, 0, 0, 0, time.UTC),
+		Baselines: []BaselineTable{{Schema: "shop", Table: "orders", Path: writeFixtureBaseline(t, root)}},
+	}
+	MarkKeptRows(in.Baselines, root)
+	if text := Generate(in); strings.Contains(text, SinceMacroSuffix+"(") || strings.Contains(text, "MACRO") {
+		t.Fatalf("a macro was written for a table with no kept rows:\n%s", text)
+	}
+}
+
+// A hidden column is hidden in the kept rows too, and a hidden key column
+// means no macro (the rows are matched by key), said in the file.
+func TestSinceMacro_hiddenColumns_3935(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	in, _ := sinceInput3935(t, db)
+	in.Baselines[0].HiddenColumns = []string{"status"}
+	text := Generate(in)
+	if _, err := db.Exec(text); err != nil {
+		t.Fatalf("DuckDB rejected the generated views:\n%v\n\n%s", err, text)
+	}
+	rows, err := db.Query(`DESCRIBE SELECT * FROM shop.orders_since('2026-04-29')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cols []string
+	for rows.Next() {
+		var name string
+		var rest [5]any
+		if err := rows.Scan(&name, &rest[0], &rest[1], &rest[2], &rest[3], &rest[4]); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, name)
+	}
+	rows.Close()
+	if strings.Join(cols, ",") != "id" {
+		t.Fatalf("columns with status hidden: %v, want only id", cols)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM shop.orders_since('2026-04-29')`).Scan(&n); err != nil || n != 4 {
+		t.Fatalf("rows = %d, %v; want 4", n, err)
+	}
+
+	in.Baselines[0].HiddenColumns = []string{"ID"}
+	text = Generate(in)
+	if strings.Contains(text, "CREATE OR REPLACE MACRO") || !strings.Contains(text, "orders_since: not defined") {
+		t.Fatalf("a hidden key column must leave a note and no macro:\n%s", text)
+	}
+}
