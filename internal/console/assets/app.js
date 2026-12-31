@@ -2929,11 +2929,19 @@ function sqlCountLine(res, ms) {
 
 // sqlResultNotes: what was cut, said out loud. A result cut at the row cap,
 // and long values cut in place (the count says how many, not which).
-function sqlResultNotes(res, exactInts) {
+function sqlResultNotes(res, exactInts, nowMs) {
   const notes = [];
   // The answer is from an earlier copy than the newest (#2210): said first,
   // in the server's words, which name both times and why.
   if (res && res.older_copy) notes.push(String(res.older_copy));
+  // The statement named tables of other servers (#3927): each is copied on
+  // its own, so the answer says which were read and how old each copy is.
+  ((res && res.other_servers) || []).forEach((o) => {
+    const who = String(o.name || o.id || "");
+    const ago = o.copy_updated_at ? sqlAgo(o.copy_updated_at, nowMs === undefined ? Date.now() : nowMs) : "";
+    notes.push("Also read from server " + who + (ago ? ", from its copy updated " + ago : "") +
+      ". Each server is copied on its own, so this answer is not one instant.");
+  });
   const n = ((res && res.rows) || []).length;
   // A browser that cannot hand the page a number's own digits rounds whole
   // numbers past 2^53 (an id of nineteen digits). Said where it can happen:

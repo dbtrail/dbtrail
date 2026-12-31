@@ -65,6 +65,13 @@ var bareKeywords = []string{
 	"with",
 }
 
+// TakenDatabaseName reports whether DuckDB already has a database or a
+// schema of this name in every session (builtinSchemaNames), so that nothing
+// else can be attached under it.
+func TakenDatabaseName(name string) bool {
+	return slices.Contains(builtinSchemaNames, strings.ToLower(name))
+}
+
 // ValidateDatabaseName reports why name cannot be Input.Database, or nil.
 //
 // The rule is narrower than what DuckDB accepts, on purpose: a quoted

@@ -2360,6 +2360,57 @@ read before; the daemon log names each server and what was moved. The change his
 a server whose change log is only in S3, statements over the tables work and
 `events` is not offered.
 
+#### Tables of another server in the same statement
+
+A statement on this page reads the server picked in the sidebar. It can also
+read a table of another server of this DBTrail, named with three parts:
+`<server>.<schema>.<table>`, where `<server>` is that server's name or its id.
+
+```sql
+-- the selected server's orders beside the same rows on server "west"
+SELECT e.id, e.status, w.status AS west_status
+FROM shop.orders e JOIN west.shop.orders w ON w.id = e.id;
+
+-- one result over both, each row saying which server it came from
+SELECT 'east' AS server, id, status FROM shop.orders
+UNION ALL
+SELECT 'west', id, status FROM west.shop.orders;
+```
+
+- **Names of one or two parts are the selected server's**, as before.
+  `west.orders` is table `orders` of a schema `west` on the selected server,
+  never server `west`.
+- **The name compares without regard to the case of ASCII letters.** A name
+  that is not a plain word, and an id that starts with a digit, go in double
+  quotes: `"my server".shop.orders`, `"7f4d577430b48821".shop.orders`. A
+  server named like a database DuckDB already has (`memory`, `temp`,
+  `system`, `main`) is reached by its id.
+- **Each server is read from its own copy, and each copy has its own age.**
+  The servers are copied separately, so the answer is not one instant. Under
+  the result the page says which other servers were read and how old each
+  one's copy is; the JSON answer lists them in `other_servers` (`id`, `name`,
+  `copy_updated_at`), and a CSV download in the `X-DBTrail-Other-Servers`
+  header.
+- **Another server's table is read from its last snapshot**, without its
+  newest captured changes, whatever mode the selected server answers in.
+- **Nothing is sent to a source database.** The statement reads the copies.
+- **What another server hides stays hidden.** Its views leave out its hidden
+  tables and columns, and when any server the statement can read has hidden
+  rules, the statement cannot read files directly (`read_parquet` and the
+  other readers), as on that server's own page.
+- **A server that cannot be read refuses the statement, by name**: one whose
+  copy is only on S3, one with no snapshot yet, one with archive access off,
+  a table it does not have. No answer leaves a server out without saying so.
+- **At most 4 other servers in one statement.** They share the statement's
+  memory and time limit.
+- **The change history (`events`) is the selected server's.** Another
+  server's `events` is not offered here.
+- **The audit record of the statement names every other server read**
+  (`other_servers`, their ids), beside the selected one.
+
+This is the SQL page and `POST /api/sql` only. On the MySQL port, the
+PostgreSQL port and the MCP tools a statement reads one server.
+
 The API behind it is `POST /api/sql` with `{"sql": "..."}` (JSON result, or CSV
 with `?format=csv`), and `GET /api/sql` for the list of tables, the copy's age
 and the limits. Both need `sql:execute`.
