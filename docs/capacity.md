@@ -396,9 +396,18 @@ The row count of both snapshots matched the source.
 | Working folder, on a 16-vCPU host that converts while mydumper dumps | 0.002× to 0.62× | 0.01 to 3.1 TB |
 | Working folder, when the whole dump is on disk first (fewer than 8 CPUs) | 1.01× | 5.1 TB |
 
-**On a host with 16 CPUs or more, plan for about 5.75 TB on one volume**: the 5 TB free that the check asks for before it stops warning, plus one earlier snapshot. The two measured tables would fit in less: by the same ratios, a second read would take between 1.0 TB (as the GitHub table) and 4.6 TB (as the taxi table, adding up two peaks that were not recorded together).
+**On a host with 16 CPUs or more**, what a read would use and what the check asks for are two different figures:
 
-**On a host with fewer than 8 CPUs, plan for about 6.9 TB to hold a second read**: that is the 1.37× the whole volume reached in the second read of the taxi table with the full dump kept, on a 16-vCPU host. The check warns there below 9 TB free (1.8×). Hosts of 8 to 15 CPUs were not measured.
+| 16 CPUs or more, everything on one volume | Ratio | At 5 TB (estimated) |
+|---|---|---|
+| Used by a first read, as the GitHub table (slow source) | 0.10× | 0.5 TB |
+| Used by a first read, as the taxi table (fast source) | at most 0.77× | 3.8 TB |
+| Used by a second read, with the first snapshot still there | 0.19× to at most 0.92× | 1.0 to 4.6 TB |
+| Free space the check wants, or it warns | 1.0× | 5 TB |
+
+The gap between 0.5 and 3.8 TB is speed, not size: when the source is dumped slower than the host converts, the working folder stays almost empty, and when it is dumped faster, the folder fills. DBTrail cannot know which it will be before the read, nor how well the data compresses, so **the 5 TB is a safety figure, not what the read is expected to use**. With less than that the read still runs, with a warning; it is refused only when less is free than half the data, not counting indexes. By these ratios a 5 TB volume holds a first and a second read, though the second one starts with a warning because the first snapshot takes part of the room. The two taxi figures add up peaks that were not recorded together, so they are upper limits.
+
+**On a host with fewer than 8 CPUs** the whole dump is on disk before the conversion, so a read really uses more than the size of the tables: about 6.1 TB for a first read and 6.9 TB for a second (1.22× and 1.37×, what the whole volume reached on the taxi table with the full dump kept, on a 16-vCPU host). The check warns there below 9 TB free (1.8×). Hosts of 8 to 15 CPUs were not measured.
 
 **When it can be more.** Data that Parquet cannot compress (images, encrypted or random bytes) makes a snapshot close to the size of the data (the synthetic random binary table above peaked at 1.8×), and none of these figures cover it. Neither do they cover a database of many tables, or a source that is dumped faster than the taxi table was.
 
