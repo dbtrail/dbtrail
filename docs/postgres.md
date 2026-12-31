@@ -1899,6 +1899,9 @@ listener, its own workers, its own memory.
   SELECT * FROM _snapshot.orders  AS OF '2026-07-01 09:00:00' WHERE id = 42;
   ```
 
+  The `WHERE` is on the table's primary key. A table with no captured change yet
+  is read by the key its own snapshot records (#3958).
+
   A whole table as of a moment is refused here (use `bintrail-pg reconstruct`
   or the web interface). A server that hides rows or columns refuses time
   travel on this port, with the reason: time travel reads the history
@@ -2286,8 +2289,9 @@ every server answers or the statement is refused, by name. On this port:
 - **A table whose columns changed on a server since its snapshot is not
   noticed** on a group's connection: that check asks the source. The snapshot's
   columns answer until the next one.
-- `BEGIN` and `COMMIT` are accepted and hold no one moment: each statement
-  reads the copies as they are when it runs.
+- `BEGIN`, `COMMIT` and savepoints are accepted and hold no one moment: each
+  statement reads the copies as they are when it runs. psycopg 3 needs them to
+  connect through SQLAlchemy.
 - **`SHOW dbtrail.router_status`** says the group, its servers and that
   forwarding is off. `/status` counts statements per server, and does not
   count a group's.
@@ -3775,6 +3779,15 @@ Metabase call); SQLAlchemy's inspector (`get_schema_names`, `get_table_names`,
 and column lists. They were checked against PostgreSQL 16 and 18 with psql 13 to 18,
 JDBC 42.7, SQLAlchemy 1.4 with psycopg2 and Grafana's queries: for the copy's
 tables each prints what it prints for the source's, but for what follows.
+
+SQLAlchemy 2 is answered too
+([#3958](https://github.com/dbtrail/dbtrail/issues/3958)), checked against
+PostgreSQL 17 with twelve versions from 2.0.0 to 2.1.10, each with psycopg2 and
+with psycopg 3: schemas, tables, columns, primary keys and `has_table`, so
+pandas' `read_sql_table` works. A [group of
+servers](#a-group-of-servers-on-the-postgresql-port) lists the column
+`dbtrail_server` and no primary key. `information_schema` is not among the
+schemas. asyncpg and pg8000 were not checked.
 
 Each major version of psql writes these commands as statements of its own, and
 the port answers each one's: the commands above were run with psql 13.23,

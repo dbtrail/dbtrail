@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -74,14 +75,37 @@ var adminCatalogStmts = func() []*catalogStmt {
 		// cannot be rolled back to its savepoint on a connection with no
 		// source. Its argument is matched whatever it is ($w): a typed one is
 		// written into the text as a cast, and no row is the answer for any.
-		none("psycopg TypeInfo",
-			"SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype($w) ORDER BY t.oid",
-			catCol{"name", oidName}, catCol{"oid", oidOID}, catCol{"array_oid", oidOID}, catCol{"regtype", oidText}, catCol{"delimiter", oidChar}),
+		none("psycopg TypeInfo", typeInfoText, typeInfoCols...),
 	}
 	for _, st := range list {
 		compileCatalogStmt(st)
 	}
 	return list
+}()
+
+// typeInfoText is the text psycopg 3's TypeInfo.fetch sends, with the name
+// of the type it looks for.
+const typeInfoText = "SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype($w) ORDER BY t.oid"
+
+var typeInfoCols = []catCol{{"name", oidName}, {"oid", oidOID}, {"array_oid", oidOID}, {"regtype", oidText}, {"delimiter", oidChar}}
+
+// copyTypeInfo answers it on a connection that reads a copy and has no
+// source to ask (#3958): the copy has no hstore, nor any other type an
+// extension or a user adds, and says so with no row. A type the port does
+// announce is refused, not denied.
+var copyTypeInfo = func() *catalogStmt {
+	st := &catalogStmt{name: "psycopg TypeInfo", text: typeInfoText, cols: typeInfoCols,
+		rows: func(_ *catalogView, m []string) ([][]any, *pgErr) {
+			name := strings.ToLower(unquote(strings.TrimSpace(m[0])))
+			for _, info := range pgTypes {
+				if name == info.name || name == info.format || name == "_"+info.name {
+					return nil, catalogRefusal
+				}
+			}
+			return nil, nil
+		}}
+	compileCatalogStmt(st)
+	return st
 }()
 
 // matchAdminCatalog finds the admin catalog statement canon is.
@@ -126,12 +150,13 @@ func (s *session) emptyQuery(qstr string) bool {
 }
 
 // localSavepoint answers SAVEPOINT, RELEASE and ROLLBACK TO on a connection
-// with no copy (the monitor's, the admin's), whose transaction block is the
-// port's own: there is no source to send them to. psycopg wraps its type
-// lookup in one inside SQLAlchemy's block. It reports false for any other
+// with no source to send them to (the monitor's, the admin's, a group's, and
+// a server's with no forwarding account), whose transaction block is the
+// port's own. psycopg wraps its type lookup in one inside SQLAlchemy's block,
+// as it connects (#3958). It reports false for any other
 // statement, which it leaves alone. The codes and words are PostgreSQL's.
 func (s *session) localSavepoint(qstr string) bool {
-	if s.bound == nil || s.hasCopy() {
+	if s.bound == nil || s.hasCopy() && s.hasForwardAccount() {
 		return false
 	}
 	kind, name := savepointStmt(qstr)

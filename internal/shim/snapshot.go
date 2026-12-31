@@ -691,7 +691,7 @@ func (h *Handler) pkColumnMetas(schema, table string) ([]metadata.ColumnMeta, bo
 	if h.resolverFn == nil {
 		return nil, false
 	}
-	r, err := h.resolverCache.get(time.Now, resolverCacheTTL, h.resolverFn, h.logger)
+	r, err := h.shapesFor(schema, table)
 	if err != nil {
 		return nil, false
 	}
@@ -926,7 +926,7 @@ func (h *Handler) pkDataType(schema, table, pkCol string) (string, bool) {
 	if h.resolverFn == nil {
 		return "", false
 	}
-	r, err := h.resolverCache.get(time.Now, resolverCacheTTL, h.resolverFn, h.logger)
+	r, err := h.shapesFor(schema, table)
 	if err != nil {
 		return "", false
 	}

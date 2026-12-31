@@ -124,6 +124,8 @@ type Handler struct {
 	// production code so the cache + sticky-fallback policy applies.
 	resolverFn    func() (*metadata.Resolver, error)
 	resolverCache resolverCache
+	// fileShapes: the shapes of PostgreSQL tables with none recorded yet.
+	fileShapes fileShapes
 
 	// epochResolvers permanently caches per-snapshot resolvers for
 	// epoch-aware ENUM/SET decoding (#475): snapshots are immutable, so
@@ -901,6 +903,9 @@ func (h *Handler) handleQuery(qstr string) (*mysql.Result, error) {
 				return nil, copyHintRefusal(copyHintTimeTravel)
 			}
 			qstr = stmt
+		}
+		if res, ok, err := h.describeTable(currentDB, qstr); ok {
+			return res, err
 		}
 		return h.runFreeSQL(currentDB, qstr)
 	}
@@ -1711,7 +1716,7 @@ func (h *Handler) tableMetaFor(schema, table string) *metadata.TableMeta {
 	if h.resolverFn == nil {
 		return nil
 	}
-	r, err := h.resolverCache.get(time.Now, resolverCacheTTL, h.resolverFn, h.logger)
+	r, err := h.shapesFor(schema, table)
 	if err != nil {
 		if errors.Is(err, metadata.ErrNoSnapshots) {
 			h.logger.Debug("shim: no snapshots yet; proceeding without snapshot metadata",
