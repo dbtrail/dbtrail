@@ -186,6 +186,14 @@ func foldPage(
 			res.Updates++
 		case event.EventDelete:
 			res.Deletes++
+			if opts.deleted != nil {
+				// Before the fold trims the before-image, and for every
+				// DELETE the binary log holds, also one a later change of
+				// the key supersedes: the row was deleted either way.
+				if err := opts.deleted(ev); err != nil {
+					return err
+				}
+			}
 		}
 		if halves == nil {
 			if opts.pg {
@@ -303,6 +311,10 @@ type foldOptions struct {
 	// fold holds for key, to read and to change (pgCarry). nil: the
 	// change's own RowAfter.
 	pgImage func(key string, cur *query.ResultRow) (map[string]any, error)
+	// deleted, when set, is given every DELETE of the window, untrimmed, for
+	// the kept rows (#3935, keptrows.go). Not the DELETE half of an UPDATE
+	// that changed the key: that row is alive under its new key.
+	deleted func(ev *query.ResultRow) error
 }
 
 // splitPKChange turns an UPDATE that changed the row's primary key (#782)
@@ -475,6 +487,8 @@ type foldConfig struct {
 	// refusing (#1107), and past MaxChangeBytes (#2207), which never refuses. Only the merge over a baseline reads a spill; the
 	// binlog-only fallback keeps the refusal.
 	SpillOverBudget bool
+	// Deleted, when set, receives every DELETE of the window (foldOptions.deleted).
+	Deleted func(ev *query.ResultRow) error
 	// PG folds a PostgreSQL window (#1596): its values are PostgreSQL's own
 	// text as captured (bytea as hex), with no ENUM ordinals and no base64
 	// to decode, so neither decoding pass runs.
@@ -972,7 +986,7 @@ func foldEventWindow(ctx context.Context, fc foldConfig) (*foldResult, error) {
 				return err
 			}
 		}
-		if err := foldPage(page, fc.Schema, fc.Table, fc.PKCols, fc.SysVersioned, foldOptions{pg: fc.PG, byID: res.byID}, res); err != nil {
+		if err := foldPage(page, fc.Schema, fc.Table, fc.PKCols, fc.SysVersioned, foldOptions{pg: fc.PG, byID: res.byID, deleted: fc.Deleted}, res); err != nil {
 			foldErr = err
 			return err
 		}

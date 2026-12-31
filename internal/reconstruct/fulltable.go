@@ -208,6 +208,12 @@ type FullTableConfig struct {
 	// finding is said (TableReport.StoredValues). OutputFormatParquet only.
 	RereadStoredValues []string
 
+	// KeepDeletedRows writes the rows the window's DELETEs removed beside the
+	// snapshots (#3935, keptrows.go), for a reader that asks for a table
+	// "since X, deletes not applied". OutputFormatParquet and a MySQL or
+	// MariaDB source only.
+	KeepDeletedRows bool
+
 	// snapshotDir and cut are per-run state ReconstructTables resolves once and
 	// hands to each ReconstructTable goroutine. Unexported because they are
 	// derived, not configured: setting them from outside would let a caller
@@ -482,6 +488,7 @@ type TableReport struct {
 	SourceSnapshotDir string
 	BaselineRows      int64 // rows streamed through from the baseline unchanged
 	EventsApplied     int64 // total events observed from the event index
+	KeptRows          int64 // DELETEs of the window staged as kept rows (#3935); 0 unless FullTableConfig.KeepDeletedRows
 	// FetchDuration / FoldDuration split the event window's wall time between
 	// waiting on the fetch (archive discovery and the planner included) and
 	// folding pages in Go (#1720). A carried-forward table walked its window
@@ -1040,6 +1047,10 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 		}
 		markerDir = cfg.snapshotDir
 	}
+	keepDeleted := cfg.KeepDeletedRows && parquetMode
+	if keepDeleted {
+		sweepKeptStaging(ctx, cfg.OutputDir, filepath.Base(cfg.snapshotDir))
+	}
 
 	// Crash-safety completeness marker (#842): flag the output dir _INCOMPLETE
 	// before any table is written, and only replace it with _SUCCESS once every
@@ -1436,7 +1447,22 @@ func reconstructTables(ctx context.Context, cfg FullTableConfig, failures *[]Tab
 	}
 
 	if err := finalizeCompletenessMarker(markerDir, ctx.Err(), errs); err != nil {
+		if keepDeleted {
+			discardKeptStaging(cfg.OutputDir, filepath.Base(cfg.snapshotDir))
+		}
 		return reports, err
+	}
+	if keepDeleted {
+		// After the marker: the rows are committed only for a snapshot that
+		// is complete. A failure here leaves them staged, and the next run
+		// commits them (sweepKeptStaging).
+		n, kerr := CommitKeptRows(ctx, cfg.OutputDir, filepath.Base(cfg.snapshotDir))
+		if kerr != nil {
+			slog.Warn("the snapshot is complete, but the rows it deleted could not be moved beside the earlier kept rows; the next update tries again",
+				"snapshot", cfg.snapshotDir, "error", kerr)
+		} else if n > 0 {
+			slog.Info("kept the rows this update deleted", "snapshot", cfg.snapshotDir, "rows", n)
+		}
 	}
 	return reports, nil
 }
@@ -2382,6 +2408,13 @@ func ReconstructTable(
 		SpillOverBudget: true,
 		Heads:           cfg.heads,
 	})
+	// The kept rows of this table's window (#3935), staged until the run's
+	// snapshot is complete. Any return before the fold's end removes them.
+	var kept *keptSink
+	if cfg.KeepDeletedRows && cfg.OutputFormat == OutputFormatParquet && cfg.snapshotDir != "" {
+		kept = newKeptSink(baseline.KeptStagingDir(cfg.OutputDir, filepath.Base(cfg.snapshotDir)), schema, table, bmeta.CreateTableSQL, pkCols)
+		fc.Deleted = kept.add
+	}
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}
 	if windowEmpty(fetchOpts) {
 		if cerr := verifyFoldCoverage(ctx, fc); cerr != nil {
@@ -2407,7 +2440,17 @@ func ReconstructTable(
 		var ferr error
 		fold, ferr = foldWindow(ctx, fc)
 		if ferr != nil {
+			if kept != nil {
+				kept.discard()
+			}
 			return nil, ferr
+		}
+		if kept != nil {
+			if kerr := kept.close(); kerr != nil {
+				fold.close()
+				return nil, kerr
+			}
+			rep.KeptRows = kept.rows
 		}
 	}
 	// Deletes the changes a spilled fold wrote to disk, on every return below.

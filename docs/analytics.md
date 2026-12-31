@@ -269,6 +269,64 @@ table file by itself, without the views, sees the table as of the start of
 the chain.** It has to apply the `.posdel` and `.upserts` files itself. The
 merge rule is in [Dump & Baseline](dump-and-baseline.md#refreshing-on-a-schedule).
 
+### Rows deleted at the source
+
+A purge (`pt-archiver --purge`, a nightly `DELETE` of old rows) takes rows out
+of MySQL, and the next refresh takes them out of the copy: the copy equals the
+source. To keep answering reports over those rows, run the refresh with
+`--keep-deleted-rows`:
+
+```sh
+bintrail baseline refresh --index-dsn "$INDEX_DSN" --baseline-dir /var/lib/bintrail/baselines \
+  --keep-deleted-rows
+```
+
+Each run then also writes every row its window deleted, as it was when it was
+deleted, to a Parquet file outside the snapshots:
+
+```
+<baseline-dir>/_kept/<schema>/<table>/<snapshot>.kept
+```
+
+The tables and their views do not change. `bintrail views` adds, for each table
+that has kept rows, a table macro beside its view:
+
+```sql
+SELECT count(*), sum(total) FROM shop.orders;                      -- as MySQL has it now
+SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');  -- nothing deleted since then is missing
+```
+
+`orders_since(X)` is the table as it was at X plus every row inserted or
+changed since, with no delete applied. It holds one row per primary key: the
+table's own row where the key is in the table now, otherwise the row as it was
+when it was deleted. X is read in the session's time zone unless it carries its
+own (`'2026-01-01 00:00:00+00'`).
+
+What to know before relying on it:
+
+- **It keeps what a refresh run with the option saw deleted.** Rows deleted
+  before the first such run are not there, so X reaches back to that run at
+  most. A window that ends in a full read of the table instead of a refresh
+  keeps nothing of that window.
+- **Every delete counts, not only the purge's.** The binary log does not say
+  which program deleted a row, so a row the application deleted after X shows
+  too.
+- **A purge run with binary logging off is invisible.** pt-archiver's DSN
+  option `b` sets `SQL_LOG_BIN=0`; DBTrail never sees those deletes, the copy
+  keeps the rows until the table's next full read, and nothing is kept.
+- **A row whose primary key was changed** is in the table under its new key
+  only.
+- **The table needs a primary key**, as a refresh does.
+- The kept rows are never removed by DBTrail, and no command erases one row
+  from them yet.
+- Not yet: the daemon's own refreshes (`bintrail-console watch`), a snapshot
+  root in S3, the SQL port, PostgreSQL sources. Generate the views file again
+  after a table's first kept rows; a table with none has no macro.
+
+On a 200,000-row table with 74,844 kept rows, `orders_since` over the whole
+table took 0.04 s on a 4-core machine, against 0.02 s for the table alone
+(median of 5 runs; a local disk).
+
 ## Other engines
 
 Which files to point another engine at depends on the question.
