@@ -775,8 +775,11 @@ func (s *session) resolveTimeTravel(q shim.TimeTravelQuery) (cols []string, rows
 	if s.bound != nil && s.bound.Group != "" {
 		return s.resolveGroupTimeTravel(ctx, stmtCtx, q)
 	}
+	q, rerr := s.h.MatchColumns(ctx, q)
+	if rerr != nil {
+		return nil, nil, "", pgColumnsError(rerr)
+	}
 	var image map[string]any
-	var rerr error
 	if q.Type == shim.TypeSnapshot {
 		image, rerr = s.h.ResolveSnapshotRow(ctx, q)
 	} else {
@@ -816,6 +819,16 @@ func (s *session) resolveTimeTravel(q shim.TimeTravelQuery) (cols []string, rows
 	}
 	s.h.AuditResolve(q, 1)
 	return cols, rows, "SELECT 1", nil
+}
+
+// pgColumnsError is an error of shim's MatchColumns: PostgreSQL's own code
+// and words for a column that is not there, and where it was looked for.
+func pgColumnsError(err error) *pgErr {
+	var unknown *shim.UnknownColumnError
+	if errors.As(err, &unknown) {
+		return &pgErr{"42703", fmt.Sprintf("column %q does not exist: %s", unknown.Column, unknown)}
+	}
+	return pgResolveError(err)
 }
 
 // pgResolveError maps the wire-neutral *shim.ResolveError (or a raw data-fault)

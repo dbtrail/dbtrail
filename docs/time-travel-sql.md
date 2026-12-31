@@ -5584,7 +5584,7 @@ On the `_flashback` / `_snapshot` shapes a column list may replace `*` and the o
 SELECT id, email, name FROM _flashback.users AS OF TIMESTAMP '2026-05-02 10:00:00' WHERE id = 1;
 ```
 
-The column list accepts bare identifiers only; backticks, schema-qualified columns (`users.id`), and aliases (`id AS user_id`) are not yet parsed and surface as `ER_PARSE_ERROR`. Columns the row image is missing (e.g. dropped post-event) come back as `NULL` — matching MySQL's behaviour after an `ALTER TABLE DROP COLUMN`.
+The column list accepts bare identifiers only; backticks, schema-qualified columns (`users.id`), and aliases (`id AS user_id`) are not yet parsed and surface as `ER_PARSE_ERROR`. Names are matched without case, and so is the `WHERE` column. A column no recorded version of the table has is refused (`Unknown column`, error 1054; `42703` on the PostgreSQL port). One that some version had and the row did not have at that moment comes back as `NULL`: a column dropped before it or added after it.
 
 On the MySQL port, a `BLOB`, `BINARY`, `VARBINARY`, `BIT`, spatial or `VECTOR` column of a `_flashback` or `_snapshot` answer arrives as a `LONGBLOB` in the binary character set, and each value is the bytes MySQL sends for it, so a connector returns `bytes` (or `byte[]`) in every row (#3740). A `BINARY(n)` comes at its full `n` bytes and a `BIT(m)` as its bytes, not as a number. The type is the one the column had at the `AS OF` moment. A `BIT` column whose width the schema snapshot did not record is still sent as text. `_diff` sends each row as JSON text, with these values in base64 and a `BIT` as a number.
 

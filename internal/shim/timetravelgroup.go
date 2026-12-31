@@ -195,14 +195,17 @@ func (h *Handler) runGroupTimeTravel(q TimeTravelQuery) (*mysql.Result, error) {
 	if msg, reject := h.groupPKColumnCheck(q); reject {
 		return nil, mysql.NewError(mysql.ER_PARSE_ERROR, msg)
 	}
+	_, each, err := GroupMatchColumns(ctx, q, members)
+	if err != nil {
+		return nil, mysqlColumnsError(err)
+	}
 	results := make([]*mysql.Result, len(members))
-	mq := GroupMemberQuery(q)
 	err = EachGroupMember(members, func(i int, m GroupMember) error {
 		m.Handler.BindConnContext(ctx)
 		// How a FLOAT is printed for a prepared statement is the connection's.
 		m.Handler.buffered = h.buffered
 		m.Handler.setWarnings(nil)
-		res, err := m.Handler.runTimeTravel(mq)
+		res, err := m.Handler.runTimeTravel(each[i])
 		if err != nil {
 			return groupMemberError(m.Name, err)
 		}
@@ -394,12 +397,19 @@ func (h *Handler) runGroupShowTables(currentDB, virtualSchema string) (*mysql.Re
 }
 
 // GroupImage is a server's row with the column that names the server, under
-// the name cols, the answer's columns, writes it with.
+// the name cols, the answer's columns, writes it with. A column this server
+// spells in another case than the answer goes under the answer's name.
 func GroupImage(image map[string]any, server string, cols []string) map[string]any {
 	out := maps.Clone(image)
 	for _, c := range cols {
 		if strings.EqualFold(c, GroupServerColumn) {
 			out[c] = server
+		} else if _, ok := image[c]; !ok {
+			for name, v := range image {
+				if strings.EqualFold(name, c) {
+					out[c] = v
+				}
+			}
 		}
 	}
 	return out
