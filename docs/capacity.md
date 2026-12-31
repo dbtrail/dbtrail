@@ -272,7 +272,7 @@ peak = the uncompressed dump  +  the Parquet being written
 
 A full read started by DBTrail (the web interface's **Read database now**, or a schedule) lowers that peak: as soon as a table's Parquet file is written, that table's part of the dump is deleted, so what is on disk is the whole dump at the start and less of it as the conversion goes, plus the Parquet written so far. The dump on its own still has to fit. How much the peak drops depends on the data: tables are converted as many at once as the host has CPUs and a table's dump goes only when that table is done, so a database that is mostly one table, or one with fewer tables than CPUs, gains little. When the snapshot folder is on another disk the working folder only ever held the dump, and that does not change. On a host with 8 CPUs or more the conversion also starts while mydumper is still dumping, and each dump file is emptied once it is converted (#3822; [Dump and baseline](./dump-and-baseline.md) says how), so there even a database that is one table never has its whole dump on disk. The synthetic numbers below were measured **before** both, with the whole dump kept to the end, and the check still uses them: it warns earlier than it now needs to. The [real table](#one-real-table-of-480-gb) after them was measured with the per-table delete, with and without the early conversion. `bintrail baseline`, which converts a dump you made, never deletes any of it.
 
-**The measurement behind those numbers.** It is synthetic (MySQL 8.4, mydumper 1.0.5 with the flags DBTrail passes, five tables of different shapes, one machine; one real dataset has been measured since, [below](#one-real-table-of-480-gb), and it was not repeated on mydumper 1.0.3-1, the version the DBTrail images ship). Ratios are against `DATA_LENGTH + INDEX_LENGTH`, the number DBTrail reads before a full read:
+**The measurement behind those numbers.** It is synthetic (MySQL 8.4, mydumper 1.0.5 with the flags DBTrail passes, five tables of different shapes, one machine; two real datasets have been measured since, [below](#one-real-table-of-480-gb), and it was not repeated on mydumper 1.0.3-1, the version the DBTrail images ship). Ratios are against `DATA_LENGTH + INDEX_LENGTH`, the number DBTrail reads before a full read:
 
 | Table shape | Dump ÷ (data + indexes) | Peak (dump + Parquet) ÷ (data + indexes) |
 |---|---|---|
@@ -297,7 +297,7 @@ This is read from the rule and its tests, and seen on one run where no update fo
 
 ### One real table of 480 GB
 
-The first measurement on a public dataset ([#3820](https://github.com/dbtrail/dbtrail/issues/3820)). It is **one dataset of one shape**, and its reads ran on builds older than today's; a second dataset, twice the size and read on a build with every change since, is [after it](#one-real-table-of-1-tb-with-every-change-in). Sources above 1 TB, and sources of many tables or JSON, have not been measured, so nothing here is a rule for 5 TB.
+The first measurement on a public dataset ([#3820](https://github.com/dbtrail/dbtrail/issues/3820)). It is **one dataset of one shape**, and its reads ran on builds older than today's; a second dataset, twice the size and read on a build with every change since, is [after it](#one-real-table-of-1-tb-with-every-change-in). Sources above 1 TB, and sources of many tables or JSON, have not been measured, so nothing here is a rule for 5 TB; [an estimate for that size](#an-estimate-for-a-5-tb-source) comes after both.
 
 **The source.** NYC TLC yellow-taxi trip records, all 214 monthly files as the ClickHouse public mirror held them in December 2026 (32.5 GB of Parquet), loaded into one InnoDB table on MySQL 8.4: 43 columns of numbers and dates with little text, an auto-increment primary key and two secondary indexes.
 
@@ -384,6 +384,32 @@ The row count of both snapshots matched the source.
 **What it says about memory.** The peak was again during the key index build, at 17 to 19 GB where the taxi reads before #3871 reached 33 GB. The process held 13 to 14 GB when the dump ended.
 
 **Not measured.** The total size of the dump, because its files lived for seconds. A host of 8 to 15 CPUs. A database of many tables. Any source above 1 TB.
+
+### An estimate for a 5 TB source
+
+**This is arithmetic, not a measurement.** The largest source read in full so far is 1 TB. The figures below multiply the ratios of the [480 GB](#one-real-table-of-480-gb) and [1 TB](#one-real-table-of-1-tb-with-every-change-in) tables by 5 TB of `DATA_LENGTH + INDEX_LENGTH`, and assume the ratios stay the same at that size, which nobody has checked.
+
+| Disk on the DBTrail host | Ratio measured | At 5 TB (estimated) |
+|---|---|---|
+| One snapshot (Parquet and its key index) | 0.096× to 0.15× | 0.5 to 0.75 TB |
+| Two snapshots, as during a second full read | twice that | 1.0 to 1.5 TB |
+| Working folder, on a 16-vCPU host that converts while mydumper dumps | 0.002× to 0.62× | 0.01 to 3.1 TB |
+| Working folder, when the whole dump is on disk first (fewer than 8 CPUs) | 1.01× | 5.1 TB |
+
+**On a host with 16 CPUs or more**, what a read would use and what the check asks for are two different figures:
+
+| 16 CPUs or more, everything on one volume | Ratio | At 5 TB (estimated) |
+|---|---|---|
+| Used by a first read, as the GitHub table (slow source) | 0.10× | 0.5 TB |
+| Used by a first read, as the taxi table (fast source) | at most 0.77× | 3.8 TB |
+| Used by a second read, with the first snapshot still there | 0.19× to at most 0.92× | 1.0 to 4.6 TB |
+| Free space the check wants, or it warns | 1.0× | 5 TB |
+
+The gap between 0.5 and 3.8 TB is speed, not size: when the source is dumped slower than the host converts, the working folder stays almost empty, and when it is dumped faster, the folder fills. DBTrail cannot know which it will be before the read, nor how well the data compresses, so **the 5 TB is a safety figure, not what the read is expected to use**. With less than that the read still runs, with a warning; it is refused only when less is free than half the data, not counting indexes. By these ratios a 5 TB volume holds a first and a second read, though the second one starts with a warning because the first snapshot takes part of the room. The two taxi figures add up peaks that were not recorded together, so they are upper limits.
+
+**On a host with fewer than 8 CPUs** the whole dump is on disk before the conversion, so a read really uses more than the size of the tables: about 6.1 TB for a first read and 6.8 TB for a second (1.22× and 1.37×, what the whole volume reached on the taxi table with the full dump kept, on a 16-vCPU host). The check warns there below 9 TB free (1.8×). Hosts of 8 to 15 CPUs were not measured.
+
+**When it can be more.** Data that Parquet cannot compress (images, encrypted or random bytes) makes a snapshot close to the size of the data (the synthetic random binary table above peaked at 1.8×), and none of these figures cover it. Neither do they cover a database of many tables, or a source that is dumped faster than the taxi table was.
 
 ## Disk for a PostgreSQL snapshot: the snapshot folder is the one that fills
 
