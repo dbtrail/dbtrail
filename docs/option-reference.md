@@ -301,6 +301,15 @@ When watch refreshes a snapshot, a table that changed keeps its previous file an
 - Environment variable: `BINTRAIL_BASELINE_TABLE_DELTAS`
 - Read by: watch.
 
+### `baseline-keep-deleted-rows`
+
+For a MySQL or MariaDB server whose snapshots go to S3, each snapshot refresh also keeps every row deleted at the source since the previous one, as it was when it was deleted, beside the snapshots and in the bucket. Reports can then read a table as it was at a moment plus everything since, with no delete applied (&lt;table&gt;_since in the DuckDB views), after a purge such as pt-archiver removed the rows from the source. The tables themselves do not change. A server with no S3 destination keeps nothing.
+
+- Default: off.
+- Example: `baseline-keep-deleted-rows = true`
+- Environment variable: `BINTRAIL_BASELINE_KEEP_DELETED_ROWS`
+- Read by: watch.
+
 ### `baseline-rewrite-job`
 
 With table deltas on, a table whose changes grew to half of the point where a refresh writes it again in full is written again in the background, between refreshes, and the next refresh takes that file as the table's base instead of rewriting the table itself, so the refresh does not stop for it. It needs free disk beside the snapshots of about twice the largest table. Set false to rewrite tables inside the refresh, as before; it does nothing with table deltas off.

@@ -217,6 +217,7 @@ var table = []Entry{
 	{Env: "BINTRAIL_BASELINE_RETAIN"},
 	{Env: "BINTRAIL_BASELINE_REFRESH_INTERVAL"},
 	{Env: "BINTRAIL_BASELINE_TABLE_DELTAS"},
+	{Env: "BINTRAIL_BASELINE_KEEP_DELETED_ROWS"},
 	{Env: "BINTRAIL_BASELINE_REWRITE_JOB"},
 	{Env: "BINTRAIL_BASELINE_CARRY_FORWARD_UNCHANGED"},
 	// How an unchanged file is carried into the next snapshot: see carrystore.Env.

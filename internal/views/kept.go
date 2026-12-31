@@ -1,9 +1,8 @@
 package views
 
 import (
+	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
@@ -25,45 +24,25 @@ import (
 const SinceMacroSuffix = "_since"
 
 // MarkKeptRows sets KeptGlob and KeptPK on every table that has kept rows
-// under baselinesRoot, a local folder. A table with none is left as it is,
-// and gets no macro: read_parquet refuses a pattern that matches no file.
-func MarkKeptRows(tables []BaselineTable, baselinesRoot string) {
-	if baselinesRoot == "" || isS3(baselinesRoot) {
-		return
+// under baselinesRoot, a local folder or an s3:// URL. A table with none is
+// left as it is, and gets no macro: read_parquet refuses a pattern that
+// matches no file.
+func MarkKeptRows(ctx context.Context, tables []BaselineTable, baselinesRoot, region string) error {
+	if baselinesRoot == "" || len(tables) == 0 {
+		return nil
+	}
+	kept, err := baseline.KeptTables(ctx, baselinesRoot, region)
+	if err != nil {
+		return fmt.Errorf("list the kept rows under %s: %w", baselinesRoot, err)
 	}
 	for i := range tables {
 		t := &tables[i]
-		dir := baseline.KeptTableDir(baselinesRoot, t.Schema, t.Table)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
+		if pk := kept[t.Schema+"/"+t.Table]; len(pk) > 0 {
+			t.KeptGlob = baseline.KeptGlob(baselinesRoot, t.Schema, t.Table)
+			t.KeptPK = pk
 		}
-		has := false
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), baseline.KeptFileSuffix) {
-				has = true
-				break
-			}
-		}
-		if !has {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(dir, baseline.KeptPKFileName))
-		if err != nil {
-			continue
-		}
-		var pk []string
-		for _, line := range strings.Split(string(raw), "\n") {
-			if line = strings.TrimSpace(line); line != "" {
-				pk = append(pk, line)
-			}
-		}
-		if len(pk) == 0 {
-			continue
-		}
-		t.KeptGlob = baseline.KeptGlob(baselinesRoot, t.Schema, t.Table)
-		t.KeptPK = pk
 	}
+	return nil
 }
 
 // sinceMacroSkip says why a table with kept rows gets no macro, "" when it

@@ -107,6 +107,7 @@ var (
 	upBaselineRefreshEvery  string
 	upBaselineCarryForward  bool
 	upBaselineTableDeltas   bool
+	upBaselineKeepDeleted   bool
 	upBaselineRewriteJob    bool
 	upBaselineRereadRefused bool
 	upBaselineRereadStored  string
@@ -328,6 +329,11 @@ func init() {
 			"pair of small files beside it (<table>.000001.posdel, <table>.000001.upserts, then 000002, ...), linking the earlier pairs forward, and writes the table again in full when the chain's files together pass half of its size, the chain is a "+
 			"day old, or the chain's start comes close to the oldest events the index keeps. The generated DuckDB views read the chain; every other reader uses the table file and the index, as before. A snapshot written this way "+
 			"must not be read by a bintrail older than this one. Turning it off needs nothing else: the next refresh writes every table in full. A DuckDB view that follows the newest snapshot keeps working when a pair appears or goes away, except over a table whose schema it could not read, or when another table in the same schema is named after it plus a dot (orders and orders.old): the generated file names those, and they refuse once a pair appears, until the views are generated again.")
+	watchCmd.Flags().BoolVar(&upBaselineKeepDeleted, keepDeletedFlag, false,
+		"Off by default (BINTRAIL_BASELINE_KEEP_DELETED_ROWS=true turns it on too). For a MySQL or MariaDB server whose snapshots go to S3, each refresh also keeps every row its window deleted, as it was when it was deleted, "+
+			"beside the snapshots (<snapshots>/_kept/<schema>/<table>/, one row per primary key) and in the bucket under the same names. The DuckDB views `bintrail views` generates then have a table macro "+
+			"<table>_since(moment): the table as it was at that moment plus everything since, with no delete applied. The tables themselves are published as always. A server with no S3 destination keeps nothing: "+
+			"its local snapshots are removed by age, and the rows a purge deleted are wanted for longer than that. A row whose PRIMARY KEY was changed is not kept under its old key, and the deletes of a window that ends in a full read of the table are not kept.")
 	watchCmd.Flags().BoolVar(&upBaselineRewriteJob, rewriteJobFlag, true,
 		"On by default (=false, or BINTRAIL_BASELINE_REWRITE_JOB=false, turns it off). With table deltas on, a table whose changes grew to half of the "+
 			"line at which a refresh writes it again in full is written again in the background instead, between refreshes, and the next "+
@@ -1372,6 +1378,10 @@ func newBaselineSupervisorFromConfig(ctx context.Context, stagingDir string, reg
 	// The settings store the lock mode is re-read from per job (#1682).
 	sup.reg = reg
 	sup.tableDeltas = upBaselineTableDeltas
+	sup.keepDeleted = upBaselineKeepDeleted
+	if upBaselineKeepDeleted {
+		slog.Info("snapshot refresh: rows deleted at the source are kept, for MySQL and MariaDB servers whose snapshots go to S3", "option", keepDeletedFlag)
+	}
 	sup.rewriteJob = upBaselineRewriteJob
 	sup.rewriteJobAsked = upBaselineRewriteJobAsked
 	if line := rewriteJobBootLine(upBaselineRewriteJob && upBaselineRewriteJobAsked, upBaselineTableDeltas); line != "" {
@@ -1491,6 +1501,9 @@ func resolveUpConsoleEnv(cmd *cobra.Command) error {
 	}
 	if !cmd.Flags().Changed("baseline-table-deltas") {
 		upBaselineTableDeltas = envBoolOr("BINTRAIL_BASELINE_TABLE_DELTAS", upBaselineTableDeltas)
+	}
+	if !cmd.Flags().Changed(keepDeletedFlag) {
+		upBaselineKeepDeleted = envBoolOr("BINTRAIL_BASELINE_KEEP_DELETED_ROWS", upBaselineKeepDeleted)
 	}
 	upBaselineRewriteJobAsked = cmd.Flags().Changed(rewriteJobFlag)
 	if !upBaselineRewriteJobAsked {

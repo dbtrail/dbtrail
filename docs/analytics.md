@@ -319,9 +319,39 @@ What to know before relying on it:
 - **The table needs a primary key**, as a refresh does.
 - The kept rows are never removed by DBTrail, and no command erases one row
   from them yet.
-- Not yet: the daemon's own refreshes (`bintrail-console watch`), a snapshot
-  root in S3, the SQL port, PostgreSQL sources. Generate the views file again
-  after a table's first kept rows; a table with none has no macro.
+- Not yet: the SQL port, PostgreSQL sources, and joining the many small files
+  (each refresh that sees a delete adds one per table). Generate the views file
+  again after a table's first kept rows; a table with none has no macro.
+
+**In the daemon.** `bintrail-console watch --baseline-keep-deleted-rows` (or
+`baseline-keep-deleted-rows = true` in `dbtrail.cnf`,
+`BINTRAIL_BASELINE_KEEP_DELETED_ROWS=true`) does the same in every scheduled
+refresh, for each MySQL or MariaDB server whose snapshots go to S3. The kept
+rows are written beside the local snapshots and sent to the bucket after each
+refresh, under the same names:
+
+```
+s3://<bucket>/<snapshots prefix>/_kept/<schema>/<table>/<snapshot>.kept
+```
+
+`bintrail views --baseline-s3 s3://<bucket>/<snapshots prefix>` writes the
+`_since` macros over the bucket's files. The cleanup of old snapshots, local or
+in the bucket, never removes kept rows.
+
+- **A server with no S3 destination keeps nothing.** Its local snapshots are
+  removed by age and go with the machine, and the rows a purge deleted are
+  wanted for longer than that.
+- **A new volume, or the machine that takes over capture, first brings the
+  kept rows from the bucket.** Until it has, a refresh keeps none of the rows
+  it deletes and logs a warning; those deletes are then missing from the kept
+  rows.
+- A refresh that cannot reach the bucket keeps its rows locally and the next
+  one sends them.
+- When a key is deleted, inserted again and deleted again, the earlier file
+  that held it is written again without it under a new name
+  (`<first snapshot>~<snapshot>.kept`) and the old name is removed from the
+  folder and from the bucket. A reader that lists the bucket in the seconds
+  between the two can miss or see twice the rows of that one file.
 
 On a 200,000-row table with 74,844 kept rows, `orders_since` over the whole
 table took 0.04 s on a 4-core machine, against 0.02 s for the table alone

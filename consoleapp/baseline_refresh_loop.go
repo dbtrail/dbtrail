@@ -39,6 +39,11 @@ type refreshRequest struct {
 	// run without it). Not resolved per server and not read by a
 	// restore: it changes how a REFRESH stores a table, nothing else.
 	TableDeltas bool
+	// KeepDeletedRows says this cycle keeps the rows its window deleted
+	// (#3935): the daemon's --baseline-keep-deleted-rows, for a MySQL server
+	// with an S3 destination whose kept rows are known to be all on this
+	// machine (prepareKeptRows). Stamped by executeRefresh only.
+	KeepDeletedRows bool
 	// RereadStoredValues is --baseline-reread-stored-values (#3836).
 	RereadStoredValues []string
 	// Trigger is stamped onto the history record: BaselineRunTriggerScheduled
@@ -1997,7 +2002,11 @@ func (s *baselineSupervisor) executeRefresh(req refreshRequest, at time.Time) (p
 	req.pgSourceShapes = gap.pgShapes
 	req.TableDeltas = s.tableDeltas
 	req.RereadStoredValues = s.rereadStoredValues
+	req.KeepDeletedRows = s.prepareKeptRows(req)
 	tables, refused, reuse, err = s.foldSnapshot(req, at, tableList)
+	if foldPublished(err) {
+		s.sendKeptRows(req)
+	}
 	if err != nil {
 		// The fold's own refusals (a capture gap, a schema change, the touched
 		// row budget) are the COMMON error here, and they arrive with a real
@@ -2111,6 +2120,7 @@ func refreshFoldConfig(req refreshRequest, at time.Time, tableList []string) rec
 		OutputFormat:            reconstruct.OutputFormatParquet,
 		CarryForwardUnchanged:   req.CarryForwardUnchanged,
 		TableDeltas:             req.TableDeltas,
+		KeepDeletedRows:         req.KeepDeletedRows,
 		ChainStartFloor:         req.ChainStartFloor,
 		MaxChainUpserts:         req.MaxChainUpserts,
 		MaxResolvedChainUpserts: req.MaxResolvedChainUpserts,

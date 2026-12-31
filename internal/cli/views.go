@@ -486,8 +486,12 @@ func resolveBaselineViews(ctx context.Context, in *views.Input) error {
 	if err := views.MarkTableDeltas(ctx, in.Baselines); err != nil {
 		return err
 	}
-	views.MarkPGPairsListed(ctx, in.Baselines)     // PostgreSQL table deltas (#2757), same moment
-	views.MarkKeptRows(in.Baselines, vBaselineDir) // kept rows (#3935); a local folder only
+	views.MarkPGPairsListed(ctx, in.Baselines) // PostgreSQL table deltas (#2757), same moment
+	// Kept rows (#3935). A listing that fails costs the "since" macros, not
+	// the views: the tables are all there without them.
+	if err := views.MarkKeptRows(ctx, in.Baselines, src, vRegion); err != nil {
+		slog.Warn("views: the kept rows could not be listed; no <table>_since macro is written", "error", err)
+	}
 	// Decimals BEFORE the rewrite, and the ordering is load-bearing in the
 	// opposite direction from how it first looked. Following only happens when
 	// the pointer names the snapshot just discovered, so both spellings resolve
