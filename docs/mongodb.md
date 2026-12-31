@@ -12,9 +12,9 @@ a document, and when.
 | Works today | Not yet |
 |---|---|
 | Capturing inserts, updates, replaces and deletes | Undoing a change ([#3945](https://github.com/dbtrail/dbtrail/issues/3945)) |
-| Recording when a collection is dropped or renamed | SQL reports from a MySQL client or a dashboard ([#3946](https://github.com/dbtrail/dbtrail/issues/3946)) |
+| Recording when a collection is dropped or renamed | |
 | `query`, `status`, `rotate` | |
-| Copying the collections to Parquet files, and SQL reports on them from the terminal | |
+| Copying the collections to Parquet files, and SQL reports on them, from the terminal or a dashboard | |
 
 The commands that do not work with a MongoDB index yet (`recover`, `reconstruct`,
 `verify`, `shim`, `views`, `export iceberg`) say so and write nothing.
@@ -160,6 +160,11 @@ Then ask. Neither command reads MongoDB:
   with dots (`customer.city`), an array is a list (`tags[1]`, `unnest(tags)`) and
   what has no column is in `_rest` (`_rest->>'$.coupon'`). The language is DuckDB's
   SQL, one read-only statement at a time.
+- For tools that write their own SQL, a field inside a nested object is also a
+  column with the whole name, `"customer.city"`, and each array is also a table,
+  `"orders.items"`, with a row for each element: `_pk` joins it to its document and
+  `_pos` is its place, from 1. An array inside another array's elements has no table
+  of its own. A collection that already has the name keeps it.
 - The answer is of the last refresh, all the collections at the same moment, never
   half a transaction. The time is written on standard error.
 - `--format` gives `table`, `json` or `csv`. `--limit` (1,000 rows), `--timeout`
@@ -176,6 +181,27 @@ Then ask. Neither command reads MongoDB:
 - `refresh` writes its files in the copy's folder and removes the ones it replaced
   an hour later. The older copies are never removed: delete them when you take a
   new one.
+
+### From a dashboard
+
+`port` answers clients that speak PostgreSQL. It is PostgreSQL and not MySQL
+because the copy's SQL is much closer to it.
+
+```sh
+export BINTRAIL_MONGO_PORT_PASSWORD='...'
+./bintrail-mongo port --baseline-dir /var/lib/dbtrail/mongo
+psql "host=127.0.0.1 port=5434 dbname=shop user=report"
+```
+
+- The database is the MongoDB one, any username does, and there is one password.
+- **There is no TLS.** It listens on 127.0.0.1 unless `--listen` says otherwise:
+  open it only to a network you trust.
+- It runs two statements at once, each with the limits of `sql`, and refuses a
+  result over 200,000 rows, or a million values if it has over 10,000 rows.
+- As in PostgreSQL, a whole number divided by another gives a whole number.
+- Tested with `psql` and the Go driver. The port lists the tables with the
+  statements Metabase, Grafana, JDBC and SQLAlchemy send, but those tools have not
+  been tried on a MongoDB copy.
 
 ## Known limits
 

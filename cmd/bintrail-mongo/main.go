@@ -44,7 +44,8 @@ document before and after it, in a MySQL index. 'query' reads them back and
 'status' says how capture is doing.
 
 'baseline' copies the collections once to Parquet files, 'refresh' brings the copy
-up to date with the captured changes and 'sql' runs reports on it.
+up to date with the captured changes, 'sql' runs reports on it and 'port' serves it
+to PostgreSQL clients.
 
 Not there yet: undoing a change.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {

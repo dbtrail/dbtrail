@@ -48,6 +48,9 @@ func (s *session) copyText(text string) (string, error) {
 		}
 		return out, nil
 	}
+	if s.bound != nil && s.bound.NoPostgres {
+		return quoteCopyWords(writeExponents(text)), nil
+	}
 	return RewriteForCopyAlone(text)
 }
 

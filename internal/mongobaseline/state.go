@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"time"
 
 	_ "github.com/duckdb/duckdb-go/v2"
 
@@ -62,6 +63,11 @@ type Collection struct {
 	Stale string `json:"stale,omitempty"`
 	// Misfits is Columns.Misfits, of the documents and changes read so far.
 	Misfits map[string]int64 `json:"misfits,omitempty"`
+}
+
+// AsOf is the time of Position: what a report on the copy is of.
+func (c *Copy) AsOf() string {
+	return time.Unix(int64(c.Position>>32), 0).UTC().Format(time.RFC3339)
 }
 
 // Dir is the copy's folder.
