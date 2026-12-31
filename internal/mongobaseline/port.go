@@ -90,6 +90,11 @@ func portLogin(cfg PortConfig) pgshim.LoginFunc {
 				for _, t := range c.Tables() {
 					ct := pgshim.CatalogTable{Schema: t.Schema, Name: t.Name, PrimaryKey: t.Key}
 					for _, col := range t.Columns {
+						// Metabase asks for the substring of a list and then knows
+						// nothing of the table. The list's own table is listed.
+						if col.List {
+							continue
+						}
 						ct.Columns = append(ct.Columns, pgshim.CatalogColumn{Name: col.Name, Type: col.Type, SourceTypeMod: -1, NotNull: slices.Contains(t.Key, col.Name)})
 					}
 					out = append(out, ct)

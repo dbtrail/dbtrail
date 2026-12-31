@@ -48,7 +48,10 @@ type Table struct {
 
 // TableColumn is a column a report can choose. The nested objects themselves are
 // not among them: a statement can name them all the same.
-type TableColumn struct{ Name, Type string }
+type TableColumn struct {
+	Name, Type string
+	List       bool // a list, or a list of them: most report tools cannot read one
+}
 
 const (
 	posColumn   = "_pos"
@@ -114,6 +117,7 @@ func (c *Copy) tables() []Table {
 				e.hide(l.elem.Fields, "e."+valueColumn)
 			} else {
 				e.add(valueColumn, l.elem.DDL(), "e."+valueColumn)
+				e.cols[len(e.cols)-1].List = l.elem.Kind == mongocolumns.List
 			}
 			out = append(out, Table{Schema: t.DB, Name: name, Columns: e.cols, Key: []string{mongocolumns.KeyColumn, posColumn}, broken: v.broken,
 				query: "SELECT " + strings.Join(e.exprs, ", ") + " FROM (SELECT d." + quoteName(mongocolumns.KeyColumn) +
@@ -151,7 +155,7 @@ func (w *viewColumns) add(name, typ, expr string) {
 		w.seen = map[string]bool{}
 	}
 	w.seen[strings.ToLower(name)] = false
-	w.cols = append(w.cols, TableColumn{name, typ})
+	w.cols = append(w.cols, TableColumn{Name: name, Type: typ})
 	w.exprs = append(w.exprs, expr+" AS "+quoteName(name))
 }
 
@@ -168,6 +172,7 @@ func (w *viewColumns) fields(prefix, from string, fields []mongocolumns.Field) {
 		}
 		w.add(name, f.Type.DDL(), expr)
 		if f.Type.Kind == mongocolumns.List {
+			w.cols[len(w.cols)-1].List = true
 			w.lists = append(w.lists, listField{name, expr, *f.Type.Elem})
 		}
 	}

@@ -619,6 +619,23 @@ func TestPort(t *testing.T) {
 	if got := ask(`SELECT _id FROM orders WHERE total > $1`, 8.0); got != "[[1]]" {
 		t.Errorf("with an argument: %s", got)
 	}
+	// The columns of orders as Metabase asks for them: not the list, whose
+	// substring it would ask for.
+	b, err := os.ReadFile("../pgshim/testdata/catalog_3946_metabase.sql")
+	r.must(err)
+	blocks := strings.Split(string(b), "\n====\n")
+	rows, err := conn.Query(ctx, strings.ReplaceAll(blocks[len(blocks)-1], "( 'public' )", "('"+r.db.Name()+"')"))
+	r.must(err)
+	var names []string
+	for rows.Next() {
+		v, err := rows.Values()
+		r.must(err)
+		names = append(names, fmt.Sprint(v[0]))
+	}
+	r.must(rows.Err())
+	if got := strings.Join(names, " "); got != "_pk _id total who.city _rest" {
+		t.Errorf("the columns listed: %s", got)
+	}
 	if _, err := conn.Exec(ctx, "DELETE FROM orders"); err == nil {
 		t.Error("a DELETE was accepted")
 	}
