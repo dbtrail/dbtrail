@@ -200,9 +200,11 @@ What to know:
   Compare the tables' columns first when a total has to be exact.
 - **With `--include-events`**, each server's change history is
   `<database>.events`.
-- **This runs in your DuckDB, not through DBTrail's ports.** The web
-  interface's SQL card and the MySQL and PostgreSQL ports answer a statement
-  from one server's copy.
+- **This runs in your DuckDB, not through DBTrail's ports.** The MySQL and
+  PostgreSQL ports answer a statement from one server's copy. The web
+  interface's SQL page can read another server's tables in the same
+  statement, with the same three-part names:
+  [Tables of another server in the same statement](console.md#tables-of-another-server-in-the-same-statement).
 
 Run on 2026-12-31 against two MySQL 8.4 servers with the same `shop` schema
 and different rows, DuckDB 1.5.6: the statements above answered with each

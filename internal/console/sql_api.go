@@ -118,6 +118,11 @@ type sqlResponse struct {
 	// newest (#2210); omitted when it does not. CopyUpdatedAt is then that
 	// earlier copy's time.
 	OlderCopy string `json:"older_copy,omitempty"`
+	// OtherServers are the servers, other than the selected one, whose copy
+	// the statement read (#3927), each with the snapshot it was read from:
+	// the servers are copied separately, so the answer is not one instant.
+	// Omitted when it read the selected server alone.
+	OtherServers []sqlGuestRead `json:"other_servers,omitempty"`
 }
 
 // sqlParentPhases is the parent's side of a statement's phases: the clocks
@@ -531,7 +536,9 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := s.runSQL(r.Context(), b, consoleActor(r), req.SQL, "", req.MaxRows, s.sqlCopySession(b))
+	// The other servers the statement may name with three parts (#3927).
+	guests := s.sqlGuestCandidates(r.Context(), r, b, req.SQL)
+	out, err := s.runSQL(withSQLGuests(r.Context(), guests), b, consoleActor(r), req.SQL, "", req.MaxRows, s.sqlCopySession(b))
 	if err != nil {
 		var refusal *sqlRefusal
 		if errors.As(err, &refusal) {
@@ -542,6 +549,10 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, copyUpdatedAt := out.Result, out.CopyUpdatedAt
+	var otherServers []sqlGuestRead
+	if guests != nil {
+		otherServers = guests.read
+	}
 
 	csv := wantsCSV(r)
 	if csv {
@@ -553,13 +564,16 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 		if out.OlderCopyNote != "" {
 			w.Header().Set("X-DBTrail-Older-Copy", out.OlderCopyNote)
 		}
+		if len(otherServers) > 0 {
+			w.Header().Set("X-DBTrail-Other-Servers", sqlGuestsHeader(otherServers))
+		}
 		writeSQLCSV(w, res)
 	} else {
 		writeJSON(w, http.StatusOK, sqlResponse{
 			Columns: res.Columns, Rows: res.Rows, Truncated: res.Truncated,
 			TruncatedCells: res.TruncatedCells, ElapsedMS: res.Elapsed.Milliseconds(),
 			CopyUpdatedAt: copyUpdatedAt, PhasesMS: sqlPhasesMS(out.Phases, res.Phases),
-			OlderCopy: out.OlderCopyNote,
+			OlderCopy: out.OlderCopyNote, OtherServers: otherServers,
 		})
 	}
 	// After the response, like the events surface: the rows were read and
@@ -576,6 +590,15 @@ func (s *Server) handleSQL(w http.ResponseWriter, r *http.Request) {
 	}
 	if csv {
 		detail["format"] = "csv"
+	}
+	if len(otherServers) > 0 {
+		// Every server whose copy the statement read, not only the selected
+		// one the record is filed under (#3927).
+		ids := make([]string, len(otherServers))
+		for i, o := range otherServers {
+			ids[i] = o.ID
+		}
+		detail["other_servers"] = strings.Join(ids, ",")
 	}
 	if out.OlderCopyNote != "" && copyUpdatedAt != nil {
 		// Which point in time the rows came from, when it is not the newest
@@ -1348,6 +1371,13 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 		s.sqlViewsObserver(in)
 	}
 	copyDirs := sqlCopyDirs(in)
+	// The other servers the statement may name (#3927, sql_guests.go): the
+	// worker may read their snapshot directories too.
+	guests := sqlGuestsFrom(ctx)
+	if guests != nil {
+		copyDirs = append(copyDirs, guests.copyDirs()...)
+		defer guests.pin()()
+	}
 	if dir, file, covered := dirCoversConfig(copyDirs, s.protectedConfigFiles()); covered {
 		return sqlOutcome{}, &sqlRefusal{http.StatusConflict,
 			fmt.Sprintf("the copy directory %s contains the console's own configuration (%s), so SQL cannot run over it; "+
@@ -1421,7 +1451,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 		CopyDirs: copyDirs,
 		// A server with hidden rules (#2529): the copy's files hold what
 		// the views leave out, so nothing may read them but the views.
-		NoFileReaders: in.Hidden != nil,
+		NoFileReaders: in.Hidden != nil || guests.hidden(),
 		// DuckDB's spatial extension, for a statement in the copy's own
 		// dialect that calls one of its ST_ functions (sql_spatial.go).
 		Spatial: s.sqlSpatial(sess),
@@ -1433,6 +1463,23 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			defer func() { parent.ViewsFor += time.Since(viewsForStart) }()
 			if s.sqlViewsForHook != nil {
 				s.sqlViewsForHook()
+			}
+			// The tables of other servers the statement names (#3927) are
+			// taken out of the parse here: everything below reads the
+			// selected server's tables, as for a statement that names no
+			// other server.
+			var guestPlan sqlGuestPlan
+			if guests != nil {
+				guests.read = nil
+				var uses []sqlGuestUse
+				if refs, uses = sqlSplitGuestRefs(refs, guests); len(uses) > 0 {
+					plan, refusal := sqlPlanGuests(uses, sqlChainLimit(memory), memory)
+					if refusal != nil {
+						viewsRefusal = refusal
+						return "", viewsRefusal
+					}
+					guestPlan = plan
+				}
 			}
 			narrowed := in
 			narrowed.OnlyViews = sqlWantedViews(in, refs)
@@ -1476,7 +1523,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			// rebinding is possible the statement goes on, and DuckDB answers
 			// as for a name that does not exist. The names are not secret
 			// (the server's settings list them); the values are.
-			if why := sqlHiddenNameRefusal(refs, readTables); why != "" {
+			if why := sqlHiddenNameRefusal(refs, append(slices.Clip(readTables), guestPlan.tables...)); why != "" {
 				viewsRefusal = &sqlRefusal{http.StatusUnprocessableEntity, why}
 				return "", viewsRefusal
 			}
@@ -1752,7 +1799,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 			if sess.TrimPadded {
 				narrowed.Baselines = views.WithPaddingTrimmed(narrowed.Baselines)
 			}
-			script := views.Generate(narrowed) + sqlUsedSchema(in, narrowed.OnlyViews, schema)
+			script := views.Generate(narrowed) + sqlUsedSchema(in, narrowed.OnlyViews, schema) + guestPlan.script
 			// The text checks, but for what the memo already knows of
 			// these files (#3643).
 			var textDecline string
@@ -1768,6 +1815,9 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				// and the statement runs, as before.
 				viewsRefusal = errSQLStartedOnly
 				return "", viewsRefusal
+			}
+			if guests != nil {
+				guests.read = guestPlan.read
 			}
 			return viewsSQL, nil
 		},
@@ -1859,6 +1909,16 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 	return sqlOutcome{Result: res, CopyUpdatedAt: copyUpdatedAt, Phases: parent,
 		ReadFrom: readFrom, ReadFromOK: readFromOK, TailThrough: tailThrough, TailThroughID: tailThroughID, AllTailed: allTailed, UnchangedThrough: unchangedThrough,
 		ReadCopyTables: len(readTables) > 0, PrintNote: printNote, OlderCopyNote: freshNote, UncapturedNote: uncapturedNote}, nil
+}
+
+// sqlPinSnapshot keeps the snapshot a statement's views read from the
+// cleanup until the returned function is called, and no longer than a
+// statement can last; nil when the input names no snapshot.
+func sqlPinSnapshot(in views.Input) func() {
+	if in.BaselineSnapshot.IsZero() || in.BaselineSource == "" {
+		return nil
+	}
+	return baseline.PinSnapshot(in.BaselineSource, reconstruct.SnapshotDirName(in.BaselineSnapshot), "a SQL statement", sqlPinLimit)
 }
 
 // sqlWantedViews decides which of the copy's views a statement needs, from
