@@ -19,7 +19,12 @@ import (
 
 func metabaseStatements(t *testing.T) []string {
 	t.Helper()
-	b, err := os.ReadFile("testdata/catalog_3579_metabase.sql")
+	return capturedStatements(t, "testdata/catalog_3579_metabase.sql", 9)
+}
+
+func capturedStatements(t *testing.T, file string, want int) []string {
+	t.Helper()
+	b, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,8 +37,8 @@ func metabaseStatements(t *testing.T) []string {
 			out = append(out, s)
 		}
 	}
-	if len(out) != 9 {
-		t.Fatalf("%d captured statements, want 9", len(out))
+	if len(out) != want {
+		t.Fatalf("%d captured statements, want %d", len(out), want)
 	}
 	return out
 }
@@ -265,5 +270,31 @@ func TestCatalog_metabaseColumnsKeepOutWhatPostgreSQLDoes_3579(t *testing.T) {
 	_, rows := answerOf(t, v, q)
 	if got := rowsText(rows); got != "sku|text|0|sales|items|t|NULL|t|NULL|f|f|f" {
 		t.Errorf("columns: %q", got)
+	}
+}
+
+// Metabase 0.66 writes two of them in another way and asks for the columns of
+// one table at a time as well (#3946): the answers are those 0.57 gets.
+func TestCatalog_metabase066_3946(t *testing.T) {
+	v := testCatalogViewOf(metabaseCatalog())
+	old := metabaseStatements(t)
+	stmts := capturedStatements(t, "testdata/catalog_3946_metabase.sql", 3)
+	for i, was := range []int{2, 4} {
+		_, got := answerOf(t, v, stmts[i])
+		_, want := answerOf(t, v, old[was])
+		if rowsText(got) != rowsText(want) || len(got) == 0 {
+			t.Errorf("statement %d:\n%s\nwant\n%s", i+1, rowsText(got), rowsText(want))
+		}
+	}
+	_, all := answerOf(t, v, stmts[1])
+	_, one := answerOf(t, v, stmts[2])
+	var want [][]any
+	for _, r := range all {
+		if r[4] == "orders" {
+			want = append(want, r)
+		}
+	}
+	if rowsText(one) != rowsText(want) || len(one) == 0 {
+		t.Errorf("the columns of orders:\n%s\nwant\n%s", rowsText(one), rowsText(want))
 	}
 }

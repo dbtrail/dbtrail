@@ -199,8 +199,10 @@ psql "host=127.0.0.1 port=5434 dbname=shop user=report"
 - It runs two statements at once, each with the limits of `sql`, and refuses a
   result over 200,000 rows, or a million values if it has over 10,000 rows.
 - As in PostgreSQL, a whole number divided by another gives a whole number.
-- Tested with `psql` and the Go driver. The port lists the tables with the
-  statements Metabase, Grafana, JDBC and SQLAlchemy send, but those tools have not
+- An array is not listed as a column, because Metabase cannot read one: use its
+  table. A statement you write can still name it.
+- Tested with `psql`, the Go driver, Grafana 13.4 and Metabase 0.66 (add the copy as
+  a PostgreSQL database, with SSL off). SQLAlchemy and other JDBC tools have not
   been tried on a MongoDB copy.
 
 ## Known limits
