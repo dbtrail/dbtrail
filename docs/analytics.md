@@ -272,7 +272,7 @@ merge rule is in [Dump & Baseline](dump-and-baseline.md#refreshing-on-a-schedule
 ### Rows deleted at the source
 
 A purge (`pt-archiver --purge`, a nightly `DELETE` of old rows) takes rows out
-of MySQL, and the next refresh takes them out of the copy: the copy equals the
+of the source, and the next refresh takes them out of the copy: the copy equals the
 source. To keep answering reports over those rows, run the refresh with
 `--keep-deleted-rows`:
 
@@ -304,9 +304,9 @@ own (`'2026-01-01 00:00:00+00'`).
 
 What to know before relying on it:
 
-- **It keeps what a refresh run with the option saw deleted.** Rows deleted
-  before the first such run are not there, so X reaches back to that run at
-  most. What was deleted between the last refresh and a full read of the table
+- **It keeps what a refresh run with the option saw deleted.** With this
+  command, rows deleted before the first such run are not there, so X reaches
+  back to that run at most; the daemon, below, also brings the older ones. What was deleted between the last refresh and a full read of the table
   is taken from the history by the next refresh, if the history still has it.
 - **Every delete counts, not only the purge's.** The binary log does not say
   which program deleted a row, so a row the application deleted after X shows
@@ -323,19 +323,21 @@ What to know before relying on it:
   deleted before it existed, and a dropped one is gone. When a change makes
   DBTrail read the table in full instead (a type a refresh cannot convert), a
   column renamed by that same change is NULL in the rows deleted earlier.
-- The kept rows are never removed by DBTrail, and no command erases one row
-  from them yet.
+- The kept rows are never removed by DBTrail on its own. The daemon erases rows
+  [by request](#erase-a-kept-row-for-good).
 - **Small files are joined.** Each refresh that sees a delete adds one file per
   table. Once a table has 24 files under 32 MB, the next refresh joins them
   into one named after the first and the last (`<first>_<last>.kept`).
 - Generate the views file again after a table's first kept rows; a table with
   none has no macro there.
-- Not yet: PostgreSQL sources, and a command that erases a row.
+- **On PostgreSQL**, a column renamed in a time no refresh kept is followed by
+  its number in the snapshots of that time. When those are gone, or the rows
+  come from before the option was on, the value under the old name is NULL.
 
 **In the daemon.** `bintrail-console watch --baseline-keep-deleted-rows` (or
 `baseline-keep-deleted-rows = true` in `dbtrail.cnf`,
 `BINTRAIL_BASELINE_KEEP_DELETED_ROWS=true`) does the same in every scheduled
-refresh, for each MySQL or MariaDB server whose snapshots go to S3. The kept
+refresh, for each server whose snapshots go to S3. The kept
 rows are written beside the local snapshots and sent to the bucket after each
 refresh, under the same names:
 
@@ -350,6 +352,14 @@ in the bucket, never removes kept rows.
 - **A server with no S3 destination keeps nothing.** Its local snapshots are
   removed by age and go with the machine, and the rows a purge deleted are
   wanted for longer than that.
+- **Rows deleted before the option was on are brought too**, as far back as
+  the history goes: the index (48 hours by default) and, where the server has
+  an [archive in S3](upload.md), the hours archived there. After the
+  first refresh with the option on, the daemon reads the history beside the
+  refreshes, one day back per step from the newest, and each step reaches the
+  bucket as it ends, so `orders_since(X)` reaches further back while the work
+  goes on. It stops at the first hour the history does not have, or where
+  capture lost changes, and logs the time it got to and why it stopped there.
 - **A new volume, or the machine that takes over capture, first brings the
   kept rows from the bucket.** Until it has, a refresh keeps none of the rows
   it deletes and logs a warning; those deletes are then missing from the kept
@@ -365,8 +375,8 @@ in the bucket, never removes kept rows.
   SQL on the copy, below, tells the old file from the new by its name.
 
 **In SQL on the copy.** On such a server the same macro works in every place
-that runs SQL on the copy, with no views file: the MySQL port, the SQL page of
-the web interface and MCP's `sql` tool.
+that runs SQL on the copy, with no views file: the MySQL and PostgreSQL ports,
+the SQL page of the web interface and MCP's `sql` tool.
 
 ```sql
 SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
@@ -379,16 +389,24 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
   does not see it and MySQL answers with a syntax error: write it with `JOIN`,
   or add the
   [copy hint](time-travel-sql.md#the-copy-for-one-statement-dbtrail_copy).
-- **It reads the last snapshot**, in fresh mode too, and the answer says so
-  (`SHOW WARNINGS` on the port). A row deleted since that snapshot is still in
-  it, so no row is missing; a row inserted since is not there yet.
+- **On the PostgreSQL port** the copy answers it too, after a comma and in a
+  prepared statement as well, and inside a transaction block. Nothing of it is
+  sent to PostgreSQL. After an `ALTER TABLE` it is refused until the table's
+  next snapshot has the new columns.
+- **It is as current as the connection's other answers.** In fast mode it reads
+  the last snapshot. In fresh mode it also has the rows inserted and changed
+  since. A row deleted since the last snapshot shows as that snapshot has it,
+  so a purge that is running now takes nothing out of the report; a row both
+  inserted and deleted since is not there until the next refresh, and the
+  answer says so (`SHOW WARNINGS` on the port).
 - **It says from when deleted rows are saved.** DBTrail records the snapshot
   from which every delete was kept. When X is before that, or X is not a plain
   date, the answer carries a note with that time. When a refresh
   could not keep a table's deletes (the option was off, the bucket could not be
   read, the table was read again in full), the next one takes them from the
-  history, up to 48 hours back. When that fails, the record starts again there,
-  for every table of the server, and the daemon's log says so.
+  history, up to 48 hours back. When that fails, or the time is longer, the
+  record starts again there for every table of the server, the daemon's log
+  says so, and the daemon reads the time before from the history as above.
 - A table with no deleted row yet is read as it is, and a server that saves
   none refuses the statement and says what it takes.
 - What the server [hides](console.md) stays hidden: a hidden column is not in
@@ -398,6 +416,34 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
 - A router on another machine with
   [a copy of its own](time-travel-sql.md#a-router-on-another-machine-with-a-copy-of-its-own)
   does not bring the kept rows there yet, so it refuses the statement.
+
+### Erase a kept row for good
+
+A person who asks to be forgotten has to leave the kept rows too. On the
+machine of the daemon, by primary key or by the value of a column:
+
+```sh
+bintrail-console snapshot erase-deleted-rows shop shop.customers --key 1042
+bintrail-console snapshot erase-deleted-rows shop shop.orders --where customer_id=1042
+```
+
+It counts the rows, asks, and removes them from the folder and from the bucket
+(`--yes` does not ask). Values are compared as text, and with several `--where`
+every one has to match. A primary key of several columns is written with a `|`
+between the values.
+
+- **They do not come back.** The history still has the deletes, and a later
+  refresh can read it again, so each erased key goes on a list beside the
+  table's kept rows (`_erased`, the key's SHA-256 and the time) and no row of it
+  deleted before that time is kept again. The same key inserted and deleted
+  later is another row.
+- **It erases the kept rows alone.** The change history has the row until the
+  index's retention passes, and the archive in S3 for as long as you keep it;
+  a snapshot taken while the row was in the table has it until that snapshot is
+  removed. In a bucket with versioning on, S3 keeps the earlier version of a
+  file that was replaced.
+- A row that is still in the table at the source is not touched: delete it
+  there first, wait for a refresh, then erase it.
 
 On a 200,000-row table with 74,844 kept rows, `orders_since` over the whole
 table took 0.04 s on a 4-core machine, against 0.02 s for the table alone

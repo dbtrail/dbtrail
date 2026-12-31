@@ -40,7 +40,7 @@ type refreshRequest struct {
 	// restore: it changes how a REFRESH stores a table, nothing else.
 	TableDeltas bool
 	// KeepDeletedRows says this cycle keeps the rows its window deleted
-	// (#3935): the daemon's --baseline-keep-deleted-rows, for a MySQL server
+	// (#3935): the daemon's --baseline-keep-deleted-rows, for a server
 	// with an S3 destination whose kept rows are known to be all on this
 	// machine (prepareKeptRows). Stamped by executeRefresh only.
 	KeepDeletedRows bool
@@ -2011,6 +2011,7 @@ func (s *baselineSupervisor) executeRefresh(req refreshRequest, at time.Time) (p
 	tables, refused, reuse, err = s.foldSnapshot(req, at, tableList)
 	if foldPublished(err) {
 		s.sendKeptRows(req)
+		s.startKeptFill(req, tableList)
 	}
 	if err != nil {
 		// The fold's own refusals (a capture gap, a schema change, the touched

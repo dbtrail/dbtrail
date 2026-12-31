@@ -42,14 +42,31 @@ func (in Input) TailParts(t BaselineTable) (state, tail string, ok bool) {
 	if _, local := in.StateFiles(published); !local {
 		return "", "", false
 	}
+	state, tail = in.tailParts(t)
+	return state, tail, true
+}
+
+// tailParts is TailParts for a table the caller knows has a pinned view over
+// a tail, whatever files it reads.
+func (in Input) tailParts(t BaselineTable) (state, tail string) {
+	published := t
+	published.Tail = nil
 	var b strings.Builder
 	writeStateBody(&b, in, published)
 	state = bodyAsQuery(hideColumns(b.String(), t.HiddenColumns))
-	rows := tailStateBodyOver(t, func(published string) string {
+	t.tailOnly = true
+	b.Reset()
+	writeStateBody(&b, in, t)
+	return state, bodyAsQuery(hideColumns(b.String(), t.HiddenColumns))
+}
+
+// publishedPart is the published rows as a body over a tail reads them: all
+// of them, or, for the tail's rows alone, none.
+func (t BaselineTable) publishedPart(published string) string {
+	if t.tailOnly {
 		return "SELECT * FROM (" + published + ") WHERE false"
-	})
-	tail = bodyAsQuery(hideColumns("  "+rows+";\n", t.HiddenColumns))
-	return state, tail, true
+	}
+	return published
 }
 
 // bodyAsQuery is a state view's body, as writeStateBody ends it, without the

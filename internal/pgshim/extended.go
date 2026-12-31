@@ -608,7 +608,7 @@ func (s *session) describeFree(st *preparedStatement) (cols []string, types []co
 			return nil, nil, false, nil
 		}
 		s.busyRefused = ReasonCopyShapeDiffers
-		return nil, nil, false, shapeCopyOnlyError(shape.why)
+		return nil, nil, false, shapeCopyOnlyError(shape.why, s.copyOnly)
 	}
 	got, perr, err := s.describeWith(st, "")
 	if perr != nil {
@@ -833,6 +833,7 @@ func (s *session) runPortal(p *portal) (perr *pgErr) {
 		p.route = routeDecision{RouteRefused, p.route.reason}
 		return busyRefusal(p.route.reason)
 	}
+	s.copyOnly = p.route.reason == ReasonDeletedRows
 	s.fallback, s.busyRefused = "", ""
 	// The statement as the screen read it, for copyText: the portal's text
 	// must be written for the copy the same way (rewrittenNames).

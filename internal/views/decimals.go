@@ -396,6 +396,12 @@ func pgPartsOf(t BaselineTable, stored bool) []retyped {
 	if t.TrimPadded {
 		trim = baseline.PGPaddedToTrim(t.PGRelation)
 	}
+	// A kept row whose text its column's type of today cannot hold is NULL
+	// there, as a MySQL one is; what no copy reads still refuses.
+	cast := "CAST"
+	if t.pgTry {
+		cast = "TRY_CAST"
+	}
 	for _, c := range t.PGCasts {
 		if (t.PGStored[c.Name] != "") != stored {
 			continue
@@ -418,8 +424,8 @@ func pgPartsOf(t BaselineTable, stored bool) []retyped {
 				q, refuse(`bytes that are not written as \x and hex digits`))})
 		case "DATE", "TIMESTAMP", "TIMESTAMPTZ":
 			parts = append(parts, retyped{c.Name, fmt.Sprintf(
-				"CASE WHEN ends_with(%[1]s, ' BC') THEN %[2]s ELSE CAST(%[1]s AS %[3]s) END",
-				q, refuse("a date before the common era"), c.As)})
+				"CASE WHEN ends_with(%[1]s, ' BC') THEN %[2]s ELSE %[4]s(%[1]s AS %[3]s) END",
+				q, refuse("a date before the common era"), c.As, cast)})
 		case "TIME":
 			// 24:00:00 is a time of day in PostgreSQL. The engine holds
 			// it, but its Go driver hands a TIME over as a clock reading,
@@ -427,25 +433,25 @@ func pgPartsOf(t BaselineTable, stored bool) []retyped {
 			// no error. A TIMETZ is handed over with its offset and shows
 			// 24:00:00, so it takes the plain cast.
 			parts = append(parts, retyped{c.Name, fmt.Sprintf(
-				"CASE WHEN starts_with(%[1]s, '24:') THEN %[2]s ELSE CAST(%[1]s AS TIME) END",
-				q, refuse("the time 24:00:00"))})
+				"CASE WHEN starts_with(%[1]s, '24:') THEN %[2]s ELSE %[3]s(%[1]s AS TIME) END",
+				q, refuse("the time 24:00:00"), cast)})
 		case "INTERVAL":
 			// Under IntervalStyle postgres a positive part after a negative
 			// one is written with a plus (-1 years +3 days), which the
 			// engine's cast refuses; a plus appears nowhere else in the text.
-			parts = append(parts, retyped{c.Name, "CAST(replace(" + q + ", '+', '') AS INTERVAL)"})
+			parts = append(parts, retyped{c.Name, cast + "(replace(" + q + ", '+', '') AS INTERVAL)"})
 		case baseline.PGAsNumeric:
 			msg := fmt.Sprintf("%s.%s: column %s holds a numeric with more than %d decimals, which the copy does not read exactly",
 				t.Schema, t.Table, c.Name, baseline.PGNumericScale)
 			parts = append(parts, retyped{c.Name, fmt.Sprintf(
-				"CASE WHEN strpos(%[1]s, '.') > 0 AND length(%[1]s) - strpos(%[1]s, '.') > %[2]d THEN error(%[3]s) ELSE CAST(%[1]s AS DECIMAL(%[4]d,%[2]d)) END",
-				q, baseline.PGNumericScale, sqlString(msg), baseline.MaxDuckDBDecimalPrecision)})
+				"CASE WHEN strpos(%[1]s, '.') > 0 AND length(%[1]s) - strpos(%[1]s, '.') > %[2]d THEN error(%[3]s) ELSE %[5]s(%[1]s AS DECIMAL(%[4]d,%[2]d)) END",
+				q, baseline.PGNumericScale, sqlString(msg), baseline.MaxDuckDBDecimalPrecision, cast)})
 		default:
 			if elem, ok := baseline.PGListElement(c.As); ok {
-				parts = append(parts, retyped{c.Name, pgListExpr(q, elem, refuse)})
+				parts = append(parts, retyped{c.Name, pgListExpr(q, elem, cast, refuse)})
 				continue
 			}
-			parts = append(parts, retyped{c.Name, "CAST(" + q + " AS " + c.As + ")"})
+			parts = append(parts, retyped{c.Name, cast + "(" + q + " AS " + c.As + ")"})
 		}
 	}
 	return parts
@@ -480,7 +486,7 @@ const pgListElements = `list_transform(regexp_extract_all(%[1]s[2:-2], '(?s)"(?:
 // that does not end where an array ends (a value cut short), and,
 // for dates, an element before the common era, whose " BC" the engine's
 // cast drops without a word.
-func pgListExpr(q, elem string, refuse func(string) string) string {
+func pgListExpr(q, elem, cast string, refuse func(string) string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "CASE WHEN %[1]s IS NULL THEN NULL WHEN NOT starts_with(%[1]s, '{') OR NOT ends_with(%[1]s, '}') OR starts_with(%[1]s, '{{') THEN %[2]s",
 		q, refuse("an array of more than one dimension, with bounds of its own, or text that is not an array's"))
@@ -488,7 +494,7 @@ func pgListExpr(q, elem string, refuse func(string) string) string {
 	case "DATE", "TIMESTAMP", "TIMESTAMPTZ":
 		fmt.Fprintf(&b, " WHEN contains(%s, ' BC') THEN %s", q, refuse("a date before the common era"))
 	}
-	fmt.Fprintf(&b, " ELSE CAST("+pgListElements+" AS %[2]s[]) END", q, elem)
+	fmt.Fprintf(&b, " ELSE %[3]s("+pgListElements+" AS %[2]s[]) END", q, elem, cast)
 	return b.String()
 }
 

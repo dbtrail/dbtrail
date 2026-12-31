@@ -197,7 +197,7 @@ type upstream struct {
 // forwarding reports whether this connection can send statements to its
 // source.
 func (s *session) forwarding() bool {
-	return s.hasForwardAccount() && s.bound.Forward.barred() == ""
+	return s.hasForwardAccount() && !s.copyOnly && s.bound.Forward.barred() == ""
 }
 
 // hasForwardAccount reports whether the server has a forwarding account,

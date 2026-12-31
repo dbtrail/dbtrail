@@ -261,6 +261,11 @@ type BaselineTable struct {
 	// are not applied to the file; they are applied to the text of the rows
 	// beside it (pgTextParts).
 	PGStored map[string]string
+	// pgTry reads a value its cast refuses as NULL (keptRowsBody).
+	pgTry bool
+	// tailOnly leaves the published rows out of a table with a tail
+	// (tailParts).
+	tailOnly bool
 	// PGTypedUnusable is baseline.TableFooter.PGTypedUnusable: why the list
 	// of the file's stored columns could not be used. A pinned view of the
 	// table refuses, with it; a following view reads every column as text and
@@ -3341,17 +3346,11 @@ type TableTail struct {
 // published state, built with no REPLACE, with the tail over it, the casts
 // and the column order applied over both (ordered).
 func tailStateBody(t BaselineTable) string {
-	return tailStateBodyOver(t, func(published string) string { return published })
-}
-
-// tailStateBodyOver is tailStateBody with the published state passed through
-// over first (TailParts reads the tail's rows alone through it).
-func tailStateBodyOver(t BaselineTable, over func(published string) string) string {
 	published := "SELECT * FROM read_parquet(" + sqlString(fileGlob(t.Path)) + ")"
 	if t.Delta {
 		published = deltaStateStar(t, t.Path, sqlString, true, "")
 	}
-	published = over(published)
+	published = t.publishedPart(published)
 	return ordered(t, func(replace string) string {
 		// Through globLiteral like every file a view names (#2235): a table
 		// named "a*b" has a tail file with that name in it.

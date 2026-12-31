@@ -43,6 +43,7 @@ import (
 const (
 	KeptDirName         = "_kept"
 	KeptStagingDirName  = ".staging"
+	KeptFillingDirName  = ".filling" // older rows being read from the history
 	KeptFileSuffix      = ".kept"
 	KeptPKColumn        = TableDeltaPKColumn
 	KeptDeletedAtColumn = "bintrail_deleted_at"

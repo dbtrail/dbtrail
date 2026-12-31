@@ -178,6 +178,9 @@ type Config struct {
 	// BINTRAIL_CONSOLE_BASELINE_TRIGGER=1. nil when no refresh loop runs, and the
 	// baseline listing then simply carries no refresh section.
 	BaselineRefresh BaselineRefreshReporter
+	// DeletedRowsEraser erases kept rows for good (#3935). nil when this
+	// process keeps none: the endpoint then refuses with 403.
+	DeletedRowsEraser DeletedRowsEraser
 	// RefreshLine is the rule the daemon's snapshot update draws its line with
 	// (#3083), so the Snapshots page grades "aging" on the same line the
 	// update rewrites a table on. nil when this process updates no snapshot:
@@ -701,6 +704,8 @@ type Server struct {
 	// baselineRefresh: non-nil only when the watch daemon opted into the
 	// periodic refresh (see Config.BaselineRefresh).
 	baselineRefresh BaselineRefreshReporter
+	// deletedRowsEraser: see Config.DeletedRowsEraser.
+	deletedRowsEraser DeletedRowsEraser
 	// refreshLine: see Config.RefreshLine.
 	refreshLine RefreshLineSource
 	// schemaSnapCtrl: non-nil only when this process runs the control plane
@@ -1158,6 +1163,7 @@ func New(cfg Config) (*Server, error) {
 		monitorCtrl:             cfg.MonitorCtrl,
 		baselineCtrl:            cfg.BaselineCtrl,
 		baselineRefresh:         cfg.BaselineRefresh,
+		deletedRowsEraser:       cfg.DeletedRowsEraser,
 		refreshLine:             cfg.RefreshLine,
 		schemaSnapCtrl:          cfg.SchemaSnapshotCtrl,
 		verifyCtrl:              cfg.VerifyCtrl,
@@ -1492,6 +1498,7 @@ func (s *Server) buildHandler() http.Handler {
 	api.HandleFunc("POST /api/servers/{id}/baseline/restore", s.recordAction("baseline-restore", s.handleBaselineRestore))
 	api.HandleFunc("GET /api/servers/{id}/baseline/restore", s.handleBaselineRestoreStatus)
 	api.HandleFunc("GET /api/servers/{id}/copy-jobs", s.handleCopyJobs)
+	api.HandleFunc("POST /api/servers/{id}/deleted-rows/erase", s.recordAction("erase-deleted-rows", s.handleEraseDeletedRows))
 	// Per-server backup schedule (#1442): save or remove the timer. Its state
 	// rides on GET /api/baselines. 403 unless this process runs the loop.
 	// GET reads one server's schedule alone, for the terminal.

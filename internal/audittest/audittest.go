@@ -244,6 +244,11 @@ var Required = []Requirement{
 		Owner: OwnerConsoleUnit,
 		Why:   "handing the operator a full copy of a baseline snapshot's row data (the backup tar download)",
 	},
+	{
+		Pair:  Pair{Surface: "console", Action: "deleted_rows.erase"},
+		Owner: OwnerConsoleUnit,
+		Why:   "erasing for good rows kept after their delete at the source (#3935): who removed them, and from which table",
+	},
 	// Access-profile authoring from the console (#1445): not data reads but
 	// changes to WHAT a data profile withholds, written to the selected
 	// server's index. Who removed the deny rule on the pii flag is exactly

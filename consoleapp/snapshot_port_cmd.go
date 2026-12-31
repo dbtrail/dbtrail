@@ -156,7 +156,7 @@ the whole day. --full-reads-any-time removes it. A full read you ask for
 	schedule.Flags().BoolVar(&snapFullReadsAnyTime, "full-reads-any-time", false, "Remove the window: DBTrail may start a full read on its own at any hour")
 
 	addCtlFlags(snapshotCmd, &srvURL, &srvAccessFile)
-	snapshotCmd.AddCommand(run, status, schedule)
+	snapshotCmd.AddCommand(run, status, schedule, newEraseDeletedRowsCmd())
 	rootCmd.AddCommand(snapshotCmd)
 
 	portVerb := func(use, short string, run func(context.Context, *ctlClient, io.Writer) error) *cobra.Command {

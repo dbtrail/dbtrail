@@ -2,9 +2,13 @@ package consoleapp
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
+	"time"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/reconstruct"
 )
 
 // The daemon's side of the kept rows (#3935, internal/baseline/kept.go and
@@ -21,6 +25,7 @@ const keepDeletedFlag = "baseline-keep-deleted-rows"
 
 // syncKeptRows is baseline.SyncKeptRows behind a seam.
 var syncKeptRows = func(ctx context.Context, localRoot, s3URL string) (baseline.KeptSyncResult, error) {
+	defer reconstruct.LockKeptRows(localRoot)()
 	return baseline.SyncKeptRows(ctx, localRoot, s3URL, "")
 }
 
@@ -53,7 +58,7 @@ func (s *baselineSupervisor) keptS3(req refreshRequest) string {
 // deletes are then missing from the kept rows for good, which a reader can
 // see as rows that are absent, never as rows counted twice.
 func (s *baselineSupervisor) prepareKeptRows(req refreshRequest) bool {
-	if !s.keepDeleted || s.keptS3(req) == "" || req.BaselineDir == "" || req.SourcePostgres {
+	if !s.keepDeleted || s.keptS3(req) == "" || req.BaselineDir == "" {
 		return false
 	}
 	s.mu.Lock()
@@ -99,5 +104,97 @@ func (s *baselineSupervisor) sendKeptRows(req refreshRequest) {
 	if res.Uploaded > 0 || res.Removed > 0 {
 		slog.Info("snapshot refresh: kept rows sent to the bucket", "server", req.ServerName,
 			"uploaded", res.Uploaded, "removed", res.Removed)
+	}
+}
+
+// fillKeptRows is reconstruct.FillKeptRows behind a seam.
+var fillKeptRows = reconstruct.FillKeptRows
+
+// keptFillRetry is how long a server's older deletes wait after a step that
+// failed. The refreshes go on meanwhile.
+const keptFillRetry = 10 * time.Minute
+
+// keptFillState is where a server's reading of its older deletes stands.
+type keptFillState struct {
+	running bool
+	retryAt time.Time
+	// doneFrom is the record's From when there was nothing older to read. A
+	// record that starts again later has another one, and is filled again.
+	doneFrom time.Time
+}
+
+// startKeptFill reads the rows deleted before the kept rows start from the
+// history (reconstruct.FillKeptRows), beside the refreshes: one goroutine per
+// server, started after a refresh that kept rows, until nothing older is left.
+func (s *baselineSupervisor) startKeptFill(req refreshRequest, tables []string) {
+	if !req.KeepDeletedRows || s.ctx.Err() != nil {
+		return
+	}
+	cov, err := baseline.ReadKeptCoverage(req.BaselineDir)
+	if err != nil || cov.Through.IsZero() {
+		return // the next refresh says what is wrong with the record
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keptFill == nil {
+		s.keptFill = map[string]*keptFillState{}
+	}
+	st := s.keptFill[req.ServerID]
+	if st == nil {
+		st = &keptFillState{}
+		s.keptFill[req.ServerID] = st
+	}
+	if st.running || time.Now().Before(st.retryAt) || st.doneFrom.Equal(cov.From) {
+		return
+	}
+	st.running = true
+	s.postRefresh.Add(1)
+	go func() {
+		defer s.postRefresh.Done()
+		doneFrom, err := s.runKeptFill(req, tables)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		st.running, st.doneFrom = false, doneFrom
+		if err != nil && s.ctx.Err() == nil {
+			st.retryAt = time.Now().Add(keptFillRetry)
+			slog.Warn("kept rows: the rows deleted before the first update that kept them could not all be read from the history; trying again later",
+				"server", req.ServerName, "retry_in", keptFillRetry.String(), "error", err)
+		}
+	}()
+}
+
+// runKeptFill takes steps until nothing older is left and returns the
+// record's From then. A panic fails the job and not the process, which is
+// also the capture.
+func (s *baselineSupervisor) runKeptFill(req refreshRequest, tables []string) (doneFrom time.Time, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("kept rows: reading the older deletes panicked", "server", req.ServerName, "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	cfg := refreshFoldConfig(req, time.Now().UTC(), tables)
+	var total int64
+	for {
+		step, err := fillKeptRows(laneCtx(s.ctx, laneSnapshot), cfg)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if step.Done {
+			cov, err := baseline.ReadKeptCoverage(req.BaselineDir)
+			if err != nil {
+				return time.Time{}, err
+			}
+			slog.Info("kept rows: nothing older is left to read from the history", "server", req.ServerName,
+				"saved_since", cov.From.UTC().Format(time.RFC3339), "rows", total, "reason", step.Why)
+			return cov.From, nil
+		}
+		total += step.Rows
+		slog.Info("kept rows: older deleted rows were taken from the history", "server", req.ServerName,
+			"from", step.From.UTC().Format(time.RFC3339), "to", step.To.UTC().Format(time.RFC3339), "rows", step.Rows)
+		s.sendKeptRows(req)
+		if s.ctx.Err() != nil {
+			return time.Time{}, s.ctx.Err()
+		}
 	}
 }

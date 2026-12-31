@@ -3640,6 +3640,7 @@ The reasons, with the MySQL port's names where they mean the same:
 | copy | `copy_command` | a command of the copy's own (`SHOW TABLES`, `DESCRIBE`) |
 | copy | `hidden_rules` | the server hides tables or columns: nothing is sent to its source |
 | copy | `server_group` | the connection reads a [group of servers](#a-group-of-servers-on-the-postgresql-port), which has no one source |
+| copy | `deleted_rows` | it reads the [rows deleted since a moment](./analytics.md#rows-deleted-at-the-source), which only the copy has |
 | copy | `heavy_on_copy` | its plan on the source is expensive, so the copy answers it even though the port would otherwise send it to the source for how the copy answers it: the answer may differ from PostgreSQL's (simple protocol only, since 0.140.0) |
 | copy | `capture_gate` | the server forwards with the capture account, and the statement did not pass that account's check, so the copy answered it without asking the source for its plan |
 | source | `cheap_plan` | its plan on the source is under both thresholds: the source answers it, by its indexes |

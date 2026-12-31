@@ -110,7 +110,7 @@ func init() {
 	f.BoolVar(&brKeepDeleted, "keep-deleted-rows", false,
 		"Also keep every row this run's window deleted, as it was when it was deleted, beside the snapshots (<baseline-dir>/_kept/<schema>/<table>/<snapshot>.kept, one row per primary key). "+
 			"`bintrail views` then adds a table macro <table>_since(moment) beside each such table's view: the table as it was at that moment plus everything since, with no delete applied. "+
-			"Off by default. The table itself is published as always, without the deleted rows. MySQL and MariaDB sources and a local --baseline-dir; "+
+			"Off by default. The table itself is published as always, without the deleted rows. A local --baseline-dir only; "+
 			"a row whose PRIMARY KEY was changed is not kept under its old key, and the deletes of a window that ends in a full read of the table are not kept")
 	f.IntVar(&brParallelism, "parallelism", 0, "Max tables refreshed concurrently (0 = one per CPU)")
 	f.IntVar(&brFetchBatch, "fetch-batch-size", 0, "Event page size for the delta fold (0 = default)")

@@ -30,6 +30,7 @@ func pgNewReplace(t BaselineTable) string {
 // columns typed and has no pair beside it.
 func pgTypedTailBody(t BaselineTable) string {
 	published := "SELECT * FROM read_parquet(" + sqlString(fileGlob(t.Path)) + ")"
+	published = t.publishedPart(published)
 	return ordered(t, func(replace string) string {
 		segs := make([]string, len(t.Tail.Paths))
 		for i, p := range t.Tail.Paths {

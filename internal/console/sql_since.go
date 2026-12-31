@@ -24,13 +24,13 @@ import (
 // changed since, with no delete applied: the table of the last snapshot, and
 // the rows deleted after the moment that its updates kept
 // (baseline/kept.go). It works wherever a statement runs on the copy: the
-// SQL page, MCP and the MySQL port.
+// SQL page, MCP and the ports.
 //
-// It reads the last snapshot and not the table's tail, in fresh mode too. A
-// row deleted since that snapshot is out of the tail's table and not yet
-// among the kept rows: over the tail it would be missing from both, and the
-// total would be low with nothing to say so. Over the snapshot it is still
-// in the table.
+// In fresh mode the changes after the last snapshot are read too, but for
+// their deletes: a row deleted since that snapshot is not among the kept rows
+// yet, and shows as the snapshot has it until the next update
+// (views.writeSinceMacro). A row both inserted and deleted since is in
+// neither, which the answer says.
 //
 // Nor is a moment older than the kept rows answered in silence: the answer
 // carries a note that says from when they are complete.
@@ -161,7 +161,7 @@ func sqlTablesNamed(in views.Input, r sqlsandbox.TableRef) []sqlNamedTable {
 }
 
 // note is what the reader is told beside the answer, "" for nothing: which
-// deleted rows it cannot hold, and in fresh mode that it stops at the last
+// deleted rows it cannot hold, and in fresh mode what it takes from the last
 // snapshot.
 func (k *sqlSince) note(in views.Input, refs sqlsandbox.Refs, sess sqlsandbox.Session, fresh bool) string {
 	if k == nil || len(refs.Since) == 0 {
@@ -179,7 +179,7 @@ func (k *sqlSince) note(in views.Input, refs sqlsandbox.Refs, sess sqlsandbox.Se
 		parts = append(parts, "Rows deleted between "+utc(k.coverage.Through)+" and "+utc(in.BaselineSnapshot)+" may be missing: the rows that update deleted were not saved.")
 	}
 	if fresh {
-		parts = append(parts, "Read from the snapshot of "+utc(in.BaselineSnapshot)+": later changes are not in this answer.")
+		parts = append(parts, "A row deleted since "+utc(in.BaselineSnapshot)+" shows as it was then, and one also inserted since is not in this answer yet; the next update adds both.")
 	}
 	return strings.Join(parts, " ")
 }

@@ -4075,7 +4075,7 @@ On the PostgreSQL port a group is a database:
 #### Rows deleted at the source: `<table>_since`
 
 A purge (`pt-archiver`) takes rows out of MySQL and out of the copy. On a
-MySQL or MariaDB server whose snapshots go to S3, with
+server whose snapshots go to S3, with
 `baseline-keep-deleted-rows = true`, a report can still count them:
 
 ```sql
@@ -4084,7 +4084,8 @@ SELECT count(*), sum(total) FROM shop.orders_since('2026-01-01');
 
 This is `shop.orders` as it was at that moment plus every row inserted or
 changed since, with no delete applied, and one row per primary key. The copy
-answers it from its last snapshot, and `SHOW WARNINGS` says when the moment is
+answers it, in fresh mode with the changes after its last snapshot too, and
+`SHOW WARNINGS` says when the moment is
 older than the deleted rows DBTrail has. With Engine Routing on it is never
 sent to MySQL, and `SHOW ROUTER STATUS` counts it under `reason_deleted_rows`.
 The rules are in [Rows deleted at the source](analytics.md#rows-deleted-at-the-source).

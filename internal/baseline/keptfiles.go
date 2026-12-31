@@ -58,6 +58,11 @@ func parseKeptName(name string) keptName {
 	return keptName{first: first, last: last, again: again}
 }
 
+// KeptFileStart is the time of the first snapshot a file's name covers.
+func KeptFileStart(name string) (time.Time, bool) {
+	return snapshotdir.ParseTime(parseKeptName(name).first)
+}
+
 // replaces reports whether k holds what o held: it covers o's snapshots, and
 // is the wider of the two or the one written later.
 func (k keptName) replaces(o keptName) bool {

@@ -1503,9 +1503,6 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				return "", viewsRefusal
 			}
 			sinceNote := since.note(in, refs, sess, tails != nil)
-			if len(refs.Since) > 0 {
-				tails = nil // sql_since.go says why
-			}
 			narrowed := in
 			narrowed.OnlyViews = sqlWantedViews(in, refs)
 			textPlan = nil

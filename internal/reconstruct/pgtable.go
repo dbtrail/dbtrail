@@ -123,7 +123,8 @@ func reconstructPGTable(ctx context.Context, cfg FullTableConfig, p pgTableInput
 // (prev). declined, only from a run with prev, is why that run could not
 // publish the table as the file and a pair: it left nothing of the table in
 // the new folder, and the caller runs again from the file's floor.
-func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTableInput, rep *TableReport, start time.Time, prev *pgPrevPair) (_ *TableReport, declined string, _ error) {
+func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTableInput, rep *TableReport, start time.Time, prev *pgPrevPair) (out *TableReport, declined string, _ error) {
+	var closeKept func() error
 	schema, table, db, bmeta := p.schema, p.table, p.db, p.bmeta
 	rel, err := checkPGFoldable(schema, table, bmeta)
 	if err != nil {
@@ -153,6 +154,11 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			return nil, "the delta's footer records no LSN to continue from", nil
 		}
 		floor = prev.meta.LSN
+		if windowAt.After(rep.sourceAt) {
+			// The kept rows' gap (#3935) is up to the last pair, not to the
+			// start of its chain: this window holds what came after it alone.
+			rep.sourceAt = windowAt.UTC()
+		}
 	}
 	b, err := cfg.pgRun.boundsFor(floor, windowAt, since)
 	if err != nil {
@@ -177,6 +183,7 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 			return nil, "", fmt.Errorf("carry %s.%s forward as its full read left it: %w", schema, table, cerr)
 		}
 		rep.PG, rep.CarriedForward, rep.CarriedByLink = true, true, linked
+		rep.keptPending = true
 		rep.Files = append([]string{filepath.Join(schema, table+".parquet")}, delta...)
 		rep.Duration = time.Since(start)
 		slog.Info("table published as its full read left it: the changes captured so far are older than its rows",
@@ -335,6 +342,36 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		PGColumns:              pgShapeColumnNames(rel),
 		NeverPartitionedBefore: pgNeverPartitionedBefore(ctx, db, p.dbName, schema, table, floor),
 	})
+	if cfg.KeepDeletedRows && cfg.OutputFormat == OutputFormatParquet && cfg.snapshotDir != "" {
+		// The kept rows of this window (#3935). A run that publishes nothing
+		// of the table leaves none: the caller may run again from another
+		// floor.
+		shape := added.relationText()
+		if shape == "" {
+			shape = bmeta.PGRelation
+		}
+		kept := newKeptSink(baseline.KeptStagingDir(cfg.OutputDir, filepath.Base(cfg.snapshotDir)), schema, table, shape, pkCols)
+		kept.renamed, kept.added = changed.renamedPlan(), added.fillPlan()
+		defer func() {
+			if out == nil {
+				kept.discard()
+			}
+		}()
+		if !cfg.keptSoFar.Through.IsZero() && rep.sourceAt.After(cfg.keptSoFar.Through) {
+			kept.renamedBefore = pgKeptRenames(ctx, cfg.OutputDir, schema, table, bmeta.PGRelation, cfg.keptSoFar.Through, rep.sourceAt)
+			if rep.keptLost, err = kept.addBefore(ctx, fc, cfg.keptSoFar, rep.sourceAt); err != nil {
+				return nil, "", err
+			}
+		}
+		fc.Deleted = kept.add
+		closeKept = func() error {
+			if err := kept.close(); err != nil {
+				return err
+			}
+			rep.KeptRows = kept.rows
+			return nil
+		}
+	}
 	fold := &foldResult{Changes: map[string]*query.ResultRow{}}
 	if b.empty(floor) {
 		// Nothing past the floor up to the run's end; the coverage check
@@ -348,6 +385,11 @@ func reconstructPGTableWindow(ctx context.Context, cfg FullTableConfig, p pgTabl
 		return nil, "", err
 	}
 	defer fold.close()
+	if closeKept != nil {
+		if err := closeKept(); err != nil {
+			return nil, "", err
+		}
+	}
 	// A large value an UPDATE left as it was (pgCarry). Carried from an
 	// earlier change it is that change's value only when no change between
 	// the two was lost, so a known loss in the window refuses the table. A

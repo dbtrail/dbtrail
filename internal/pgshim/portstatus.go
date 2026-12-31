@@ -87,6 +87,7 @@ var reasonMeans = map[string]string{
 	ReasonNoForwardAccount:  "the server has no forwarding account, so the copy answers alone",
 	ReasonHiddenRules:       "the server hides tables or columns, so nothing is sent to its source",
 	ReasonServerGroup:       "the connection reads a group of servers, which has no one source, so the copies answer alone",
+	ReasonDeletedRows:       "the statement reads the rows deleted since a moment, which only the copy has",
 	ReasonCopyCommand:       "a command of the copy's own (SHOW TABLES, DESCRIBE)",
 	ReasonInTransaction:     "the statement is inside a transaction block, which lives on the source",
 	ReasonVeto:              "something in the statement is not known to answer on the copy as on PostgreSQL",

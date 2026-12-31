@@ -261,6 +261,18 @@ func TestAuditContract_ConsoleUnit(t *testing.T) {
 			},
 		},
 		{
+			name:       "deleted rows erased",
+			action:     "deleted_rows.erase",
+			wantActor:  tokenActor,
+			wantDetail: map[string]string{"rows": "3", "keys_named": "1"},
+			call: func(t *testing.T) {
+				srv, path := eraseServer3935(t, &stubEraser3935{})
+				if w := postJSON(t, srv, path, "t", `{"table":"shop.orders","keys":["7"],"dry_run":false}`); w.Code != http.StatusOK {
+					t.Fatalf("erase: code=%d body=%s", w.Code, w.Body.String())
+				}
+			},
+		},
+		{
 			name:      "authz denial",
 			action:    "authz.denied",
 			wantActor: "ana@example.com",

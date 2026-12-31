@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/dbtrail/dbtrail/internal/baseline"
+	"github.com/dbtrail/dbtrail/internal/console"
 	"github.com/dbtrail/dbtrail/internal/storage"
 	"github.com/dbtrail/dbtrail/internal/testutil"
 )
@@ -91,9 +92,24 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 		t.Fatalf("upload the first snapshot: %v", err)
 	}
 
-	r.sup.keepDeleted = true
 	req := r.req
 	req.BaselineS3 = s3root
+	// The older deletes are read from the history beside the refreshes.
+	refresh := func(req refreshRequest) console.BaselineStatus {
+		st := r.refresh(req)
+		r.sup.postRefresh.Wait()
+		return st
+	}
+	// A row deleted, and a snapshot without it published, before the option
+	// is on: the first refresh with it on brings it from the history.
+	deletedAt := time.Now()
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 11")
+	r.captured(t)
+	if st := refresh(req); st.State != "succeeded" {
+		t.Fatalf("refresh with the option off: %+v", st)
+	}
+
+	r.sup.keepDeleted = true
 	keptIDs := func(root string) string {
 		t.Helper()
 		db, err := sql.Open("duckdb", "")
@@ -115,21 +131,21 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id IN (1, 2, 3)")
 	testutil.MustExec(t, r.src, "INSERT INTO orders VALUES (100, 'new', 0)")
 	r.captured(t)
-	if st := r.refresh(req); st.State != "succeeded" {
+	if st := refresh(req); st.State != "succeeded" {
 		t.Fatalf("refresh: %+v", st)
 	}
-	if got, want := keptIDs(r.local), "1:seed 2:changed 3:seed"; got != want {
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:seed 11:seed"; got != want {
 		t.Fatalf("kept rows on this machine: %q, want %q", got, want)
 	}
 	keys := keptKeys()
-	if len(keys) != 2 || !strings.HasPrefix(keys[0], "orders/") || !strings.HasSuffix(keys[0], baseline.KeptFileSuffix) || keys[1] != "orders/"+baseline.KeptPKFileName {
+	if len(keys) != 3 || !strings.HasPrefix(keys[0], "orders/") || !strings.HasSuffix(keys[1], baseline.KeptFileSuffix) || keys[2] != "orders/"+baseline.KeptPKFileName {
 		t.Fatalf("kept rows in the bucket: %v", keys)
 	}
 	// The table itself is as the source has it.
 	r.wantSource(t)
 	// The record of what the kept rows cover, on both sides.
 	first, err := baseline.ReadKeptCoverage(r.local)
-	if err != nil || first.From.IsZero() || !first.Through.After(first.From) {
+	if err != nil || first.From.IsZero() || first.From.After(deletedAt) || !first.Through.After(deletedAt) {
 		t.Fatalf("coverage after the first refresh: %+v, %v", first, err)
 	}
 
@@ -144,10 +160,10 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	testutil.MustExec(t, r.src, "INSERT INTO orders VALUES (3, 'again', 0)")
 	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id IN (3, 4)")
 	r.captured(t)
-	if st := r.refresh(req); st.State != "succeeded" {
+	if st := refresh(req); st.State != "succeeded" {
 		t.Fatalf("second refresh: %+v", st)
 	}
-	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed"; got != want {
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 11:seed"; got != want {
 		t.Fatalf("kept rows after the second refresh: %q, want %q", got, want)
 	}
 	// The bucket holds the same files as the folder, and the first file under
@@ -169,8 +185,8 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 			rewritten++
 		}
 	}
-	if rewritten != 1 || len(localNames) != 3 {
-		t.Fatalf("files: %v; want the rewritten first file, the second and the key columns", localNames)
+	if rewritten != 1 || len(localNames) != 4 {
+		t.Fatalf("files: %v; want the older row's file, the rewritten first file, the second and the key columns", localNames)
 	}
 	// The record came back from the bucket and goes on from where it was: no
 	// window was lost.
@@ -189,15 +205,15 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	r.captured(t)
 	again := r.rereadReq("orders")
 	again.BaselineS3 = s3root
-	if st := r.refresh(again); st.State != "succeeded" {
+	if st := refresh(again); st.State != "succeeded" {
 		t.Fatalf("refresh with a full read of orders: %+v", st)
 	}
 	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 7")
 	r.captured(t)
-	if st := r.refresh(req); st.State != "succeeded" {
+	if st := refresh(req); st.State != "succeeded" {
 		t.Fatalf("refresh after the full read: %+v", st)
 	}
-	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed"; got != want {
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed 11:seed"; got != want {
 		t.Fatalf("kept rows after a full read: %q, want %q", got, want)
 	}
 	db, err := sql.Open("duckdb", "")
@@ -207,8 +223,8 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 	defer db.Close()
 	var named int
 	if err := db.QueryRow(fmt.Sprintf(`SELECT count(amount) FROM read_parquet('%s', union_by_name = true)`,
-		baseline.KeptGlob(r.local, r.srcName, "orders"))).Scan(&named); err != nil || named != 7 {
-		t.Fatalf("%d kept rows have the renamed column (%v), want 7", named, err)
+		baseline.KeptGlob(r.local, r.srcName, "orders"))).Scan(&named); err != nil || named != 8 {
+		t.Fatalf("%d kept rows have the renamed column (%v), want 8", named, err)
 	}
 	third, err := baseline.ReadKeptCoverage(r.local)
 	if err != nil || !third.From.Equal(first.From) || !third.Through.After(second.Through) || third.Mark == "" {
@@ -225,11 +241,61 @@ func TestRefresh_keepsDeletedRowsInTheBucket_3935(t *testing.T) {
 		r.sup.keepDeleted = step.keep
 		testutil.MustExec(t, r.src, fmt.Sprintf("DELETE FROM orders WHERE id = %d", step.id))
 		r.captured(t)
-		if st := r.refresh(req); st.State != "succeeded" {
+		if st := refresh(req); st.State != "succeeded" {
 			t.Fatalf("refresh with the option %v: %+v", step.keep, st)
 		}
 	}
-	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed"; got != want {
+	if got, want := keptIDs(r.local), "1:seed 2:changed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed 11:seed"; got != want {
 		t.Fatalf("kept rows after a refresh with the option off: %q, want %q", got, want)
+	}
+
+	// Rows erased by request leave both sides and do not come back from the
+	// history, which is read again after the record starts over.
+	erase := console.EraseDeletedRowsRequest{ServerID: req.ServerID, ServerName: "shop", BaselineDir: r.local, BaselineS3: s3root,
+		Schema: r.srcName, Table: "orders", Match: map[string]string{"val": "changed"}, DryRun: true}
+	if n, err := r.sup.EraseDeletedRows(ctx, erase); err != nil || n != 1 {
+		t.Fatalf("count the rows to erase: %d, %v", n, err)
+	}
+	erase.DryRun = false
+	if n, err := r.sup.EraseDeletedRows(ctx, erase); err != nil || n != 1 {
+		t.Fatalf("erase by value: %d, %v", n, err)
+	}
+	erase.Match, erase.Keys = nil, []string{"11"}
+	if n, err := r.sup.EraseDeletedRows(ctx, erase); err != nil || n != 1 {
+		t.Fatalf("erase by key: %d, %v", n, err)
+	}
+	const left = "1:seed 3:again 4:seed 5:seed 6:seed 7:seed 8:seed 9:seed 10:seed"
+	if got := keptIDs(r.local); got != left {
+		t.Fatalf("kept rows after the erase: %q, want %q", got, left)
+	}
+	local, err = os.ReadDir(baseline.KeptTableDir(r.local, r.srcName, "orders"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localNames = nil
+	for _, e := range local {
+		localNames = append(localNames, "orders/"+e.Name())
+	}
+	if got := strings.Join(keptKeys(), " "); got != strings.Join(localNames, " ") || !strings.Contains(got, baseline.KeptErasedFileName) {
+		t.Fatalf("after the erase the bucket holds %q, the folder %q", got, strings.Join(localNames, " "))
+	}
+	cov, err := baseline.ReadKeptCoverage(r.local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cov.From = cov.Through
+	if err := baseline.WriteKeptCoverage(r.local, cov); err != nil {
+		t.Fatal(err)
+	}
+	testutil.MustExec(t, r.src, "DELETE FROM orders WHERE id = 12")
+	r.captured(t)
+	if st := refresh(req); st.State != "succeeded" {
+		t.Fatalf("refresh after the erase: %+v", st)
+	}
+	if again, err := baseline.ReadKeptCoverage(r.local); err != nil || !again.From.Before(cov.From) {
+		t.Fatalf("the history was not read again: %+v, %v", again, err)
+	}
+	if got := keptIDs(r.local); got != left+" 12:seed" {
+		t.Fatalf("kept rows after the history was read again: %q, want %q", got, left+" 12:seed")
 	}
 }

@@ -38,13 +38,8 @@ func TestPrepareKeptRows_3935(t *testing.T) {
 		t.Fatal("kept with the option off")
 	}
 	sup.keepDeleted = true
-	for name, r := range map[string]refreshRequest{
-		"no S3 destination": {ServerID: "s1", BaselineDir: req.BaselineDir},
-		"PostgreSQL":        {ServerID: "s1", BaselineDir: req.BaselineDir, BaselineS3: req.BaselineS3, SourcePostgres: true},
-	} {
-		if sup.prepareKeptRows(r) || *calls != 0 {
-			t.Fatalf("%s: kept", name)
-		}
+	if sup.prepareKeptRows(refreshRequest{ServerID: "s1", BaselineDir: req.BaselineDir}) || *calls != 0 {
+		t.Fatal("kept with no S3 destination")
 	}
 
 	// The bucket cannot be read: nothing is kept, and the next cycle asks again.
@@ -64,6 +59,11 @@ func TestPrepareKeptRows_3935(t *testing.T) {
 	other.ServerID = "s2"
 	if !sup.prepareKeptRows(other) || *calls != 3 {
 		t.Fatalf("another server did not read its bucket (calls %d)", *calls)
+	}
+	pg := req
+	pg.ServerID, pg.SourcePostgres = "s3", true
+	if !sup.prepareKeptRows(pg) || *calls != 4 {
+		t.Fatalf("a PostgreSQL server keeps no rows (calls %d)", *calls)
 	}
 }
 

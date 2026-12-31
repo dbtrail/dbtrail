@@ -205,3 +205,35 @@ func TestSinceMacro_columnAddedAfterTheDelete_3935(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+// Over a tail (fresh mode) the macro reads what changed after the snapshot
+// and applies no delete of it: the deleted row shows as the snapshot has it,
+// since it is among no kept rows yet.
+func TestSinceMacro_overATail_3935(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	in, _ := sinceInput3935(t, db)
+	seg := filepath.Join(t.TempDir(), "1-shop.orders.parquet")
+	if _, err := db.Exec(fmt.Sprintf(`COPY (SELECT id::INTEGER AS id, status, id::VARCHAR AS "%s", op AS "%s" FROM (VALUES
+		(1, 'changed', 'u'), (2, NULL, 'd'), (4, 'back', 'u'), (5, 'fresh', 'u'), (6, NULL, 'd')) v(id, status, op)) TO '%s' (FORMAT parquet)`,
+		baseline.TableDeltaPKColumn, baseline.TableDeltaOpColumn, seg)); err != nil {
+		t.Fatal(err)
+	}
+	in.Baselines[0].Tail = &TableTail{Paths: []string{seg}, PK: []string{"id"}}
+	run := func(want string) {
+		t.Helper()
+		text := Generate(in)
+		if _, err := db.Exec(text); err != nil {
+			t.Fatalf("DuckDB rejected the generated views:\n%v\n\n%s", err, text)
+		}
+		if got := strings.Join(sinceRows3935(t, db, "2026-04-29 00:00:00+00"), " "); got != want {
+			t.Errorf("got %s, want %s\n%s", got, want, text)
+		}
+	}
+	run("1:changed 2:paid 3:gone 4:back 5:fresh")
+	in.Baselines[0].KeptGlob, in.Baselines[0].KeptPK, in.Baselines[0].KeptColumns, in.Baselines[0].KeptNone = "", nil, nil, true
+	run("1:changed 2:paid 4:back 5:fresh")
+}
