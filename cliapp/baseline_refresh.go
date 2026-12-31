@@ -83,6 +83,7 @@ var (
 	brAllowGaps    bool
 	brCarryForward bool
 	brTableDeltas  bool
+	brKeepDeleted  bool
 	brParallelism  int
 	brFetchBatch   int
 	brWarnEvents   int64
@@ -106,6 +107,11 @@ func init() {
 			"(<table>.000001.posdel, <table>.000001.upserts, then 000002, ...), linking the earlier pairs forward. The table is written again in full when the chain's files together pass half of its size or the chain is a day old. "+
 			"`bintrail views` reads the chain; every other command reads the table file and the index, as before. "+
 			"A snapshot written this way must not be read by a bintrail older than this one. Turning it off again needs nothing else: the next run writes every table in full. A DuckDB view that follows the newest snapshot keeps working when a pair appears or goes away, except over a table whose schema it could not read, or when another table in the same schema is named after it plus a dot (orders and orders.old): the generated file names those, and they refuse once a pair appears, until the views are generated again")
+	f.BoolVar(&brKeepDeleted, "keep-deleted-rows", false,
+		"Also keep every row this run's window deleted, as it was when it was deleted, beside the snapshots (<baseline-dir>/_kept/<schema>/<table>/<snapshot>.kept, one row per primary key). "+
+			"`bintrail views` then adds a table macro <table>_since(moment) beside each such table's view: the table as it was at that moment plus everything since, with no delete applied. "+
+			"Off by default. The table itself is published as always, without the deleted rows. MySQL and MariaDB sources and a local --baseline-dir; "+
+			"a row whose PRIMARY KEY was changed is not kept under its old key, and the deletes of a window that ends in a full read of the table are not kept")
 	f.IntVar(&brParallelism, "parallelism", 0, "Max tables refreshed concurrently (0 = one per CPU)")
 	f.IntVar(&brFetchBatch, "fetch-batch-size", 0, "Event page size for the delta fold (0 = default)")
 	f.Int64Var(&brWarnEvents, "warn-event-threshold", 5_000_000, "Warn when a table's delta window exceeds this many events (0 disables)")
@@ -185,6 +191,7 @@ func runBaselineRefresh(cmd *cobra.Command, _ []string) error {
 		AllowGaps:             brAllowGaps,
 		CarryForwardUnchanged: brCarryForward,
 		TableDeltas:           brTableDeltas,
+		KeepDeletedRows:       brKeepDeleted,
 		Parallelism:           brParallelism,
 		FetchBatchSize:        brFetchBatch,
 		WarnEventThreshold:    brWarnEvents,

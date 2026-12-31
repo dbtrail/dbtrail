@@ -116,6 +116,7 @@ func TestNewParquetTableWriter_callersNameTheirFamily(t *testing.T) {
 	want := map[string]string{
 		"tail.go":           "false",
 		"tabledelta.go":     "false",
+		"keptrows.go":       "false",
 		"pgtail.go":         "true",
 		"parquet_writer.go": "in.PG",
 	}
