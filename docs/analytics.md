@@ -149,6 +149,65 @@ per archived file, a cost that grows with the archive. If the first row takes
 long to arrive, see the notes on `bintrail archive reconcile` in the
 [DBA guide](guide.md#scenario-o-feed-a-reporting-engine-without-touching-production).
 
+### Several servers in one session
+
+Each file above puts its views in the session's own database, so a second
+server's file would replace the first one's `shop.orders` without an error.
+To read several servers in one DuckDB session, generate one file per server
+with `--database` set to a name for that server:
+
+```sh
+bintrail views --baseline-dir /data/baselines/east --database east --output east.sql
+bintrail views --baseline-dir /data/baselines/west --database west --output west.sql
+```
+
+`--baseline-dir` is each server's own snapshot folder (its **Local folder**
+on the Snapshots page), or `--baseline-s3` for its S3 location. The name is
+yours to choose: lowercase letters, digits and underscore. Load both files
+and name each table with three parts, `<database>.<schema>.<table>`:
+
+```sh
+duckdb
+```
+
+```sql
+.read east.sql
+.read west.sql
+
+-- a row of one server next to the same row of the other
+SELECT e.id, e.total AS east_total, w.total AS west_total
+FROM east.shop.orders e JOIN west.shop.orders w USING (id);
+
+-- servers that hold the same table (shards): one total over all of them
+SELECT server, count(*) AS orders, sum(total) AS total
+FROM (
+  SELECT 'east' AS server, * FROM east.shop.orders
+  UNION ALL BY NAME
+  SELECT 'west' AS server, * FROM west.shop.orders
+)
+GROUP BY 1;
+```
+
+What to know:
+
+- **Each server's snapshot has its own age.** The servers are copied
+  separately, so a join across them is not one instant. The header of each
+  file names the snapshot it was generated from.
+- **`UNION ALL BY NAME` does not stop on a difference between servers.** A
+  column one server lacks is filled with `NULL`. A column whose type differs
+  is read as a type that holds both: `INT` and `BIGINT` become `BIGINT`, and
+  a `DECIMAL` beside a `VARCHAR` becomes text, with no error (DuckDB 1.5.6).
+  Compare the tables' columns first when a total has to be exact.
+- **With `--include-events`**, each server's change history is
+  `<database>.events`.
+- **This runs in your DuckDB, not through DBTrail's ports.** The web
+  interface's SQL card and the MySQL and PostgreSQL ports answer a statement
+  from one server's copy.
+
+Run on 2026-12-31 against two MySQL 8.4 servers with the same `shop` schema
+and different rows, DuckDB 1.5.6: the statements above answered with each
+server's own rows.
+
 ## The files
 
 Everything DBTrail writes for analytics is plain Parquet: no catalog, no table
