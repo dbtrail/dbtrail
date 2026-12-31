@@ -46,6 +46,10 @@ const (
 	// the dialect difference is identifier quoting + string escaping, not per-type
 	// literal forms (#533).
 	PostgresDialect
+	// mongoDialect generates nothing: a document cannot be put back with SQL.
+	// It exists so every surface that asks for a reversal of a MongoDB index is
+	// refused in one place instead of handing out MySQL statements (#3945).
+	mongoDialect
 )
 
 // Generator produces reversal SQL from indexed binlog events.
@@ -202,7 +206,11 @@ func (g *Generator) SetRestoreAutoIncrement(v bool) { g.restoreAutoIncrement = v
 // that write their own preamble BEFORE GenerateSQLFromRows — e.g.
 // cascaderecover.EmitSQL — call it first so a refusal writes nothing instead of
 // leaving a dangling header (and, for cascade, a `SET FOREIGN_KEY_CHECKS=0`).
+// For the same callers it also refuses a MongoDB index, whatever the budget.
 func (g *Generator) CheckScriptBudget(rows []query.ResultRow) error {
+	if g.dialect == mongoDialect {
+		return query.MongoDBUnsupported("recover")
+	}
 	if g.maxScriptBytes <= 0 {
 		return nil
 	}
@@ -213,12 +221,15 @@ func (g *Generator) CheckScriptBudget(rows []query.ResultRow) error {
 }
 
 // DialectForFlavor maps a stream_state.flavor value to the recovery SQL dialect.
-// PostgreSQL gets its own dialect; MySQL, MariaDB, and an empty/unknown flavor all
+// PostgreSQL gets its own dialect; MongoDB one that refuses; MySQL, MariaDB, and an empty/unknown flavor all
 // use MySQL (the established default — MariaDB recovery SQL is MySQL-dialect). It
 // owns the canonical "postgres" flavor literal so callers don't re-derive it.
 func DialectForFlavor(flavor string) Dialect {
-	if flavor == "postgres" {
+	switch flavor {
+	case "postgres":
 		return PostgresDialect
+	case query.FlavorMongoDB:
+		return mongoDialect
 	}
 	return MySQLDialect
 }
@@ -362,6 +373,9 @@ func (g *Generator) generate(rows []query.ResultRow, w *countingWriter) (int, []
 	// Before any return: OrderDecision reports THIS generation, and one that
 	// writes nothing or refuses decided nothing.
 	g.lastOrder = query.BinlogOrder{}
+	if g.dialect == mongoDialect { // also with no rows: "no events" would read as supported
+		return 0, nil, query.MongoDBUnsupported("recover")
+	}
 	if len(rows) == 0 {
 		fmt.Fprintln(w, "-- No events matched the specified criteria.")
 		return 0, nil, nil

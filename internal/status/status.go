@@ -1176,10 +1176,15 @@ func WriteStatus(w io.Writer, files []IndexStateRow, parts []PartitionStat, arch
 		}
 		fmt.Fprintf(w, "  Bintrail ID:     %s\n", bintrailID)
 		fmt.Fprintf(w, "  Mode:            %s\n", stream.Mode)
-		if stream.BinlogFile != "" {
+		// A MongoDB position is one cluster time, written as mongosh does, and
+		// what is in gtid_set is its resume token: not a GTID, nor readable.
+		mongo := isClusterTime(stream.BinlogFile)
+		if mongo {
+			fmt.Fprintf(w, "  Position:        %s\n", stream.BinlogFile)
+		} else if stream.BinlogFile != "" {
 			fmt.Fprintf(w, "  Position:        %s:%d\n", stream.BinlogFile, stream.BinlogPosition)
 		}
-		if stream.GTIDSet.Valid && stream.GTIDSet.String != "" {
+		if !mongo && stream.GTIDSet.Valid && stream.GTIDSet.String != "" {
 			fmt.Fprintf(w, "  GTID set:        %s\n", stream.GTIDSet.String)
 		}
 		fmt.Fprintf(w, "  Events indexed:  %d\n", stream.EventsIndexed)
@@ -1542,11 +1547,18 @@ func lastCaptureSkipAttribution(skips map[string]CaptureSkipStat) string {
 		file = "?"
 	}
 	s := fmt.Sprintf("%s:%d", file, best.LastPos)
+	if isClusterTime(file) {
+		s = file
+	}
 	if best.LastStatementType != "" {
 		s += fmt.Sprintf(" (%s, connection id %d)", best.LastStatementType, best.LastConnectionID)
 	}
 	return s
 }
+
+// isClusterTime: a MongoDB position, which is whole in the file column (the
+// number beside it is the same moment again).
+func isClusterTime(file string) bool { return strings.HasPrefix(file, "Timestamp(") }
 
 // captureSkipReasons renders the non-zero reasons for the DEGRADED line: the
 // bare reason when there is one ("column_count_mismatch", the #1034 wording),

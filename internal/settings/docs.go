@@ -29,6 +29,7 @@ var Groups = []Group{
 	{ID: "pgrouter", Title: "The PostgreSQL port (bintrail-console pg-router)"},
 	{ID: "sqlports", Title: "SQL on the copy: routing and fresh mode, both ports"},
 	{ID: "pg", Title: "PostgreSQL sources (bintrail-pg)"},
+	{ID: "mongo", Title: "MongoDB sources (bintrail-mongo, experimental)"},
 	{ID: "telemetry", Title: "Usage telemetry"},
 }
 
@@ -1209,6 +1210,13 @@ var docs = map[string]Doc{
 		Default: "one fifth of the memory this process may use (see memory-share); no limit if the machine's memory cannot be read",
 		Example: "2GiB",
 		ReadBy:  "router, pg-router",
+	},
+	"BINTRAIL_MONGO_URI": {
+		Group:   "mongo",
+		Text:    "Connection string to the MongoDB replica set whose changes bintrail-mongo stream captures. The same as --source-uri, without showing the password in the list of processes. Experimental.",
+		Default: "none: stream refuses to start",
+		Example: "mongodb://dbtrail:password@mongo1:27017/?replicaSet=rs0",
+		ReadBy:  "bintrail-mongo (stream)",
 	},
 	"BINTRAIL_PG_REPL_DSN": {
 		Group:   "pg",

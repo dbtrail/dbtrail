@@ -37,6 +37,10 @@ const (
 	CaptureSkipReasonColumnCountMismatch       = "column_count_mismatch"
 	CaptureSkipReasonNoResolver                = "no_resolver"
 	CaptureSkipReasonRowMapFailed              = "row_map_failed"
+	// The MongoDB capture's (mongocapture.Skip*).
+	CaptureSkipReasonDocumentImages      = "document_images_unavailable"
+	CaptureSkipReasonDocumentNotStorable = "document_not_storable"
+	CaptureSkipReasonCollectionName      = "collection_name_too_long"
 )
 
 // ExplainCaptureSkips renders the DEGRADED verdict's explanation: one
@@ -60,6 +64,12 @@ func ExplainCaptureSkips(skips map[string]CaptureSkipStat, snapshotAt time.Time)
 	// The scope caveat is unconditional and deliberately blunt: without it an
 	// operator applies the remedy, sees capture go green, and assumes the hole
 	// closed. It never did — the remedy is forward-only.
+	if fromMongoDB(active[0]) {
+		lines = append(lines, "None of this recovers what was already skipped: those changes are absent from the index for good.",
+			acknowledgementLine(skips, snapshotAt),
+			"Each skipped change is in the log of `bintrail-mongo stream`, on the lines reading \"change not captured\".")
+		return lines
+	}
 	lines = append(lines, scopeLines(active)...)
 	// Say that the verdict itself persists. The tallies are monotonic and
 	// re-seeded across restarts precisely so a skip episode cannot be laundered
@@ -239,9 +249,28 @@ func causeLine(reason string, st CaptureSkipStat) string {
 	case CaptureSkipReasonUnreadablePreviousLedger:
 		return "The capture ledger persisted by a previous run could not be parsed, so an earlier tally of " +
 			"skipped events may have been lost. This entry preserves the fact; it is not itself a skipped event."
+	case CaptureSkipReasonDocumentImages:
+		return subject + " had updates or deletes that MongoDB sent without the document before or after the " +
+			"change, so there was nothing whole to index. The collection does not keep those images " +
+			"(changeStreamPreAndPostImages), or capture read the change after MongoDB had removed them."
+	case CaptureSkipReasonDocumentNotStorable:
+		return subject + " had documents that MySQL's JSON type refuses: more than 100 levels deep, a field name " +
+			"over 65,535 bytes, or larger than the index's max_allowed_packet."
+	case CaptureSkipReasonCollectionName:
+		return subject + " " + hasHave(st) + " a name over 64 characters, which the index has no room for."
 	default:
 		return subject + " had row events read from the stream and dropped under \"" + reason + "\"."
 	}
+}
+
+// fromMongoDB: a reason only the MongoDB capture records, so advice about binary
+// logs and schema snapshots is not for its reader.
+func fromMongoDB(reason string) bool {
+	switch reason {
+	case CaptureSkipReasonDocumentImages, CaptureSkipReasonDocumentNotStorable, CaptureSkipReasonCollectionName:
+		return true
+	}
+	return false
 }
 
 // remedyLine gives the action for one reason. The schema-snapshot remedies say
@@ -272,6 +301,14 @@ func remedyLine(reason string) string {
 	case CaptureSkipReasonUnreadablePreviousLedger:
 		return "Fix: there is nothing to repair — the lost tally cannot be recovered. Once you have taken " +
 			"whatever the possibility of unrecorded loss calls for, " + ackAdvice
+	case CaptureSkipReasonDocumentImages:
+		return "Fix: on each collection run, in mongosh, " +
+			"db.runCommand({collMod: \"<collection>\", changeStreamPreAndPostImages: {enabled: true}}). " +
+			"If it is already on, give expireAfterSeconds more time than capture can be down."
+	case CaptureSkipReasonDocumentNotStorable:
+		return "Fix: raise max_allowed_packet on the index if the documents are large. There is none for the other two limits."
+	case CaptureSkipReasonCollectionName:
+		return "Fix: rename the collection to 64 characters or fewer."
 	default:
 		return "Fix: see DBTrail's log for this reason's detail."
 	}

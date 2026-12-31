@@ -1162,6 +1162,94 @@ jobs:
           free -m
           exit "$bad"
 
+  integration-mongodb-source:
+    # MongoDB as a source, experimental (#3940): a replica set, and the MySQL
+    # index the other sources use. Not a required check, and no matrix, so a
+    # job-level `if:` is enough. More versions are #3947.
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.data == 'true'
+    runs-on: ubuntu-22.04
+    env:
+      BINTRAIL_TEST_DSN: "root:testroot@tcp(127.0.0.1:13306)"
+      BINTRAIL_TEST_MONGO_URI: "mongodb://127.0.0.1:37017/?directConnection=true"
+      BINTRAIL_TEST_MONGO_STANDALONE_URI: "mongodb://127.0.0.1:37018/?directConnection=true"
+      BINTRAIL_TEST_MONGO_SMALL_OPLOG_URI: "mongodb://127.0.0.1:37019/?directConnection=true"
+      # Both servers are here, so a test that cannot reach one fails.
+      BINTRAIL_REQUIRE_MONGO: "1"
+      BINTRAIL_REQUIRE_MYSQL: "1"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # Every module before anything compiles, with three tries: a module
+      # missing from the restored cache is otherwise fetched mid-build with
+      # one. Why the cache misses modules: scripts/go-mod-download.sh.
+      - name: Download Go modules
+        run: bash scripts/go-mod-download.sh
+
+      - name: Pull the test images
+        run: |
+          bash scripts/pull-test-images.sh \
+            "${TEST_IMAGES}/library/mysql:8.4" \
+            "${TEST_IMAGES}/library/mongo:8.0"
+
+      - name: Start MySQL index (bintrail-test-mysql, 8.4)
+        run: |
+          docker run -d --name bintrail-test-mysql \
+            --tmpfs /var/lib/mysql \
+            -e MYSQL_ROOT_PASSWORD=testroot \
+            -p 13306:3306 \
+            "${TEST_IMAGES}/library/mysql:8.4" \
+            --binlog-format=ROW --binlog-row-image=FULL --log-bin=binlog --server-id=1
+          # See the "integration" job's MySQL-start step for why this probes
+          # host TCP with full auth + a real query, requiring 3 consecutive
+          # successes, instead of `docker exec ... mysqladmin ping` (#949).
+          consecutive=0
+          for i in $(seq 1 60); do
+            if docker run --rm --network host "${TEST_IMAGES}/library/mysql:8.4" \
+                 mysql --protocol=TCP -h 127.0.0.1 -P 13306 -u root -ptestroot -e "SELECT 1" >/dev/null 2>&1; then
+              consecutive=$((consecutive + 1))
+              [ "$consecutive" -ge 3 ] && { echo "MySQL index is ready."; exit 0; }
+            else
+              consecutive=0
+            fi
+            sleep 2
+          done
+          echo "MySQL did not become ready in time" >&2
+          docker logs bintrail-test-mysql >&2 || true
+          exit 1
+
+      # The third one has an oplog of 5 MB and a checkpoint every second, for the
+      # test in which MongoDB no longer has the changes that follow the position.
+      - name: Start MongoDB (two replica sets of one member and a standalone server)
+        run: |
+          docker run -d --name bintrail-test-mongo -p 37017:27017 "${TEST_IMAGES}/library/mongo:8.0" --replSet rs0 --bind_ip_all
+          docker run -d --name bintrail-test-mongo-alone -p 37018:27017 "${TEST_IMAGES}/library/mongo:8.0"
+          docker run -d --name bintrail-test-mongo-small -p 37019:27017 "${TEST_IMAGES}/library/mongo:8.0" --replSet small --bind_ip_all --oplogSize 5 --syncdelay 1
+          ready() { # container, expression that is true once it is ready
+            for i in $(seq 1 60); do
+              if docker exec "$1" mongosh --quiet --eval "if (!($2)) quit(1)" >/dev/null 2>&1; then return 0; fi
+              sleep 1
+            done
+            echo "$1 did not become ready in time" >&2
+            docker logs --tail 50 "$1" >&2
+            return 1
+          }
+          ready bintrail-test-mongo-alone "db.hello().isWritablePrimary"
+          for set in rs0:bintrail-test-mongo small:bintrail-test-mongo-small; do
+            name="${set%%:*}" ct="${set#*:}"
+            ready "$ct" "db.hello().ok"
+            docker exec "$ct" mongosh --quiet --eval "rs.initiate({_id: '$name', members: [{_id: 0, host: 'localhost:27017'}]})"
+            ready "$ct" "db.hello().isWritablePrimary"
+          done
+
+      - name: MongoDB-source integration tests
+        run: go test -race -count=1 -timeout 10m -tags integration -v ./internal/mongostreamrun
+
   integration-postgres-source:
     # PostgreSQL-as-source (#534). Like integration-mariadb-source, this pairs a
     # NEW PostgreSQL SOURCE container with the existing MySQL INDEX container

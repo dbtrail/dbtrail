@@ -213,6 +213,9 @@ func runRecover(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to connect to index database: %w", err)
 	}
 	defer db.Close()
+	if err := query.RefuseMongoDB(db, "recover"); err != nil {
+		return err
+	}
 
 	if err := indexer.EnsureSchema(db); err != nil {
 		return indexer.WrapSchemaMigrationErr(err)

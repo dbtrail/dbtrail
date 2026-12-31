@@ -1638,6 +1638,18 @@ S3 location (prefix) of baseline snapshots for bintrail-pg flashback's _snapshot
 - Environment variable: `BINTRAIL_PG_BASELINE_S3`
 - Read by: bintrail-pg (flashback).
 
+## MongoDB sources (bintrail-mongo, experimental)
+
+### `mongo-uri`
+
+Connection string to the MongoDB replica set whose changes bintrail-mongo stream captures. The same as --source-uri, without showing the password in the list of processes. Experimental.
+
+- Default: none: stream refuses to start.
+- Example: `mongo-uri = mongodb://dbtrail:password@mongo1:27017/?replicaSet=rs0`
+- Environment variable: `BINTRAIL_MONGO_URI`
+- Read by: bintrail-mongo (stream).
+- Holds a secret: `dbtrail config show` never prints it, and a file every user can read that sets it gets a warning.
+
 ## Usage telemetry
 
 ### `telemetry`

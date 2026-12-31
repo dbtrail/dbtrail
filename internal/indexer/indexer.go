@@ -303,7 +303,11 @@ func (idx *Indexer) insertBatchOn(ex execer, batch []event.Event) (int64, error)
 			return 0, err
 		}
 
-		changed, err := marshalJSON(event.ChangedColumns(ev.RowBefore, ev.RowAfter))
+		names := ev.Changed
+		if names == nil {
+			names = event.ChangedColumns(ev.RowBefore, ev.RowAfter)
+		}
+		changed, err := marshalJSON(names)
 		if err != nil {
 			return 0, &rowEncodeError{fmt.Errorf("marshal changed_columns for %s.%s: %w", ev.Schema, ev.Table, err)}
 		}
@@ -1311,6 +1315,10 @@ const maxDDLQueryBytes = 65535
 // part way keeps the rows that landed, and a guard protected on some of the
 // tables beats one protected on none. The error says how many landed.
 func InsertSchemaChange(db *sql.DB, ev event.Event, snapshotID *int) error {
+	return insertSchemaChangeOn(db, ev, snapshotID)
+}
+
+func insertSchemaChangeOn(db execer, ev event.Event, snapshotID *int) error {
 	var snapArg any
 	if snapshotID != nil {
 		snapArg = *snapshotID

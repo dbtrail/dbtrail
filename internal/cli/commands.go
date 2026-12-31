@@ -15,8 +15,7 @@ import "github.com/spf13/cobra"
 // MySQL-protocol server rather than a one-shot query, but it serves the same
 // index, so it belongs here too.
 func AddReadCommands(root *cobra.Command) {
-	root.AddCommand(statusCmd)
-	root.AddCommand(queryCmd)
+	AddHistoryCommands(root)
 	root.AddCommand(recoverCmd)
 	root.AddCommand(recoverCascadeCmd)
 	root.AddCommand(reconstructCmd)
@@ -24,6 +23,13 @@ func AddReadCommands(root *cobra.Command) {
 	root.AddCommand(drillCmd)
 	root.AddCommand(shimCmd)
 	root.AddCommand(viewsCmd)
+}
+
+// AddHistoryCommands registers the read commands that show the index as it is and
+// do not turn it back into rows of a table: all bintrail-mongo has for now.
+func AddHistoryCommands(root *cobra.Command) {
+	root.AddCommand(statusCmd)
+	root.AddCommand(queryCmd)
 }
 
 // AddMaintenanceCommands registers the index-side maintenance commands: rotate

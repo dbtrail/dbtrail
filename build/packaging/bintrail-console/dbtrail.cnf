@@ -1675,6 +1675,18 @@
 #pg-baseline-s3 = s3://my-bucket/dbtrail/pg-baselines/
 
 # ============================================================================
+# MongoDB sources (bintrail-mongo, experimental)
+# ============================================================================
+
+# Connection string to the MongoDB replica set whose changes bintrail-mongo
+# stream captures. The same as --source-uri, without showing the password in
+# the list of processes. Experimental.
+# Default: none: stream refuses to start.
+# Read by: bintrail-mongo (stream).
+# It holds a secret: keep this file readable by DBTrail only.
+#mongo-uri = mongodb://dbtrail:password@mongo1:27017/?replicaSet=rs0
+
+# ============================================================================
 # Usage telemetry
 # ============================================================================
 

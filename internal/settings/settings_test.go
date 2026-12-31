@@ -153,7 +153,7 @@ func TestEntries(t *testing.T) {
 	}
 	// The values that hold a credential are secrets.
 	for _, env := range []string{"BINTRAIL_INDEX_DSN", "BINTRAIL_SOURCE_DSN", "BINTRAIL_CONSOLE_TOKEN", "BINTRAIL_API_KEY",
-		"BINTRAIL_PG_REPL_DSN", "BINTRAIL_PG_QUERY_DSN", "BINTRAIL_ICEBERG_CATALOG_CREDENTIAL", "BINTRAIL_ICEBERG_CATALOG_TOKEN",
+		"BINTRAIL_PG_REPL_DSN", "BINTRAIL_PG_QUERY_DSN", "BINTRAIL_MONGO_URI", "BINTRAIL_ICEBERG_CATALOG_CREDENTIAL", "BINTRAIL_ICEBERG_CATALOG_TOKEN",
 		"BINTRAIL_CONSOLE_NOTIFY_WEBHOOK"} {
 		if e, _ := settings.Lookup(env); !e.Secret {
 			t.Errorf("%s is not marked secret", env)
