@@ -2490,15 +2490,22 @@ SELECT dbtrail_server, count(*), sum(total) FROM shop.orders GROUP BY ALL;
   2-million-row table in every server, three totals took 0.09 s over 2
   servers and 0.42 s over 16: the time grows with the number of servers.
 - **A group's name cannot be a server's name**, and a server cannot later
-  take a group's name. Removing a server takes it out of its groups; a group
+  take a group's name; the same goes for an application login and the
+  monitor login of the MySQL port. Removing a server takes it out of its groups; a group
   left with one server is removed with it.
 - **The audit record of the statement** is `sql.run` with `group` and
   `servers` (the ids of every server read).
 
-A group is read on the SQL page and through the API. The MySQL port, the
-PostgreSQL port and the MCP `sql` tool read one server (and, where
-[three-part names](#tables-of-another-server-in-the-same-statement) are
-offered, the servers a statement names).
+- **`SHOW TABLES`, `SHOW ALL TABLES` and `information_schema`** list the
+  tables every server of the group has, once each, with the column the group
+  adds. A table some server lacks is not listed.
+
+A group is read in four places, under the same rules: the SQL page, the API,
+the MySQL port, where the username is the group's name
+([A group of servers on the port](time-travel-sql.md#a-group-of-servers-on-the-port)),
+and the MCP `sql` tool, with its `group` argument
+([Questions about your data](mcp-server.md#questions-about-your-data-web-interface-only)). The PostgreSQL port reads one server per
+connection.
 
 The API: `GET /api/server-groups` (`servers:read`), `PUT
 /api/server-groups/{name}` with `{"members": ["east", "west"]}` and `DELETE

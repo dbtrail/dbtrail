@@ -129,9 +129,12 @@ func (s *Server) publishSaved(next FlashbackFile) {
 }
 
 // monitorLoginConflict reports what makes user the same username as
-// something else on the port: a server's id or name, or its application
-// login. Case is ignored, as for application logins.
-func monitorLoginConflict(entries []ServerEntry, user string) error {
+// something else on the port: a server's id or name, its application login,
+// or a server group. Case is ignored, as for application logins.
+func monitorLoginConflict(entries []ServerEntry, groups []ServerGroup, user string) error {
+	if err := groupLoginConflict(groups, user); err != nil {
+		return err
+	}
 	for _, e := range entries {
 		switch {
 		case strings.EqualFold(e.ID, user):
@@ -160,9 +163,9 @@ func (s *Server) noteMonitorLoginChange(oldUser, oldPassword, newUser, newPasswo
 
 // withRegistryLocked runs f under the registry's lock, or with no entries
 // when this console has no registry.
-func (s *Server) withRegistryLocked(f func(entries []ServerEntry) error) error {
+func (s *Server) withRegistryLocked(f func(entries []ServerEntry, groups []ServerGroup) error) error {
 	if s.cm == nil || s.cm.reg == nil {
-		return f(nil)
+		return f(nil, nil)
 	}
 	return s.cm.reg.underLock(f)
 }
@@ -222,9 +225,9 @@ func (s *Server) handleFlashbackMonitorLogin(w http.ResponseWriter, r *http.Requ
 	// against it. Connections are closed after it is released: closing
 	// waits on handshakes, which read the registry.
 	var old FlashbackFile
-	err := s.withRegistryLocked(func(entries []ServerEntry) error {
+	err := s.withRegistryLocked(func(entries []ServerEntry, groups []ServerGroup) error {
 		if user != "" {
-			if err := monitorLoginConflict(entries, user); err != nil {
+			if err := monitorLoginConflict(entries, groups, user); err != nil {
 				return err
 			}
 		}

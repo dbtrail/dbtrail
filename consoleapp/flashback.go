@@ -666,6 +666,15 @@ func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routi
 			}
 		}
 	}
+	// A server group (#3925), looked for only once no server answers to the
+	// name, and never for an application login. The copy is all that answers
+	// a group, so "<group>@copy" is the same connection.
+	if loginServer == "" && errors.Is(err, console.ErrUnknownServer) {
+		if g, ok := srv.ResolveFlashbackGroup(strings.TrimSuffix(user, copyOnlySuffix)); ok {
+			bindFlashbackGroup(ctx, proxy, mysqlConn, g, gate, cfg, logger)
+			return untrack, nil
+		}
+	}
 	if err != nil && loginServer != "" && errors.Is(err, console.ErrUnknownServer) {
 		return untrack, gomysql.NewError(gomysql.ER_BAD_DB_ERROR, "flashback: the server of this application login was removed while connecting")
 	}
@@ -813,6 +822,34 @@ func bindFlashbackHandler(ctx context.Context, srv *console.Server, proxy *routi
 	}
 	proxy.inner = h
 	return untrack, nil
+}
+
+// bindFlashbackGroup gives a connection opened with a group's name its
+// handler: SQL over the group's copies and nothing else. There is no index
+// of a group to travel in time, and no source to route to.
+func bindFlashbackGroup(ctx context.Context, proxy *routingHandler, mysqlConn *server.Conn, g console.FlashbackGroupTarget, gate *shim.Gate, cfg flashbackConfig, logger *slog.Logger) {
+	h := shim.NewHandlerWithConfig(nil, flashbackShimConfig(console.FlashbackTarget{NoArchive: true}, cfg, gate), logger)
+	h.BindConnContext(ctx)
+	h.BindConn(mysqlConn)
+	h.BindActor("group:" + g.Name)
+	h.BindTimeTravelGate(g.TimeTravelRefusal)
+	if g.SQL != nil {
+		h.BindFreeSQL(g.SQL)
+		h.SetAnswerNotes(proxy.terminal)
+		if cfg.RouteStatus {
+			h.BindStatus(func(context.Context) [][2]string { return g.SQL.Status() })
+		}
+	} else {
+		h.BindFreeSQLUnavailable(g.SQLUnavailable)
+	}
+	db := g.DefaultSchema
+	if proxy.pendingDB != "" {
+		db = proxy.pendingDB
+	}
+	if db != "" {
+		_ = h.UseDB(db)
+	}
+	proxy.inner = h
 }
 
 // flashbackShimConfig is the shim configuration of one port connection to

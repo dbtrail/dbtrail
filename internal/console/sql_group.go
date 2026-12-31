@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -41,6 +42,12 @@ import (
 //     rows.
 //   - A table that already has a column called dbtrail_server is refused.
 //   - The change history (events) is not offered: it is each server's.
+//   - A statement that lists what there is (SHOW TABLES, information_schema)
+//     sees the group's tables, those every member has, and not the members'
+//     own databases (sqlGroupListing).
+//
+// The SQL page, the MCP sql tool (MCPSQLGroups) and the MySQL port
+// (SQLOnGroup, #3925) all run a group's statement through runSQLGroup.
 
 // sqlGroupServerColumn is the column a group's view adds.
 const sqlGroupServerColumn = "dbtrail_server"
@@ -56,6 +63,9 @@ type sqlGroupOutcome struct {
 	Result sqlsandbox.Result
 	// Read are the members, each with the snapshot that answered.
 	Read []sqlGuestRead
+	// PrintNote is the MySQL port's warning about a column the copy prints
+	// without its fixed decimals (sqlFixedPrintNote); "" when none.
+	PrintNote string
 }
 
 // sqlGroupMembers prepares every member of g as a guest. A member that
@@ -74,8 +84,10 @@ func (s *Server) sqlGroupMembers(ctx context.Context, g ServerGroup, allowed fun
 }
 
 // runSQLGroup runs one statement over group g. schema is where names of one
-// part resolve, "" for none.
-func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*bundle) bool, user, statement, schema string, maxRows int) (sqlGroupOutcome, error) {
+// part resolve, "" for none. sess is what the caller's connection set for
+// itself, nil for a caller that writes the copy's own dialect: the statement
+// then runs under the members' rules (sqlCopySession).
+func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*bundle) bool, user, statement, schema string, maxRows int, sess *sqlsandbox.Session) (sqlGroupOutcome, error) {
 	if s.sqlRunner == nil {
 		return sqlGroupOutcome{}, &sqlRefusal{http.StatusConflict, "SQL on the copy is not available here"}
 	}
@@ -87,11 +99,13 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 				fmt.Sprintf("group %q cannot be read whole: %s", g.Name, m.refusal)}
 		}
 	}
-	// One family per installation, so every member reads under the same
-	// rules; the first member's say which.
-	var sess sqlsandbox.Session
-	if b, err := s.cm.Resolve(ctx, g.Members[0]); err == nil {
-		sess = s.sqlCopySession(b)
+	if sess == nil {
+		// One family per installation, so every member reads under the same
+		// rules; the first member's say which.
+		sess = &sqlsandbox.Session{}
+		if b, err := s.cm.Resolve(ctx, g.Members[0]); err == nil {
+			*sess = s.sqlCopySession(b)
+		}
 	}
 	slot, _, err := reserveSQLSlot(ctx, s.sqlRunner, user)
 	if err != nil {
@@ -102,26 +116,26 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 	memory, _ := s.sqlMemoryNow()
 
 	var refusal *sqlRefusal
-	var read []sqlGuestRead
+	var plan sqlGroupPlan
 	job := sqlsandbox.Job{
 		User:          user,
 		CopyDirs:      members.copyDirs(),
 		NoFileReaders: members.hidden(),
-		Spatial:       s.sqlSpatial(sess),
+		Spatial:       s.sqlSpatial(*sess),
 		ViewsFor: func(refs sqlsandbox.Refs) (string, error) {
-			script, r, why := sqlGroupScript(g, members, refs, schema, sqlChainLimit(memory), memory)
+			p, why := sqlGroupScript(g, members, refs, schema, sqlChainLimit(memory), memory, *sess)
 			if why != nil {
 				refusal = why
 				return "", why
 			}
-			read = r
-			return script, nil
+			plan = p
+			return p.script, nil
 		},
 		SQL:     statement,
 		Schema:  schema,
-		Session: sess,
+		Session: *sess,
 		Limits: sqlsandbox.Limits{MaxRows: maxRows, MemoryLimit: memory,
-			MaxResultBytes: s.sqlResultMemoryBytes(sess), SpoolMaxBytes: sqlResultFileBytes(sess)},
+			MaxResultBytes: s.sqlResultMemoryBytes(*sess), SpoolMaxBytes: sqlResultFileBytes(*sess)},
 	}
 	res, err := slot.Run(ctx, job)
 	if err != nil {
@@ -136,33 +150,38 @@ func (s *Server) runSQLGroup(ctx context.Context, g ServerGroup, allowed func(*b
 		}
 		return sqlGroupOutcome{}, sqlWithMemoryHint(err, memory)
 	}
-	return sqlGroupOutcome{Result: res, Read: read}, nil
+	return sqlGroupOutcome{Result: res, Read: plan.read, PrintNote: plan.printNote}, nil
 }
 
 // sqlGroupScript is the views script of a statement over a group: for every
 // table the statement names, each member's view of it inside the member's
 // own database, the checks that the members agree on its columns, and the
-// group's view over them.
-func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, schema string, chainLimit int64, memory string) (string, []sqlGuestRead, *sqlRefusal) {
-	type table struct{ schema, name string }
-	var tables []table
-	seen := map[table]bool{}
+// group's view over them. A statement that names none and may read the
+// catalog gets the group's listing instead (sqlGroupListing).
+func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, schema string, chainLimit int64, memory string, sess sqlsandbox.Session) (sqlGroupPlan, *sqlRefusal) {
+	var tables []sqlGroupTable
+	seen := map[sqlGroupTable]bool{}
+	listing := refs.Unsure
 	for _, r := range refs.Tables {
 		switch {
+		case r.Catalog == "" && sqlSystemRelation(r):
+			listing = true
+			continue
 		case r.Catalog != "":
-			return "", nil, &sqlRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(
+			return sqlGroupPlan{}, &sqlRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(
 				"%s.%s.%s has three parts: on a group, name a table with two, <schema>.<table>; it is read from every server of the group, and the column %s says which",
 				r.Catalog, r.Schema, r.Name, sqlGroupServerColumn)}
-		case r.Schema == "" && schema == "":
+		case r.Schema == "" && !members.haveTable(sqlFoldName(schema), sqlFoldName(r.Name)):
 			if sqlFoldName(r.Name) == "events" {
-				return "", nil, &sqlRefusal{http.StatusUnprocessableEntity,
+				return sqlGroupPlan{}, &sqlRefusal{http.StatusUnprocessableEntity,
 					"the change history (events) is each server's own, and a group does not offer it: run the statement on one server"}
 			}
-			// A name of one part with no schema to look in: a CTE, a table
-			// function's alias, or a table DuckDB will say it does not find.
+			// A name of one part that is no server's table: another WITH of
+			// the statement, a table function's alias, or a table DuckDB
+			// will say it does not find.
 			continue
 		}
-		t := table{sqlFoldName(r.Schema), sqlFoldName(r.Name)}
+		t := sqlGroupTable{sqlFoldName(r.Schema), sqlFoldName(r.Name)}
 		if t.schema == "" {
 			t.schema = sqlFoldName(schema)
 		}
@@ -171,24 +190,16 @@ func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, sch
 			tables = append(tables, t)
 		}
 	}
-	var uses []sqlGuestUse
-	for _, m := range members.list {
-		u := sqlGuestUse{guest: m, refsByAlias: map[string][]sqlsandbox.TableRef{}}
-		for _, t := range tables {
-			u.refsByAlias[m.aliases[0]] = append(u.refsByAlias[m.aliases[0]],
-				sqlsandbox.TableRef{Catalog: m.aliases[0], Schema: t.schema, Name: t.name})
-		}
-		if len(tables) > 0 {
-			uses = append(uses, u)
-		}
+	if len(tables) == 0 && listing {
+		return sqlGroupListing(g, members, schema, memory)
 	}
-	plan, refusal := sqlPlanGuests(uses, sqlMaxGroupMembers, chainLimit, memory)
+	plan, refusal := sqlPlanGuests(members.useOf(tables), sqlMaxGroupMembers, chainLimit, memory, sess)
 	if refusal != nil {
 		refusal.Message = fmt.Sprintf("group %q cannot be read whole: %s", g.Name, refusal.Message)
-		return "", nil, refusal
+		return sqlGroupPlan{}, refusal
 	}
 	if why := sqlHiddenNameRefusal(refs, plan.tables); why != "" {
-		return "", nil, &sqlRefusal{http.StatusUnprocessableEntity, why}
+		return sqlGroupPlan{}, &sqlRefusal{http.StatusUnprocessableEntity, why}
 	}
 	// The members' views first. Then, as the checks that end the script
 	// (sqlsandbox.ScriptChecks), each table's checks and its view: what stops
@@ -197,28 +208,13 @@ func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, sch
 	b.WriteString(plan.script)
 	madeSchema := map[string]bool{}
 	for _, t := range tables {
-		// As the first member spells it: the members' names differ at most
-		// by case, which the copy does not tell apart.
-		schemaName, viewName := t.schema, t.name
-		for _, n := range members.list[0].in.ViewNames() {
-			if sqlFoldName(n.Schema) == t.schema && sqlFoldName(n.View) == t.name {
-				schemaName, viewName = n.Schema, n.View
-			}
-		}
+		schemaName, viewName := members.spelling(t)
 		if !madeSchema[t.schema] {
 			madeSchema[t.schema] = true
 			b.WriteString("\nCREATE SCHEMA IF NOT EXISTS " + sqlQuoteIdent(schemaName) + ";\n")
 		}
 		group.WriteString(sqlGroupChecks(members, schemaName, viewName))
-		group.WriteString("CREATE VIEW " + sqlQuoteIdent(schemaName) + "." + sqlQuoteIdent(viewName) + " AS\n")
-		for i, m := range members.list {
-			if i > 0 {
-				group.WriteString("UNION ALL BY NAME\n")
-			}
-			group.WriteString("SELECT " + sqlQuoteString(sqlGroupMemberName(m)) + " AS " + sqlGroupServerColumn + ", * FROM " +
-				sqlQuoteIdent(m.aliases[0]) + "." + sqlQuoteIdent(schemaName) + "." + sqlQuoteIdent(viewName) + "\n")
-		}
-		group.WriteString(";\n")
+		group.WriteString("CREATE VIEW " + sqlQuoteIdent(schemaName) + "." + sqlQuoteIdent(viewName) + " AS\n" + sqlGroupUnion(members, schemaName, viewName, "*") + ";\n")
 	}
 	if schema != "" && !madeSchema[sqlFoldName(schema)] {
 		b.WriteString("\nCREATE SCHEMA IF NOT EXISTS " + sqlQuoteIdent(schema) + ";\n")
@@ -226,12 +222,134 @@ func sqlGroupScript(g ServerGroup, members *sqlGuests, refs sqlsandbox.Refs, sch
 	if group.Len() > 0 {
 		b.WriteString(sqlsandbox.ScriptChecks(group.String()))
 	}
-	read := plan.read
-	if len(read) == 0 {
-		// A statement that names no table (SELECT 1) read no member.
-		read = nil
+	// A statement that names no table (SELECT 1) read no member: plan.read is
+	// then empty.
+	return sqlGroupPlan{script: b.String(), read: plan.read, printNote: plan.printNote}, nil
+}
+
+// sqlGroupPlan is what a group's statement runs over.
+type sqlGroupPlan struct {
+	script    string
+	read      []sqlGuestRead
+	printNote string
+}
+
+// sqlGroupTable is a table of a group, by its folded names.
+type sqlGroupTable struct{ schema, name string }
+
+// sqlSystemRelation reports whether r names a relation of the copy's own
+// catalog and no table of a source: SHOW DATABASES on the MySQL port, a
+// client's or a model's question to information_schema, duckdb_tables.
+func sqlSystemRelation(r sqlsandbox.TableRef) bool {
+	switch sqlFoldName(r.Schema) {
+	case "information_schema", "pg_catalog":
+		return true
+	case "":
+		return strings.HasPrefix(sqlFoldName(r.Name), "duckdb_")
 	}
-	return b.String(), read, nil
+	return false
+}
+
+// haveTable reports whether some member has the table, by folded names.
+func (g *sqlGuests) haveTable(schema, name string) bool {
+	if schema == "" {
+		return false
+	}
+	for _, m := range g.list {
+		for _, n := range m.in.ViewNames() {
+			if sqlFoldName(n.Schema) == schema && sqlFoldName(n.View) == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// spelling is t as the first member spells it: the members' names differ at
+// most by case, which the copy does not tell apart.
+func (g *sqlGuests) spelling(t sqlGroupTable) (schema, name string) {
+	for _, n := range g.list[0].in.ViewNames() {
+		if sqlFoldName(n.Schema) == t.schema && sqlFoldName(n.View) == t.name {
+			return n.Schema, n.View
+		}
+	}
+	return t.schema, t.name
+}
+
+// useOf is every member asked for the same tables; nil for none.
+func (g *sqlGuests) useOf(tables []sqlGroupTable) []sqlGuestUse {
+	if len(tables) == 0 {
+		return nil
+	}
+	uses := make([]sqlGuestUse, 0, len(g.list))
+	for _, m := range g.list {
+		refs := make([]sqlsandbox.TableRef, len(tables))
+		for i, t := range tables {
+			refs[i] = sqlsandbox.TableRef{Catalog: m.aliases[0], Schema: t.schema, Name: t.name}
+		}
+		uses = append(uses, sqlGuestUse{guest: m, refsByAlias: map[string][]sqlsandbox.TableRef{m.aliases[0]: refs}})
+	}
+	return uses
+}
+
+// sqlGroupUnion reads one table of every member, with the column that names
+// the server in front. columns is what is taken of each member's.
+func sqlGroupUnion(members *sqlGuests, schema, view, columns string) string {
+	parts := make([]string, len(members.list))
+	for i, m := range members.list {
+		parts[i] = "SELECT " + sqlQuoteString(sqlGroupMemberName(m)) + " AS " + sqlGroupServerColumn + ", " + columns + " FROM " +
+			sqlQuoteIdent(m.aliases[0]) + "." + sqlQuoteIdent(schema) + "." + sqlQuoteIdent(view) + "\n"
+	}
+	return strings.Join(parts, "UNION ALL BY NAME\n")
+}
+
+// sqlGroupListing is the script of a statement that names no table and may
+// list them (SHOW TABLES, SHOW DATABASES, information_schema): the tables
+// every member has, each with the group's columns and no rows. The members'
+// databases are detached at the end, so a listing holds the group's tables
+// once and not every server's beside them. No row is read, so neither the
+// limit on a table's pending changes nor the session's time zone applies.
+func sqlGroupListing(g ServerGroup, members *sqlGuests, schema, memory string) (sqlGroupPlan, *sqlRefusal) {
+	var tables []sqlGroupTable
+	for _, n := range members.list[0].in.ViewNames() {
+		t := sqlGroupTable{sqlFoldName(n.Schema), sqlFoldName(n.View)}
+		common := true
+		for _, m := range members.list[1:] {
+			common = common && (&sqlGuests{list: []*sqlGuest{m}}).haveTable(t.schema, t.name)
+		}
+		if common {
+			tables = append(tables, t)
+		}
+	}
+	plan, refusal := sqlPlanGuests(members.useOf(tables), sqlMaxGroupMembers, math.MaxInt64, memory, sqlsandbox.Session{})
+	if refusal != nil {
+		refusal.Message = fmt.Sprintf("group %q cannot be read whole: %s", g.Name, refusal.Message)
+		return sqlGroupPlan{}, refusal
+	}
+	var b, list strings.Builder
+	b.WriteString(plan.script)
+	schemas := map[string]bool{}
+	create := func(name string) {
+		if name != "" && !schemas[sqlFoldName(name)] {
+			schemas[sqlFoldName(name)] = true
+			b.WriteString("\nCREATE SCHEMA IF NOT EXISTS " + sqlQuoteIdent(name) + ";\n")
+		}
+	}
+	for _, t := range tables {
+		schemaName, viewName := members.spelling(t)
+		create(schemaName)
+		list.WriteString("CREATE TABLE " + sqlQuoteIdent(schemaName) + "." + sqlQuoteIdent(viewName) + " AS SELECT * FROM (\n" +
+			sqlGroupUnion(members, schemaName, viewName, "COLUMNS(lambda c: lower(c) <> "+sqlQuoteString(sqlGroupServerColumn)+")") +
+			") LIMIT 0;\n")
+	}
+	create(schema)
+	if len(tables) > 0 {
+		for _, m := range members.list {
+			list.WriteString("DETACH " + sqlQuoteIdent(m.aliases[0]) + ";\n")
+		}
+		b.WriteString(sqlsandbox.ScriptChecks(list.String()))
+	}
+	return sqlGroupPlan{script: b.String()}, nil
 }
 
 // sqlGroupMemberName is what dbtrail_server holds for a member's rows.

@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 
+	"github.com/dbtrail/dbtrail/ext"
 	"github.com/dbtrail/dbtrail/internal/mcptools"
 	"github.com/dbtrail/dbtrail/internal/sqlsandbox"
 )
@@ -36,12 +39,58 @@ func (s *Server) mcpSQLRunner(b *bundle) mcptools.SQLRunFunc {
 		}
 		ans := mcptools.SQLAnswer{Result: out.Result, CopyUpdatedAt: out.CopyUpdatedAt, OlderCopy: out.OlderCopyNote}
 		if guests != nil {
-			for _, g := range guests.read {
-				ans.OtherServers = append(ans.OtherServers, mcptools.SQLOtherServer{ID: g.ID, Name: g.Name, CopyUpdatedAt: g.CopyUpdatedAt})
-			}
+			ans.OtherServers = mcpServersRead(guests.read)
 		}
 		return ans, nil
 	}
+}
+
+func mcpServersRead(read []sqlGuestRead) []mcptools.SQLOtherServer {
+	var out []mcptools.SQLOtherServer
+	for _, g := range read {
+		out = append(out, mcptools.SQLOtherServer{ID: g.ID, Name: g.Name, CopyUpdatedAt: g.CopyUpdatedAt})
+	}
+	return out
+}
+
+// mcpSQLGroups gives the sql tool the installation's server groups (#3925),
+// nil for a token that may not read the server list (servers:read): the
+// groups' own list needs that permission, and an answer over a group names
+// its servers.
+func (s *Server) mcpSQLGroups(pol *ext.AccessPolicy) *mcptools.SQLGroups {
+	if !pol.Allows(ext.PermServersRead) {
+		return nil
+	}
+	return &mcptools.SQLGroups{Names: s.groupNames(), Run: func(ctx context.Context, name, statement, schema string, maxRows int) (mcptools.SQLAnswer, error) {
+		if s.profileActive || len(s.denyTables) > 0 || len(s.redactCols) > 0 {
+			return mcptools.SQLAnswer{}, mcptools.ErrSQLAccessRules
+		}
+		g, ok := s.cm.reg.Group(name)
+		if !ok {
+			quoted := make([]string, 0)
+			for _, n := range s.groupNames() {
+				quoted = append(quoted, strconv.Quote(n))
+			}
+			if len(quoted) == 0 {
+				return mcptools.SQLAnswer{}, fmt.Errorf("unknown group %q: there is no server group here; pass server instead", name)
+			}
+			return mcptools.SQLAnswer{}, fmt.Errorf("unknown group %q: use one of %s", name, strings.Join(quoted, ", "))
+		}
+		out, err := s.runSQLGroup(ctx, g, func(b *bundle) bool { return b != nil && !b.noArchive }, mcpSQLUser(ctx), statement, schema, maxRows, nil)
+		if err != nil {
+			return mcptools.SQLAnswer{}, mcpSQLError(err)
+		}
+		oldest, _ := sqlGroupAges(out.Read)
+		return mcptools.SQLAnswer{Result: out.Result, CopyUpdatedAt: oldest, Group: g.Name, GroupServers: mcpServersRead(out.Read)}, nil
+	}}
+}
+
+func (s *Server) groupNames() []string {
+	var out []string
+	for _, g := range s.cm.reg.Groups() {
+		out = append(out, g.Name)
+	}
+	return out
 }
 
 // mcpSQLUser keys the one-query-at-a-time slot for an MCP call: the token's
