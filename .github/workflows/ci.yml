@@ -1164,11 +1164,15 @@ jobs:
 
   integration-mongodb-source:
     # MongoDB as a source, experimental (#3940): a replica set, and the MySQL
-    # index the other sources use. Not a required check, and no matrix, so a
-    # job-level `if:` is enough. More versions are #3947.
+    # index the other sources use. Not a required check, so a job-level `if:` is
+    # enough. The versions: the oldest one captured, the usual one, the newest.
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.data == 'true'
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        mongo: ["6.0", "8.0", "9.0"]
     env:
       BINTRAIL_TEST_DSN: "root:testroot@tcp(127.0.0.1:13306)"
       BINTRAIL_TEST_MONGO_URI: "mongodb://127.0.0.1:37017/?directConnection=true"
@@ -1195,7 +1199,7 @@ jobs:
         run: |
           bash scripts/pull-test-images.sh \
             "${TEST_IMAGES}/library/mysql:8.4" \
-            "${TEST_IMAGES}/library/mongo:8.0"
+            "${TEST_IMAGES}/library/mongo:${{ matrix.mongo }}"
 
       - name: Start MySQL index (bintrail-test-mysql, 8.4)
         run: |
@@ -1227,9 +1231,9 @@ jobs:
       # test in which MongoDB no longer has the changes that follow the position.
       - name: Start MongoDB (two replica sets of one member and a standalone server)
         run: |
-          docker run -d --name bintrail-test-mongo -p 37017:27017 "${TEST_IMAGES}/library/mongo:8.0" --replSet rs0 --bind_ip_all
-          docker run -d --name bintrail-test-mongo-alone -p 37018:27017 "${TEST_IMAGES}/library/mongo:8.0"
-          docker run -d --name bintrail-test-mongo-small -p 37019:27017 "${TEST_IMAGES}/library/mongo:8.0" --replSet small --bind_ip_all --oplogSize 5 --syncdelay 1
+          docker run -d --name bintrail-test-mongo -p 37017:27017 "${TEST_IMAGES}/library/mongo:${{ matrix.mongo }}" --replSet rs0 --bind_ip_all
+          docker run -d --name bintrail-test-mongo-alone -p 37018:27017 "${TEST_IMAGES}/library/mongo:${{ matrix.mongo }}"
+          docker run -d --name bintrail-test-mongo-small -p 37019:27017 "${TEST_IMAGES}/library/mongo:${{ matrix.mongo }}" --replSet small --bind_ip_all --oplogSize 5 --syncdelay 1
           ready() { # container, expression that is true once it is ready
             for i in $(seq 1 60); do
               if docker exec "$1" mongosh --quiet --eval "if (!($2)) quit(1)" >/dev/null 2>&1; then return 0; fi

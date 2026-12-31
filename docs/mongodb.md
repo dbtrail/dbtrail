@@ -25,9 +25,8 @@ nothing.
 ## What you need
 
 - **MongoDB 6.0.9 or newer, as a replica set.** One member is enough: start
-  `mongod` with `--replSet rs0` and run `rs.initiate()` once. Tested on 8.0.
-  Sharded clusters, Atlas and elections have not been tested
-  ([#3947](https://github.com/dbtrail/dbtrail/issues/3947)).
+  `mongod` with `--replSet rs0` and run `rs.initiate()` once. A sharded cluster
+  also works, through `mongos`. See [what was tested](#what-was-tested).
 - **An account that can read what you capture**, with the `read` role on the
   database. To capture several databases, or all of them, it needs
   `readAnyDatabase`.
@@ -70,6 +69,11 @@ neither, all are captured except MongoDB's own.
 Stop it with Ctrl+C. Started again, it goes on from where it was: the changes and
 the position are stored in one transaction, so none is lost and none is stored
 twice, even if the process was killed.
+
+**If MongoDB goes away**, for an election, a restart or a network cut, capture
+waits and goes on where it was, however long it takes. The log says
+`MongoDB is not answering` at each attempt. This is for a capture that is
+running: `stream` started while MongoDB is down ends with an error.
 
 **If it is stopped for longer than the oplog keeps its changes**, the position is
 gone. The command says so and stops, and `status` shows the loss. `--reset` starts
@@ -258,3 +262,30 @@ psql "host=127.0.0.1 port=5434 dbname=shop user=report"
   statement of your own on `binlog_events`, or on its Parquet archives, finds in
   `row_before` just those fields, and no `_id`. A change inside a large nested
   object still stores that object twice.
+
+### In a sharded cluster
+
+Give `--source-uri` the address of `mongos`.
+
+- **Changes arrive later.** `mongos` hands out a change once every shard has said
+  that it has none earlier, and one that nobody writes to says so every 10 seconds.
+- **An `_id` has to be of one document in the whole cluster.** MongoDB does not
+  check it when the shard key is another field, and `bintrail-mongo` would take two
+  documents with the same `_id` for one.
+- An update of the shard key that moves a document to another shard is read as a
+  delete and an insert, or as an update when MongoDB sends the two in the other
+  order.
+
+## What was tested
+
+Each one with documents being written meanwhile, and the result compared with what
+MongoDB had at the end.
+
+| | |
+|---|---|
+| MongoDB 6.0, 7.0, 8.0 and 9.0, and Percona Server for MongoDB 8.0 | capture, copy, reports and undoing |
+| Replica set of three | the primary killed three times; the three members stopped at once |
+| Sharded cluster of two shards, 8.0 | capture and copy while chunks move, a collection is resharded, and `mongos`, a shard and the config server restart; transactions over both shards; documents that change shard; undoing |
+
+Not tested: Atlas and other hosted MongoDB, Amazon DocumentDB, Azure Cosmos DB,
+undoing in a sharded cluster older than 8.0, and shards of several members.

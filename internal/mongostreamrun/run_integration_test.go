@@ -508,6 +508,44 @@ func TestSecondCaptureTakesOver(t *testing.T) {
 	}
 }
 
+// TestServerGoesAway stops MongoDB during capture for longer than the driver's
+// own attempt to go on.
+func TestServerGoesAway(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	docker := func(args ...string) error {
+		return exec.Command("docker", append(args, "bintrail-test-mongo")...).Run()
+	}
+	if err := docker("inspect"); err != nil {
+		if os.Getenv("BINTRAIL_REQUIRE_MONGO") == "1" {
+			t.Fatal(err)
+		}
+		t.Skipf("skipping: container bintrail-test-mongo: %v", err)
+	}
+	c := r.coll("c")
+	stop := r.capture(r.config())
+	for i := range 100 {
+		if i == 50 {
+			r.must(docker("stop"))
+			time.Sleep(5 * time.Second)
+			r.must(docker("start"))
+			r.wait("MongoDB", func() bool {
+				ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				var h struct{ IsWritablePrimary bool }
+				return r.mongo.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&h) == nil && h.IsWritablePrimary
+			})
+		}
+		_, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: i}})
+		r.must(err)
+	}
+	r.waitEvents(100)
+	r.must(stop())
+	if got := r.scalar("SELECT COUNT(DISTINCT pk_values) FROM binlog_events"); got != "100" {
+		t.Errorf("%s distinct, want 100", got)
+	}
+}
+
 // TestPositionLost needs a replica set whose oplog is a few megabytes
 // and that writes a checkpoint every second (--oplogSize 5 --syncdelay 1):
 // MongoDB drops no oplog newer than its last checkpoint.
