@@ -2433,6 +2433,79 @@ reads the change log only for a query that names `events`.
 `BINTRAIL_CONSOLE_SQL_PANEL`, which switched the old page, is still read for
 one release and warns that it no longer does anything. Remove it.
 
+#### A group of servers that hold the same tables
+
+When several servers hold the same tables (shards, one server per region or
+per customer), a **server group** names them, and one statement reads all of
+them as one:
+
+```bash
+bintrail-console server group set shards east west
+bintrail-console server group list
+bintrail-console server group remove shards
+```
+
+Once there is a group, the SQL page has a **Read from** choice beside Run:
+the selected server, or a group. Over a group, a table is named as on one
+server, `<schema>.<table>`, and holds the rows of every server of the group.
+Each row has one more column in front, `dbtrail_server`, with the name of the
+server it came from:
+
+```sql
+-- every shard's orders in one total
+SELECT count(*), sum(total) FROM shop.orders;
+
+-- the same, per shard
+SELECT dbtrail_server, count(*), sum(total) FROM shop.orders GROUP BY ALL;
+```
+
+- **Every server of the group answers, or the statement is refused.** A
+  server with no snapshot yet, one whose copy is only on S3, one with archive
+  access off, one that does not have the table: the refusal names the server
+  and says why. A total never leaves a server out without a word.
+- **A column has to be of one kind of type in every server.** A column that
+  is a number in one server and text in another is refused by name, with
+  each server's type, because read together its values would become text.
+  A wider type of the same kind is read as the wider one (`INT` beside
+  `BIGINT`, `DECIMAL(10,2)` beside `DECIMAL(12,4)`).
+- **A column that some servers do not have is `NULL` for their rows.**
+- **A table that already has a column called `dbtrail_server` is not
+  offered** through a group.
+- **Each server is read from its last snapshot**, without its newest captured
+  changes, and each snapshot has its own age: the answer is not one instant.
+  Under the result the page lists the servers read and how old each one's
+  copy is. The JSON answer has them in `servers`, with `copy_oldest_at` and
+  `copy_newest_at`; a CSV download has `X-DBTrail-Group-Servers`, and
+  `X-DBTrail-Copy-At` is the oldest.
+- **Names keep two parts.** `<server>.<schema>.<table>` is refused over a
+  group; to read one server, pick it in **Read from**.
+- **The change history (`events`) is not offered over a group.** It is each
+  server's own.
+- **What a server hides stays hidden**, and when any server of the group has
+  hidden rules the statement cannot read files directly, as on that server's
+  own page.
+- **Nothing is sent to a source database.**
+- **A group holds 2 to 16 servers.** Every statement opens every server's
+  copy, under one statement's memory and time limit. Measured with the same
+  2-million-row table in every server, three totals took 0.09 s over 2
+  servers and 0.42 s over 16: the time grows with the number of servers.
+- **A group's name cannot be a server's name**, and a server cannot later
+  take a group's name. Removing a server takes it out of its groups; a group
+  left with one server is removed with it.
+- **The audit record of the statement** is `sql.run` with `group` and
+  `servers` (the ids of every server read).
+
+A group is read on the SQL page and through the API. The MySQL port, the
+PostgreSQL port and the MCP `sql` tool read one server (and, where
+[three-part names](#tables-of-another-server-in-the-same-statement) are
+offered, the servers a statement names).
+
+The API: `GET /api/server-groups` (`servers:read`), `PUT
+/api/server-groups/{name}` with `{"members": ["east", "west"]}` and `DELETE
+/api/server-groups/{name}` (`servers:write`), and `POST
+/api/server-groups/{name}/sql` with `{"sql": "..."}` (`sql:execute`; JSON, or
+CSV with `?format=csv`).
+
 ### Hiding tables and columns from SQL
 
 A server can hide tables and columns from the people and tools that query its

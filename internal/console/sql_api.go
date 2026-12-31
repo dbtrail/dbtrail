@@ -1474,7 +1474,7 @@ func (s *Server) runSQLAt(ctx context.Context, b *bundle, user, statement, schem
 				guests.read = nil
 				var uses []sqlGuestUse
 				if refs, uses = sqlSplitGuestRefs(refs, guests); len(uses) > 0 {
-					plan, refusal := sqlPlanGuests(uses, sqlChainLimit(memory), memory)
+					plan, refusal := sqlPlanGuests(uses, sqlMaxGuests, sqlChainLimit(memory), memory)
 					if refusal != nil {
 						viewsRefusal = refusal
 						return "", viewsRefusal

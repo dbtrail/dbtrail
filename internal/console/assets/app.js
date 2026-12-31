@@ -2942,6 +2942,14 @@ function sqlResultNotes(res, exactInts, nowMs) {
     notes.push("Also read from server " + who + (ago ? ", from its copy updated " + ago : "") +
       ". Each server is copied on its own, so this answer is not one instant.");
   });
+  // The statement ran over a server group (#3929): every server of it was
+  // read, each from its own copy.
+  if (res && res.group && (res.servers || []).length) {
+    const now = nowMs === undefined ? Date.now() : nowMs;
+    notes.push("Read from the " + res.servers.length + " servers of group " + String(res.group) + ": " +
+      res.servers.map((o) => String(o.name || o.id || "") + (o.copy_updated_at ? " (copy updated " + sqlAgo(o.copy_updated_at, now) + ")" : "")).join(", ") +
+      ". Each server is copied on its own, so this answer is not one instant. The column dbtrail_server says which server a row came from.");
+  }
   const n = ((res && res.rows) || []).length;
   // A browser that cannot hand the page a number's own digits rounds whole
   // numbers past 2^53 (an id of nineteen digits). Said where it can happen:
@@ -2999,12 +3007,14 @@ function sqlParseResult(text) {
 // sqlPost sends one statement. JSON by default; with csv it asks for the
 // CSV form (Accept: text/csv) and returns the file's text. Same auth, server
 // header and 401 handling as api().
-async function sqlPost(statement, signal, csv) {
+// With group, the statement runs over that server group (#3929): every
+// server of the group is read, whichever server is selected.
+async function sqlPost(statement, signal, csv, group) {
   const headers = { "Content-Type": "application/json" };
   if (csv) headers.Accept = "text/csv";
   if (TOKEN) headers.Authorization = "Bearer " + TOKEN;
   if (currentServer) headers["X-Bintrail-Server"] = currentServer;
-  const res = await fetch("/api/sql", { method: "POST", headers, body: JSON.stringify({ sql: statement }), signal });
+  const res = await fetch(group ? "/api/server-groups/" + encodeURIComponent(group) + "/sql" : "/api/sql", { method: "POST", headers, body: JSON.stringify({ sql: statement }), signal });
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) handleUnauthorized();
@@ -3060,8 +3070,20 @@ function sqlResultTable(res, ms) {
 // request is dropped, so the next Run does not wait behind the abandoned one.
 function renderSQLPanel(box) {
   const gen = serverGen;
-  const st = { info: null, ctl: null, lastSQL: "" };
+  const st = { info: null, ctl: null, lastSQL: "", lastGroup: "" };
   const alive = () => gen === serverGen && box.isConnected;
+  // Where the statement reads from: the selected server, or a server group
+  // (#3929). Shown only when the installation has a group.
+  const from = el("select", { class: "sqlp-from", "aria-label": "Read from" }, el("option", { value: "", text: "This server" }));
+  const fromWrap = el("label", { class: "sqlp-fromwrap" }, el("span", { text: "Read from " }), from);
+  fromWrap.hidden = true;
+  api("/api/server-groups").then((got) => {
+    if (!alive()) return;
+    const groups = (got && got.groups) || [];
+    groups.forEach((g) => from.append(el("option", { value: g.name,
+      text: "Group " + g.name + " (" + (g.members || []).map((m) => m.name).join(", ") + ")" })));
+    fromWrap.hidden = groups.length === 0;
+  }, () => {});
 
   const filter = el("input", { class: "sqlp-filter", type: "search", placeholder: "Filter tables", "aria-label": "Filter tables", autocomplete: "off" });
   const list = el("div", { class: "sqlp-list", role: "list" });
@@ -3079,7 +3101,7 @@ function renderSQLPanel(box) {
   const results = el("div", { class: "sqlp-results", tabindex: "-1", role: "region", "aria-label": "Query results" });
   const right = el("div", { class: "sqlp-q" },
     el("label", { class: "sqlp-sr", for: "sqlp-sql", text: "SQL statement" }), ta,
-    el("div", { class: "sqlp-bar" }, run, cancel, count, csv), msg, results);
+    el("div", { class: "sqlp-bar" }, run, cancel, fromWrap, count, csv), msg, results);
   // What this server hides (#2529), said above the list, so an empty result
   // is not read as no data.
   box.append(liveHiddenNote("sqlp-hidden", hiddenSQLNoteText));
@@ -3145,6 +3167,7 @@ function renderSQLPanel(box) {
     count.textContent = "";
     csv.disabled = true;
     st.lastSQL = "";
+    const group = from.value;
     results.append(ovSkelLines(4));
     const ctl = new AbortController();
     st.ctl = ctl;
@@ -3161,11 +3184,12 @@ function renderSQLPanel(box) {
     const gone = setInterval(dropIfGone, 200);
     const t0 = performance.now();
     try {
-      const res = await sqlPost(statement, ctl.signal, false);
+      const res = await sqlPost(statement, ctl.signal, false, group);
       if (!alive()) return;
       const ms = performance.now() - t0;
       clear(results);
       st.lastSQL = statement;
+      st.lastGroup = group;
       count.textContent = sqlCountLine(res, ms);
       sqlResultNotes(res, SQL_EXACT_INTS).forEach((n) => results.append(el("p", { class: "sqlp-note", text: n })));
       if ((res.columns || []).length) results.append(sqlResultTable(res, ms));
@@ -3199,7 +3223,7 @@ function renderSQLPanel(box) {
     if (!st.lastSQL) return;
     csv.disabled = true;
     try {
-      const got = await sqlPost(st.lastSQL, undefined, true);
+      const got = await sqlPost(st.lastSQL, undefined, true, st.lastGroup);
       downloadBlob(sqlCSVName(got.copyAt), got.text, "text/csv");
       if (got.olderCopy && alive()) { clear(msg); msg.append(el("p", { class: "sqlp-note", text: "The download: " + got.olderCopy })); }
     } catch (err) {

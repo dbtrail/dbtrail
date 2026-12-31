@@ -1418,6 +1418,12 @@ func (s *Server) buildHandler() http.Handler {
 	api.HandleFunc("GET /api/dashboards", s.handleDashboards)
 	api.HandleFunc("POST /api/sql", s.recordAction("sql", s.handleSQL))
 	api.HandleFunc("GET /api/sql", s.handleSQLInfo)
+	// Server groups (#3929): a name over servers that hold the same tables,
+	// and one statement over all of them.
+	api.HandleFunc("GET /api/server-groups", s.handleServerGroupsList)
+	api.HandleFunc("PUT /api/server-groups/{name}", s.recordAction("server-group", s.handleServerGroupPut))
+	api.HandleFunc("DELETE /api/server-groups/{name}", s.recordAction("server-group", s.handleServerGroupDelete))
+	api.HandleFunc("POST /api/server-groups/{name}/sql", s.recordAction("sql", s.handleServerGroupSQL))
 	// The sandboxed SQL panel (#1177). Registered unconditionally so the
 	// route's refusal (403 with the opt-in hint) is actionable; the real gate
 	// is inside the handler, like the monitor/baseline-trigger verbs.
