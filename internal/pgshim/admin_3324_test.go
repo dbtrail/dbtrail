@@ -537,6 +537,18 @@ func TestAdminCatalog_psycopgTypeInfo(t *testing.T) {
 	if c := s.classify(simple); c.kind == kindCatalog {
 		t.Error("answered here, with a source to ask")
 	}
+	// Not one to ask about it: the capture account's gate lets no statement
+	// read the system catalog there, and nothing goes to the source of a
+	// server that hides tables (#3967).
+	for name, f := range map[string]*Forward{
+		"the capture account": {DSN: "postgres://cap@source/orders", CaptureAccount: true},
+		"hidden tables":       {DSN: "postgres://fw@source/orders", Barred: func() string { return "it hides tables" }},
+	} {
+		s.bound.Forward = f
+		if c := s.classify(simple); c.cat != copyTypeInfo {
+			t.Errorf("%s: kind %v, %v", name, c.kind, c.perr)
+		}
+	}
 }
 
 // On the admin's connection a savepoint is the port's own, with
@@ -587,6 +599,17 @@ func TestCopyOnly_savepoints(t *testing.T) {
 			t.Fatalf("%s: %v, want %q", st.q, err, st.code)
 		}
 	}
+}
+
+// And on a server whose source nothing is sent to, because it hides tables
+// or columns, forwarding account or not (#3967).
+func TestBarredSource_savepoints(t *testing.T) {
+	login := &fallbackLogin{barred: true}
+	conn, err := adminConnect(t, serveAddrCfg(t, Config{Login: login.login}), "orders", portPassword, "sslmode=disable", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLocalSavepoints(t, conn)
 }
 
 func checkLocalSavepoints(t *testing.T, conn *pgx.Conn) {

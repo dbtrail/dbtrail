@@ -89,8 +89,8 @@ const typeInfoText = "SELECT typname AS name, oid, typarray AS array_oid, oid::r
 
 var typeInfoCols = []catCol{{"name", oidName}, {"oid", oidOID}, {"array_oid", oidOID}, {"regtype", oidText}, {"delimiter", oidChar}}
 
-// copyTypeInfo answers it on a connection that reads a copy and has no
-// source to ask (#3958): the copy has no hstore, nor any other type an
+// copyTypeInfo answers it on a connection that reads a copy and cannot ask
+// the source (#3958, asksSourceForTypes): the copy has no hstore, nor any other type an
 // extension or a user adds, and says so with no row. A type the port does
 // announce is refused, not denied.
 var copyTypeInfo = func() *catalogStmt {
@@ -149,14 +149,29 @@ func (s *session) emptyQuery(qstr string) bool {
 	return isEmptyQuery(qstr) || commentsOnly(qstr)
 }
 
+// asksSourceForTypes reports whether a lookup of a type in pg_type can go to
+// the source: not with the capture account (#3967), whose gate lets no
+// statement read the system catalog there, nor where nothing is sent to it
+// (a server that hides tables or columns).
+func (s *session) asksSourceForTypes() bool {
+	return s.hasSource() && !s.bound.Forward.CaptureAccount
+}
+
+// hasSource reports whether the server has a forwarding account and nothing
+// bars it. Unlike forwarding, it does not depend on the statement.
+func (s *session) hasSource() bool {
+	return s.hasForwardAccount() && s.bound.Forward.barred() == ""
+}
+
 // localSavepoint answers SAVEPOINT, RELEASE and ROLLBACK TO on a connection
 // with no source to send them to (the monitor's, the admin's, a group's, and
-// a server's with no forwarding account), whose transaction block is the
+// a server's with no forwarding account or with hidden tables or columns,
+// #3967), whose transaction block is the
 // port's own. psycopg wraps its type lookup in one inside SQLAlchemy's block,
 // as it connects (#3958). It reports false for any other
 // statement, which it leaves alone. The codes and words are PostgreSQL's.
 func (s *session) localSavepoint(qstr string) bool {
-	if s.bound == nil || s.hasCopy() && s.hasForwardAccount() {
+	if s.bound == nil || s.hasCopy() && (s.hasSource() || s.pinned()) {
 		return false
 	}
 	kind, name := savepointStmt(qstr)

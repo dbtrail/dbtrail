@@ -636,8 +636,8 @@ func (s *session) classify(qstr string) classified {
 				return classified{kind: kindCatalog, cat: st, catArgs: m}
 			}
 		}
-		if s.hasCopy() && !s.hasForwardAccount() {
-			// No source to ask about a type of its own either.
+		if s.hasCopy() && !s.asksSourceForTypes() {
+			// The source cannot be asked about a type of its own.
 			if m := copyTypeInfo.re.FindStringSubmatch(canon); m != nil {
 				return classified{kind: kindCatalog, cat: copyTypeInfo, catArgs: m[1:]}
 			}
