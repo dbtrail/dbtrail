@@ -4690,6 +4690,18 @@ past that (MySQL takes up to 18446744073709551615, the copy fails), a
 comment between the two, or a prepared argument that is not a whole number
 (MySQL reads a NULL offset as 0; this port does not guess it).
 
+A column's alias written without `AS` can be any word MySQL takes there
+(#3973). The copy refuses its own keywords in that place, 343 words that
+MySQL 8.4 accepts (`value`, `name`, `type`, `year`, `month`), so a statement
+it refuses as a syntax error is run again with the `AS` written: `SELECT
+SUM(x) value FROM t` is sent as `SELECT SUM(x) AS value FROM t`, in the
+statement, in a subquery, in a CTE and in each part of a `UNION`. The
+refusal and the second run added about 10 ms on a small table. A statement
+still refused gets the first error. Two things are left as the copy reads
+them: `x isnull` and `x notnull`, which are its tests for NULL, and an alias
+of a table (`FROM t full`). A statement this port sends as written (see the
+start of this page), or with a backslash in a string, gets no `AS`.
+
 `DATE_FORMAT(d, format)` and `DATEDIFF(a, b)`, two functions the copy does
 not have, are written for it the same way (#2628), in the statement and in a
 prepared statement once its arguments are written in:

@@ -700,6 +700,17 @@ type RefusedError struct{ Reason string }
 
 func (e *RefusedError) Error() string { return "query refused: " + e.Reason }
 
+// syntaxErrorPrefix starts the Reason of a statement the copy's parser does
+// not read.
+const syntaxErrorPrefix = "syntax error: "
+
+// IsSyntaxError reports whether err says the copy's parser did not read the
+// statement: refused before anything of it ran.
+func IsSyntaxError(err error) bool {
+	var refused *RefusedError
+	return errors.As(err, &refused) && strings.HasPrefix(refused.Reason, syntaxErrorPrefix)
+}
+
 // ColumnsDifferError: the statement was not run because the caller asked for
 // MySQL's answer (Session.StrictStar) and the copy's would hold other columns
 // or other rows: a star, or a NATURAL JOIN, over a table whose columns on the

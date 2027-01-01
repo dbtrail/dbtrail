@@ -1459,7 +1459,7 @@ func parseStatement(ctx context.Context, conn *sql.Conn, text string, noFileRead
 	case parsed.Error && strings.Contains(parsed.ErrorMessage, "Only SELECT statements"):
 		return nil, "only a single SELECT statement can run here (no COPY, CREATE, ATTACH, INSTALL, LOAD, SET, PRAGMA or CALL)"
 	case parsed.Error && parsed.ErrorType == "parser":
-		return nil, "syntax error: " + parsed.ErrorMessage
+		return nil, syntaxErrorPrefix + parsed.ErrorMessage
 	case parsed.Error:
 		return nil, parsed.ErrorType + " error: " + parsed.ErrorMessage
 	case len(parsed.Statements) == 0:
