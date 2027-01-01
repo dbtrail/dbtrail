@@ -1806,7 +1806,7 @@ listener, its own workers, its own memory.
   into the statement as a value before the copy runs it, and the statement then
   runs exactly as if it had been typed with that value; whatever the simple
   protocol refuses (a write, `SET ROLE`) is refused here with the same
-  error. Three things to know:
+  error. Four things to know:
   - The port does not work out a parameter's type from the statement, as
     PostgreSQL does: it tells the driver the type is unknown. An argument the
     driver sends without a type is read as the type its place needs
@@ -1821,6 +1821,10 @@ listener, its own workers, its own memory.
     The columns said this way keep the copy's own heading where the statement
     gives one no name (`count(*)` is `count_star()`), so name such a column
     (`AS n`) when the heading matters to a driver that describes first.
+  - `DEALLOCATE` and `DEALLOCATE ALL` drop the statements the driver prepared,
+    as on PostgreSQL. psycopg 3 sends the second after a rollback; up to
+    0.179.0 it was refused and the connection failed
+    ([#3970](https://github.com/dbtrail/dbtrail/issues/3970)).
   - `BEGIN`, `COMMIT` and `ROLLBACK` move the transaction status the driver
     sees, and after an error inside a block every statement is refused until
     `ROLLBACK`, as on PostgreSQL. They do not make a snapshot: each statement

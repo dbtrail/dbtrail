@@ -32,6 +32,7 @@ const (
 	cmdRollback           // ROLLBACK, ABORT
 	cmdFunc               // SELECT version(), current_schema(), pg_backend_pid(), current_setting('x')
 	cmdNoop               // RESET ROLE, RESET SESSION AUTHORIZATION: nothing was set
+	cmdDeallocate         // DEALLOCATE [PREPARE] name, DEALLOCATE [PREPARE] ALL (deallocate_3970.go)
 )
 
 // sessionCmd is one session statement as it was read.
@@ -43,7 +44,9 @@ type sessionCmd struct {
 	param string
 	// vals are the values of a SET, as written.
 	vals []setVal
-	// all is RESET ALL or SHOW ALL.
+	// name is the prepared statement a DEALLOCATE names.
+	name string
+	// all is RESET ALL, SHOW ALL or DEALLOCATE ALL.
 	all bool
 	// modes are a BEGIN's or a SET TRANSACTION's transaction modes.
 	modes txModes
@@ -74,6 +77,11 @@ func (c *sessionCmd) tag() string {
 		return "COMMIT"
 	case cmdRollback:
 		return "ROLLBACK"
+	case cmdDeallocate:
+		if c.all {
+			return "DEALLOCATE ALL"
+		}
+		return "DEALLOCATE"
 	}
 	return "SELECT 1"
 }
@@ -269,6 +277,9 @@ func readQuoted(s string, quote byte, escapes bool) (text string, n int, ok bool
 // not one; syntaxErr is set when it starts like a SET, RESET or SHOW and
 // cannot be read, which the caller refuses rather than send on.
 func parseSessionCmd(qstr string) (cmd *sessionCmd, ok bool, syntaxErr *pgErr) {
+	if c := deallocateStmt(qstr); c != nil {
+		return c, true, nil
+	}
 	toks, lexed := lexSession(qstr)
 	if !lexed {
 		return nil, false, startsLikeSetting(qstr)

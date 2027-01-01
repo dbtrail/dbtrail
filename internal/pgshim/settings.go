@@ -348,6 +348,8 @@ func (s *session) sessionReply(c *sessionCmd) (string, *pgErr) {
 			return "", perr
 		}
 		return "BEGIN", nil
+	case cmdDeallocate:
+		return c.tag(), s.deallocate(c)
 	}
 	return c.tag(), nil
 }
