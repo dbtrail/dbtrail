@@ -393,6 +393,41 @@ func TestImagesOff(t *testing.T) {
 	}
 }
 
+// A stop that arrives while capture is starting ends it without an error
+// (#3977), whatever the start was doing.
+func TestStoppedWhileStarting_3977(t *testing.T) {
+	r := newRig(t)
+	r.coll("a")
+	t.Run("before anything", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := Run(ctx, r.config()); err != nil {
+			t.Errorf("Run = %v", err)
+		}
+	})
+	t.Run("once the index is ready", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := r.config()
+		cfg.OnIndexReady = cancel
+		if err := Run(ctx, cfg); err != nil {
+			t.Errorf("Run = %v", err)
+		}
+	})
+	// The steps after it, a little further into the start each time.
+	t.Run("along the start", func(t *testing.T) {
+		for after := time.Duration(0); after < 20*time.Millisecond; after += 250 * time.Microsecond {
+			ctx, cancel := context.WithCancel(context.Background())
+			cfg := r.config()
+			cfg.OnIndexReady = func() { time.AfterFunc(after, cancel) }
+			if err := Run(ctx, cfg); err != nil {
+				t.Errorf("stopped %s after the index was ready: Run = %v", after, err)
+			}
+			cancel()
+		}
+	})
+}
+
 func TestResume(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()

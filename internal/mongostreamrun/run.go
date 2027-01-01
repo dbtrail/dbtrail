@@ -101,13 +101,24 @@ func Run(ctx context.Context, cfg Config) error {
 		log = slog.Default()
 	}
 
+	// A stop asked for while capture is still starting is a stop like any other
+	// (#3977): nothing has been read yet. Only the canceled context is taken as
+	// one, so a failure of its own is still reported.
+	failed := func(err error) error {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			log.Info("stopped while starting")
+			return nil
+		}
+		return err
+	}
+
 	db, err := config.Connect(cfg.IndexDSN)
 	if err != nil {
 		return fmt.Errorf("connect to the index: %w", err)
 	}
 	defer db.Close()
 	if err := indexer.CreateIndexTables(ctx, db, cfg.Partitions, false, nil); err != nil {
-		return fmt.Errorf("create the index tables: %w", err)
+		return failed(fmt.Errorf("create the index tables: %w", err))
 	}
 	if err := indexer.EnsureSchema(db); err != nil {
 		return fmt.Errorf("update the index tables: %w", err)
@@ -119,27 +130,27 @@ func Run(ctx context.Context, cfg Config) error {
 
 	src, err := mongocapture.Connect(ctx, mongocapture.Config{URI: cfg.SourceURI, Filters: cfg.Filters, Logger: log})
 	if err != nil {
-		return err
+		return failed(err)
 	}
 	defer src.Close()
 
 	r := &run{cfg: cfg, db: db, idx: indexer.New(db, cfg.BatchSize), log: log, identity: src.Identity}
 	if err := db.QueryRowContext(ctx, "SELECT @@max_allowed_packet").Scan(&r.maxPacket); err != nil {
-		return fmt.Errorf("read the index's max_allowed_packet: %w", err)
+		return failed(fmt.Errorf("read the index's max_allowed_packet: %w", err))
 	}
 	r.maxPacket = min(r.maxPacket, driverPacket) - packetRoom
 	// Claimed before the position is read: a write an earlier run still has on
 	// its way either lands before this and is seen, or is refused.
 	if err := r.claim(ctx); err != nil {
-		return err
+		return failed(err)
 	}
 	r.moves.ask = time.Now().Add(moveWait)
 	start, err := r.resume(ctx)
 	if err != nil {
-		return err
+		return failed(err)
 	}
 	if err := r.describe(ctx, src); err != nil {
-		return err
+		return failed(err)
 	}
 
 	st, err := src.Open(ctx, start)
