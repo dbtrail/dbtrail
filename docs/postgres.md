@@ -2358,9 +2358,11 @@ Anything else gets `0A000` with the reason, and nothing of it is sent:
 ERROR:  this server forwards to its source with the account DBTrail captures with, so the port sends there only a SELECT whose every table is a table of the copy, and this statement reads a table the copy does not hold; nothing was sent to the source
 ```
 
-The connection is still read-only, as with a forwarding user. What that
-leaves out on purpose: a `SAVEPOINT`, a cursor and an `EXPLAIN` inside a
-transaction block, and a statement sent in the middle of an extended batch
+The connection is still read-only, as with a forwarding user. Besides those
+`SELECT`s, the port sends there what makes a client's transaction block: its
+start, its end and its savepoints, which read nothing. What the check leaves
+out on purpose: a cursor and an `EXPLAIN` inside a transaction block, and a
+statement sent in the middle of an extended batch
 the port has already sent something of (it cannot ask your PostgreSQL first
 there). For those, set a forwarding user of its own. A statement the copy
 answers is answered by the copy as before; when the port would ask your
@@ -3788,7 +3790,12 @@ with psycopg 3: schemas, tables, columns, primary keys and `has_table`, so
 pandas' `read_sql_table` works. A [group of
 servers](#a-group-of-servers-on-the-postgresql-port) lists the column
 `dbtrail_server` and no primary key. `information_schema` is not among the
-schemas. asyncpg and pg8000 were not checked.
+schemas. On a server that forwards with the capture account, and on one that
+hides tables or columns, psycopg 3 connects through SQLAlchemy from the
+version after 0.179.0 on
+([#3967](https://github.com/dbtrail/dbtrail/issues/3967)); before, use
+psycopg2 there. On those two, a type that an extension adds (`hstore`) is said
+not to exist, so its values are read as text. asyncpg and pg8000 were not checked.
 
 Each major version of psql writes these commands as statements of its own, and
 the port answers each one's: the commands above were run with psql 13.23,

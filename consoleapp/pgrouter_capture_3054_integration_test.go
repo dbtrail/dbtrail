@@ -165,6 +165,56 @@ func TestIntegrationPGRouterCaptureAccount(t *testing.T) {
 		_ = tx.Rollback(ctx)
 	})
 
+	// What SQLAlchemy 2 makes psycopg 3 send as it connects (#3967): a type
+	// looked up inside a savepoint of the block.
+	t.Run("savepoints, and psycopg 3's type lookup", func(t *testing.T) {
+		typeInfo := "SELECT typname AS name, oid, typarray AS array_oid, oid::regtype::text AS regtype, typdelim AS delimiter FROM pg_type t WHERE t.oid = to_regtype($1) ORDER BY t.oid"
+		// The simple protocol, and a prepared statement.
+		for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeCacheStatement} {
+			conn := pgxConn(t, ctx, env.portDSN(), mode)
+			for _, st := range []struct{ q, code string }{
+				{"BEGIN", ""},
+				{`SAVEPOINT "_pg3_1"`, ""},
+				{typeInfo, ""},
+				{`RELEASE "_pg3_1"`, ""},
+				{"SAVEPOINT a", ""},
+				{"SELECT card FROM pgcap_secret.vip", "0A000"}, // the gate's refusal
+				{"SELECT 1", "25P02"},
+				{"ROLLBACK TO SAVEPOINT a", ""},
+				{"SELECT 1/(id-1) FROM " + pgCapTable, "22012"}, // the source's error
+				{"ROLLBACK TO a", ""},
+				{"RELEASE nosuch", "3B001"}, // the source's savepoints
+				{"ROLLBACK TO a", ""},
+				{"DECLARE c CURSOR FOR SELECT 1", "0A000"},
+				{"ROLLBACK TO a", ""},
+			} {
+				var args []any
+				if st.q == typeInfo {
+					args = append(args, "hstore")
+				}
+				tag, err := conn.Exec(ctx, st.q, args...)
+				if st.code == "" && err != nil || st.code != "" && !strings.Contains(pgCode(err), st.code) {
+					t.Fatalf("%v: %s: %v, want %q", mode, st.q, err, st.code)
+				}
+				if st.q == typeInfo && tag.String() != "SELECT 0" {
+					t.Errorf("%v: the lookup of hstore: %s, want no row", mode, tag)
+				}
+			}
+			var n int
+			if err := conn.QueryRow(ctx, "SELECT count(*) FROM "+pgCapTable).Scan(&n); err != nil || n != 3 {
+				t.Errorf("%v: after the rollbacks: %d, %v, want the source's 3", mode, n, err)
+			}
+			if _, err := conn.Exec(ctx, "COMMIT"); err != nil {
+				t.Errorf("%v: COMMIT: %v", mode, err)
+			}
+		}
+		// A savepoint hides nothing written behind it.
+		c := pgClient(t, ctx, env.portDSN(), nil)
+		if got := inBlock(c, "SAVEPOINT a; SELECT card FROM pgcap_secret.vip"); !strings.HasPrefix(got, refused) {
+			t.Errorf("a statement behind a savepoint: %s", got)
+		}
+	})
+
 	t.Run("outside a block, a table the copy does not hold", func(t *testing.T) {
 		c := pgClient(t, ctx, env.portDSN(), nil)
 		// The copy cannot run it, so it would go to the source: the gate

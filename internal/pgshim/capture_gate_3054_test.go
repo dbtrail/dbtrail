@@ -1,6 +1,7 @@
 package pgshim
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -126,4 +127,33 @@ func TestCaptureRefusedText(t *testing.T) {
 		t.Errorf("got  %+v\nwant %+v", *got, *want)
 	}
 	t.Logf("client sees: ERROR %s %s", got.code, got.msg)
+}
+
+// The gate lets a savepoint statement through without a check (#3967), and
+// nothing else: a second statement behind one, or a cursor, is read as any
+// other text is.
+func TestCaptureGate_savepointsNeedNoCheck(t *testing.T) {
+	s := &session{logger: slog.New(slog.DiscardHandler), bound: &Binding{Forward: &Forward{DSN: "postgres://cap@source/db", CaptureAccount: true}}}
+	for q, sent := range map[string]bool{
+		`SAVEPOINT a`:                                      true,
+		`SAVEPOINT "_pg3_1"`:                               true,
+		`RELEASE "_pg3_1"`:                                 true,
+		`ROLLBACK TO SAVEPOINT a;`:                         true,
+		`ROLLBACK TO "a; SELECT card FROM secret.vip"`:     true, // a name
+		`SAVEPOINT a; SELECT card FROM secret.vip`:         false,
+		`ROLLBACK TO a; DELETE FROM orders`:                false,
+		`SAVEPOINT a /* c */; SELECT pg_read_file('x')`:    false,
+		`DECLARE c CURSOR FOR SELECT card FROM secret.vip`: false,
+		`EXPLAIN SELECT 1`:                                 false,
+		`SELECT card FROM secret.vip`:                      false,
+	} {
+		// With no connection to ask the source on, whatever needs a check is
+		// refused.
+		if perr := s.captureRefusal(nil, q); (perr == nil) != sent {
+			t.Errorf("simple, %s: %v, want sent=%v", q, perr, sent)
+		}
+		if perr := s.captureRefusalStmt(nil, &preparedStatement{query: q}); (perr == nil) != sent {
+			t.Errorf("prepared, %s: %v, want sent=%v", q, perr, sent)
+		}
+	}
 }

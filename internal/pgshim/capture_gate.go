@@ -37,6 +37,11 @@ import (
 // read_only, forward.go), so this gate is about WHAT may be read, on top of
 // that.
 //
+// A SAVEPOINT, RELEASE or ROLLBACK TO of the client's block is let through as
+// it is (#3967): it is a whole statement made of its keywords and one name
+// (savepointStmt), so it reads nothing, and the block it marks is the
+// source's.
+//
 // What it cannot see: a table altered on the source between the proof and
 // the statement (a table swapped for a view in that instant). Doing that
 // needs DDL on the source, which is beyond what a client of the port can
@@ -127,6 +132,19 @@ func captureTablesRefusal(proven [][2]string, copyTables [][2]string) string {
 	return ""
 }
 
+// captureAccount reports whether the server forwards with the account DBTrail
+// captures with.
+func (s *session) captureAccount() bool {
+	return s.hasForwardAccount() && s.bound.Forward.CaptureAccount
+}
+
+// readsNothing says whether a statement is one savepoint statement, which
+// needs no check: it names no table and calls no function.
+func readsNothing(qstr string) bool {
+	kind, _ := savepointStmt(qstr)
+	return kind != ""
+}
+
 // captureRefusal is the gate for a statement about to be sent on up: nil
 // when it may be sent, or when the server forwards with an account of its
 // own (the gate is for the capture account only). It sends the proof and
@@ -134,7 +152,7 @@ func captureTablesRefusal(proven [][2]string, copyTables [][2]string) string {
 // (prepareSource) and no extended batch open, since a query of the port's
 // own cannot be sent in the middle of one.
 func (s *session) captureRefusal(up *upstream, qstr string) *pgErr {
-	if s.bound == nil || s.bound.Forward == nil || !s.bound.Forward.CaptureAccount {
+	if !s.captureAccount() || readsNothing(qstr) {
 		return nil
 	}
 	reads, why := captureTextRefusal(qstr, s.set.searchPath)
@@ -216,7 +234,7 @@ type capturePass struct {
 // there and no check can be sent. A batch is short and the names were
 // resolved there when the statement was parsed, right after its check.
 func (s *session) captureRefusalStmt(up *upstream, st *preparedStatement) *pgErr {
-	if s.bound == nil || s.bound.Forward == nil || !s.bound.Forward.CaptureAccount {
+	if !s.captureAccount() || readsNothing(st.query) {
 		return nil
 	}
 	if p := st.capturePassed; p != nil && up != nil && p.up == up && up.inCycle && p.cycle == up.cycle &&
