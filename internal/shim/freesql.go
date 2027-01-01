@@ -1775,6 +1775,23 @@ func (h *Handler) runFreeSQLRouted(schema, qstr string, types sqlsandbox.ColumnT
 	sess.ResultToFile = toFile
 	sess.BinaryResult = toFile && binary // what it bounds is the file's
 	res, err := h.freeSQL.Run(ctx, stmt, schema, sess)
+	if err != nil && !h.routed() && !showRewritten {
+		// An alias written without AS that is one of the copy's keywords
+		// (SELECT SUM(x) value, #3973): refused before anything ran, and run
+		// again with the AS written. Ahead of the AVG below, whose text
+		// would be refused for the same alias. Refused as a syntax error
+		// again, the first error is the one about the client's own text.
+		if text := withAliasesAS(stmt, err); text != "" {
+			h.logger.Debug("free sql: the copy refused the statement's syntax; run with AS before its aliases", "err", err)
+			again, aerr := h.freeSQL.Run(ctx, text, schema, sess)
+			if !sqlsandbox.IsSyntaxError(aerr) {
+				res, err = again, aerr
+				if avgAsWritten != "" {
+					avgAsWritten = aliasesWithAS(avgAsWritten)
+				}
+			}
+		}
+	}
 	if err != nil && avgAsWritten != "" && avgNotTaken(err) {
 		// The copy does not average this as MySQL does (text, a date, a
 		// DECIMAL of more than 14 decimals, a sum past 33 digits), or does
