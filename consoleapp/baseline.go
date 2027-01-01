@@ -2158,6 +2158,11 @@ func runMydumper(ctx context.Context, sourceDSN string, ssl config.SSL, schemas 
 			slog.Warn("console snapshot: "+ef.Warning, "host", host, "mydumper", plan.path)
 		}
 	}
+	// #3971: mydumper's log is how a read cut short by a signal is told from
+	// a whole one.
+	if plan.versionKnown && plan.version.TakesSessionVariables() {
+		options.WriteString(mydumperlock.VerboseSection)
+	}
 	if options.Len() > 0 {
 		path, remove, err := writeMydumperOptions(filepath.Dir(dumpDir), options.String())
 		if err != nil {
@@ -2208,15 +2213,23 @@ func runMydumper(ctx context.Context, sourceDSN string, ssl config.SSL, schemas 
 	// child's /proc/<pid>/environ is mode 0400 (#811).
 	cmd.Env = mydumperEnv(os.Environ(), password)
 	prepareMydumperCmd(cmd)
-	var out []byte
+	var said bytes.Buffer
+	mlog := mydumperlock.NewLog(&said)
+	cmd.Stdout, cmd.Stderr = mlog, mlog
 	if fileWritten != nil {
 		// Its standard output is the names; what it says is on the other.
-		var said bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &fileNameWriter{fn: fileWritten}, &said
-		err = runMydumperCmdTo(cmd)
-		out = said.Bytes()
-	} else {
-		out, err = runMydumperCmd(cmd)
+		cmd.Stdout = &fileNameWriter{fn: fileWritten}
+	}
+	err = runMydumperCmdTo(cmd)
+	// A mydumper that got SIGTERM exits with 0 and leaves a dump that looks
+	// whole (#3971).
+	cutShort := mlog.Err()
+	out := said.Bytes()
+	if err == nil && cutShort != nil {
+		return cutShort
+	}
+	if err == nil && mlog.Silent() {
+		slog.Warn("console snapshot: "+mydumperlock.SilentWarning, "host", host, "mydumper", plan.path)
 	}
 	if err != nil {
 		if msg := strings.TrimSpace(string(out)); msg != "" {
@@ -2306,6 +2319,7 @@ func consoleMydumperArgs(host string, port uint16, user string, selection []stri
 		"--user", user,
 		"--threads", "4",
 	}
+	args = append(args, mydumperlock.VerboseArgs()...)
 	if upConsoleBaselineCompress {
 		args = append(args, "--compress-protocol")
 	}

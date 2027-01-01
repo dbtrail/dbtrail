@@ -18,7 +18,7 @@ func TestConsoleMydumperArgs_compressOnlyWhenAsked_3521(t *testing.T) {
 
 	for _, on := range []bool{false, true} {
 		upConsoleBaselineCompress = on
-		want := []string{"--host", "h", "--port", "3306", "--user", "u", "--threads", "4"}
+		want := []string{"--host", "h", "--port", "3306", "--user", "u", "--threads", "4", "--verbose", "3"}
 		if on {
 			want = append(want, "--compress-protocol")
 		}

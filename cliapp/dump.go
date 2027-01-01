@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -421,6 +423,13 @@ func runDump(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	dumpSucceeded := false
+	// From here to the end of mydumper a SIGTERM or Ctrl-C ends the dump
+	// instead of this process alone (#3971). It used to leave mydumper behind
+	// with the output, and a mydumper that got the signal too, as when a
+	// whole systemd unit is stopped, left a partial dump that looked whole,
+	// with the previous one still moved aside.
+	ctx, stopSignals := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 	defer func() {
 		if dumpSucceeded {
 			prep.commit()
@@ -458,7 +467,8 @@ func runDump(cmd *cobra.Command, args []string) error {
 			return derr
 		}
 		defer cleanup()
-	case res.mode != dumpModeDocker && sessionVars != "":
+	case res.mode != dumpModeDocker && buildKnown && build.TakesSessionVariables():
+		sessionVars += mydumperlock.VerboseSection // #3971
 		var cleanup func()
 		var derr error
 		extraDefaultsFile, cleanup, derr = writeMydumperDefaultsFile("", sessionVars)
@@ -474,10 +484,17 @@ func runDump(cmd *cobra.Command, args []string) error {
 	switch res.mode {
 	case dumpModeDocker:
 		dockerArgs := buildDockerArgs(res.image, dmpOutputDir, host, mydumperArgs, encryptKeyPath, defaultsFile)
-		c = exec.CommandContext(cmd.Context(), res.path, dockerArgs...)
+		c = exec.CommandContext(ctx, res.path, dockerArgs...)
+		// The container does not end with a docker client that is killed.
+		// SIGTERM reaches mydumper through it, and mydumper ends on it. The
+		// client gets a process group of its own, so that Ctrl-C does not
+		// reach it: on SIGINT mydumper asks for a confirmation nobody can
+		// give here, and no longer ends on SIGTERM.
+		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		c.Cancel = func() error { return c.Process.Signal(syscall.SIGTERM) }
 		slog.Info("starting dump via Docker", "image", res.image, "output_dir", dmpOutputDir)
 	default:
-		c = exec.CommandContext(cmd.Context(), res.path, mydumperArgs...)
+		c = exec.CommandContext(ctx, res.path, mydumperArgs...)
 		// Pass the password out of band so it stays off argv. MYSQL_PWD is
 		// honored by the MySQL client library mydumper links against and sits
 		// in the child's mode-0400 /proc/<pid>/environ, not world-readable
@@ -494,13 +511,17 @@ func runDump(cmd *cobra.Command, args []string) error {
 	// In text mode we ALSO passthrough to the user's terminal so they see
 	// progress live; in JSON mode the caller is parsing stdout so we keep
 	// stderr buffered only.
+	// Both get what mydumper says at its default level; the rest is read for
+	// the trace of a signal (#3971).
 	var stderrBuf bytes.Buffer
+	mlog := mydumperlock.NewLog(&stderrBuf)
 	if dmpFormat != "json" {
 		c.Stdout = os.Stdout
-		c.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
-	} else {
-		c.Stderr = &stderrBuf
+		mlog = mydumperlock.NewLog(io.MultiWriter(os.Stderr, &stderrBuf))
 	}
+	c.Stderr = mlog
+	// A stopped dump that does not end is not waited for any longer.
+	c.WaitDelay = 30 * time.Second
 	// Captured immediately before invoking mydumper so it approximates
 	// mydumper's own dump-start instant, but as this process's UTC wall
 	// clock rather than mydumper's (possibly non-UTC, possibly
@@ -511,11 +532,21 @@ func runDump(cmd *cobra.Command, args []string) error {
 	// An ftwrl dump first waits for a quiet source (#2530), and the wait goes
 	// BEFORE the stamp: taken first, a wait of minutes would anchor the
 	// snapshot minutes before its data.
-	if err := waitForQuietSource(cmd.Context(), dmpSourceDSN, lockMode); err != nil {
+	if err := waitForQuietSource(ctx, dmpSourceDSN, lockMode); err != nil {
 		return err
 	}
 	dumpStartedAt := time.Now().UTC()
-	if runErr := c.Run(); runErr != nil {
+	runErr := c.Run()
+	cutShort := mlog.Err()
+	if ctx.Err() != nil {
+		// Whatever mydumper exited with: it was stopped, and may have ended
+		// with 0.
+		err := errors.New("the dump was stopped by a signal before it ended")
+		markRefusedDump(err)
+		return err
+	}
+	stopSignals()
+	if runErr != nil {
 		if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
 			if hint := mydumperlock.FTWRLDeniedHint(lockMode, stderr, mydumperlock.RemedyCLI); hint != "" {
 				return fmt.Errorf("mydumper failed: %w: %s; stderr: %s", runErr, hint, stderr)
@@ -531,6 +562,16 @@ func runDump(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("mydumper failed: %w", runErr)
 	}
 
+	// A mydumper that got SIGTERM exits with 0 and leaves a dump that looks
+	// whole (#3971).
+	if cutShort != nil {
+		markRefusedDump(cutShort)
+		return cutShort
+	}
+	if mlog.Silent() {
+		slog.Warn(mydumperlock.SilentWarning)
+	}
+
 	// A dump with no binlog position cannot seed a baseline anything is ever
 	// folded onto (#1688): mydumper exits 0 with no position when binary logging
 	// is off, when the dump user cannot read it, and (measured) for a build older
@@ -543,10 +584,7 @@ func runDump(cmd *cobra.Command, args []string) error {
 	// refuses it on its own.
 	switch err := baseline.RequireDumpPosition(dmpOutputDir); {
 	case errors.Is(err, baseline.ErrDumpNotAnchored):
-		if mErr := baseline.WriteRefusedDumpMarker(dmpOutputDir, err.Error()); mErr != nil {
-			slog.Warn("could not mark the refused dump; do not convert it with bintrail baseline",
-				"output_dir", dmpOutputDir, "error", mErr)
-		}
+		markRefusedDump(err)
 		return err
 	case err != nil:
 		slog.Warn("could not read the dump's metadata to confirm it records a binlog position",
@@ -599,6 +637,20 @@ func runDump(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// markRefusedDump marks what a refused dump left in the output directory, so
+// that bintrail baseline does not convert it. With a previous dump moved aside
+// the directory is removed afterwards anyway. No directory, nothing to mark:
+// mydumper had not started to write.
+func markRefusedDump(reason error) {
+	if _, err := os.Stat(dmpOutputDir); errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err := baseline.WriteRefusedDumpMarker(dmpOutputDir, reason.Error()); err != nil {
+		slog.Warn("could not mark the refused dump; do not convert it with bintrail baseline",
+			"output_dir", dmpOutputDir, "error", err)
+	}
+}
+
 // pingSource validates connectivity to the source before the dump does anything
 // destructive to --output. It is a variable so tests can stub it without a
 // live server (mirroring dumpLockDir). #809.
@@ -625,8 +677,9 @@ func defaultPingSource(dsn string) error {
 // dumpDirMarkers are filenames whose presence in a non-empty --output marks
 // it as a recognizable prior mydumper/bintrail dump — safe to clear. mydumper
 // writes "metadata" on success and "metadata.partial" while running or after a
-// crash; `bintrail dump` adds its own started-at sidecar.
-var dumpDirMarkers = []string{"metadata", "metadata.partial", baseline.StartedAtMarkerFile}
+// crash; `bintrail dump` adds its own started-at sidecar, and marks a dump it
+// refused.
+var dumpDirMarkers = []string{"metadata", "metadata.partial", baseline.StartedAtMarkerFile, baseline.RefusedDumpMarkerFile}
 
 // looksLikeDumpDir reports whether the directory listing carries any marker that
 // identifies it as a prior mydumper/bintrail dump (#809).
@@ -763,6 +816,7 @@ func buildMydumperArgs(host string, port uint16, user, defaultsFile, extraDefaul
 		"--port", strconv.Itoa(int(port)),
 		"--user", user,
 		"--threads", strconv.Itoa(threads),
+		"--verbose", "3", // mydumperlock.VerboseArgs, #3971
 		"--compress-protocol",
 		"--complete-insert",
 	}

@@ -185,6 +185,7 @@ DBTrail always passes these flags to mydumper:
 | `--outputdir` | Output directory |
 | `--threads` | Parallelism |
 | `--compress-protocol` | Compress the MySQL protocol traffic |
+| `--verbose 3` | Have mydumper log that a signal stopped it, see [A dump stopped before its end](#a-dump-stopped-before-its-end). Its other messages of that level are not shown |
 | `--complete-insert` | Generate `INSERT INTO table (col1, col2, ...) VALUES (...)` with column names — required for `bintrail baseline` to parse the output correctly |
 
 The source password never appears on mydumper's command line, so it is not visible in `ps aux` or (Docker mode) `docker inspect`. With a local mydumper binary it is delivered via `MYSQL_PWD` in the child process environment; in Docker mode it is written to a temporary `0600` MySQL option file bind-mounted read-only into the container, which mydumper reads via `--defaults-file`.
@@ -196,7 +197,19 @@ The source password never appears on mydumper's command line, so it is not visib
 explain_format = TRADITIONAL
 ```
 
-so mydumper's own sessions use the format it can read. The server's global setting is not changed. A local mydumper gets the file as `--defaults-extra-file`, so an `/etc/mydumper.cnf` you keep is still read; in Docker mode the section goes in the same `--defaults-file` as the password. Sources without the variable (MariaDB, MySQL before 8.0.32) get nothing: mydumper exits 1 when it cannot set a session variable. The file is only given to mydumper 0.16.1 or newer, the oldest build measured to take it; with an older build, or one whose version cannot be read, DBTrail logs a warning naming the remedy, and adds it to the error if mydumper then fails; you can also set `explain_format = TRADITIONAL` on the source yourself. This covers `bintrail dump` and the console's full read. The `baseline` profile of `docker-compose.yml` runs mydumper from a shell and does not get it yet ([#2733](https://github.com/dbtrail/dbtrail/issues/2733)): with that profile, set `explain_format = TRADITIONAL` on the source.
+so mydumper's own sessions use the format it can read. The server's global setting is not changed. A local mydumper gets the file as `--defaults-extra-file`, so an `/etc/mydumper.cnf` you keep is still read; in Docker mode the section goes in the same `--defaults-file` as the password. Sources without the variable (MariaDB, MySQL before 8.0.32) do not get this section: mydumper exits 1 when it cannot set a session variable. The file is only given to mydumper 0.16.1 or newer, the oldest build measured to take it; with an older build, or one whose version cannot be read, DBTrail logs a warning naming the remedy, and adds it to the error if mydumper then fails; you can also set `explain_format = TRADITIONAL` on the source yourself. This covers `bintrail dump` and the console's full read. The `baseline` profile of `docker-compose.yml` runs mydumper from a shell and does not get it yet ([#2733](https://github.com/dbtrail/dbtrail/issues/2733)): with that profile, set `explain_format = TRADITIONAL` on the source.
+
+### A dump stopped before its end
+
+A mydumper that gets `SIGTERM` stops reading, closes its files and exits with status 0. The dump it leaves looks whole and is missing rows; only mydumper's log tells them apart ([#3971](https://github.com/dbtrail/dbtrail/issues/3971)). DBTrail reads that log, and when mydumper says it was told to stop, the dump is refused:
+
+- **The full read of the daemon** fails with `mydumper was told to stop by a signal before it had read every row`, and the previous snapshot stays in use.
+- **`bintrail dump`** fails the same way and restores the previous dump. With no previous dump, what was written stays in `--output`, marked, and `bintrail baseline` does not convert it. Stopping `bintrail dump` itself (Ctrl-C, `SIGTERM`, `systemctl stop`) also ends mydumper and refuses the dump.
+- **The `baseline` profile of `docker-compose.yml`** stops before the conversion. This is in the file, so a stack gets it with the current file, not with a newer image.
+
+A `logfile` setting in `/etc/mydumper.cnf` sends mydumper's log to that file, where DBTrail does not read it. The read goes on, and DBTrail logs a warning that it cannot tell. A `verbose` setting there changes nothing: DBTrail gives its own in an option file that wins over it (mydumper 0.16.1 or newer).
+
+A dump you take by running mydumper yourself is not covered: `bintrail baseline` has only the files to look at.
 
 ### Cross-table consistency
 
