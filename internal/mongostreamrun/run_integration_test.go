@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -433,10 +434,17 @@ func TestResume(t *testing.T) {
 	ctx := context.Background()
 	a, b := r.coll("a"), r.coll("b")
 	n := 0
-	insert := func(c *mongo.Collection) {
+	insert := func(c *mongo.Collection) (at uint64) { // its cluster position
 		n++
-		_, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: n}})
-		r.must(err)
+		r.must(r.mongo.UseSession(ctx, func(ctx context.Context) error {
+			if _, err := c.InsertOne(ctx, bson.D{{Key: "_id", Value: n}}); err != nil {
+				return err
+			}
+			ts := mongo.SessionFromContext(ctx).OperationTime()
+			at = uint64(ts.T)<<32 | uint64(ts.I)
+			return nil
+		}))
+		return at
 	}
 	ids := func() (out []string) {
 		rows, err := r.db.Query("SELECT pk_values FROM binlog_events ORDER BY event_id")
@@ -460,8 +468,8 @@ func TestResume(t *testing.T) {
 	onlyA.Filters = cliutil.BuildIndexFilters("", r.src+".a")
 	r.must(r.capture(onlyA)())
 	// Stopped before it saw a change: what comes while it is down is not lost.
-	insert(a) // 1
-	insert(b) // 2, not captured now
+	insert(a)           // 1
+	second := insert(b) // 2, not captured now
 	stop := r.capture(onlyA)
 	r.waitEvents(1)
 	r.must(stop())
@@ -469,23 +477,33 @@ func TestResume(t *testing.T) {
 	insert(b) // 4
 
 	// More collections: the token of the old scope is not used and nothing
-	// repeats. The new one's changes come from the saved position on, which is
-	// the last change of the old scope, so 2 is in.
+	// repeats. The new one's changes come from the saved position on. Is 2 after
+	// it? Yes while nobody else writes to this MongoDB; a write to any other
+	// database, as another package's tests do, can move the position past 2.
+	saved, err := strconv.ParseUint(r.scalar("SELECT binlog_position FROM stream_state"), 10, 64)
+	r.must(err)
+	want := []string{"1"}
+	if second > saved {
+		want = append(want, "2")
+	}
+	want = append(want, "3", "4")
 	stop = r.capture(r.config())
-	r.waitEvents(4)
+	r.waitEvents(len(want))
 	insert(b) // 5
-	r.waitEvents(5)
+	want = append(want, "5")
+	r.waitEvents(len(want))
 	r.must(stop())
-	check("after adding a collection", "1", "2", "3", "4", "5")
+	check("after adding a collection", want...)
 
 	// Fewer again.
 	insert(a) // 6
 	insert(b) // 7
 	insert(a) // 8
 	stop = r.capture(onlyA)
-	r.waitEvents(7)
+	want = append(want, "6", "8")
+	r.waitEvents(len(want))
 	r.must(stop())
-	check("after removing one", "1", "2", "3", "4", "5", "6", "8")
+	check("after removing one", want...)
 
 	// --reset skips what came while it was down, and says so.
 	insert(a) // 9
@@ -494,9 +512,10 @@ func TestResume(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 	stop = r.capture(reset)
 	insert(a) // 10
-	r.waitEvents(8)
+	want = append(want, "10")
+	r.waitEvents(len(want))
 	r.must(stop())
-	check("after --reset", "1", "2", "3", "4", "5", "6", "8", "10")
+	check("after --reset", want...)
 	if got := r.scalar("SELECT gap_lost_detail FROM stream_state WHERE gap_lost_at IS NOT NULL AND gap_acked_at IS NULL"); !strings.Contains(got, "--reset") {
 		t.Errorf("loss on record: %q", got)
 	}
