@@ -215,6 +215,61 @@ func TestIntegrationPGRouterCaptureAccount(t *testing.T) {
 		}
 	})
 
+	// What psycopg 3 sends around a statement it prepared (#3970).
+	t.Run("DEALLOCATE of a statement prepared on the source", func(t *testing.T) {
+		c := pgClient(t, ctx, env.portDSN(), nil)
+		read := func(name string) string {
+			r := c.ExecPrepared(ctx, name, [][]byte{[]byte("3")}, nil, nil).Read()
+			if r.Err != nil {
+				return pgCode(r.Err)
+			}
+			return string(r.Rows[0][0])
+		}
+		prepare := func(names ...string) {
+			t.Helper()
+			for _, n := range names {
+				if _, err := c.Prepare(ctx, n, "SELECT v FROM "+pgCapTable+" WHERE id = $1", nil); err != nil {
+					t.Fatalf("prepare %s: %v", n, err)
+				}
+				if got := read(n); got != "three" {
+					t.Fatalf("%s: %q, want the source's row", n, got)
+				}
+			}
+		}
+		step := func(q, want string) {
+			t.Helper()
+			if got := one(ctx, c, q); got != want {
+				t.Fatalf("%s: %q, want %q", q, got, want)
+			}
+		}
+		// The same names again in the same block: the source would refuse
+		// them (42P05) had they stayed there.
+		for range 2 {
+			step("BEGIN", "BEGIN")
+			prepare("_pg3_0", "_pg3_1")
+			step(`DEALLOCATE "_pg3_0"`, "DEALLOCATE")
+			prepare("_pg3_0")
+			step("SAVEPOINT a", "SAVEPOINT")
+			step("ROLLBACK TO a", "ROLLBACK")
+			step("DEALLOCATE ALL", "DEALLOCATE ALL")
+			if got := read("_pg3_1"); !strings.HasPrefix(got, "26000") {
+				t.Errorf("after DEALLOCATE ALL: %q", got)
+			}
+			step("ROLLBACK", "ROLLBACK")
+			step("DEALLOCATE ALL", "DEALLOCATE ALL")
+		}
+		// Prepared itself, in one batch with other messages.
+		conn := pgxConn(t, ctx, env.portDSN(), pgx.QueryExecModeCacheStatement)
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, "DEALLOCATE ALL"); err != nil {
+			t.Errorf("prepared DEALLOCATE ALL: %v", err)
+		}
+		_ = tx.Rollback(ctx)
+	})
+
 	t.Run("outside a block, a table the copy does not hold", func(t *testing.T) {
 		c := pgClient(t, ctx, env.portDSN(), nil)
 		// The copy cannot run it, so it would go to the source: the gate
