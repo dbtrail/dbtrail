@@ -46,20 +46,21 @@ func fakeMydumperRecording(t *testing.T, version string) (bin, argv, copied stri
 }
 
 // #2211, `bintrail dump` with a local mydumper: the session variable goes in
-// an option file of its own, as --defaults-extra-file, only when the source has
-// explain_format and the build takes the file.
+// the option file given as --defaults-extra-file, only when the source has
+// explain_format and the build takes the file. That file also holds mydumper's
+// log level (#3971), so it is there for every build that takes one.
 func TestRunDump_ExplainFormatSessionVariable(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		version  string
-		value    string
-		present  bool
-		readErr  error
-		wantFile bool
+		name    string
+		version string
+		value   string
+		present bool
+		readErr error
+		want    string // the whole option file; empty for no file
 	}{
-		{name: "TREE, modern build", version: "mydumper v1.0.3-1, built against MySQL 8.4.9 with SSL support", value: "TREE", present: true, wantFile: true},
-		{name: "no such variable", version: "mydumper v1.0.3-1, built against MySQL 8.4.9 with SSL support"},
-		{name: "the read fails: the dump runs as before", version: "mydumper v1.0.3-1, built against MySQL 8.4.9 with SSL support", readErr: errors.New("connection refused")},
+		{name: "TREE, modern build", version: "mydumper v1.0.3-1, built against MySQL 8.4.9 with SSL support", value: "TREE", present: true, want: mydumperlock.ExplainFormatSection + mydumperlock.VerboseSection},
+		{name: "no such variable", version: "mydumper v1.0.3-1, built against MySQL 8.4.9 with SSL support", want: mydumperlock.VerboseSection},
+		{name: "the read fails: the dump runs as before", version: "mydumper v1.0.3-1, built against MySQL 8.4.9 with SSL support", readErr: errors.New("connection refused"), want: mydumperlock.VerboseSection},
 		{name: "TREE, build below the floor", version: "mydumper v0.16.0, built against MySQL 8.0.36 with SSL support", value: "TREE", present: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -79,21 +80,21 @@ func TestRunDump_ExplainFormatSessionVariable(t *testing.T) {
 			}
 			args := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
 			i := slices.Index(args, "--defaults-extra-file")
-			if (i >= 0) != tc.wantFile {
-				t.Fatalf("args %q: --defaults-extra-file present = %v, want %v", args, i >= 0, tc.wantFile)
+			if (i >= 0) != (tc.want != "") {
+				t.Fatalf("args %q: --defaults-extra-file present = %v, want %v", args, i >= 0, tc.want != "")
 			}
 			if slices.Contains(args, "--defaults-file") {
 				t.Fatalf("args %q carry --defaults-file locally, which would replace the operator's /etc/mydumper.cnf", args)
 			}
-			if !tc.wantFile {
+			if tc.want == "" {
 				return
 			}
 			text, err := os.ReadFile(copied)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(text) != mydumperlock.ExplainFormatSection {
-				t.Errorf("option file %q, want exactly %q (and no password)", text, mydumperlock.ExplainFormatSection)
+			if string(text) != tc.want {
+				t.Errorf("option file %q, want exactly %q (and no password)", text, tc.want)
 			}
 			if _, err := os.Stat(args[i+1]); !os.IsNotExist(err) {
 				t.Errorf("option file %s left behind after the dump (stat: %v)", args[i+1], err)

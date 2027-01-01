@@ -417,19 +417,19 @@ func TestRunMydumper_EnforcesTLSWhereTheBuildDoesNot(t *testing.T) {
 			}
 			args := recordedArgs(t, record)
 			i := slices.Index(args, "--defaults-extra-file")
-			if (i >= 0) != tc.pinFile {
-				t.Fatalf("args %q: --defaults-extra-file present = %v, want %v", args, i >= 0, tc.pinFile)
+			// The file is always there, for mydumper's log level (#3971).
+			if i < 0 {
+				t.Fatalf("args %q carry no --defaults-extra-file", args)
 			}
-			if tc.pinFile {
-				pinText, _ := os.ReadFile(copied)
-				if !strings.Contains(string(pinText), "ssl-fp="+fp) {
-					t.Errorf("pin file holds %q, want ssl-fp=%s", pinText, fp)
-				}
+			pinText, err := os.ReadFile(copied)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if tc.pinFile {
-				if _, err := os.Stat(args[i+1]); !os.IsNotExist(err) {
-					t.Errorf("pin file %s left behind after the dump (stat: %v)", args[i+1], err)
-				}
+			if got := strings.Contains(string(pinText), "ssl-fp="+fp); got != tc.pinFile || (!tc.pinFile && strings.Contains(string(pinText), "ssl-fp")) {
+				t.Errorf("option file holds %q, want ssl-fp=%s in it: %v", pinText, fp, tc.pinFile)
+			}
+			if _, err := os.Stat(args[i+1]); !os.IsNotExist(err) {
+				t.Errorf("option file %s left behind after the dump (stat: %v)", args[i+1], err)
 			}
 		})
 	}

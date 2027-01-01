@@ -3,6 +3,7 @@
 package consoleapp
 
 import (
+	"bytes"
 	"os/exec"
 	"syscall"
 	"testing"
@@ -16,7 +17,9 @@ func TestPrepareMydumperCmd_diesWithTheDaemon(t *testing.T) {
 	if cmd.SysProcAttr == nil || cmd.SysProcAttr.Pdeathsig != syscall.SIGKILL {
 		t.Fatalf("SysProcAttr = %+v, want Pdeathsig SIGKILL", cmd.SysProcAttr)
 	}
-	if out, err := runMydumperCmd(cmd); err != nil {
-		t.Fatalf("running it: %v %s", err, out)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := runMydumperCmdTo(cmd); err != nil {
+		t.Fatalf("running it: %v %s", err, out.String())
 	}
 }
