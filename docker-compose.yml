@@ -61,7 +61,7 @@
 # instead of leaving you to diff two files (#1529). It is passed to the
 # console service below through the YAML anchor, so there is one number to
 # bump: raise it whenever this file gains wiring a running stack would need.
-x-bintrail-compose-version: &compose_version 17
+x-bintrail-compose-version: &compose_version 18
 
 volumes:
   bintrail-index-data:    # MySQL 8.4 datadir — the forensic record (NEW volume:
@@ -1588,7 +1588,17 @@ services:
         fi
         set -- "$$@" --outputdir /dump/snapshot
         rc=0
-        mydumper "$$@" || rc=$$?
+        # mydumper exits 0 when a signal (SIGTERM) stops it before the end, and
+        # the dump it leaves looks whole. Only its log says so, and only at
+        # --verbose 3 (#3971). What it says at its default level is shown when
+        # it ends; the rest stays out of this step's log.
+        mydumper "$$@" --verbose 3 2> /tmp/mydumper.log || rc=$$?
+        grep -v '^\*\* Message: ' /tmp/mydumper.log >&2 || true
+        if [ "$$rc" -eq 0 ] && grep -q -e 'Shutting down gracefully' -e 'has been cacelled' -e 'has been cancelled' /tmp/mydumper.log; then
+          echo "FATAL: mydumper was told to stop by a signal before it had read every row, so the dump is not complete and is not used. Run the profile again." >&2
+          rm -rf /dump/snapshot
+          exit 1
+        fi
         if [ "$$rc" -ne 0 ]; then
           # 139 is a segmentation fault. Without the option file, one known
           # cause is a source with explain_format=TREE or JSON; another is

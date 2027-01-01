@@ -54,27 +54,27 @@ func TestRunMydumper_ExplainFormatSessionVariable(t *testing.T) {
 		fp           = "AA:BB:CC"
 	)
 	for _, tc := range []struct {
-		name     string
-		build    string
-		ssl      config.SSL
-		value    string
-		present  bool
-		readErr  error
-		wantFile bool
-		want     []string // substrings the option file must hold
-		notWant  []string
+		name    string
+		build   string
+		ssl     config.SSL
+		value   string
+		present bool
+		readErr error
+		want    []string // substrings the option file must hold
+		notWant []string
 	}{
 		{name: "MySQL library, TREE", build: versionModern, ssl: config.SSL{Mode: "disabled"}, value: "TREE", present: true,
-			wantFile: true, want: []string{mydumperlock.ExplainFormatSection}, notWant: []string{"ssl-fp"}},
+			want: []string{mydumperlock.ExplainFormatSection}, notWant: []string{"ssl-fp"}},
 		{name: "MySQL library, already TRADITIONAL: sent anyway, it changes nothing", build: versionModern, ssl: config.SSL{Mode: "disabled"},
-			value: "TRADITIONAL", present: true, wantFile: true, want: []string{mydumperlock.ExplainFormatSection}},
+			value: "TRADITIONAL", present: true, want: []string{mydumperlock.ExplainFormatSection}},
 		{name: "Connector/C with TLS pin and TREE: one file, both sections", build: mariadbBuild, ssl: config.SSL{Mode: "required"},
-			value: "TREE", present: true, wantFile: true, want: []string{"[client]\nssl-fp=" + fp + "\n", mydumperlock.ExplainFormatSection}},
+			value: "TREE", present: true, want: []string{"[client]\nssl-fp=" + fp + "\n", mydumperlock.ExplainFormatSection}},
 		{name: "Connector/C with TLS pin, no such variable: pin only", build: mariadbBuild, ssl: config.SSL{Mode: "required"},
-			present: false, wantFile: true, want: []string{"ssl-fp=" + fp}, notWant: []string{"explain_format"}},
-		{name: "no such variable (MariaDB, MySQL < 8.0.32): no file", build: versionModern, ssl: config.SSL{Mode: "disabled"}, present: false},
+			present: false, want: []string{"ssl-fp=" + fp}, notWant: []string{"explain_format"}},
+		{name: "no such variable (MariaDB, MySQL < 8.0.32): not in the file", build: versionModern, ssl: config.SSL{Mode: "disabled"}, present: false,
+			notWant: []string{"explain_format"}},
 		{name: "the read fails: the dump runs as before", build: versionModern, ssl: config.SSL{Mode: "disabled"},
-			readErr: errors.New("connection refused")},
+			readErr: errors.New("connection refused"), notWant: []string{"explain_format"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record, copied := fakeMydumperKeepingOptions(t, tc.build)
@@ -95,12 +95,6 @@ func TestRunMydumper_ExplainFormatSessionVariable(t *testing.T) {
 					n++
 				}
 			}
-			if !tc.wantFile {
-				if n != 0 {
-					t.Fatalf("args %q carry --defaults-extra-file, want none", args)
-				}
-				return
-			}
 			if n != 1 {
 				t.Fatalf("args %q carry --defaults-extra-file %d times, want exactly once", args, n)
 			}
@@ -108,7 +102,8 @@ func TestRunMydumper_ExplainFormatSessionVariable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, w := range tc.want {
+			// mydumper's log level is in every one (#3971).
+			for _, w := range append(tc.want, mydumperlock.VerboseSection) {
 				if !strings.Contains(string(text), w) {
 					t.Errorf("option file %q, want it to hold %q", text, w)
 				}

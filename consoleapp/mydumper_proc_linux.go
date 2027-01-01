@@ -18,18 +18,10 @@ func prepareMydumperCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
 }
 
-// runMydumperCmd runs it on a locked OS thread: Linux sends the death signal
-// when the THREAD that started the child exits, not the process, and the Go
-// runtime may retire an idle thread. Locked, the thread lives until the
-// child has been waited for.
-func runMydumperCmd(cmd *exec.Cmd) ([]byte, error) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	return cmd.CombinedOutput()
-}
-
-// runMydumperCmdTo is runMydumperCmd for a command whose outputs are
-// already set.
+// runMydumperCmdTo runs it, its outputs already set, on a locked OS thread:
+// Linux sends the death signal when the THREAD that started the child exits,
+// not the process, and the Go runtime may retire an idle thread. Locked, the
+// thread lives until the child has been waited for.
 func runMydumperCmdTo(cmd *exec.Cmd) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
