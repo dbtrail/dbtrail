@@ -80,7 +80,7 @@ var composeVersionAdded = map[int]string{
 	15: "the pg-router's status asks for a token, which index-init makes in the bintrail-router-token volume and the web interface sends (#3585): with an older file the pg-router serves its status on the compose network with no token, which it now refuses (403), so a PostgreSQL server's "+console.PageSnapshots+" page cannot show which mode, fresh or fast, the router answers it in",
 	16: "the MySQL router's status asks for a token too, which it reads from the bintrail-router-token volume and the web interface sends (#3637): with an older file the router serves its status on the compose network with no token, which it now refuses (403), so the " + console.PageMySQLClients + " page shows no numbers of the router, only that it refused",
 	17: "the duckdb-spatial service downloads DuckDB's spatial extension, checked against its SHA-256, into the dbtrail-duckdb volume, which the bintrail, router and pg-router services read (#3683): with an older file it is never downloaded, so a statement on the SQL page that calls one of its ST_ functions fails for lack of it",
-	18: "the baseline profile refuses a dump that a signal stopped before its end (#3971): with an older file mydumper reports success, and the snapshot made from that dump is missing rows with nothing saying so",
+	18: "the opt-in profile that takes a snapshot with mydumper in a container of its own refuses a dump that a signal stopped before its end (#3971): with an older file mydumper reports success, and the snapshot made from that dump is missing rows with nothing saying so",
 }
 
 // composeIndexHost is the bundled index MySQL's service name in
