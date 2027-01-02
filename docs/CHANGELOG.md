@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.180.0] - 2027-01-01
+
 - **PostgreSQL port: psycopg 3 goes on after a rollback once it has prepared a statement** (#3970). psycopg prepares a statement by itself when the same one runs more than five times, and after a `ROLLBACK` it sends `DEALLOCATE ALL`. The port refused that, so the next statement failed, and SQLAlchemy, which rolls back as it gives a connection back to its pool, failed as the connection closed. The port now answers `DEALLOCATE <name>` and `DEALLOCATE ALL` (`PREPARE` in between allowed): it drops the connection's prepared statements, and on the source those that were prepared there. `PREPARE` and `EXECUTE` written as SQL are still refused.
 - **PostgreSQL port: SQLAlchemy 2 with psycopg 3 connects to a server that forwards with the capture account** (#3967). As it connects, SQLAlchemy makes psycopg 3 look up the type `hstore` inside a savepoint. With the capture account (`server add --capture-account`, the setup of the PostgreSQL Quickstart) the port refused both the `SAVEPOINT` and the lookup, so the connection failed; psycopg2 worked. Savepoint statements (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) of a client's block now go to the source: they read nothing. The port answers the lookup itself, with no row, and nothing of it is sent. Every other statement is still held to the capture account's check, one written behind a savepoint in the same text included. A server that hides tables or columns failed the same way and is fixed too: nothing is sent to its source, and the port keeps the savepoints itself.
+- **MySQL port: a copy-only connection takes a column alias without `AS` when it is a word like `value`** (#3973). `SELECT SUM(s_acctbal) value FROM supplier` on `<server>@copy`, or on a server with no forwarding user, failed with `syntax error at or near "value"`: the copy's engine does not take its own keywords as an alias without `AS`, and 343 of the words MySQL 8.4 takes there are keywords of it (`value`, `name`, `type`, `year`, `month`). TPC-H query 11 is written this way. The port now runs a statement refused for its syntax a second time with the `AS` written, in subqueries, CTEs and `UNION`s too. A statement the copy reads is sent as before, and one that is still refused gets the first error.
+- **A full read that a signal stopped before its end is refused** (#3971).
+  When something sent `SIGTERM` to mydumper, it stopped early and still
+  reported success, and DBTrail published the partial dump as a complete
+  snapshot, with rows missing and nothing saying so. The read now fails and
+  says why, and the previous snapshot stays in use. `bintrail dump` and the
+  `baseline` profile of `docker-compose.yml` refuse such a dump too; for the
+  profile, take the current `docker-compose.yml`. Stopping `bintrail dump`
+  with Ctrl-C or `SIGTERM` now also stops mydumper and restores the previous
+  dump.
+- **MongoDB capture stopped while it is starting ends without an error**
+  (#3977). `bintrail-mongo stream` stopped with Ctrl-C or `SIGTERM` in the
+  first moments of a start reported `context canceled` and exited as a
+  failure. No change was lost.
+- **The OpenEverest plugin installs and runs on OpenEverest 2.0.0** (#3815). OpenEverest 2.0.0 serves the `Plugin` kind at `extensions.openeverest.io/v1` only, so `helm install` refused the plugin's chart, up to 0.179.0, with `no matches for kind "Plugin" in version "extensions.openeverest.io/v1alpha1"`. The chart now writes the version the cluster serves: `v1` on 2.0.0, with `state`, `compatibleHostVersions` and the `openeverest.io/contract-version` annotation, and `v1alpha1` on 2.0.0-alpha.1 and 2.0.0-alpha.2. The backend reads the user's token from `OpenEverest-Delegated-Token`, the header 2.0.0 sends, as well as from `X-Everest-User`; without it every request of the tab answered "missing auth token". It knows the PostgreSQL providers by their 2.0.0 names, `percona-postgresql` and `cloudnative-pg`, as well as by the alpha ones; without them the tab said the database's kind is not one DBTrail records. The default address of OpenEverest's Service no longer ends in `.cluster.local`. Run on OpenEverest 2.0.0 with one PostgreSQL instance: the install, the tab in OpenEverest's UI, Turn on DBTrail, History, DBTrail's own login, and the refusals with RBAC on. Not run: MySQL-family and CloudNativePG instances, and an install migrated from OpenEverest 1.
 
 ## [0.179.0] - 2026-12-31
 
