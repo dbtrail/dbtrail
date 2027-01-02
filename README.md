@@ -5,8 +5,7 @@
   <img src="docs/img/dbtrailheader-light.png" alt="Heavy reports, from minutes to seconds. Your reports run on a columnar copy that DBTrail keeps up to date, not on your server. Connect with the client you already use. For PostgreSQL 15 to 18, RDS and Aurora; for MySQL 8.0+, RDS, Aurora, Percona and MariaDB." width="760">
 </picture>
 
-**DBTrail is a copy of your database made for reports.**<br>
-It stays seconds behind and remembers every change.
+**DBTrail is a replica of your MySQL or PostgreSQL that runs on DuckDB.**
 
 **Install: [PostgreSQL](#postgresql) · [MySQL and MariaDB](#mysql-and-mariadb)**
 
@@ -17,39 +16,15 @@ It stays seconds behind and remembers every change.
 
 </div>
 
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/readme-where-dark.png">
-  <img src="docs/img/readme-where-light.png" alt="Your database sends its changes to DBTrail, a copy made for reports, seconds behind. Metabase, Grafana, psql, mysql and Claude ask DBTrail, not your database." width="760">
-</picture>
-</p>
+Like any replica, it follows your primary. Unlike the others, it is an analytical database:
 
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/readme-speed-dark.png">
-  <img src="docs/img/readme-speed-light.png" alt="The same report on the same data, 4 CPUs each: 225 seconds on a MySQL replica, 7.9 seconds on DBTrail." width="760">
-</picture>
-</p>
+- **Faster reports.** Heavy queries usually finish sooner than on the primary or a normal replica.
+- **Zero-ETL.** No connector, no pipeline.
+- **Near real time.** Usually seconds behind.
+- **Same client.** Connect with `mysql`, `psql` or your BI tool, as you would to any replica.
+- **Time travel, row by row.** See or undo one row. Point-in-time recovery brings back a whole server.
 
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/readme-undo-dark.png">
-  <img src="docs/img/readme-undo-light.png" alt="A DELETE removed two rows at 14:31. At 14:33 they are back: DBTrail writes the SQL, you run it." width="760">
-</picture>
-</p>
-
-## Features
-
-- PostgreSQL, MySQL and MariaDB
-- Works with the tools you have: only the port changes
-- Any row, any table, as it was yesterday at 14:30
-- One query over 16 servers
-- Purged rows still count in reports
-- Linux, Docker or Kubernetes
-- Nothing to install in your database
-- Free and open source
-
-[All of them](docs/features.md)
+Free and open source. [Everything it does](docs/features.md)
 
 ## PostgreSQL
 
