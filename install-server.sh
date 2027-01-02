@@ -301,6 +301,9 @@ system_debs() {
   pkgs="ca-certificates xz-utils libnuma1"
   if store_needed; then
     if installable libaio1t64; then pkgs="$pkgs libaio1t64"; else pkgs="$pkgs libaio1"; fi
+    # The history store's own client, which every step after the first start
+    # goes through, needs it, and a minimal Ubuntu or Debian does not have it.
+    pkgs="$pkgs libncurses6"
   fi
   if [ "$FOR" = mysql ]; then
     if installable libglib2.0-0t64; then pkgs="$pkgs libglib2.0-0t64"; else pkgs="$pkgs libglib2.0-0"; fi
@@ -666,7 +669,10 @@ history_store() {
   # Readable by every account, the history store's own among them: a folder an
   # earlier run unpacked under a umask of 077 is mended here too.
   chmod -R a+rX "$HS_OPT/$target"
-  missing=$(LD_LIBRARY_PATH="$compat" ldd "$HS_OPT/$target/bin/mysqld" 2>/dev/null | awk '/not found/ { print $1 }' | tr '\n' ' ')
+  # The server and its client: without the client the store starts and nothing
+  # can ask it whether it answers.
+  missing=$(for p in mysqld mysql; do LD_LIBRARY_PATH="$compat" ldd "$HS_OPT/$target/bin/$p" 2>/dev/null; done \
+    | awk '/not found/ && !seen[$1]++ { print $1 }' | tr '\n' ' ')
   [ -z "$missing" ] || die "the history store cannot start: this machine has no ${missing% }."
 
   # Its options. --defaults-file is the first option of every call, so no
