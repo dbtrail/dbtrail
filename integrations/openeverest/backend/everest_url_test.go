@@ -31,13 +31,13 @@ func TestEverestAPIURL(t *testing.T) {
 		}, "http://10.43.0.7:8080"},
 		{"no everest Service beside the plugin: openeverest-server in its namespace", map[string]string{
 			"POD_NAMESPACE": "openeverest-system",
-		}, "http://openeverest-server.openeverest-system.svc.cluster.local:8080"},
+		}, "http://openeverest-server.openeverest-system.svc:8080"},
 		{"OpenEverest in another namespace than the plugin", map[string]string{
 			"POD_NAMESPACE": "plugins", "OPENEVEREST_NAMESPACE": "openeverest-system", "EVEREST_SERVICE_HOST": "10.43.0.7",
-		}, "http://openeverest-server.openeverest-system.svc.cluster.local:8080"},
+		}, "http://openeverest-server.openeverest-system.svc:8080"},
 		{"blank values are not settings", map[string]string{
 			"OPENEVEREST_URL": "  ", "OPENEVEREST_NAMESPACE": " ", "POD_NAMESPACE": "ns",
-		}, "http://openeverest-server.ns.svc.cluster.local:8080"},
+		}, "http://openeverest-server.ns.svc:8080"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, k := range []string{"OPENEVEREST_URL", "EVEREST_API_URL", "OPENEVEREST_NAMESPACE", "EVEREST_SERVICE_HOST", "EVEREST_SERVICE_PORT", "POD_NAMESPACE"} {

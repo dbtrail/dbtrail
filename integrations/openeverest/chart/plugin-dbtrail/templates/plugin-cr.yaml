@@ -1,14 +1,35 @@
+{{- /* OpenEverest 2.0.0 serves the Plugin kind at v1 only; 2.0.0-alpha.1 and
+2.0.0-alpha.2 serve it at v1alpha1 only. The chart writes the one the cluster
+serves. `helm template` without a cluster, and a cluster where OpenEverest's
+CRDs are not installed yet, get v1. */}}
+{{- $alpha := and (.Capabilities.APIVersions.Has "extensions.openeverest.io/v1alpha1") (not (.Capabilities.APIVersions.Has "extensions.openeverest.io/v1")) }}
+{{- $update := (.Values.dbtrail.registrationTokenSecret | default dict).name }}
+{{- if $alpha }}
 apiVersion: extensions.openeverest.io/v1alpha1
+{{- else }}
+apiVersion: extensions.openeverest.io/v1
+{{- end }}
 kind: Plugin
 metadata:
   # Cluster-scoped, keyed by the plugin id.
   name: {{ .Chart.Name }}
+  {{- if not $alpha }}
+  annotations:
+    # The OpenEverest release this chart was built and run against
+    # (Chart.yaml's annotation).
+    openeverest.io/contract-version: {{ index .Chart.Annotations "openeverest.io/contract-version" | quote }}
+  {{- end }}
 spec:
   displayName: {{ .Values.plugin.displayName | quote }}
   description: {{ .Values.plugin.description | quote }}
   version: {{ .Chart.AppVersion | quote }}
   vendor: {{ .Values.plugin.vendor | quote }}
+  {{- if $alpha }}
   enabled: {{ .Values.plugin.enabled }}
+  {{- else }}
+  state: {{ ternary "Enabled" "Disabled" .Values.plugin.enabled }}
+  compatibleHostVersions: {{ .Values.plugin.compatibleHostVersions | quote }}
+  {{- end }}
   compatibleUiContractVersions: {{ .Values.plugin.compatibleUiContractVersions | quote }}
   backend:
     serviceRef:
@@ -19,11 +40,11 @@ spec:
     bundlePath: {{ .Values.plugin.bundlePath | quote }}
     extensionPoints:
       {{- toYaml .Values.plugin.extensionPoints | nindent 6 }}
-  # OpenEverest 2.0.0-alpha.2 hands the backend a token for the user that
-  # is narrowed to these. With a registration token the list also has
-  # update: OpenEverest answers whether the user may update an instance (the
-  # permission Turn on DBTrail needs) only to a plugin that declares it. The
-  # plugin asks about it and never updates an instance.
+  # OpenEverest hands the backend a token for the user that is narrowed to
+  # these. With a registration token the list also has update: OpenEverest
+  # answers whether the user may update an instance (the permission Turn on
+  # DBTrail needs) only to a plugin that declares it. The plugin asks about
+  # it and never updates an instance.
   access:
     delegated:
       permissions:
@@ -31,14 +52,15 @@ spec:
           resource: instances
         - verb: read-connection
           resource: instances
-        {{- if (.Values.dbtrail.registrationTokenSecret | default dict).name }}
+        {{- if $update }}
         - verb: update
           resource: instances
         {{- end }}
-  # OpenEverest 2.0.0-alpha.1 reads this list, and each version drops the
-  # field it does not know.
+  {{- if $alpha }}
+  # OpenEverest 2.0.0-alpha.1 reads this list; 2.0.0-alpha.2 drops it.
   permissions:
     - verb: read
       resource: instances
     - verb: read-connection
       resource: instances
+  {{- end }}

@@ -34,10 +34,19 @@ func providerFamily(provider string) string {
 	switch provider {
 	case "percona-xtradb-cluster", "percona-server-mysql", "mariadb":
 		return familyMySQL
-	case "provider-percona-postgresql", "provider-cloudnative-pg":
+	case "percona-postgresql", "cloudnative-pg",
+		// The names of 2.0.0-alpha.1 and 2.0.0-alpha.2.
+		"provider-percona-postgresql", "provider-cloudnative-pg":
 		return familyPostgres
 	}
 	return ""
+}
+
+// perconaPostgres says whether a provider is the Percona PostgreSQL one:
+// percona-postgresql since OpenEverest 2.0.0, provider-percona-postgresql on
+// 2.0.0-alpha.1 and 2.0.0-alpha.2.
+func perconaPostgres(provider string) bool {
+	return provider == "percona-postgresql" || provider == "provider-percona-postgresql"
 }
 
 type server struct {
@@ -247,11 +256,15 @@ type statusResponse struct {
 	TurnOn turnOnView `json:"turn_on"`
 }
 
-// userToken is the caller's OpenEverest token, which everest-server passes
-// on to plugin backends.
+// userToken is the caller's OpenEverest token, which OpenEverest's server
+// passes on to plugin backends: in OpenEverest-Delegated-Token since 2.0.0,
+// in X-Everest-User on 2.0.0-alpha.1 and 2.0.0-alpha.2. The server deletes
+// both from what a caller sends before it sets its own.
 func userToken(r *http.Request) (string, error) {
-	if v := r.Header.Get("X-Everest-User"); v != "" {
-		return v, nil
+	for _, name := range []string{"OpenEverest-Delegated-Token", "X-Everest-User"} {
+		if v := r.Header.Get(name); v != "" {
+			return v, nil
+		}
 	}
 	if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && token != "" {
 		return token, nil
@@ -384,7 +397,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // derived then too: matching on it can only add a server that records this
 // database, and the tab warns only when nothing matched.
 func pgPrimaryHost(provider string, in *instance, ref instanceRef) (host string, unknown bool) {
-	if provider != "provider-percona-postgresql" {
+	if !perconaPostgres(provider) {
 		return "", false
 	}
 	p := in.pgBouncer()

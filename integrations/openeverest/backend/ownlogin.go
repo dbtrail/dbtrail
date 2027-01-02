@@ -793,7 +793,7 @@ func ownLoginHost(provider, family string, in *instance, ref instanceRef, conn *
 	switch {
 	case unknown || pooler == poolerUnknown:
 		return "", "the plugin cannot tell this database's primary from a connection pooler" + why
-	case primary == "" && pooler == poolerYes && provider == "provider-percona-postgresql":
+	case primary == "" && pooler == poolerYes && perconaPostgres(provider):
 		return "", fmt.Sprintf("this database runs behind pgBouncer, and the name of its primary's Service, %s-primary, is longer than 63 characters "+
 			"or not a valid Service name. The plugin cannot form the primary's address from it and creates no login for it: "+
 			"it creates the role and checks it on the primary, which DBTrail records from. %s", ref.name, ownByHand)

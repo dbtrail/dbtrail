@@ -31,10 +31,10 @@ token and a user's request. Its pod
 holds no Kubernetes credentials. The undo SQL is generated text; nothing in
 the plugin can run it.
 
-**Status:** a prototype for OpenEverest **2.0.0-alpha.1** and
-**2.0.0-alpha.2**, whose plugin API can still change before GA (see
-[OpenEverest versions](#openeverest-versions) and
-[#3815](https://github.com/dbtrail/dbtrail/issues/3815)).
+**Status:** a prototype. It runs on OpenEverest **2.0.0**, and on the
+pre-releases 2.0.0-alpha.1 and 2.0.0-alpha.2 (see
+[OpenEverest versions](#openeverest-versions)). Plugin versions up to
+0.179.0 do not install on OpenEverest 2.0.0.
 
 ## How it works
 
@@ -81,7 +81,7 @@ plugin backend -> DBTrail's web interface, with its registration token (only whe
 
 ## Install
 
-You need OpenEverest 2.0.0-alpha.1 or 2.0.0-alpha.2 and, for the DBTrail half, DBTrail installed
+You need OpenEverest 2.0.0 (or 2.0.0-alpha.1 or 2.0.0-alpha.2) and, for the DBTrail half, DBTrail installed
 with its Helm chart from this repository. The chart and the image must both
 come from the DBTrail release that adds the web interface's monitoring token
 to the chart (dbtrail/dbtrail#3685): that chart makes the token in its Secret
@@ -92,10 +92,11 @@ goes into the namespace OpenEverest runs in; set it once, and the commands
 of this page use it:
 
 ```bash
-# The namespace OpenEverest runs in: everest-system on 2.0.0-alpha.1 and
-# 2.0.0-alpha.2, openeverest-system on later installs. This prints it:
+# The namespace OpenEverest runs in: openeverest-system on a new 2.0.0
+# install, everest-system on one migrated from OpenEverest 1 and on
+# 2.0.0-alpha.1 and 2.0.0-alpha.2. This prints it:
 #   kubectl get deploy -A | grep everest-server
-OPENEVEREST_NAMESPACE=everest-system
+OPENEVEREST_NAMESPACE=openeverest-system
 ```
 
 Copy the token into that namespace, through a pipe so it never appears on a
@@ -175,8 +176,8 @@ helm install plugin-dbtrail chart/plugin-dbtrail -n "$OPENEVEREST_NAMESPACE" \
 The tab knows XtraDB Cluster by its Provider name, `percona-xtradb-cluster`
 (the `spec.providerRef.name` of its instances); the Helm chart that installs
 that provider is named `provider-percona-xtradb-cluster`. PostgreSQL's
-Provider is `provider-percona-postgresql`: OpenEverest's provider names do not
-share a prefix.
+Provider is `percona-postgresql` on OpenEverest 2.0.0 and was
+`provider-percona-postgresql` on the alphas.
 
 On 2.0.0-alpha.1 with the `provider-percona-xtradb-cluster` chart 0.5.1, the CA the
 instance publishes (from `<name>-ssl`) does not verify the certificate its
@@ -769,8 +770,26 @@ To do it by hand instead, as DBTrail's Kubernetes docs show:
 
 ## OpenEverest versions
 
-The plugin API changed between the two alphas, and one chart and one image
-serve both.
+The plugin API changed between the two alphas and again in 2.0.0, and one
+chart and one image serve the three.
+
+- **The Plugin object.** OpenEverest 2.0.0 serves the `Plugin` kind at
+  `extensions.openeverest.io/v1` only, and the alphas at `v1alpha1` only.
+  The chart writes the one the cluster serves (`v1` when it cannot tell,
+  as in `helm template`). The `v1` object has `state` in place of
+  `enabled`, the OpenEverest versions the plugin runs on
+  (`compatibleHostVersions`, `>=2.0.0 <3.0.0`) and the annotation
+  `openeverest.io/contract-version`, the OpenEverest release the chart was
+  built and run against. Plugin versions up to 0.179.0 write `v1alpha1`
+  always, so on OpenEverest 2.0.0 `helm install` refuses them with
+  `no matches for kind "Plugin" in version "extensions.openeverest.io/v1alpha1"`.
+- **The user's token.** OpenEverest 2.0.0 passes it to the backend in the
+  header `OpenEverest-Delegated-Token`; the alphas in `X-Everest-User`. The
+  backend reads both.
+- **Provider names.** In 2.0.0 the PostgreSQL providers are
+  `percona-postgresql` and `cloudnative-pg`; on the alphas they were
+  `provider-percona-postgresql` and `provider-cloudnative-pg`. The tab and
+  the backend know both.
 
 - **What the plugin may ask OpenEverest for.** On 2.0.0-alpha.2 the backend
   gets a token for the user that is narrowed to what the Plugin object
@@ -787,18 +806,19 @@ serve both.
   question and sends OpenEverest no request that changes an instance. Without
   the declaration those buttons refuse and say that the Plugin object does
   not declare it.
-- **Who may open the tab.** On 2.0.0-alpha.2, with RBAC on, a user needs
+- **Who may open the tab.** On 2.0.0-alpha.2 and 2.0.0, with RBAC on, a user needs
   `use` on the plugin as well (`p, <user>, plugins, use, main/plugin-dbtrail`
   in OpenEverest's policy), or OpenEverest answers 403 before the plugin is
   reached.
 
 - **Where OpenEverest is.** The hub installs a plugin into the namespace
-  OpenEverest runs in, and names none: `everest-system` on 2.0.0-alpha.1
-  and 2.0.0-alpha.2, `openeverest-system` on later installs. The chart names
+  OpenEverest runs in, and names none: `openeverest-system` on a new 2.0.0
+  install, `everest-system` on 2.0.0-alpha.1 and 2.0.0-alpha.2 and on an
+  install migrated from OpenEverest 1. The chart names
   no namespace either. The plugin calls OpenEverest's Service in its own
   namespace: `everest`, the name on 2.0.0-alpha.1 and 2.0.0-alpha.2, and
-  when there is none, `openeverest-server`, the name OpenEverest's chart
-  gives it after 2.0.0-alpha.2. Plugin versions up to 0.177.0 know the
+  when there is none, `openeverest-server`, the name since 2.0.0
+  (`http://openeverest-server.<namespace>.svc:8080`). Plugin versions up to 0.177.0 know the
   first name only: beside a Service of the other name their tab says "the
   OpenEverest API does not answer", until the chart is given the address
   (`everestAPIURL`). For an OpenEverest that is somewhere else, set
@@ -806,6 +826,20 @@ serve both.
   namespace (the plugin then calls `openeverest-server` there). These are
   the names OpenEverest's contract gives them, and the pod gets them as
   `OPENEVEREST_URL` and `OPENEVEREST_NAMESPACE`.
+
+Run on 2.0.0 (2027-01-01, one-node k3s, OpenEverest's chart 2.0.0 in
+`openeverest-system`, `provider-percona-postgresql` 1.0.0, one PostgreSQL 18
+instance with pgBouncer, DBTrail 0.179.0), with the chart and a backend built
+from this change: the install, the Status tab in the OpenEverest UI, the
+settings check, Turn on DBTrail (capture running), History with rows written
+after it, and DBTrail's own login to its end, with forwarding on. With RBAC
+on: a user without `use` on the plugin gets 403 from OpenEverest; a user
+with `read` and `read-connection` only reads the status and History, and
+Turn on DBTrail and DBTrail's own login refuse and name the missing
+`update`. The published 0.178.0 and 0.179.0 charts were run there too, and
+do not install. Not run there: MySQL, XtraDB Cluster, MariaDB and
+CloudNativePG instances, an install migrated from OpenEverest 1, and an
+install from the Plugin Hub's button (the Helm command of its entry was run).
 
 Run on 2.0.0-alpha.2 installed in `openeverest-system` (2026-12-29, one-node
 k3s, one PostgreSQL instance with pgBouncer, DBTrail 0.177.0, RBAC off): with
