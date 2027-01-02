@@ -241,7 +241,7 @@ done
 eval "exec /usr/bin/install $out"
 `,
 	"ldd": `#!/bin/sh
-[ -n "$STUB_LDD_MISSING" ] && printf '\t%s => not found\n' "$STUB_LDD_MISSING"
+[ -n "$STUB_LDD_MISSING" ] && [ "${1##*/}" = "${STUB_LDD_ONLY:-${1##*/}}" ] && printf '\t%s => not found\n' "$STUB_LDD_MISSING"
 exit 0
 `,
 	"ss": `#!/bin/sh
@@ -1141,9 +1141,28 @@ func TestServerInstaller_aServerInAnotherLanguage_3705(t *testing.T) {
 // A library the history store needs and this machine lacks stops the
 // install with its name, before anything starts.
 func TestServerInstaller_aMissingLibraryIsNamed(t *testing.T) {
-	r := installServer(t, newServerRoot(t), "STUB_LDD_MISSING=libfoo.so.3")
-	if !r.failed || !strings.Contains(r.out, "this machine has no libfoo.so.3") || strings.Contains(r.calls, "--initialize") {
-		t.Errorf("not refused with the library named:\n%s", r.out)
+	// The client's count as the server's do: without it the install waited 3
+	// minutes for an answer it had no way to read.
+	for _, only := range []string{"", "mysqld", "mysql"} {
+		r := installServer(t, newServerRoot(t), "STUB_LDD_MISSING=libfoo.so.3", "STUB_LDD_ONLY="+only)
+		if !r.failed || !strings.Contains(r.out, "this machine has no libfoo.so.3.") || strings.Contains(r.calls, "--initialize") {
+			t.Errorf("missing in %q: not refused with the library named once:\n%s", only, r.out)
+		}
+	}
+}
+
+// A minimal Ubuntu or Debian has no libncurses6, which the history store's
+// client needs. With a store of the operator's own there is no such client.
+func TestServerInstaller_theStoresClientGetsItsLibrary(t *testing.T) {
+	for _, env := range [][]string{nil, {"DBTRAIL_FOR=postgres"}} {
+		r := mustInstall(t, newServerRoot(t), env...)
+		if !strings.Contains(r.calls, " libncurses6") {
+			t.Errorf("%v: libncurses6 was not asked for:\n%s", env, r.calls)
+		}
+	}
+	r := mustInstall(t, newServerRoot(t), "INDEX_DSN=u:p@tcp(db1:3306)/bintrail_index")
+	if strings.Contains(r.calls, "libncurses6") {
+		t.Errorf("libncurses6 was asked for with no history store to set up:\n%s", r.calls)
 	}
 }
 
