@@ -62,9 +62,6 @@ for r in "$plain" "$all" "$own"; do
   count "$r" "replicas: 1" 1
   # Above the backend's shutdownGrace (110s; TestShutdownGraceFits reads it).
   count "$r" "terminationGracePeriodSeconds: 120" 1
-  # The Plugin object asks OpenEverest for reads only.
-  verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$r" | sort -u | tr '\n' ' ')
-  [ "$verbs" = "read read-connection " ] || fail "the Plugin's permissions are not read-only: $verbs"
 done
 
 # The history token: off by default, from its own Secret when named.
@@ -83,8 +80,6 @@ hasnot "$hist" "optional"
 # The same Secret as the monitoring token, with its own key, is fine.
 same=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.name=dbtrail-monitoring)
 hasblock "$same" "${hist_block//dbtrail-history/dbtrail-monitoring}"
-verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$hist" | sort -u | tr '\n' ' ')
-[ "$verbs" = "read read-connection " ] || fail "with a history token, the Plugin's permissions are not read-only: $verbs"
 for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; do
   if grep -qx "kind: $k" <<<"$hist"; then fail "with a history token, renders a $k"; fi
 done
@@ -122,22 +117,54 @@ three=$(helm template t "$chart" "${url[@]}" --set dbtrail.historyTokenSecret.na
 hasblock "$three" "$token"
 hasblock "$three" "${hist_block//dbtrail-history/dbtrail-monitoring}"
 hasblock "$three" "${reg_block//dbtrail-registration/dbtrail-monitoring}"
-verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$reg" | sort -u | tr '\n' ' ')
-[ "$verbs" = "read read-connection " ] || fail "with a registration token, the Plugin asks OpenEverest for more than reads: $verbs"
 for k in ServiceAccount Role RoleBinding ClusterRole ClusterRoleBinding Secret; do
   if grep -qx "kind: $k" <<<"$reg"; then fail "with a registration token, renders a $k"; fi
 done
 refused "dbtrail.registrationTokenSecret needs dbtrail.url" --set dbtrail.registrationTokenSecret.name=dbtrail-registration
 
-# What OpenEverest 2.0.0-alpha.2 reads (spec.access.delegated.permissions):
-# the same two reads, and update, which the plugin only asks about, only with
-# a registration token.
+# What OpenEverest reads since 2.0.0-alpha.2
+# (spec.access.delegated.permissions): two reads, and update, which the
+# plugin only asks about, only with a registration token.
 delegated() { awk '/^      permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$1" | tr '\n' ' '; }
 for r in "$plain" "$all" "$own" "$hist"; do
-  [ "$(delegated "$r")" = "read read-connection " ] || fail "without a registration token, the Plugin declares to OpenEverest 2.0.0-alpha.2: $(delegated "$r")"
+  [ "$(delegated "$r")" = "read read-connection " ] || fail "without a registration token, the Plugin declares to OpenEverest: $(delegated "$r")"
 done
-[ "$(delegated "$reg")" = "read read-connection update " ] || fail "with a registration token, the Plugin declares to OpenEverest 2.0.0-alpha.2: $(delegated "$reg")"
-[ "$(delegated "$three")" = "read read-connection update " ] || fail "with the three tokens, the Plugin declares to OpenEverest 2.0.0-alpha.2: $(delegated "$three")"
+[ "$(delegated "$reg")" = "read read-connection update " ] || fail "with a registration token, the Plugin declares to OpenEverest: $(delegated "$reg")"
+[ "$(delegated "$three")" = "read read-connection update " ] || fail "with the three tokens, the Plugin declares to OpenEverest: $(delegated "$three")"
+
+# The Plugin object is written in the version the cluster serves. OpenEverest
+# 2.0.0 serves v1 only, and so does a render without a cluster: v1 has state,
+# the OpenEverest versions it runs on and the contract stamp, and neither
+# enabled nor the permissions list of 2.0.0-alpha.1.
+for r in "$plain" "$all" "$own" "$hist" "$reg" "$three"; do
+  count "$r" "apiVersion: extensions.openeverest.io/v1" 1
+  hasnot "$r" "v1alpha1"
+  has "$r" "  state: Enabled"
+  has "$r" '  compatibleHostVersions: ">=2.0.0 <3.0.0"'
+  has "$r" '    openeverest.io/contract-version: "2.0.0"'
+  if grep -q '^  enabled:' <<<"$r"; then fail "the v1 Plugin has enabled"; fi
+  if grep -q '^  permissions:' <<<"$r"; then fail "the v1 Plugin has the permissions list of 2.0.0-alpha.1"; fi
+done
+has "$(helm template t "$chart" --set plugin.enabled=false)" "  state: Disabled"
+# 2.0.0-alpha.1 and 2.0.0-alpha.2 serve v1alpha1 only: there the object keeps
+# the form they read, with the read-only list 2.0.0-alpha.1 takes.
+av=(--api-versions extensions.openeverest.io/v1alpha1)
+alpha=$(helm template t "$chart" "${url[@]}" "${av[@]}")
+alpha_reg=$(helm template t "$chart" "${url[@]}" "${av[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-registration)
+for r in "$alpha" "$alpha_reg"; do
+  count "$r" "apiVersion: extensions.openeverest.io/v1alpha1" 1
+  has "$r" "  enabled: true"
+  hasnot "$r" "  state:"
+  hasnot "$r" "compatibleHostVersions"
+  hasnot "$r" "contract-version"
+  verbs=$(awk '/^  permissions:/{p=1; next} p && /^  [^ ]/{p=0} p && /verb:/{print $NF}' <<<"$r" | sort -u | tr '\n' ' ')
+  [ "$verbs" = "read read-connection " ] || fail "on an alpha, the Plugin's permissions are not read-only: $verbs"
+done
+[ "$(delegated "$alpha")" = "read read-connection " ] || fail "on an alpha without a registration token, the Plugin declares: $(delegated "$alpha")"
+[ "$(delegated "$alpha_reg")" = "read read-connection update " ] || fail "on an alpha with a registration token, the Plugin declares: $(delegated "$alpha_reg")"
+# A cluster that serves both gets v1.
+has "$(helm template t "$chart" "${av[@]}" --api-versions extensions.openeverest.io/v1)" "apiVersion: extensions.openeverest.io/v1"
+hasnot "$(helm template t "$chart" "${av[@]}" --api-versions extensions.openeverest.io/v1)" "v1alpha1"
 refused "names the monitoring token's key" "${url[@]}" --set dbtrail.registrationTokenSecret.name=dbtrail-monitoring --set dbtrail.registrationTokenSecret.key=monitoring-token
 refused "names the history token's key" "${url[@]}" --set dbtrail.historyTokenSecret.name=h --set dbtrail.registrationTokenSecret.name=h --set dbtrail.registrationTokenSecret.key=history-token
 # From a chart without the value (--reuse-values), and a name with no key.

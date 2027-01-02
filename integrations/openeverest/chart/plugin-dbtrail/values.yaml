@@ -13,6 +13,9 @@ plugin:
   enabled: true
   bundlePath: "/main.js"
   compatibleUiContractVersions: "^18.0.0"
+  # The OpenEverest versions the plugin runs on. Written on OpenEverest
+  # 2.0.0 and later only: the alphas have no such field.
+  compatibleHostVersions: ">=2.0.0 <3.0.0"
   extensionPoints:
     - type: clusterDetailTab
       path: dbtrail
@@ -21,6 +24,9 @@ plugin:
         - percona-xtradb-cluster
         - percona-server-mysql
         - mariadb
+        - percona-postgresql
+        - cloudnative-pg
+        # The names of 2.0.0-alpha.1 and 2.0.0-alpha.2.
         - provider-percona-postgresql
         - provider-cloudnative-pg
 
@@ -73,17 +79,18 @@ dbtrail:
   # DBTrail then stores, and starts recording it. Empty name: no button. A user
   # who may read a database's connection details and update it in OpenEverest can
   # press it; see the README before setting it. With a name the Plugin object
-  # also declares update on instances to OpenEverest 2.0.0-alpha.2, which
-  # answers whether a user may update a database only to a plugin that
-  # declares it. The plugin never updates one.
+  # also declares update on instances to OpenEverest, which answers whether
+  # a user may update a database only to a plugin that declares it. The
+  # plugin never updates one.
   registrationTokenSecret:
     name: ""
     key: registration-token
 
 # Where OpenEverest's API is. Leave both empty when the plugin is installed
 # in the namespace OpenEverest runs in, which is where the hub installs it:
-# the plugin then uses OpenEverest's Service in its own namespace ("everest"
-# on 2.0.0-alpha.1 and 2.0.0-alpha.2, openeverest-server after them).
+# the plugin then uses OpenEverest's Service in its own namespace
+# (openeverest-server since 2.0.0, "everest" on 2.0.0-alpha.1 and
+# 2.0.0-alpha.2).
 openeverest:
   # The API's address, when it is not that Service, e.g.
   # http://everest.everest-system.svc.cluster.local:8080

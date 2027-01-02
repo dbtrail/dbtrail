@@ -26,8 +26,8 @@ var everestRequestTimeout = 5 * time.Second
 //     plugin's own earlier name for it (the chart's everestAPIURL);
 //   - OPENEVEREST_NAMESPACE (the chart's openeverest.namespace), when it
 //     names another namespace than the plugin's: the Service
-//     openeverest-server there, the name OpenEverest's chart gives it after
-//     2.0.0-alpha.2;
+//     openeverest-server there, the name OpenEverest's chart gives it since
+//     2.0.0;
 //   - the Service "everest" of the plugin's own namespace, the name of
 //     2.0.0-alpha.1 and 2.0.0-alpha.2, which Kubernetes announces to the pod
 //     as EVEREST_SERVICE_HOST;
@@ -62,9 +62,10 @@ func everestAPIURL() string {
 }
 
 // serverServiceURL is the default Service of OpenEverest's API in a
-// namespace, as its chart names it after 2.0.0-alpha.2.
+// namespace, as its chart names it since 2.0.0. Without the cluster's
+// domain, which is not cluster.local everywhere.
 func serverServiceURL(namespace string) string {
-	return "http://openeverest-server." + namespace + ".svc.cluster.local:8080"
+	return "http://openeverest-server." + namespace + ".svc:8080"
 }
 
 // statusError is an error with the HTTP status to answer with.
