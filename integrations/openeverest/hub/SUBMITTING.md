@@ -53,7 +53,9 @@ It must print the chart, with `version: <X.Y.Z>` and `appVersion: <X.Y.Z>`.
 
 ## 4. Set the version in the entry
 
-The entry names `0.178.0`. Since `0.176.0` DBTrail's port answers
+The entry names `0.180.0`, the first version that installs on OpenEverest
+2.0.0: that release serves the `Plugin` kind at `v1` only, and earlier
+charts write `v1alpha1`. Since `0.176.0` DBTrail's port answers
 after Turn on DBTrail with no command run for it, and
 the tab says which password the connection line asks for; `0.177.0` is the
 first that
@@ -69,8 +71,8 @@ after them, `0.177.0`, works on both.
 
 The entry names no namespace: the hub's publishing guide asks for none in
 the formula (`spec.install.helm.namespace`) or the README, since OpenEverest
-runs in `everest-system` on 2.0.0-alpha.1 and 2.0.0-alpha.2 and in
-`openeverest-system` on later installs. The README sets `OPENEVEREST_NAMESPACE` once and
+runs in `openeverest-system` on a new 2.0.0 install and in `everest-system`
+on one migrated from OpenEverest 1 and on 2.0.0-alpha.1 and 2.0.0-alpha.2. The README sets `OPENEVEREST_NAMESPACE` once and
 its commands use it. `0.177.0` works in either namespace on 2.0.0-alpha.1
 and 2.0.0-alpha.2, whose API Service is named `everest`.
 

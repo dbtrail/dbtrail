@@ -841,6 +841,10 @@ do not install. Not run there: MySQL, XtraDB Cluster, MariaDB and
 CloudNativePG instances, an install migrated from OpenEverest 1, and an
 install from the Plugin Hub's button (the Helm command of its entry was run).
 
+The published 0.180.0 was then run on a new OpenEverest 2.0.0 (2027-01-02,
+the same setup), installed with the commands of the hub entry: the install,
+the tab in the UI, Turn on DBTrail, History and DBTrail's own login.
+
 Run on 2.0.0-alpha.2 installed in `openeverest-system` (2026-12-29, one-node
 k3s, one PostgreSQL instance with pgBouncer, DBTrail 0.177.0, RBAC off): with
 the published plugin 0.177.0, the status, Turn on DBTrail and History; with

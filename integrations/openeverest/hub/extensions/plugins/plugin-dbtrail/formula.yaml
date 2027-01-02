@@ -13,7 +13,7 @@ metadata:
     It shows whether reports are ready and how to connect to DBTrail's port;
     the first full read is still a command. With DBTrail's tokens it also
     lists changes, writes the SQL that undoes them, turns DBTrail on and
-    creates DBTrail's own login. Prototype for OpenEverest 2.0.0-alpha.
+    creates DBTrail's own login. Prototype, for OpenEverest 2.0.0.
   categories:
     - database
   keywords:
@@ -45,7 +45,7 @@ spec:
       channels:
         stable:
           ref: oci://ghcr.io/dbtrail/charts/plugin-dbtrail
-          version: "0.178.0"
+          version: "0.180.0"
 
   install:
     prerequisites:
