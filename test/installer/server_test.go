@@ -1163,8 +1163,17 @@ func TestREADME_showsBothWaysInEachDoor(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	pg := s[strings.Index(s, "\n## PostgreSQL\n"):strings.Index(s, "\n## MySQL and MariaDB\n")]
-	for _, want := range []string{"install-postgres.sh | sh", "install-server.sh | sudo DBTRAIL_FOR=postgres sh"} {
+	// door is the text of one `## ` section, up to the next one.
+	door := func(heading string) string {
+		_, rest, ok := strings.Cut(s, "\n## "+heading+"\n")
+		if !ok {
+			t.Fatalf("README.md has no section %q", heading)
+		}
+		body, _, _ := strings.Cut(rest, "\n## ")
+		return body
+	}
+	pg, my := door("PostgreSQL"), door("MySQL and MariaDB")
+	for _, want := range []string{"install-postgres.sh | sh", "install-server.sh | sudo DBTRAIL_FOR=postgres sh", "/docs/postgresql/quickstart/"} {
 		if !strings.Contains(pg, want) {
 			t.Errorf("the PostgreSQL door has no %q", want)
 		}
@@ -1172,8 +1181,7 @@ func TestREADME_showsBothWaysInEachDoor(t *testing.T) {
 	if otherDatabaseRE.MatchString(pg) {
 		t.Errorf("the PostgreSQL door names another database:\n%s", pg)
 	}
-	my := s[strings.Index(s, "\n### Install\n"):]
-	for _, want := range []string{"install.sh | sh", "install-server.sh | sudo sh"} {
+	for _, want := range []string{"install.sh | sh", "install-server.sh | sudo sh", startPage} {
 		if !strings.Contains(my, want) {
 			t.Errorf("the MySQL door has no %q", want)
 		}

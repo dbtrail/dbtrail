@@ -7,7 +7,7 @@
 
 **DBTrail is an open source replica built for reports: heavy PostgreSQL and MySQL queries come back in seconds, without touching production.**
 
-**[PostgreSQL →](#postgresql)** &nbsp;&nbsp; **[MySQL and MariaDB →](#mysql-and-mariadb)**
+**Install it: [PostgreSQL →](#postgresql)** &nbsp;&nbsp; **[MySQL and MariaDB →](#mysql-and-mariadb)**
 
 [![Release](https://img.shields.io/github/v/release/dbtrail/dbtrail)](https://github.com/dbtrail/dbtrail/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
@@ -18,224 +18,98 @@
 
 </div>
 
+## What you can do
+
+### Get answers now
+
+- **From 225 seconds to 8.** Our heaviest test report, on MySQL. On PostgreSQL, from 42 to 7. <sub>[MySQL](https://www.dbtrail.com/docs/guides/query-with-a-mysql-client/routing/#numbers) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/reports-slow-the-primary/)</sub>
+- **Run the big report at noon.** Your application won't feel it. <sub>[MySQL](https://www.dbtrail.com/docs/guides/query-with-a-mysql-client/routing/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/forwarding/)</sub>
+- **Count the sale from a few seconds ago.** It is already in the report. <sub>[MySQL](https://www.dbtrail.com/docs/guides/query-with-a-mysql-client/routing/how-it-decides/#how-current) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/freshness/)</sub>
+- **Keep your tools.** `psql`, `mysql`, Metabase, Grafana, your own application. <sub>[MySQL](https://www.dbtrail.com/docs/guides/dashboards/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/bi-tools/)</sub>
+- **Make your application faster.** Without touching its code. <sub>[MySQL](https://www.dbtrail.com/docs/guides/query-with-a-mysql-client/routing/proxysql/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/proxy/)</sub>
+- **Ask from your browser.** No client to install. <sub>[How](docs/console.md#sql-in-the-browser)</sub>
+- **Ask 16 servers one question.** Get one answer. <sub>[MySQL](https://www.dbtrail.com/docs/guides/query-several-servers/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/several-servers/)</sub>
+- **Delete old rows, keep them in your reports.** <sub>[MySQL](https://www.dbtrail.com/docs/guides/reports-over-purged-rows/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/purged-rows/)</sub>
+
+### Go back in time
+
+- **Undo a wrong `DELETE`.** Only the rows you lost come back. <sub>[MySQL](https://www.dbtrail.com/docs/guides/recovery/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/recovery/#undo)</sub>
+- **See a row as it was yesterday at 14:30.** <sub>[MySQL](https://www.dbtrail.com/docs/guides/recovery/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/recovery/#see-a-row)</sub>
+- **Get a whole table back as it was.** You pick the second. <sub>[MySQL](https://www.dbtrail.com/docs/guides/pitr/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/recovery/#pitr)</sub>
+- **Know what changed.** Every row, every table, and when. <sub>[MySQL](https://www.dbtrail.com/docs/guides/schema-changes/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/schema-changes/)</sub>
+- **Know today that you can restore tomorrow.** <sub>[MySQL](https://www.dbtrail.com/docs/guides/verify/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/recovery/#verify)</sub>
+
+### Put AI on your data
+
+- **Ask Claude what was deleted in the last hour.** And get the SQL that puts it back. <sub>[How](https://www.dbtrail.com/docs/claude/setup/)</sub>
+- **Let AI agents ask anything.** Your production database never hears them. <sub>[MySQL](https://www.dbtrail.com/docs/guides/replica-for-ai-agents/)</sub>
+
+### Keep it yours
+
+- **Nothing to install in your database.** Nothing to migrate. <sub>[MySQL](https://www.dbtrail.com/docs/install/#prepare) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/install/)</sub>
+- **Let the team ask, hide the salaries.** You choose the tables and columns nobody sees. <sub>[How](docs/console.md#hiding-tables-and-columns-from-sql)</sub>
+- **Run it where you run everything.** Linux, Docker, Kubernetes. With MySQL, Amazon ECS too. <sub>[MySQL](https://www.dbtrail.com/docs/install/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/install/)</sub>
+- **Lose a Kubernetes node.** Not your history. <sub>[MySQL](https://www.dbtrail.com/docs/guides/kubernetes/#standby)</sub>
+- **Open your data anywhere.** DuckDB, Spark, Trino, Athena, Snowflake. <sub>[MySQL](https://www.dbtrail.com/docs/guides/export-to-iceberg/)</sub>
+- **Hear about a problem first.** Alerts in the monitoring you already have. <sub>[MySQL](https://www.dbtrail.com/docs/monitoring/alerts/) · [PostgreSQL](https://www.dbtrail.com/docs/postgresql/operate/#metrics)</sub>
+
 ## PostgreSQL
 
-Reports run on a near real time columnar copy of your tables, and your
-application keeps one connection: DBTrail's port 5433 answers as PostgreSQL,
-sends small questions to your database and answers heavy reports from the
-copy. DBTrail reads your changes with the built-in `pgoutput`; nothing is
-installed in PostgreSQL. PostgreSQL 15 to 18, Amazon RDS and Aurora.
-
-Try it in one command, with Docker:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
-```
-
-Or install it on a server, without Docker (Ubuntu 22.04 or 24.04, Debian 12, Amazon Linux 2023, RHEL, Rocky Linux or AlmaLinux 9).
-It runs as system services and sets up its own history store; there is
-nothing to prepare:
+On a Linux server:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo DBTRAIL_FOR=postgres sh
 ```
 
+Or with Docker:
+
 ```sh
-psql "host=<dbtrail host> port=5433 dbname=shop user=dbtrail_connect sslmode=require"
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-postgres.sh | sh
 ```
 
-[dbtrail.com/postgresql](https://www.dbtrail.com/postgresql/) · [Get started with PostgreSQL](https://www.dbtrail.com/docs/postgresql/quickstart/)
+Now connect your database and run your first report: **[three more steps to paste →](https://www.dbtrail.com/docs/postgresql/quickstart/#connect)**
+
+PostgreSQL 15 to 18, Amazon RDS and Aurora.
 
 ## MySQL and MariaDB
 
-```sh
-mysql -h <dbtrail host> -P 3309 -u shop -p
-```
-
-```sql
-SELECT c.tier, count(*) AS orders, round(sum(o.total), 2) AS revenue
-FROM orders o JOIN customers c ON c.id = o.customer_id
-GROUP BY c.tier ORDER BY revenue DESC;
-```
-
-<p align="center"><em>The same SQL your application sends. DBTrail answered it from the copy, and your MySQL never ran it.</em></p>
-
----
-
-### What you can do
-
-- **Run heavy queries in seconds.** Totals and rankings over whole tables,
-  trends over years of data, page 5,000 of a listing. In our test, the
-  heaviest of 14 real reports took 225 seconds on a MySQL replica and 7.9 with
-  DBTrail; the 14 ran 6.5 times faster on average.
-  [The numbers](https://www.dbtrail.com/docs/guides/query-with-a-mysql-client/routing/#numbers)
-- **Keep one connection for your application.** With routing on, DBTrail
-  sends writes, transactions and lookups by key to your MySQL, and answers the
-  heavy reads from the copy. Your application's SQL stays as it is. It also
-  works behind ProxySQL.
-  [Connect your application](https://www.dbtrail.com/docs/guides/query-with-a-mysql-client/routing/)
-- **Point dashboards at it.** Metabase, Grafana or any tool that speaks MySQL.
-  [Dashboards](https://www.dbtrail.com/docs/guides/dashboards/)
-- **Undo a wrong change.** DBTrail keeps every change on your MySQL server, before and after, and writes the SQL that undoes the ones you didn't want.
-  You review it and you run it.
-  [Undo a wrong change](https://www.dbtrail.com/docs/guides/recovery/)
-- **See a table as it was yesterday at 14:30**, or every version of one row,
-  with `AS OF` from your mysql client. To try it in 30 seconds with nothing of
-  yours connected: `docker run --rm -p 6033:6033 ghcr.io/dbtrail/bintrail-demo`
-  ([the demo image](docs/demo.md)).
-  [Restore tables to a moment](https://www.dbtrail.com/docs/guides/pitr/)
-- **Ask Claude what changed.** Connect Claude, or any MCP client, and ask in
-  plain words: "what was deleted from orders in the last hour?", "how did
-  customer 42 look on Monday?", "give me the SQL that puts it back". Its tools
-  only read, and it never runs SQL on your MySQL.
-  [Connect Claude](https://www.dbtrail.com/docs/claude/setup/)
-
-### Where it runs
-
-DBTrail reads your binlog over the replication protocol, the way a replica
-does. Nothing is installed on your MySQL: no plugin, no agent, no triggers.
-You don't move to another database or another cloud. DBTrail runs on your own
-machines, next to MySQL, Percona Server, MariaDB, Amazon RDS or Aurora, and
-the copy is plain Parquet files on your disk or in your S3 bucket.
-
-### Install
-
-Two ways, the same DBTrail. You need the `mysql` client for both.
-
-**Try it in one command**, with Docker and Compose:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install.sh | sh
-```
-
-**Install it on a server**, without Docker (Ubuntu 22.04 or 24.04, Debian 12, Amazon Linux 2023, RHEL, Rocky Linux or AlmaLinux 9).
-DBTrail runs as system services, and the installer sets up its own MySQL 8.4
-for the history, apart from any MySQL on the machine. There is nothing to
-prepare:
+On a Linux server:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install-server.sh | sudo sh
 ```
 
-Either one starts DBTrail on **http://127.0.0.1:8090** and prints the next
-steps as commands to paste. Connect your MySQL in
-the form, take the first copy, turn on the MySQL port, and run a heavy query:
-the five steps are in the [Quick Start](https://www.dbtrail.com/docs/quickstart/).
+Or with Docker:
 
-For a server you keep running, the same setup as a compose file and a few API
-calls you can keep in your automation:
-[In production](https://www.dbtrail.com/docs/production/). Linux packages and
-Amazon ECS too. The installation without Docker, what it puts where, and how
-to remove it: [Install on a Linux server](docs/install.md#install-on-a-linux-server-without-docker).
+```sh
+curl -fsSL https://raw.githubusercontent.com/dbtrail/dbtrail/main/install.sh | sh
+```
 
-### Limits
+Now connect your database and run your first report: **[three more steps to paste →](https://www.dbtrail.com/docs/quickstart/#connect)**
 
-- **The copy is near real time.** A query that must see a write made a
-  second ago belongs on your MySQL, and routing keeps transactions there.
-- **Lookups stay on your MySQL.** A read by key takes a few milliseconds on
-  MySQL and about 100 on the copy, so routing leaves it on your MySQL.
-- **Not high availability, and not your backup.** Your data stays on your
-  MySQL and nothing fails over to DBTrail. An application that connects to
-  DBTrail's MySQL port depends on that port: while it is down the application
-  gets connection errors there, with MySQL up and untouched. Keep a way to
-  MySQL that does not pass through it, or a proxy in front that falls back to
-  MySQL: [When the router stops](docs/time-travel-sql.md#when-the-router-stops).
-  History starts the day you install it. Keep your replicas and your backups.
-- **Needs a ROW binlog with full row images** (`binlog_format=ROW`,
-  `binlog_row_image=FULL`). The connect form checks the binlog settings and
-  shows the fix. A table is captured when it is InnoDB with a primary key; a
-  table without one is left out and named with its fix, and the other tables
-  are captured.
-- **Some schema changes re-read a table.** Adding or dropping a column, or a
-  `TRUNCATE`, makes DBTrail read that table again, with a short lock.
-- **Row history needs a bucket to last.** Without S3 it keeps 48 hours. The
-  copy itself stays.
-- **The MySQL port's TLS is verifiable only with your certificate.** Without
-  one, a client that asks for TLS gets it, with a certificate made up at
-  start that it cannot verify. Give the router yours (`--tls-cert`,
-  `--tls-key`) and clients can connect with `--ssl-mode=VERIFY_IDENTITY`.
-  The port offers TLS and does not require it. See
-  [TLS on the port](docs/time-travel-sql.md#tls-on-the-port).
-- **Yours to operate.** DBTrail and its small index MySQL run on your
-  machines. Disk, backups and upgrades are yours.
+MySQL and Percona Server 8.0, 8.4 and 9.7, MariaDB 10.11 and newer, Amazon RDS and Aurora, [VillageSQL](docs/villagesql.md).
 
-All of them: [Limitations](https://www.dbtrail.com/docs/limitations/).
+MongoDB is [experimental](https://www.dbtrail.com/docs/guides/mongodb/).
 
-## What it works with
+## Before production
 
-| Source | Analytical copy | Row history and undo |
-|---|---|---|
-| MySQL 8.0, 8.4, 9.7 | Yes | Yes |
-| Percona Server for MySQL 8.0, 8.4, 9.7 | Yes | Yes |
-| VillageSQL 0.0.8 (tables with MySQL's own types) | Yes. See [VillageSQL source](docs/villagesql.md) | Yes |
-| Amazon RDS for MySQL | Yes (verified) | Yes (verified) |
-| Amazon Aurora MySQL | Yes (verified) | Yes (verified) |
-| Google Cloud SQL for MySQL | Should work, please report issues | Should work |
-| MariaDB 10.11+, including Amazon RDS for MariaDB | Yes | Yes. See [MariaDB source](docs/mariadb.md) |
-| PostgreSQL 15+ | Yes. Scheduled updates run, and a table added to the publication later is read in | Yes. See [PostgreSQL source](docs/postgres.md) |
+- Keep your backups and your replicas. DBTrail is neither.
+- History starts the day you install it. Without an S3 bucket it keeps the last 48 hours.
+- Each installation serves PostgreSQL, or MySQL and MariaDB. Not both.
 
-On PostgreSQL, DBTrail captures a table only at `REPLICA IDENTITY FULL`. On
-PostgreSQL 18, a table with a `VIRTUAL` generated column cannot be at `FULL`,
-so it cannot be captured, and a table with a `STORED` one needs
-`publish_generated_columns = stored` on the publication to be. See
-[PostgreSQL source](docs/postgres.md#3-set-replica-identity-full-on-every-captured-table).
-
-DBTrail never needs the binlog files on disk, which is why managed cloud
-databases work.
-
-Each DBTrail installation serves one database family: MySQL and MariaDB, or
-PostgreSQL. See
-[one database family per installation](docs/install.md#one-database-family-per-installation).
-
-## Who builds it
-
-DBTrail is built by Daniel Guzman-Burgos, former MySQL Technical Lead at
-Percona.
-
-## Documentation
-
-The guides live at [dbtrail.com/docs](https://www.dbtrail.com/docs/). This
-repository keeps the reference for the command line and for operators:
-
-| Use it | Operate it | Reference |
-|---|---|---|
-| [Command-line quickstart](docs/quickstart.md) | [Install](docs/install.md) · [Deployment](docs/deployment.md) | [Time-Travel SQL](docs/time-travel-sql.md) |
-| [DBA guide](docs/guide.md) | [Capacity](docs/capacity.md) · [Upgrading](docs/upgrade.md) | [Query & Recovery](docs/query-and-recovery.md) |
-| [Analytics with DuckDB](docs/analytics.md) | [Docker](docs/docker.md) · [Upload to S3](docs/upload.md) | [MCP server](docs/mcp-server.md) |
-| [Iceberg export](docs/iceberg-export.md) | [Rotation & Status](docs/rotation-and-status.md) | [MariaDB source](docs/mariadb.md) · [PostgreSQL source](docs/postgres.md) |
+The rest: limits with [MySQL](https://www.dbtrail.com/docs/limitations/) and with [PostgreSQL](https://www.dbtrail.com/docs/postgresql/limitations/).
 
 ## Privacy
 
-`bintrail` is DBTrail's command-line tool. It runs entirely in your
-infrastructure. **Your database data never leaves it**: not your rows,
-schemas, table names, queries, hostnames, DSNs, or file paths.
+DBTrail runs on your machines and sends us none of your data: no rows, no
+names, no queries. Release builds do report which command ran and whether it
+worked. `bintrail telemetry off` turns that off.
+[Every field it sends](docs/TELEMETRY.md) · [Privacy policy](PRIVACY.md)
 
-Official release builds do report **metadata-only usage statistics**: which
-command ran, whether it succeeded, a coarse error class, and your version and
-platform. It is on by default and turns off in one line:
+## More
 
-```sh
-bintrail telemetry off      # or: DO_NOT_TRACK=1, BINTRAIL_TELEMETRY=off
-bintrail telemetry show     # prints what would be sent; sends nothing
-```
+[Docs](https://www.dbtrail.com/docs/) · [Demo in 30 seconds](docs/demo.md) · [Command line and operator reference](docs/) · [Support](docs/SUPPORT.md) · [Contributing](.github/CONTRIBUTING.md)
 
-No identifier of any kind is stored or transmitted, so nothing ties those
-statistics to you or your machine. A binary you build yourself has no reporting
-address compiled in and cannot send anything. [TELEMETRY.md](docs/TELEMETRY.md)
-documents every field, every control, and the CI tests that enforce both.
-
-The [privacy policy](PRIVACY.md) covers the Claude Desktop extension (`.mcpb`),
-which reports nothing at all, and how data moves when an AI client queries
-your deployment.
-
-## License
-
-[Apache-2.0](LICENSE): free for any use, including commercial and production.
-Contributions are welcome; see [CONTRIBUTING.md](.github/CONTRIBUTING.md). Each
-commit carries a `Signed-off-by` line ([DCO](.github/DCO.md)); `git commit -s`
-adds it.
-
-Want the index server **operated** for you (sized, backed up, upgraded, kept
-alive on-call) instead of running it yourself? That is the managed service at
-[dbtrail.com](https://dbtrail.com). [SUPPORT.md](docs/SUPPORT.md) draws the
-ship-vs-operate line.
+Built by Daniel Guzman-Burgos, former MySQL Technical Lead at Percona.
+Free for any use, including commercial: [Apache-2.0](LICENSE).
+Want it operated for you? [dbtrail.com](https://dbtrail.com)
