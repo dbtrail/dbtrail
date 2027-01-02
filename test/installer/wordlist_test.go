@@ -314,8 +314,8 @@ func TestPromise_theREADMEMakesItsPromise(t *testing.T) {
 			t.Errorf("%s: %v", img, err)
 		}
 	}
-	// A door per database.
-	for _, door := range []string{"\n## PostgreSQL\n", "\n## MySQL and MariaDB\n", "install-postgres.sh"} {
+	// A door per database, and the line under the header names neither.
+	for _, door := range []string{"](#postgresql)", "](#mysql-and-mariadb)", "\n## PostgreSQL\n", "\n## MySQL and MariaDB\n", "install-postgres.sh"} {
 		if !strings.Contains(readme, door) {
 			t.Errorf("README.md has no %q", door)
 		}
